@@ -1,0 +1,268 @@
+package scorn.noc;
+
+import java.lang.ref.WeakReference;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
+import java.util.Map;
+import java.util.function.Predicate;
+import net.minecraft.network.syncher.SynchedEntityData;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.entity.living.LivingAttackEvent;
+import net.minecraftforge.event.entity.living.LivingDamageEvent;
+import net.minecraftforge.event.entity.living.LivingDeathEvent;
+import net.minecraftforge.event.entity.player.PlayerEvent;
+import net.minecraftforge.event.server.ServerStartingEvent;
+import net.minecraftforge.event.server.ServerStoppingEvent;
+import net.minecraftforge.eventbus.api.EventPriority;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+
+public final class HolderGuard {
+    private static final class HolderBinding {
+        WeakReference<SynchedEntityData> entityData = new WeakReference<>(null);
+        long packedKlasses;
+    }
+
+    // Strict reference identity (`==`): ServerPlayer and LocalPlayer share Entity.id / UUID in SP.
+    private static final Map<Player, HolderBinding> BINDINGS = new IdentityHashMap<>();
+
+    private HolderGuard() {}
+
+    static void maintainNative(Player player) {
+        HolderArmor.syncHolder(player);
+        if (player == null || !NativeBridge.isReady()) return;
+        HolderBinding binding;
+        SynchedEntityData expected;
+        long packedKlasses;
+        synchronized (BINDINGS) {
+            if (BINDINGS.size() > 8) {
+                Iterator<Map.Entry<Player, HolderBinding>> it = BINDINGS.entrySet().iterator();
+                while (it.hasNext()) {
+                    Map.Entry<Player, HolderBinding> entry = it.next();
+                    Player p = entry.getKey();
+                    if (p != player && (p == null || entry.getValue().entityData.get() == null)) {
+                        it.remove();
+                    }
+                }
+            }
+            binding = BINDINGS.get(player);
+            expected = binding == null ? null : binding.entityData.get();
+            packedKlasses = binding == null ? 0L : binding.packedKlasses;
+        }
+        if (binding != null && expected != null && player.isRemoved() && !CombatKernel.holdingAny(player)) {
+            synchronized (BINDINGS) {
+                if (BINDINGS.get(player) == binding) BINDINGS.remove(player);
+            }
+            return;
+        }
+        if (expected == null) {
+            SynchedEntityData current = player.getEntityData();
+            long captured = NativeBridge.repairHolderNative(player, current, 0L, HolderArmor.safeTargetHealth(player));
+            if (current != null) {
+                HolderBinding fresh = new HolderBinding();
+                fresh.entityData = new WeakReference<>(current);
+                fresh.packedKlasses = captured;
+                synchronized (BINDINGS) {
+                    BINDINGS.put(player, fresh);
+                }
+            }
+            return;
+        }
+        long updated = NativeBridge.repairHolderNative(player, expected, packedKlasses,
+                HolderArmor.safeTargetHealth(player));
+        if (updated != 0L && packedKlasses == 0L) {
+            synchronized (BINDINGS) {
+                HolderBinding latest = BINDINGS.get(player);
+                if (latest == binding && latest.packedKlasses == 0L) {
+                    latest.packedKlasses = updated;
+                }
+            }
+        }
+    }
+
+    @SubscribeEvent
+    public static void registrationPulse(EventRegistrationAudit.Pulse pulse) { pulse.holder(); }
+
+
+    static boolean holding(ServerPlayer player) {
+        return NativeBridge.kernelReady() && CombatKernel.holding(player);
+    }
+
+    private static int protectedSlot(Inventory inventory) {
+        if (inventory.player instanceof ServerPlayer player && holding(player)
+                && !CombatHooks.isServerPacketAction()) {
+            int slot = HolderArmor.findBladeSlot(inventory);
+            if (slot >= 0) return slot;
+            return HolderArmor.trackedBladeSlot(player);
+        }
+        return -1;
+    }
+
+    public static boolean protectInventorySlot(Inventory inventory, int slot) {
+        if (slot < 0 || slot >= inventory.getContainerSize()) return false;
+        int protectedIdx = protectedSlot(inventory);
+        return protectedIdx >= 0 && (slot == protectedIdx || inventory.getItem(slot).is(NocturneMod.BLADE.get()));
+    }
+
+    public static boolean protectInventoryStack(Inventory inventory, ItemStack stack) {
+        int slot = protectedSlot(inventory);
+        return slot >= 0 && inventory.getItem(slot) == stack;
+    }
+
+    public static ItemStack emptyStack() {
+        return ItemStack.EMPTY;
+    }
+
+    public static boolean clearInventory(Inventory inventory) {
+        return clearInventory(inventory, false);
+    }
+
+    public static boolean dropInventory(Inventory inventory) {
+        return clearInventory(inventory, true);
+    }
+
+    private static boolean clearInventory(Inventory inventory, boolean drop) {
+        int protectedSlot = protectedSlot(inventory);
+        if (protectedSlot < 0) return false;
+        for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+            if (slot == protectedSlot) continue;
+            ItemStack stack = inventory.getItem(slot);
+            if (stack.isEmpty()) continue;
+            if (drop) inventory.player.drop(stack, true, false);
+            inventory.setItem(slot, ItemStack.EMPTY);
+        }
+        return true;
+    }
+
+    public static boolean replaceInventory(Inventory inventory, Inventory source) {
+        int protectedSlot = protectedSlot(inventory);
+        if (protectedSlot < 0) return false;
+        for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+            if (slot != protectedSlot) inventory.setItem(slot, source.getItem(slot));
+        }
+        // Keep the currently held blade selected for non-player replacements.
+        return true;
+    }
+
+    public static Predicate<ItemStack> filterInventoryRemoval(
+            Inventory inventory, Predicate<ItemStack> matcher, int limit) {
+        if (limit == 0) return matcher; // Vanilla count-only queries include the blade.
+        int slot = protectedSlot(inventory);
+        if (slot < 0) return matcher;
+        ItemStack blade = inventory.getItem(slot);
+        return stack -> stack != blade && matcher.test(stack);
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
+    public static void attack(LivingAttackEvent event) {
+        if (guardEvent(event.getEntity(), false)) {
+            event.setCanceled(true);
+        }
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
+    public static void damage(LivingDamageEvent event) {
+        if (guardEvent(event.getEntity(), false)) {
+            event.setCanceled(true);
+        }
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
+    public static void death(LivingDeathEvent event) {
+        if (guardEvent(event.getEntity(), true)) {
+            event.setCanceled(true);
+        }
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public static void playerTick(TickEvent.PlayerTickEvent event) {
+        if (event.player instanceof ServerPlayer player) {
+            boolean endPhase = event.phase == TickEvent.Phase.END;
+            InventoryItemsGuard.install(player);
+            if (endPhase) {
+                HolderConnectionGuard.sync(player);
+            }
+            HolderArmor.healTickFast(player);
+            if ((holding(player) || HolderArmor.isTracked(player)) && (endPhase || player.dead
+                    || !Float.isFinite(player.getHealth()) || player.getHealth() < 20.0F
+                    || player.removalReason != null || player.deathTime > 0
+                    || player.hurtTime > 0 || player.hurtDuration > 0 || player.hurtMarked)) {
+                maintainNative(player);
+            }
+        }
+        guardEvent(event.player, true);
+    }
+
+    static void pulseAllHolders(net.minecraft.server.MinecraftServer server) {
+        if (server == null || !server.isSameThread() || !NativeBridge.kernelReady()) return;
+        java.util.Set<ServerPlayer> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        for (ServerPlayer player : new java.util.ArrayList<>(server.getPlayerList().getPlayers())) {
+            if (player != null) {
+                seen.add(player);
+                maintainTrackedServerPlayer(player);
+            }
+        }
+        for (ServerPlayer tracked : HolderArmor.snapshotTrackedServerPlayers(server)) {
+            if (tracked != null && seen.add(tracked)) {
+                maintainTrackedServerPlayer(tracked);
+            }
+        }
+    }
+
+    private static void maintainTrackedServerPlayer(ServerPlayer player) {
+        if (holding(player) || HolderArmor.isTracked(player)) {
+            InventoryItemsGuard.install(player);
+            HolderConnectionGuard.sync(player);
+            HolderArmor.healTickFast(player);
+            maintainNative(player);
+        }
+    }
+
+    @SubscribeEvent
+    public static void serverStarting(ServerStartingEvent event) {
+        ExecutedTargets.clearCommitted();
+        HolderConnectionGuard.onServerStarting();
+    }
+
+    @SubscribeEvent
+    public static void serverStopping(ServerStoppingEvent event) {
+        synchronized (BINDINGS) {
+            BINDINGS.clear();
+        }
+        HolderArmor.clearAll();
+        StealthEscalation.clearSessionState();
+        HolderConnectionGuard.onServerStopping();
+        ExecutedTargets.clearCommitted();
+        EventRegistrationAudit.reset();
+    }
+
+    @SubscribeEvent
+    public static void playerLoggedIn(PlayerEvent.PlayerLoggedInEvent event) {
+        if (event.getEntity() instanceof ServerPlayer player) {
+            InventoryItemsGuard.install(player);
+            HolderConnectionGuard.sync(player);
+        }
+    }
+
+    @SubscribeEvent
+    public static void playerLoggedOut(PlayerEvent.PlayerLoggedOutEvent event) {
+        Player loggedOut = event.getEntity();
+        if (loggedOut != null) {
+            synchronized (BINDINGS) {
+                BINDINGS.remove(loggedOut);
+            }
+            HolderArmor.releasePlayer(loggedOut);
+        }
+        if (loggedOut instanceof ServerPlayer player) {
+            InventoryItemsGuard.uninstall(player);
+            HolderConnectionGuard.detach(player);
+        }
+    }
+
+    private static boolean guardEvent(net.minecraft.world.entity.Entity entity, boolean restoreHealth) {
+        return CombatKernel.guardHolderEvent(entity, restoreHealth);
+    }
+}

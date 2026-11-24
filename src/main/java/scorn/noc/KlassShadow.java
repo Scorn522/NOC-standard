@@ -1,0 +1,553 @@
+package scorn.noc;
+
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Dynamic per-instance HotSpot Klass* shadowing builder.
+ * Synthesizes an exact-layout, zero-field hidden subclass in the target's package/module
+ * via C++-supplied IMPL_LOOKUP, then swaps only the single instance's compressed Klass word.
+ */
+final class KlassShadow {
+    private static final int MAGIC = 0xCAFEBABE;
+    private static final int MAJOR_JAVA17 = 61;
+    private static final int ACC_PUBLIC = 0x0001;
+    private static final int ACC_PRIVATE = 0x0002;
+    private static final int ACC_STATIC = 0x0008;
+    private static final int ACC_FINAL = 0x0010;
+    private static final int ACC_SUPER = 0x0020;
+
+    private static final Map<Class<?>, Class<?>> SHELL_CACHE = new LinkedHashMap<>(32, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Class<?>, Class<?>> eldest) {
+            return size() > 64;
+        }
+    };
+    private static final Map<String, Method> EXACT_STUB_CACHE = new LinkedHashMap<>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Method> eldest) {
+            return size() > 128;
+        }
+    };
+    private static final AtomicReference<MethodHandles.Lookup> CACHED_IMPL_LOOKUP = new AtomicReference<>();
+
+    private static final Set<String> PRESERVED_METHODS = Set.of(
+            "equals", "hashCode", "toString", "clone", "finalize",
+            "getId", "m_19879_", "getUUID", "m_20148_", "getStringUUID", "m_20149_",
+            "level", "m_9236_", "getLevel", "getType", "m_6095_",
+            "remove", "m_142687_", "setRemoved", "m_142467_", "discard", "m_146870_",
+            "getRemovalReason", "m_146911_", "position", "m_20182_", "blockPosition", "m_20183_",
+            "chunkPosition", "m_146902_", "getX", "m_20185_", "getY", "m_20186_", "getZ", "m_20189_",
+            "getBoundingBox", "m_20191_", "getBoundingBoxForCulling", "m_6921_",
+            "getDeltaMovement", "m_20184_", "getEntityData", "m_20088_",
+            "getPose", "m_20089_", "getName", "m_7755_", "getDisplayName", "m_5446_",
+            "getPassengers", "m_20197_", "getRootVehicle", "m_20201_", "getVehicle", "m_20202_",
+            "getDimensions", "m_6972_", "getEyePosition", "m_146892_", "getEyeHeight", "m_20192_",
+            "getBbWidth", "m_20205_", "getBbHeight", "m_20206_",
+            "getNavigation", "m_21573_"
+    );
+
+    private static final Set<String> STUB_ENTITY_METHODS = Set.of(
+            "tick", "m_8119_", "baseTick", "m_6075_", "aiStep", "m_8107_",
+            "customServerAiStep", "m_8024_", "serverAiStep", "m_6140_",
+            "isAlive", "m_6084_", "isRemoved", "m_213877_", "isDeadOrDying", "m_21224_",
+            "getHealth", "m_21223_", "setHealth", "m_21153_", "heal", "m_5634_",
+            "hurt", "m_6469_", "kill", "m_6074_",
+            "isInvulnerable", "isInvulnerableTo", "m_6673_",
+            "onAddedToWorld", "onRemovedFromWorld",
+            "canBeSeenAsEnemy", "m_142066_"
+    );
+
+    private static final Set<String> RETURN_TRUE_METHODS = Set.of(
+            "isRemoved", "m_213877_", "isDeadOrDying", "m_21224_"
+    );
+
+    private KlassShadow() {}
+
+    static MethodHandles.Lookup implLookup() {
+        MethodHandles.Lookup cached = CACHED_IMPL_LOOKUP.get();
+        if (cached == null && NativeBridge.isReady()) {
+            cached = NativeBridge.implLookup();
+            if (cached != null) {
+                CACHED_IMPL_LOOKUP.compareAndSet(null, cached);
+                cached = CACHED_IMPL_LOOKUP.get();
+            }
+        }
+        return cached;
+    }
+
+    static boolean shadowInstance(Object target) {
+        if (target == null || !NativeBridge.isReady()) {
+            return false;
+        }
+        Class<?> targetCls = target.getClass();
+        if (targetCls.isHidden()) {
+            String clsName = targetCls.getName();
+            return clsName.contains("NocShadowShell") || clsName.contains("NocSiblingShell");
+        }
+        Class<?> shell = getOrBuildShell(targetCls);
+        if (shell == null) {
+            return false;
+        }
+        return NativeBridge.swapInstanceKlass(target, shell);
+    }
+
+    static synchronized Class<?> getOrBuildShell(Class<?> targetCls) {
+        Class<?> existing = SHELL_CACHE.get(targetCls);
+        if (existing != null) {
+            return existing;
+        }
+        MethodHandles.Lookup rootLookup = implLookup();
+        if (rootLookup == null) {
+            return null;
+        }
+        try {
+            if (Modifier.isFinal(targetCls.getModifiers()) || targetCls == Object.class) {
+                return null;
+            }
+            Class<?> superCls = targetCls;
+            List<Field> siblingFields = new ArrayList<>();
+            byte[] classBytes = synthesizeSubclass(superCls, siblingFields);
+            MethodHandles.Lookup scoped = MethodHandles.privateLookupIn(superCls, rootLookup);
+            MethodHandles.Lookup defined = scoped.defineHiddenClass(classBytes, false);
+            Class<?> shell = defined.lookupClass();
+            SHELL_CACHE.put(targetCls, shell);
+            return shell;
+        } catch (Throwable failure) {
+            NocturneMod.LOGGER.warn("Nocturne KlassShadow shell build failed for {}", targetCls.getName(), failure);
+            return null;
+        }
+    }
+
+    static synchronized Method buildExactNoopStubMethod(Class<?> pkgAnchor, Class<?>[] params, Class<?> retType) {
+        if (pkgAnchor == null || params == null || retType == null) {
+            return null;
+        }
+        MethodHandles.Lookup rootLookup = implLookup();
+        if (rootLookup == null) {
+            return null;
+        }
+        String desc = buildDescriptor(params, retType);
+        String pkg = pkgAnchor.getPackageName();
+        String cacheKey = pkg + "#" + desc;
+        Method cached = EXACT_STUB_CACHE.get(cacheKey);
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            String prefix = pkg.isEmpty() ? "" : pkg.replace('.', '/') + "/";
+            String thisInternal = prefix + "NocCpStub";
+            String superInternal = "java/lang/Object";
+
+            ConstantPool cp = new ConstantPool();
+            int thisIdx = cp.addClass(thisInternal);
+            int superIdx = cp.addClass(superInternal);
+            int codeAttrIdx = cp.addUtf8("Code");
+            int nameIdx = cp.addUtf8("nocStub");
+            int descIdx = cp.addUtf8(desc);
+            MethodStubSpec stubSpec = buildMethodStubImpl("nocStub", desc, retType, params, true, cp);
+
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(512);
+            DataOutputStream out = new DataOutputStream(baos);
+            out.writeInt(MAGIC);
+            out.writeShort(0);
+            out.writeShort(MAJOR_JAVA17);
+            cp.writeTo(out);
+            out.writeShort(ACC_FINAL | ACC_SUPER);
+            out.writeShort(thisIdx);
+            out.writeShort(superIdx);
+            out.writeShort(0);
+            out.writeShort(0);
+            out.writeShort(1);
+            out.writeShort(ACC_PUBLIC | ACC_STATIC);
+            out.writeShort(nameIdx);
+            out.writeShort(descIdx);
+            out.writeShort(1);
+            out.writeShort(codeAttrIdx);
+            out.writeInt(12 + stubSpec.code().length);
+            out.writeShort(stubSpec.maxStack());
+            out.writeShort(stubSpec.maxLocals());
+            out.writeInt(stubSpec.code().length);
+            out.write(stubSpec.code());
+            out.writeShort(0);
+            out.writeShort(0);
+            out.writeShort(0);
+            out.flush();
+
+            MethodHandles.Lookup scoped = MethodHandles.privateLookupIn(pkgAnchor, rootLookup);
+            Class<?> stubCls = scoped.defineHiddenClass(baos.toByteArray(), true).lookupClass();
+            Method m = stubCls.getDeclaredMethod("nocStub", params);
+            EXACT_STUB_CACHE.put(cacheKey, m);
+            return m;
+        } catch (Throwable failure) {
+            return null;
+        }
+    }
+
+    private record MethodStubSpec(String name, String desc, int maxStack, int maxLocals, byte[] code) {}
+
+    private static byte[] synthesizeSubclass(Class<?> superCls, List<Field> copiedFields) throws IOException {
+        String pkg = superCls.getPackageName();
+        String internalPrefix = pkg.isEmpty() ? "" : pkg.replace('.', '/') + "/";
+        String thisInternal = internalPrefix + (copiedFields.isEmpty() ? "NocShadowShell" : "NocSiblingShell");
+        String superInternal = superCls.getName().replace('.', '/');
+
+        ConstantPool cp = new ConstantPool();
+        int thisIdx = cp.addClass(thisInternal);
+        int superIdx = cp.addClass(superInternal);
+        int codeAttrIdx = cp.addUtf8("Code");
+        int[] fieldNameIdxs = new int[copiedFields.size()];
+        int[] fieldDescIdxs = new int[copiedFields.size()];
+        for (int i = 0; i < copiedFields.size(); i++) {
+            Field f = copiedFields.get(i);
+            fieldNameIdxs[i] = cp.addUtf8(f.getName());
+            fieldDescIdxs[i] = cp.addUtf8(typeDescriptor(f.getType()));
+        }
+
+        List<MethodStubSpec> stubs = new ArrayList<>();
+        Constructor<?> chosenCtor = chooseSuperCtor(superCls);
+        if (chosenCtor != null) {
+            stubs.add(buildCtorStub(superInternal, chosenCtor));
+        }
+
+        Set<String> seenSigs = new HashSet<>();
+        boolean aboveEntityBase = true;
+        for (Class<?> cur = superCls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            String cname = cur.getName();
+            if (cname.startsWith("net.minecraft.world.entity.")) {
+                aboveEntityBase = false;
+            }
+            for (Method m : cur.getDeclaredMethods()) {
+                String mname = m.getName();
+                String desc = methodDescriptor(m);
+                String key = mname + desc;
+                if (!seenSigs.add(key)) {
+                    continue;
+                }
+                int mod = m.getModifiers();
+                if (Modifier.isStatic(mod) || Modifier.isFinal(mod) || Modifier.isPrivate(mod)
+                        || Modifier.isNative(mod) || m.isBridge() || m.isSynthetic()) {
+                    continue;
+                }
+                if (PRESERVED_METHODS.contains(mname)) {
+                    continue;
+                }
+                if (!aboveEntityBase && !STUB_ENTITY_METHODS.contains(mname)) {
+                    continue;
+                }
+                stubs.add(buildMethodStubImpl(mname, desc, m.getReturnType(), m.getParameterTypes(), false, cp));
+            }
+        }
+        int[] nameIdxs = new int[stubs.size()];
+        int[] descIdxs = new int[stubs.size()];
+        for (int i = 0; i < stubs.size(); i++) {
+            nameIdxs[i] = cp.addUtf8(stubs.get(i).name());
+            descIdxs[i] = cp.addUtf8(stubs.get(i).desc());
+        }
+        int superCtorRefIdx = -1;
+        if (chosenCtor != null) {
+            superCtorRefIdx = cp.addMethodRef(superIdx, "<init>", ctorDescriptor(chosenCtor));
+        }
+
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(2048);
+        DataOutputStream out = new DataOutputStream(baos);
+        out.writeInt(MAGIC);
+        out.writeShort(0);
+        out.writeShort(MAJOR_JAVA17);
+        cp.writeTo(out);
+        out.writeShort(ACC_FINAL | ACC_SUPER);
+        out.writeShort(thisIdx);
+        out.writeShort(superIdx);
+        out.writeShort(0); // interfaces_count
+        out.writeShort(copiedFields.size());
+        for (int i = 0; i < copiedFields.size(); i++) {
+            out.writeShort(ACC_PRIVATE);
+            out.writeShort(fieldNameIdxs[i]);
+            out.writeShort(fieldDescIdxs[i]);
+            out.writeShort(0);
+        }
+        out.writeShort(stubs.size());
+        for (int i = 0; i < stubs.size(); i++) {
+            MethodStubSpec s = stubs.get(i);
+            byte[] code = s.code();
+            if (i == 0 && chosenCtor != null && superCtorRefIdx > 0) {
+                int refOff = code.length - 3;
+                code = code.clone();
+                code[refOff] = (byte) ((superCtorRefIdx >>> 8) & 0xFF);
+                code[refOff + 1] = (byte) (superCtorRefIdx & 0xFF);
+            }
+            out.writeShort(ACC_PUBLIC);
+            out.writeShort(nameIdxs[i]);
+            out.writeShort(descIdxs[i]);
+            out.writeShort(1); // attributes_count: Code
+            out.writeShort(codeAttrIdx);
+            out.writeInt(12 + code.length);
+            out.writeShort(s.maxStack());
+            out.writeShort(s.maxLocals());
+            out.writeInt(code.length);
+            out.write(code);
+            out.writeShort(0); // exception_table_length
+            out.writeShort(0); // attributes_count
+        }
+        out.writeShort(0); // class attributes_count
+        out.flush();
+        return baos.toByteArray();
+    }
+
+    private static Constructor<?> chooseSuperCtor(Class<?> cls) {
+        for (Constructor<?> c : cls.getDeclaredConstructors()) {
+            if (!Modifier.isPrivate(c.getModifiers())) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    private static MethodStubSpec buildCtorStub(String superInternal, Constructor<?> superCtor) {
+        ByteArrayOutputStream code = new ByteArrayOutputStream();
+        code.write(0x2A); // aload_0
+        int stack = 1;
+        for (Class<?> p : superCtor.getParameterTypes()) {
+            if (p == long.class) {
+                code.write(0x09); // lconst_0
+                stack += 2;
+            } else if (p == double.class) {
+                code.write(0x0E); // dconst_0
+                stack += 2;
+            } else if (p == float.class) {
+                code.write(0x0B); // fconst_0
+                stack += 1;
+            } else if (p.isPrimitive()) {
+                code.write(0x03); // iconst_0
+                stack += 1;
+            } else {
+                code.write(0x01); // aconst_null
+                stack += 1;
+            }
+        }
+        code.write(0xB7); // invokespecial
+        code.write(0x00); // placeholder high byte (patched at serialization)
+        code.write(0x00); // placeholder low byte
+        code.write(0xB1); // return
+        return new MethodStubSpec("<init>", "()V", stack, 1, code.toByteArray());
+    }
+
+    static boolean isSafeNonNullReference(Class<?> ret) {
+        if (ret == null || ret.isPrimitive() || ret == void.class) {
+            return false;
+        }
+        return ret == Set.class || ret == List.class || ret == java.util.Collection.class
+                || ret == Iterable.class || ret == Map.class || ret == java.util.Iterator.class
+                || ret == java.util.Optional.class || ret == java.util.stream.Stream.class
+                || ret == String.class || (ret.isArray() && !ret.getComponentType().isArray());
+    }
+
+    private static MethodStubSpec buildMethodStubImpl(String name, String desc, Class<?> ret,
+            Class<?>[] params, boolean isStatic, ConstantPool cp) throws IOException {
+        int locals = isStatic ? 0 : 1;
+        for (Class<?> p : params) {
+            locals += (p == long.class || p == double.class) ? 2 : 1;
+        }
+        byte[] code;
+        int maxStack;
+        if (ret == void.class) {
+            code = new byte[]{(byte) 0xB1}; // return
+            maxStack = 0;
+        } else if (ret == boolean.class) {
+            byte c = RETURN_TRUE_METHODS.contains(name) ? (byte) 0x04 : (byte) 0x03; // iconst_1 / iconst_0
+            code = new byte[]{c, (byte) 0xAC}; // ireturn
+            maxStack = 1;
+        } else if (ret == float.class) {
+            code = new byte[]{0x0B, (byte) 0xAE}; // fconst_0, freturn
+            maxStack = 1;
+        } else if (ret == double.class) {
+            code = new byte[]{0x0E, (byte) 0xAF}; // dconst_0, dreturn
+            maxStack = 2;
+        } else if (ret == long.class) {
+            code = new byte[]{0x09, (byte) 0xAD}; // lconst_0, lreturn
+            maxStack = 2;
+        } else if (ret.isPrimitive()) {
+            code = new byte[]{0x03, (byte) 0xAC}; // iconst_0, ireturn
+            maxStack = 1;
+        } else {
+            code = emitSafeReferenceReturn(ret, cp);
+            maxStack = 1;
+        }
+        return new MethodStubSpec(name, desc, maxStack, locals, code);
+    }
+
+    private static byte[] emitSafeReferenceReturn(Class<?> ret, ConstantPool cp) throws IOException {
+        if (cp != null) {
+            if (ret == Set.class) {
+                int ref = cp.addStaticMethod("java/util/Collections", "emptySet", "()Ljava/util/Set;");
+                return new byte[]{(byte) 0xB8, (byte) (ref >>> 8), (byte) ref, (byte) 0xB0};
+            }
+            if (ret == List.class || ret == java.util.Collection.class || ret == Iterable.class) {
+                int ref = cp.addStaticMethod("java/util/Collections", "emptyList", "()Ljava/util/List;");
+                return new byte[]{(byte) 0xB8, (byte) (ref >>> 8), (byte) ref, (byte) 0xB0};
+            }
+            if (ret == Map.class) {
+                int ref = cp.addStaticMethod("java/util/Collections", "emptyMap", "()Ljava/util/Map;");
+                return new byte[]{(byte) 0xB8, (byte) (ref >>> 8), (byte) ref, (byte) 0xB0};
+            }
+            if (ret == java.util.Iterator.class) {
+                int ref = cp.addStaticMethod("java/util/Collections", "emptyIterator", "()Ljava/util/Iterator;");
+                return new byte[]{(byte) 0xB8, (byte) (ref >>> 8), (byte) ref, (byte) 0xB0};
+            }
+            if (ret == java.util.Optional.class) {
+                int ref = cp.addStaticMethod("java/util/Optional", "empty", "()Ljava/util/Optional;");
+                return new byte[]{(byte) 0xB8, (byte) (ref >>> 8), (byte) ref, (byte) 0xB0};
+            }
+            if (ret == java.util.stream.Stream.class) {
+                int ref = cp.addStaticMethod("java/util/stream/Stream", "empty", "()Ljava/util/stream/Stream;");
+                return new byte[]{(byte) 0xB8, (byte) (ref >>> 8), (byte) ref, (byte) 0xB0};
+            }
+            if (ret == String.class) {
+                int strIdx = cp.addString("");
+                return new byte[]{0x13, (byte) (strIdx >>> 8), (byte) strIdx, (byte) 0xB0};
+            }
+            if (ret.isArray() && !ret.getComponentType().isArray()) {
+                Class<?> comp = ret.getComponentType();
+                if (comp.isPrimitive()) {
+                    byte atype = primitiveArrayType(comp);
+                    return new byte[]{0x03, (byte) 0xBC, atype, (byte) 0xB0};
+                }
+                int clsIdx = cp.addClass(comp.getName().replace('.', '/'));
+                return new byte[]{0x03, (byte) 0xBD, (byte) (clsIdx >>> 8), (byte) clsIdx, (byte) 0xB0};
+            }
+        }
+        return new byte[]{0x01, (byte) 0xB0}; // aconst_null, areturn
+    }
+
+    private static byte primitiveArrayType(Class<?> comp) {
+        if (comp == boolean.class) return 4;
+        if (comp == char.class) return 5;
+        if (comp == float.class) return 6;
+        if (comp == double.class) return 7;
+        if (comp == byte.class) return 8;
+        if (comp == short.class) return 9;
+        if (comp == int.class) return 10;
+        return 11; // long
+    }
+
+    private static String methodDescriptor(Method m) {
+        return buildDescriptor(m.getParameterTypes(), m.getReturnType());
+    }
+
+    private static String buildDescriptor(Class<?>[] params, Class<?> ret) {
+        StringBuilder sb = new StringBuilder("(");
+        for (Class<?> p : params) {
+            sb.append(typeDescriptor(p));
+        }
+        sb.append(')').append(typeDescriptor(ret));
+        return sb.toString();
+    }
+
+    private static String ctorDescriptor(Constructor<?> c) {
+        StringBuilder sb = new StringBuilder("(");
+        for (Class<?> p : c.getParameterTypes()) {
+            sb.append(typeDescriptor(p));
+        }
+        sb.append(")V");
+        return sb.toString();
+    }
+
+    private static String typeDescriptor(Class<?> type) {
+        if (type == void.class) return "V";
+        if (type == boolean.class) return "Z";
+        if (type == byte.class) return "B";
+        if (type == short.class) return "S";
+        if (type == char.class) return "C";
+        if (type == int.class) return "I";
+        if (type == long.class) return "J";
+        if (type == float.class) return "F";
+        if (type == double.class) return "D";
+        if (type.isArray()) return type.getName().replace('.', '/');
+        return 'L' + type.getName().replace('.', '/') + ';';
+    }
+
+    private static final class ConstantPool {
+        private final ByteArrayOutputStream entries = new ByteArrayOutputStream(1024);
+        private final Map<String, Integer> utf8Cache = new HashMap<>();
+        private final Map<String, Integer> classCache = new HashMap<>();
+        private int count = 1;
+
+        int addUtf8(String value) throws IOException {
+            Integer cached = utf8Cache.get(value);
+            if (cached != null) return cached;
+            int idx = count++;
+            DataOutputStream dos = new DataOutputStream(entries);
+            dos.writeByte(1); // CONSTANT_Utf8
+            dos.writeUTF(value);
+            utf8Cache.put(value, idx);
+            return idx;
+        }
+
+        int addClass(String internalName) throws IOException {
+            Integer cached = classCache.get(internalName);
+            if (cached != null) return cached;
+            int utf8 = addUtf8(internalName);
+            int idx = count++;
+            DataOutputStream dos = new DataOutputStream(entries);
+            dos.writeByte(7); // CONSTANT_Class
+            dos.writeShort(utf8);
+            classCache.put(internalName, idx);
+            return idx;
+        }
+
+        int addNameAndType(String name, String desc) throws IOException {
+            int nIdx = addUtf8(name);
+            int dIdx = addUtf8(desc);
+            int idx = count++;
+            DataOutputStream dos = new DataOutputStream(entries);
+            dos.writeByte(12); // CONSTANT_NameAndType
+            dos.writeShort(nIdx);
+            dos.writeShort(dIdx);
+            return idx;
+        }
+
+        int addMethodRef(int classIdx, String name, String desc) throws IOException {
+            int natIdx = addNameAndType(name, desc);
+            int idx = count++;
+            DataOutputStream dos = new DataOutputStream(entries);
+            dos.writeByte(10); // CONSTANT_Methodref
+            dos.writeShort(classIdx);
+            dos.writeShort(natIdx);
+            return idx;
+        }
+
+        int addStaticMethod(String ownerInternal, String name, String desc) throws IOException {
+            int clsIdx = addClass(ownerInternal);
+            return addMethodRef(clsIdx, name, desc);
+        }
+
+        int addString(String value) throws IOException {
+            int utf8 = addUtf8(value);
+            int idx = count++;
+            DataOutputStream dos = new DataOutputStream(entries);
+            dos.writeByte(8); // CONSTANT_String
+            dos.writeShort(utf8);
+            return idx;
+        }
+
+        void writeTo(DataOutputStream out) throws IOException {
+            out.writeShort(count);
+            entries.writeTo(out);
+        }
+    }
+}

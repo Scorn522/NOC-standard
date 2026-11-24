@@ -1,0 +1,716 @@
+package scorn.noc;
+
+import com.mojang.blaze3d.vertex.VertexConsumer;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelDuplexHandler;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelPipeline;
+import io.netty.channel.ChannelPromise;
+import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import java.lang.reflect.Field;
+import java.lang.reflect.Proxy;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.components.BossHealthOverlay;
+import net.minecraft.client.gui.components.LerpingBossEvent;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.renderer.MultiBufferSource;
+import net.minecraft.core.SectionPos;
+import net.minecraft.network.Connection;
+import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundBossEventPacket;
+import net.minecraft.network.protocol.game.ClientboundContainerSetContentPacket;
+import net.minecraft.network.protocol.game.ClientboundContainerSetSlotPacket;
+import net.minecraft.network.protocol.game.ClientboundDamageEventPacket;
+import net.minecraft.network.protocol.game.ClientboundDisconnectPacket;
+import net.minecraft.network.protocol.game.ClientboundEntityEventPacket;
+import net.minecraft.network.protocol.game.ClientboundPlayerCombatKillPacket;
+import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
+import net.minecraft.network.protocol.game.ClientboundRespawnPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
+import net.minecraft.network.protocol.game.ClientboundSetHealthPacket;
+import net.minecraft.network.protocol.game.ServerboundInteractPacket;
+import net.minecraft.world.BossEvent;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityDimensions;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Pose;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.entity.EntitySection;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
+
+/**
+ * Client-side physical isolation helpers shared by Standard and Extreme builds:
+ * bypasses Mixin removal locks, collapses residual geometry, purges BossBars,
+ * drops offending Netty traffic, and voids disarmed custom render buffers.
+ */
+final class ClientIsolation {
+    private static final String PIPELINE_HANDLER = "noc_client_guard";
+    private static final AABB COLLAPSED_AABB = new AABB(0.0, -1.0E9, 0.0, 0.0, -1.0E9, 0.0);
+    private static final Vec3 COLLAPSED_POS = new Vec3(0.0, -1.0E9, 0.0);
+    private static final EntityDimensions COLLAPSED_DIMS = EntityDimensions.fixed(0.0F, 0.0F);
+    private static final StackWalker RENDER_WALKER =
+            StackWalker.getInstance(java.util.Set.of(StackWalker.Option.RETAIN_CLASS_REFERENCE), 8);
+
+    static final VertexConsumer VOID_VERTEX = (VertexConsumer) Proxy.newProxyInstance(
+            VertexConsumer.class.getClassLoader(),
+            new Class<?>[]{VertexConsumer.class},
+            (proxy, method, args) -> method.getReturnType() == VertexConsumer.class ? proxy : null);
+    static final MultiBufferSource VOID_BUFFERS = renderType -> VOID_VERTEX;
+
+    private static final Set<UUID> SUPPRESSED_BOSS_UUIDS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Set<Integer> SUPPRESSED_BOSS_ENTITY_IDS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Set<String> SUPPRESSED_BOSS_LABELS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static volatile Object attackActionSentinel;
+    private static volatile boolean attackSentinelResolved;
+    private static volatile Field clientEntityEventIdField;
+    private static volatile boolean clientEntityEventFieldResolved;
+    private static volatile net.minecraft.client.renderer.LevelRenderer baselineLevelRenderer;
+
+    private ClientIsolation() {}
+
+    private static int readEntityEventId(ClientboundEntityEventPacket packet) {
+        if (!clientEntityEventFieldResolved) {
+            clientEntityEventFieldResolved = true;
+            for (String name : new String[]{"f_132088_", "entityId"}) {
+                try {
+                    Field f = ClientboundEntityEventPacket.class.getDeclaredField(name);
+                    f.setAccessible(true);
+                    clientEntityEventIdField = f;
+                    break;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        if (clientEntityEventIdField != null) {
+            try {
+                return clientEntityEventIdField.getInt(packet);
+            } catch (Throwable ignored) {
+            }
+        }
+        return -1;
+    }
+
+    static void clearSessionState() {
+        SUPPRESSED_BOSS_UUIDS.clear();
+        SUPPRESSED_BOSS_ENTITY_IDS.clear();
+        SUPPRESSED_BOSS_LABELS.clear();
+    }
+
+    static void recordRemovedTarget(int id, UUID uuid, String label) {
+        if (uuid != null && SUPPRESSED_BOSS_UUIDS.size() < 2048) {
+            SUPPRESSED_BOSS_UUIDS.add(uuid);
+        }
+        if (id > 0 && SUPPRESSED_BOSS_ENTITY_IDS.size() < 2048) {
+            SUPPRESSED_BOSS_ENTITY_IDS.add(Integer.valueOf(id));
+        }
+        if (label != null) {
+            String trimmed = label.trim();
+            if (trimmed.length() >= 2 && SUPPRESSED_BOSS_LABELS.size() < 512) {
+                SUPPRESSED_BOSS_LABELS.add(trimmed);
+            }
+        }
+    }
+
+    /** Detaches only the UUID lookup entry when an arriving removal packet does not match the current ID owner. */
+    static void detachClientUuidOnly(ClientLevel level, UUID uuid) {
+        if (level == null || uuid == null) return;
+        Object entityStorage = StealthEscalation.readField(level, "f_171631_", "entityStorage");
+        Object lookup = entityStorage == null ? null
+                : StealthEscalation.readField(entityStorage, "f_157637_", "entityStorage");
+        Object rawByUuid = unwrapUuidMap(StealthEscalation.readField(lookup, "f_156808_", "byUuid"));
+        safeUuidMapRemove(rawByUuid, uuid, null);
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static void detachClientSlots(ClientLevel level, Entity target, int id, UUID uuid) {
+        if (level == null || target == null || (target instanceof Player)) {
+            return;
+        }
+        Object tickList = StealthEscalation.readField(level, "f_171630_", "tickingEntities");
+        Object rawTickActive = tickList == null ? null
+                : unwrapIntMap(StealthEscalation.readField(tickList, "f_156903_", "active"));
+        Object rawTickPassive = tickList == null ? null
+                : unwrapIntMap(StealthEscalation.readField(tickList, "f_156904_", "passive"));
+
+        Object sectionManager = StealthEscalation.readField(level, "f_171631_", "entityStorage");
+        Object lookup = sectionManager == null ? null
+                : StealthEscalation.readField(sectionManager, "f_157637_", "entityStorage");
+        Object rawById = lookup == null ? null
+                : unwrapIntMap(StealthEscalation.readField(lookup, "f_156807_", "byId"));
+        Object rawByUuid = lookup == null ? null
+                : unwrapUuidMap(StealthEscalation.readField(lookup, "f_156808_", "byUuid"));
+
+        Object sectionStorage = sectionManager == null ? null
+                : StealthEscalation.readField(sectionManager, "f_157638_", "sectionStorage");
+        Object sectionsMap = sectionStorage == null ? null
+                : StealthEscalation.readField(sectionStorage, "f_156852_", "sections");
+
+        EntitySection<?> predictedSection = null;
+        if (target != null && sectionsMap instanceof Long2ObjectMap<?> map) {
+            try {
+                long secKey = SectionPos.asLong(target.blockPosition());
+                predictedSection = map.get(secKey) instanceof EntitySection<?> s ? s : null;
+            } catch (Throwable ignored) {
+            }
+        }
+        Object predictedStorage = predictedSection == null ? null
+                : StealthEscalation.readField(predictedSection, "f_156827_", "storage");
+        Object sectionAll = predictedStorage == null ? null
+                : StealthEscalation.readField(predictedStorage, "f_13529_", "allInstances");
+        Object sectionByClass = predictedStorage == null ? null
+                : StealthEscalation.readField(predictedStorage, "f_13527_", "byClass");
+
+        if (NativeBridge.isReady()) {
+            NativeBridge.detachSlotsNative(rawById, rawByUuid, rawTickActive, null,
+                    sectionAll, sectionByClass, target, id, uuid);
+            if (rawTickPassive != null && rawTickPassive != rawTickActive) {
+                NativeBridge.detachSlotsNative(null, null, rawTickPassive, null, null, null, target, id, null);
+            }
+        }
+
+        safeIntMapRemove(rawTickActive, id, target);
+        safeIntMapRemove(rawTickPassive, id, target);
+        safeIntMapRemove(rawById, id, target);
+        safeUuidMapRemove(rawByUuid, uuid, target);
+        if (predictedSection != null) {
+            detachFromSection(predictedSection, target);
+        }
+        if (target != null && sectionsMap instanceof Long2ObjectMap<?> lmap) {
+            try {
+                for (Object val : lmap.values()) {
+                    if (val instanceof EntitySection<?> sec && sec != predictedSection) {
+                        detachFromSection(sec, target);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static Object unwrapIntMap(Object candidate) {
+        if (candidate instanceof Int2ObjectMap<?> intMap) {
+            return LevelWriteGuards.raw(intMap);
+        }
+        return candidate;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Object unwrapUuidMap(Object candidate) {
+        if (candidate instanceof Map<?, ?> map) {
+            return LevelWriteGuards.raw((Map<UUID, net.minecraft.world.level.entity.EntityAccess>) map);
+        }
+        return candidate;
+    }
+
+    private static void safeIntMapRemove(Object maybeMap, int id, Entity target) {
+        if (!(maybeMap instanceof Int2ObjectMap<?> map)) return;
+        try {
+            Object cur = map.get(id);
+            if (target == null || cur == target) {
+                map.remove(id);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void safeUuidMapRemove(Object maybeMap, UUID uuid, Entity target) {
+        if (uuid == null || !(maybeMap instanceof Map<?, ?> map)) return;
+        try {
+            Object cur = map.get(uuid);
+            if (target == null || cur == target) {
+                map.remove(uuid);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void detachFromSection(EntitySection<?> section, Entity target) {
+        if (section == null || target == null) return;
+        Object rawStorage = StealthEscalation.readField(section, "f_156827_", "storage");
+        if (rawStorage == null) return;
+        Object all = StealthEscalation.readField(rawStorage, "f_13529_", "allInstances");
+        Object byClass = StealthEscalation.readField(rawStorage, "f_13527_", "byClass");
+        if (NativeBridge.isReady()) {
+            NativeBridge.detachSlotsNative(null, null, null, null, all, byClass, target, 0, null);
+        }
+        removeIdentityFromList(all, target);
+        if (byClass instanceof Map<?, ?> classMap) {
+            try {
+                for (Object col : classMap.values()) {
+                    removeIdentityFromList(col, target);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void removeIdentityFromList(Object collection, Entity target) {
+        if (!(collection instanceof Collection<?> col)) return;
+        try {
+            Iterator<?> it = col.iterator();
+            while (it.hasNext()) {
+                if (it.next() == target) {
+                    it.remove();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static void collapseEntityGeometry(Entity target) {
+        if (target == null || target instanceof Player) return;
+        StealthEscalation.writeField(target, "f_19825_", "position", COLLAPSED_POS);
+        StealthEscalation.writeField(target, "f_19828_", "bb", COLLAPSED_AABB);
+        StealthEscalation.writeField(target, "f_19815_", "dimensions", COLLAPSED_DIMS);
+        StealthEscalation.writeDoubleField(target, "f_19854_", "xo", 0.0);
+        StealthEscalation.writeDoubleField(target, "f_19855_", "yo", -1.0E9);
+        StealthEscalation.writeDoubleField(target, "f_19856_", "zo", 0.0);
+        StealthEscalation.writeDoubleField(target, "f_19790_", "xOld", 0.0);
+        StealthEscalation.writeDoubleField(target, "f_19791_", "yOld", -1.0E9);
+        StealthEscalation.writeDoubleField(target, "f_19792_", "zOld", 0.0);
+        StealthEscalation.writeBooleanField(target, "f_19811_", "noCulling", false);
+        StealthEscalation.writeIntField(target, "f_19802_", "invulnerableTime", 0);
+        if (target instanceof LivingEntity) {
+            StealthEscalation.writeIntField(target, "f_20916_", "hurtTime", 0);
+            StealthEscalation.writeIntField(target, "f_20919_", "deathTime", 0);
+        }
+    }
+
+    static void lockHolderVisuals(Player player) {
+        if (player == null) return;
+        if (player.dead) {
+            player.dead = false;
+        }
+        if (player.removalReason != null) {
+            player.removalReason = null;
+        }
+        if (player.getPose() == Pose.DYING) {
+            player.setPose(Pose.STANDING);
+        }
+        if (player.isInvisible() && !player.hasEffect(MobEffects.INVISIBILITY)) {
+            player.setInvisible(false);
+        }
+        if (player.hurtTime != 0) {
+            player.hurtTime = 0;
+        }
+        if (player.hurtDuration != 0) {
+            player.hurtDuration = 0;
+        }
+        if (player.deathTime != 0) {
+            player.deathTime = 0;
+        }
+        if (player.hurtMarked) {
+            player.hurtMarked = false;
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static void ensureClientEntityAnchored(ClientLevel level, Player player) {
+        if (level == null || player == null) return;
+        Object playersObj = StealthEscalation.readField(level, "f_104566_", "players");
+        if (playersObj instanceof List list && !list.contains(player)) {
+            list.add(player);
+            CombatHooks.mark("holder.client_list_reanchored");
+        }
+        Object tickList = StealthEscalation.readField(level, "f_171630_", "tickingEntities");
+        Object rawTickActive = tickList == null ? null
+                : unwrapIntMap(StealthEscalation.readField(tickList, "f_156903_", "active"));
+        if (rawTickActive instanceof Int2ObjectMap map && map.get(player.getId()) != player) {
+            map.put(player.getId(), player);
+            CombatHooks.mark("holder.client_tick_reanchored");
+        }
+        Object sectionManager = StealthEscalation.readField(level, "f_171631_", "entityStorage");
+        Object lookup = sectionManager == null ? null
+                : StealthEscalation.readField(sectionManager, "f_157637_", "entityStorage");
+        Object rawById = lookup == null ? null
+                : unwrapIntMap(StealthEscalation.readField(lookup, "f_156807_", "byId"));
+        if (rawById instanceof Int2ObjectMap map && map.get(player.getId()) != player) {
+            map.put(player.getId(), player);
+            CombatHooks.mark("holder.client_lookup_reanchored");
+        }
+        Object rawByUuid = lookup == null ? null
+                : unwrapUuidMap(StealthEscalation.readField(lookup, "f_156808_", "byUuid"));
+        if (rawByUuid instanceof Map map && player.getUUID() != null && map.get(player.getUUID()) != player) {
+            map.put(player.getUUID(), player);
+        }
+        Object sectionStorage = sectionManager == null ? null
+                : StealthEscalation.readField(sectionManager, "f_157638_", "sectionStorage");
+        if (sectionStorage instanceof net.minecraft.world.level.entity.EntitySectionStorage<?> rawStorage) {
+            var storage = (net.minecraft.world.level.entity.EntitySectionStorage<Entity>) rawStorage;
+            long secKey = SectionPos.asLong(player.blockPosition());
+            var section = storage.getOrCreateSection(secKey);
+            if (section != null && section.getEntities().noneMatch(e -> e == player)) {
+                section.add(player);
+                CombatHooks.mark("holder.client_section_reanchored");
+            }
+        }
+        HolderArmor.restoreEntityCallbackIfCleared(player);
+    }
+
+    static void ensureLevelRendererBaseline(Minecraft mc) {
+        if (mc == null || mc.levelRenderer == null) {
+            return;
+        }
+        if (baselineLevelRenderer == null && !StealthEscalation.hasDisarmedPrefixes()) {
+            baselineLevelRenderer = mc.levelRenderer;
+        }
+    }
+
+    static void ensureLevelRendererLocked(Minecraft mc) {
+        if (mc == null || baselineLevelRenderer == null) {
+            return;
+        }
+        var current = mc.levelRenderer;
+        if (current != baselineLevelRenderer) {
+            Object foreign = current;
+            StealthEscalation.writeField(mc, "f_91060_", "levelRenderer", baselineLevelRenderer);
+            CombatHooks.mark("holder.level_renderer_restored");
+            if (foreign != null && !foreign.getClass().getName().startsWith("net.minecraft.")) {
+                StealthEscalation.disarmEventBusAndMutePrefix(foreign.getClass().getName());
+            }
+        }
+    }
+
+    static boolean shouldBlockBossPacket(Object rawPacket) {
+        if (!(rawPacket instanceof ClientboundBossEventPacket packet)) return false;
+        Object idObj = StealthEscalation.readField(packet, "f_131750_", "id");
+        if (!(idObj instanceof UUID uuid)) return false;
+        if (ClientCombat.isRemovedUuid(uuid) || SUPPRESSED_BOSS_UUIDS.contains(uuid)) {
+            CombatHooks.mark("client.boss_packet_blocked");
+            return true;
+        }
+        Object opObj = StealthEscalation.readField(packet, "f_131751_", "operation");
+        if (opObj != null) {
+            String title = extractBossOperationTitle(opObj);
+            if (title != null && isSuppressedTitle(title)) {
+                SUPPRESSED_BOSS_UUIDS.add(uuid);
+                CombatHooks.mark("client.boss_packet_blocked");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String extractBossOperationTitle(Object opObj) {
+        for (String field : new String[]{"f_178702_", "f_178759_", "name"}) {
+            Object val = StealthEscalation.readField(opObj, field, null);
+            if (val instanceof net.minecraft.network.chat.Component comp) {
+                return comp.getString();
+            }
+        }
+        return null;
+    }
+
+    static boolean isSuppressedBossEvent(BossEvent event) {
+        if (event == null) return false;
+        UUID id = event.getId();
+        if (id != null && (ClientCombat.isRemovedUuid(id) || SUPPRESSED_BOSS_UUIDS.contains(id))) {
+            return true;
+        }
+        var comp = event.getName();
+        return comp != null && isSuppressedTitle(comp.getString());
+    }
+
+    static java.util.List<UUID> snapshotActiveBossUuids(Minecraft mc) {
+        if (mc == null || mc.gui == null) return java.util.List.of();
+        BossHealthOverlay overlay = mc.gui.getBossOverlay();
+        if (overlay == null) return java.util.List.of();
+        Object events = StealthEscalation.readField(overlay, "f_93699_", "events");
+        if (!(events instanceof Map<?, ?> map) || map.isEmpty()) return java.util.List.of();
+        java.util.List<UUID> out = new java.util.ArrayList<>(4);
+        for (Object key : map.keySet()) {
+            if (key instanceof UUID u && !ClientCombat.isRemovedUuid(u) && !SUPPRESSED_BOSS_UUIDS.contains(u)) {
+                out.add(u);
+            }
+        }
+        return out;
+    }
+
+    static void pruneActiveBossOverlay(Minecraft mc) {
+        if (mc == null || mc.gui == null) return;
+        BossHealthOverlay overlay = mc.gui.getBossOverlay();
+        if (overlay == null) return;
+        Object events = StealthEscalation.readField(overlay, "f_93699_", "events");
+        pruneBossOverlayMap(events);
+    }
+
+    @SuppressWarnings("unchecked")
+    static void pruneBossOverlayMap(Object eventsObj) {
+        if (!(eventsObj instanceof Map<?, ?> map) || map.isEmpty()) return;
+        if (SUPPRESSED_BOSS_UUIDS.isEmpty() && SUPPRESSED_BOSS_ENTITY_IDS.isEmpty() && SUPPRESSED_BOSS_LABELS.isEmpty()) {
+            return;
+        }
+        try {
+            Iterator<? extends Map.Entry<?, ?>> it = map.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<?, ?> entry = it.next();
+                Object key = entry.getKey();
+                Object val = entry.getValue();
+                boolean remove = key instanceof UUID u
+                        && (ClientCombat.isRemovedUuid(u) || SUPPRESSED_BOSS_UUIDS.contains(u));
+                if (!remove && val instanceof BossEvent boss && isSuppressedBossEvent(boss)) {
+                    remove = true;
+                    if (boss.getId() != null) {
+                        SUPPRESSED_BOSS_UUIDS.add(boss.getId());
+                    }
+                }
+                if (remove) {
+                    it.remove();
+                    CombatHooks.mark("client.boss_overlay_pruned");
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isSuppressedTitle(String title) {
+        if (title == null || title.isEmpty()) return false;
+        if (!SUPPRESSED_BOSS_ENTITY_IDS.isEmpty()) {
+            int colon = title.lastIndexOf(':');
+            if (colon >= 0 && colon + 1 < title.length()) {
+                String tail = title.substring(colon + 1).trim();
+                int space = tail.indexOf(' ');
+                if (space > 0) tail = tail.substring(0, space);
+                try {
+                    int parsedId = Integer.parseInt(tail);
+                    if (SUPPRESSED_BOSS_ENTITY_IDS.contains(Integer.valueOf(parsedId))) {
+                        return true;
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        if (!SUPPRESSED_BOSS_LABELS.isEmpty()) {
+            String low = title.toLowerCase(Locale.ROOT);
+            for (String label : SUPPRESSED_BOSS_LABELS) {
+                String lowLabel = label.toLowerCase(Locale.ROOT);
+                if (low.equals(lowLabel) || low.contains(lowLabel)) {
+                    if (!hasLiveClientEntityWithLabel(label)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasLiveClientEntityWithLabel(String label) {
+        var mc = Minecraft.getInstance();
+        if (mc == null || mc.level == null || !mc.isSameThread() || label == null) return true;
+        for (Entity entity : mc.level.entitiesForRendering()) {
+            if (entity == null || entity instanceof Player || entity.isRemoved()
+                    || ClientCombat.suppressRender(entity)) {
+                continue;
+            }
+            var custom = entity.getCustomName();
+            if (custom != null && label.equals(custom.getString())) return true;
+            var typeName = entity.getType().getDescription();
+            if (typeName != null && label.equals(typeName.getString())) return true;
+        }
+        return false;
+    }
+
+    static VertexConsumer filterBufferIfDisarmed(VertexConsumer original) {
+        if (original == null || original == VOID_VERTEX || !StealthEscalation.hasDisarmedPrefixes()) {
+            return original;
+        }
+        // Skip filterBufferIfDisarmed and ClientCombat.wrapBuffer, check top 6 caller frames.
+        boolean disarmedOnStack = RENDER_WALKER.walk(frames -> frames
+                .skip(2)
+                .limit(6)
+                .anyMatch(f -> StealthEscalation.isDisarmedClassFast(f.getDeclaringClass())));
+        if (disarmedOnStack) {
+            CombatHooks.mark("client.void_render_buffer");
+            return VOID_VERTEX;
+        }
+        return original;
+    }
+
+    static void ensureNettyGuard(ClientPacketListener listener) {
+        if (listener == null) return;
+        Connection connection = listener.getConnection();
+        if (connection == null) return;
+        Channel channel = connection.channel();
+        if (channel == null || !channel.isActive()) return;
+        ChannelPipeline pipeline = channel.pipeline();
+        if (pipeline.get(PIPELINE_HANDLER) != null) return;
+        try {
+            if (pipeline.get("packet_handler") != null) {
+                pipeline.addBefore("packet_handler", PIPELINE_HANDLER, new ClientNettyGuard());
+            } else {
+                pipeline.addLast(PIPELINE_HANDLER, new ClientNettyGuard());
+            }
+            CombatHooks.mark("client.netty_guard");
+        } catch (IllegalArgumentException ignored) {
+            // Already inserted by racing thread.
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isAttackInteractPacket(ServerboundInteractPacket packet) {
+        if (packet == null) return false;
+        if (!attackSentinelResolved) {
+            attackSentinelResolved = true;
+            attackActionSentinel = StealthEscalation.readField(packet, "f_179595_", "ATTACK_ACTION");
+            if (attackActionSentinel == null) {
+                try {
+                    var f = ServerboundInteractPacket.class.getDeclaredField("f_179595_");
+                    f.setAccessible(true);
+                    attackActionSentinel = f.get(null);
+                } catch (Throwable ignored) {
+                    try {
+                        var f = ServerboundInteractPacket.class.getDeclaredField("ATTACK_ACTION");
+                        f.setAccessible(true);
+                        attackActionSentinel = f.get(null);
+                    } catch (Throwable ignored2) {
+                    }
+                }
+            }
+        }
+        Object action = StealthEscalation.readField(packet, "f_134031_", "action");
+        return action != null && (action == attackActionSentinel
+                || action.getClass().getSimpleName().toLowerCase(Locale.ROOT).contains("attack"));
+    }
+
+    private static final class ClientNettyGuard extends ChannelDuplexHandler {
+        private static boolean isWrongDirectionClientbound(Object msg) {
+            return msg instanceof ClientboundDisconnectPacket
+                    || msg instanceof ClientboundPlayerCombatKillPacket
+                    || msg instanceof ClientboundSetHealthPacket
+                    || msg instanceof ClientboundEntityEventPacket
+                    || msg instanceof ClientboundDamageEventPacket
+                    || msg instanceof ClientboundRemoveEntitiesPacket
+                    || msg instanceof ClientboundRespawnPacket
+                    || msg instanceof ClientboundContainerSetSlotPacket
+                    || msg instanceof ClientboundContainerSetContentPacket;
+        }
+
+        private static boolean hasClassCastException(Throwable cause) {
+            Throwable cur = cause;
+            for (int depth = 0; cur != null && depth < 8; depth++, cur = cur.getCause()) {
+                if (cur instanceof ClassCastException) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
+            if (isWrongDirectionClientbound(msg)) {
+                CombatHooks.mark("client.forged_clientbound_dropped");
+                promise.trySuccess();
+                return;
+            }
+            if (msg instanceof ServerboundInteractPacket interact
+                    && ClientCombat.shouldSuppressVanillaAttack()
+                    && isAttackInteractPacket(interact)) {
+                CombatHooks.mark("client.vanilla_attack_dropped");
+                promise.setSuccess();
+                return;
+            }
+            super.write(ctx, msg, promise);
+        }
+
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+            if (msg instanceof ClientboundAddEntityPacket addPacket) {
+                if (ClientCombat.isRemovedUuid(addPacket.getUUID())) {
+                    CombatHooks.mark("client.add_entity_dropped");
+                    return;
+                }
+            } else if (msg instanceof ClientboundBossEventPacket bossPacket) {
+                if (shouldBlockBossPacket(bossPacket)) {
+                    return;
+                }
+            } else if (ClientCombat.holdingClientNow()) {
+                var mc = Minecraft.getInstance();
+                int selfId = (mc != null && mc.player != null) ? mc.player.getId() : -1;
+                if (msg instanceof ClientboundDisconnectPacket
+                        && !ClientCombat.isIntentionalClientDisconnect()) {
+                    CombatHooks.mark("holder.client_disconnect_packet_blocked");
+                    return;
+                }
+                if (msg instanceof ClientboundSetHealthPacket hp) {
+                    float h = hp.getHealth();
+                    if (!Float.isFinite(h) || h < 20.0F) {
+                        CombatHooks.mark("holder.health_packet_blocked");
+                        return;
+                    }
+                } else if (msg instanceof ClientboundPlayerCombatKillPacket kill) {
+                    if (selfId >= 0 && kill.getPlayerId() == selfId) {
+                        CombatHooks.mark("holder.death_packet_blocked");
+                        return;
+                    }
+                } else if (msg instanceof ClientboundEntityEventPacket evt) {
+                    byte eid = evt.getEventId();
+                    if (selfId >= 0 && readEntityEventId(evt) == selfId
+                            && (eid == 3 || eid == 2 || eid == 33 || eid == 36
+                                    || eid == 37 || eid == 44 || eid == 57)) {
+                        CombatHooks.mark("holder.entity_death_packet_blocked");
+                        return;
+                    }
+                } else if (msg instanceof ClientboundDamageEventPacket dmg) {
+                    if (selfId >= 0 && dmg.entityId() == selfId) {
+                        CombatHooks.mark("holder.damage_packet_blocked");
+                        return;
+                    }
+                } else if (msg instanceof ClientboundRemoveEntitiesPacket rem && selfId >= 0) {
+                    var ids = rem.getEntityIds();
+                    if (ids != null && ids.contains(selfId)) {
+                        IntArrayList remaining = new IntArrayList(Math.max(0, ids.size() - 1));
+                        for (int i = 0; i < ids.size(); i++) {
+                            int id = ids.getInt(i);
+                            if (id != selfId) {
+                                remaining.add(id);
+                            }
+                        }
+                        CombatHooks.mark("holder.client_remove_packet_blocked");
+                        if (remaining.isEmpty()) {
+                            return;
+                        }
+                        super.channelRead(ctx, new ClientboundRemoveEntitiesPacket(remaining));
+                        return;
+                    }
+                } else if (msg instanceof ClientboundRespawnPacket respawn
+                        && !respawn.shouldKeep(ClientboundRespawnPacket.KEEP_ALL_DATA)) {
+                    CombatHooks.mark("holder.client_respawn_packet_blocked");
+                    return;
+                } else if (msg instanceof ClientboundSetEntityMotionPacket mot) {
+                    if (selfId >= 0 && mot.getId() == selfId) {
+                        double lenSqr = (double) mot.getXa() * mot.getXa()
+                                + (double) mot.getYa() * mot.getYa()
+                                + (double) mot.getZa() * mot.getZa();
+                        if (!Double.isFinite(lenSqr) || lenSqr > 6400.0 * 6400.0) {
+                            return;
+                        }
+                    }
+                }
+            }
+            super.channelRead(ctx, msg);
+        }
+
+        @Override
+        public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
+            if (ClientCombat.holdingClientNow() && hasClassCastException(cause)) {
+                CombatHooks.mark("client.net_exception_suppressed");
+                return;
+            }
+            super.exceptionCaught(ctx, cause);
+        }
+    }
+}

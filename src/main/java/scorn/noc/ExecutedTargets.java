@@ -1,0 +1,63 @@
+package scorn.noc;
+
+import java.util.HashSet;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.IntArrayTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtUtils;
+import net.minecraft.nbt.Tag;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.saveddata.SavedData;
+
+final class ExecutedTargets extends SavedData {
+    private static final String FILE = "noc_executed";
+    private static final Set<UUID> COMMITTED_CACHE = ConcurrentHashMap.newKeySet();
+    private final Set<UUID> entries = new HashSet<>();
+
+    static ExecutedTargets get(ServerLevel level) {
+        return level.getServer().overworld().getDataStorage()
+                .computeIfAbsent(ExecutedTargets::load, ExecutedTargets::new, FILE);
+    }
+
+    static boolean isCommitted(UUID uuid) {
+        return uuid != null && COMMITTED_CACHE.contains(uuid);
+    }
+
+    static void clearCommitted() {
+        COMMITTED_CACHE.clear();
+    }
+
+    private static ExecutedTargets load(CompoundTag tag) {
+        var result = new ExecutedTargets();
+        for (Tag entry : tag.getList("targets", Tag.TAG_INT_ARRAY)) {
+            if (entry instanceof IntArrayTag array && array.size() == 4) {
+                UUID uuid = NbtUtils.loadUUID(entry);
+                result.entries.add(uuid);
+                COMMITTED_CACHE.add(uuid);
+            }
+        }
+        return result;
+    }
+
+    boolean contains(UUID uuid) {
+        return entries.contains(uuid);
+    }
+
+    void record(UUID uuid) {
+        if (entries.add(uuid)) {
+            COMMITTED_CACHE.add(uuid);
+            setDirty();
+        }
+    }
+
+    @Override
+    public CompoundTag save(CompoundTag tag) {
+        ListTag list = new ListTag();
+        entries.stream().sorted().forEach(uuid -> list.add(NbtUtils.createUUID(uuid)));
+        tag.put("targets", list);
+        return tag;
+    }
+}

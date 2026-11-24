@@ -1,0 +1,83 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <jvmti.h>
+
+namespace noc::platform {
+
+using BackgroundAuditCallback = void (*)();
+
+struct WinGuardMetrics {
+    bool text_baseline_ready{false};
+    bool text_intact{true};
+    bool ntdll_intact{true};
+    bool veh_armed{false};
+    bool watchdog_active{false};
+    bool direct_syscalls_ready{false};
+    bool tactical_active{false};
+    bool holder_watch_active{false};
+    std::uintptr_t core_base{0};
+    std::uint64_t core_size{0};
+    std::uint64_t text_bytes{0};
+    std::uint64_t text_hash{0};
+    std::uint32_t text_tamper_count{0};
+    std::uint32_t ntdll_tamper_count{0};
+    std::uint32_t ntdll_healed_count{0};
+    std::uint32_t armed_threads{0};
+    std::uint64_t watchdog_ticks{0};
+    std::uint64_t dr_hits{0};
+    std::uint64_t blocked_tamper{0};
+    std::uint64_t tactical_hits{0};
+    std::uint64_t holder_dr_saves{0};
+    std::uint64_t gc_epoch{0};
+};
+
+// Marks the current thread as authorized for noc_core's own self-healing or DR arming syscalls.
+struct ScopedSelfProtect {
+    ScopedSelfProtect();
+    ~ScopedSelfProtect();
+    ScopedSelfProtect(const ScopedSelfProtect&) = delete;
+    ScopedSelfProtect& operator=(const ScopedSelfProtect&) = delete;
+};
+
+// Controls deferred win_guard activation across Launch #1 anomaly probing.
+void set_win_guard_deferred(bool deferred);
+
+// Initializes .text/ntdll baselines, arms VEH + DR0~DR3 portal guards, and starts background watchdog.
+void init_win_guard(jvmtiEnv* runtime_env, void* anchor_fn, std::uintptr_t jvm_base,
+        std::uint32_t jvm_size, BackgroundAuditCallback bg_audit_cb);
+
+// Re-verifies executable pages and ntdll syscall stubs, and arms current thread if needed.
+void audit_win_guard();
+
+// Arms hardware debug breakpoints on the current thread (used from JVMTI ThreadStart & ports).
+void arm_current_thread();
+
+// Registers the current thread TID as protected against external NtTerminateThread.
+void register_protected_thread();
+
+// Stops watchdog and disarms VEH/DR guards cleanly.
+void shutdown_win_guard();
+
+// Arms/clears DR3 hardware tactical watchpoint (mode: 0=disarm, 1=data-write snapback, 2=exec hijack return).
+bool arm_tactical_watchpoint(std::uintptr_t address, std::uint64_t expected_value,
+        std::uint8_t width_bytes, std::uint8_t mode, std::uint32_t ttl_ms);
+
+// GC-safe persistent DR3 hardware write watchpoint for live holder fields.
+void set_gc_in_progress(bool active);
+bool is_gc_in_progress();
+std::uint64_t get_gc_epoch();
+bool arm_holder_watchpoint(std::uintptr_t address, std::uint64_t expected_value, std::uint8_t width_bytes,
+        std::uint64_t expected_gc_epoch = 0);
+void disarm_holder_watchpoint();
+bool holder_watchpoint_needs_rearm();
+bool lock_metaspace_range(std::uintptr_t address, std::size_t size, bool lock);
+
+// Suspends and redirects watchdog threads belonging to the exact foreign PE/allocation containing offending_code_addr.
+std::uint32_t freeze_foreign_module_threads(std::uintptr_t offending_code_addr);
+
+// Returns a snapshot of current native protection metrics.
+WinGuardMetrics snapshot_metrics();
+
+}  // namespace noc::platform

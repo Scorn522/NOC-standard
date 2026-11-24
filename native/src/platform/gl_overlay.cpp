@@ -1,0 +1,520 @@
+#include "noc/gl_overlay.hpp"
+#include "noc/win_guard.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <vector>
+#include <windows.h>
+
+namespace noc::platform {
+namespace {
+
+using SwapBuffersFn = BOOL(WINAPI*)(HDC);
+using ShowCursorFn = int(WINAPI*)(BOOL);
+using ClipCursorFn = BOOL(WINAPI*)(const RECT*);
+using SetCursorFn = HCURSOR(WINAPI*)(HCURSOR);
+
+struct IatSlot {
+    void** slot{nullptr};
+    void* original{nullptr};
+    void* hook{nullptr};
+};
+
+struct SwapPrologueBaseline {
+    void* addr{nullptr};
+    unsigned char bytes[16]{};
+    std::uintptr_t mod_start{0};
+    std::uintptr_t mod_end{0};
+};
+
+std::mutex overlay_mutex;
+std::vector<IatSlot> patched_slots;
+std::vector<SwapPrologueBaseline> swap_baselines;
+std::atomic<bool> overlay_enabled{true};
+std::atomic<bool> overlay_shutting_down{false};
+std::atomic<std::uint32_t> iat_heals{0};
+std::atomic<std::uint32_t> current_state_flags{0};
+std::atomic<std::uint64_t> frames_drawn{0};
+std::atomic<bool> hooks_installed{false};
+std::atomic<SwapBuffersFn> real_swap_buffers{nullptr};
+std::atomic<ShowCursorFn> real_show_cursor{nullptr};
+std::atomic<ClipCursorFn> real_clip_cursor{nullptr};
+std::atomic<SetCursorFn> real_set_cursor{nullptr};
+HWND tracked_hwnd = nullptr;
+LONG_PTR baseline_wndproc = 0;
+
+using WglGetCurrentContextFn = void*(WINAPI*)();
+using GlGetIntegervFn = void(WINAPI*)(unsigned int, int*);
+using GlGetFloatvFn = void(WINAPI*)(unsigned int, float*);
+using GlGetBooleanvFn = void(WINAPI*)(unsigned int, unsigned char*);
+using GlIsEnabledFn = unsigned char(WINAPI*)(unsigned int);
+using GlEnableFn = void(WINAPI*)(unsigned int);
+using GlDisableFn = void(WINAPI*)(unsigned int);
+using GlScissorFn = void(WINAPI*)(int, int, int, int);
+using GlColorMaskFn = void(WINAPI*)(unsigned char, unsigned char, unsigned char, unsigned char);
+using GlClearColorFn = void(WINAPI*)(float, float, float, float);
+using GlClearFn = void(WINAPI*)(unsigned int);
+
+struct GlProcs {
+    bool resolved{false};
+    WglGetCurrentContextFn current_context{nullptr};
+    GlGetIntegervFn get_integerv{nullptr};
+    GlGetFloatvFn get_floatv{nullptr};
+    GlGetBooleanvFn get_booleanv{nullptr};
+    GlIsEnabledFn is_enabled{nullptr};
+    GlEnableFn enable{nullptr};
+    GlDisableFn disable{nullptr};
+    GlScissorFn scissor{nullptr};
+    GlColorMaskFn color_mask{nullptr};
+    GlClearColorFn clear_color{nullptr};
+    GlClearFn clear{nullptr};
+};
+
+GlProcs& resolve_gl_procs() {
+    static GlProcs procs{};
+    if (!procs.resolved) {
+        HMODULE gl = GetModuleHandleA("opengl32.dll");
+        if (gl != nullptr) {
+            procs.current_context = reinterpret_cast<WglGetCurrentContextFn>(
+                    GetProcAddress(gl, "wglGetCurrentContext"));
+            procs.get_integerv = reinterpret_cast<GlGetIntegervFn>(GetProcAddress(gl, "glGetIntegerv"));
+            procs.get_floatv = reinterpret_cast<GlGetFloatvFn>(GetProcAddress(gl, "glGetFloatv"));
+            procs.get_booleanv = reinterpret_cast<GlGetBooleanvFn>(GetProcAddress(gl, "glGetBooleanv"));
+            procs.is_enabled = reinterpret_cast<GlIsEnabledFn>(GetProcAddress(gl, "glIsEnabled"));
+            procs.enable = reinterpret_cast<GlEnableFn>(GetProcAddress(gl, "glEnable"));
+            procs.disable = reinterpret_cast<GlDisableFn>(GetProcAddress(gl, "glDisable"));
+            procs.scissor = reinterpret_cast<GlScissorFn>(GetProcAddress(gl, "glScissor"));
+            procs.color_mask = reinterpret_cast<GlColorMaskFn>(GetProcAddress(gl, "glColorMask"));
+            procs.clear_color = reinterpret_cast<GlClearColorFn>(GetProcAddress(gl, "glClearColor"));
+            procs.clear = reinterpret_cast<GlClearFn>(GetProcAddress(gl, "glClear"));
+            procs.resolved = (procs.current_context && procs.get_integerv && procs.get_floatv
+                    && procs.get_booleanv && procs.is_enabled && procs.enable && procs.disable
+                    && procs.scissor && procs.color_mask && procs.clear_color && procs.clear);
+        }
+    }
+    return procs;
+}
+
+void draw_rect_core(const GlProcs& gl, int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    gl.scissor(x, y, w, h);
+    gl.clear(0x00004000U /* GL_COLOR_BUFFER_BIT */);
+}
+
+void draw_native_hud_reticle(std::uint32_t flags) {
+    auto& gl = resolve_gl_procs();
+    if (!gl.resolved || gl.current_context() == nullptr) return;
+    int vp[4]{};
+    gl.get_integerv(0x0BA2 /* GL_VIEWPORT */, vp);
+    if (vp[2] <= 32 || vp[3] <= 32) return;
+
+    const unsigned char scissor_was_enabled = gl.is_enabled(0x0C11 /* GL_SCISSOR_TEST */);
+    int prev_scissor[4]{};
+    float prev_clear[4]{};
+    unsigned char prev_mask[4]{1, 1, 1, 1};
+    gl.get_integerv(0x0C10 /* GL_SCISSOR_BOX */, prev_scissor);
+    gl.get_floatv(0x0C22 /* GL_COLOR_CLEAR_VALUE */, prev_clear);
+    gl.get_booleanv(0x0C23 /* GL_COLOR_WRITEMASK */, prev_mask);
+
+    const int cx = vp[0] + vp[2] / 2;
+    const int cy = vp[1] + vp[3] / 2;
+    gl.enable(0x0C11 /* GL_SCISSOR_TEST */);
+    gl.color_mask(1, 1, 1, 1);
+    if ((flags & 4U) != 0U) {
+        gl.clear_color(1.0F, 0.25F, 0.45F, 1.0F);
+    } else if ((flags & 2U) != 0U) {
+        gl.clear_color(0.95F, 0.72F, 0.20F, 1.0F);
+    } else {
+        gl.clear_color(0.75F, 0.45F, 1.0F, 1.0F);
+    }
+    constexpr int kInner = 7;
+    constexpr int kLen = 6;
+    constexpr int kThick = 2;
+    draw_rect_core(gl, cx - kInner - kLen, cy - kThick / 2, kLen, kThick);
+    draw_rect_core(gl, cx + kInner, cy - kThick / 2, kLen, kThick);
+    draw_rect_core(gl, cx - kThick / 2, cy - kInner - kLen, kThick, kLen);
+    draw_rect_core(gl, cx - kThick / 2, cy + kInner, kThick, kLen);
+
+    gl.clear_color(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3]);
+    gl.color_mask(prev_mask[0], prev_mask[1], prev_mask[2], prev_mask[3]);
+    gl.scissor(prev_scissor[0], prev_scissor[1], prev_scissor[2], prev_scissor[3]);
+    if (scissor_was_enabled == 0U) {
+        gl.disable(0x0C11 /* GL_SCISSOR_TEST */);
+    }
+}
+
+bool iequals(const char* a, const char* b) {
+    if (a == nullptr || b == nullptr) return false;
+    return _stricmp(a, b) == 0;
+}
+
+bool is_clean_swap_prologue(const unsigned char* code, std::uintptr_t mod_start, std::uintptr_t mod_end) {
+    if (code == nullptr) return false;
+    if (code[0] == 0xE9) {
+        std::int32_t rel = 0;
+        std::memcpy(&rel, code + 1, sizeof(rel));
+        const auto target = reinterpret_cast<std::uintptr_t>(code) + 5 + rel;
+        if (target < mod_start || target >= mod_end) return false;
+    }
+    if (code[0] == 0x48 && code[1] == 0xB8 && code[10] == 0xFF && code[11] == 0xE0) {
+        std::uintptr_t target = 0;
+        std::memcpy(&target, code + 2, sizeof(target));
+        if (target < mod_start || target >= mod_end) return false;
+    }
+    if (code[0] == 0xFF && code[1] == 0x25) {
+        std::int32_t rel = 0;
+        std::memcpy(&rel, code + 2, sizeof(rel));
+        const auto slot = reinterpret_cast<std::uintptr_t>(code) + 6 + rel;
+        std::uintptr_t target = 0;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(slot), &mbi, sizeof(mbi)) == sizeof(mbi)
+                && mbi.State == MEM_COMMIT) {
+            std::memcpy(&target, reinterpret_cast<const void*>(slot), sizeof(target));
+            if (target < mod_start || target >= mod_end) return false;
+        }
+    }
+    return true;
+}
+
+void snapshot_swap_prologue_locked(const char* dll_name, const char* fn_name) {
+    HMODULE mod = GetModuleHandleA(dll_name);
+    if (mod == nullptr) return;
+    void* fn = reinterpret_cast<void*>(GetProcAddress(mod, fn_name));
+    if (fn == nullptr) return;
+    for (const auto& existing : swap_baselines) {
+        if (existing.addr == fn) return;
+    }
+    const auto base = reinterpret_cast<std::uintptr_t>(mod);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage == 0) return;
+    const std::uintptr_t mod_end = base + nt->OptionalHeader.SizeOfImage;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(fn, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT) return;
+    const auto* code = reinterpret_cast<const unsigned char*>(fn);
+    if (!is_clean_swap_prologue(code, base, mod_end)) return;
+    SwapPrologueBaseline entry{};
+    entry.addr = fn;
+    entry.mod_start = base;
+    entry.mod_end = mod_end;
+    std::memcpy(entry.bytes, code, sizeof(entry.bytes));
+    swap_baselines.push_back(entry);
+}
+
+void repair_patched_slots_locked() {
+    for (const auto& entry : patched_slots) {
+        if (entry.slot != nullptr && *entry.slot != entry.hook) {
+            ScopedSelfProtect self_protect;
+            DWORD old_prot = 0;
+            if (VirtualProtect(entry.slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+                *entry.slot = entry.hook;
+                VirtualProtect(entry.slot, sizeof(void*), old_prot, &old_prot);
+                iat_heals.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    for (const auto& base : swap_baselines) {
+        if (base.addr == nullptr) continue;
+        const auto* live = reinterpret_cast<const unsigned char*>(base.addr);
+        if (std::memcmp(live, base.bytes, sizeof(base.bytes)) != 0
+                && !is_clean_swap_prologue(live, base.mod_start, base.mod_end)) {
+            ScopedSelfProtect self_protect;
+            DWORD old_prot = 0;
+            if (VirtualProtect(base.addr, sizeof(base.bytes), PAGE_EXECUTE_READWRITE, &old_prot)) {
+                std::memcpy(base.addr, base.bytes, sizeof(base.bytes));
+                FlushInstructionCache(GetCurrentProcess(), base.addr, sizeof(base.bytes));
+                VirtualProtect(base.addr, sizeof(base.bytes), old_prot, &old_prot);
+                iat_heals.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    if (tracked_hwnd != nullptr && baseline_wndproc != 0 && IsWindow(tracked_hwnd)) {
+        const LONG_PTR live_wp = GetWindowLongPtrW(tracked_hwnd, GWLP_WNDPROC);
+        if (live_wp != 0 && live_wp != baseline_wndproc) {
+            SetWindowLongPtrW(tracked_hwnd, GWLP_WNDPROC, baseline_wndproc);
+            iat_heals.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+void track_window_wndproc(HDC hdc) {
+    if (hdc == nullptr) return;
+    HWND hwnd = WindowFromDC(hdc);
+    if (hwnd == nullptr || !IsWindow(hwnd)) return;
+    if (tracked_hwnd == hwnd && baseline_wndproc != 0) return;
+    const LONG_PTR wp = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+    if (wp == 0) return;
+    HMODULE owner_mod = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(wp), &owner_mod) && owner_mod != nullptr) {
+        char mod_name[MAX_PATH]{};
+        const DWORD nlen = GetModuleFileNameA(owner_mod, mod_name, MAX_PATH);
+        if (nlen > 0) {
+            for (DWORD i = 0; i < nlen; ++i) {
+                if (mod_name[i] >= 'A' && mod_name[i] <= 'Z') mod_name[i] = static_cast<char>(mod_name[i] + 32);
+            }
+            const bool trusted = std::strstr(mod_name, "glfw") != nullptr
+                    || std::strstr(mod_name, "lwjgl") != nullptr
+                    || std::strstr(mod_name, "user32.dll") != nullptr
+                    || std::strstr(mod_name, "opengl32.dll") != nullptr;
+            if (!trusted) return;
+        }
+        std::lock_guard<std::mutex> lock(overlay_mutex);
+        tracked_hwnd = hwnd;
+        baseline_wndproc = wp;
+    }
+}
+
+bool should_lock_cursor_now() {
+    if (!overlay_enabled.load(std::memory_order_acquire) || overlay_shutting_down.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const std::uint32_t flags = current_state_flags.load(std::memory_order_acquire);
+    return (flags & 9U) == 9U;  // bit 0 = holding, bit 3 = active world play (no GUI screen)
+}
+
+int WINAPI hooked_show_cursor(BOOL bShow) {
+    ShowCursorFn orig = real_show_cursor.load(std::memory_order_acquire);
+    if (orig == nullptr) {
+        HMODULE u32 = GetModuleHandleA("user32.dll");
+        orig = u32 != nullptr ? reinterpret_cast<ShowCursorFn>(GetProcAddress(u32, "ShowCursor")) : nullptr;
+    }
+    if (bShow != FALSE && should_lock_cursor_now()) {
+        return orig != nullptr ? orig(FALSE) : -1;
+    }
+    return orig != nullptr ? orig(bShow) : -1;
+}
+
+BOOL WINAPI hooked_clip_cursor(const RECT* lpRect) {
+    ClipCursorFn orig = real_clip_cursor.load(std::memory_order_acquire);
+    if (orig == nullptr) {
+        HMODULE u32 = GetModuleHandleA("user32.dll");
+        orig = u32 != nullptr ? reinterpret_cast<ClipCursorFn>(GetProcAddress(u32, "ClipCursor")) : nullptr;
+    }
+    if (orig == nullptr) return FALSE;
+    if (lpRect == nullptr && should_lock_cursor_now()) {
+        HWND hwnd = tracked_hwnd;
+        if (hwnd != nullptr && IsWindow(hwnd) && GetForegroundWindow() == hwnd) {
+            RECT rc{};
+            if (GetClientRect(hwnd, &rc) && MapWindowPoints(hwnd, nullptr, reinterpret_cast<LPPOINT>(&rc), 2) != 0) {
+                return orig(&rc);
+            }
+        }
+    }
+    return orig(lpRect);
+}
+
+HCURSOR WINAPI hooked_set_cursor(HCURSOR hCursor) {
+    SetCursorFn orig = real_set_cursor.load(std::memory_order_acquire);
+    if (orig == nullptr) {
+        HMODULE u32 = GetModuleHandleA("user32.dll");
+        orig = u32 != nullptr ? reinterpret_cast<SetCursorFn>(GetProcAddress(u32, "SetCursor")) : nullptr;
+    }
+    if (hCursor != nullptr && should_lock_cursor_now()) {
+        HWND hwnd = tracked_hwnd;
+        if (hwnd != nullptr && IsWindow(hwnd) && GetForegroundWindow() == hwnd) {
+            return orig != nullptr ? orig(nullptr) : nullptr;
+        }
+    }
+    return orig != nullptr ? orig(hCursor) : nullptr;
+}
+
+BOOL WINAPI hooked_swap_buffers(HDC hdc) {
+    const std::uint64_t drawn = frames_drawn.fetch_add(1, std::memory_order_relaxed) + 1ULL;
+    if (drawn == 1ULL || (drawn % 300ULL) == 0ULL) {
+        track_window_wndproc(hdc);
+    }
+    const std::uint32_t flags = current_state_flags.load(std::memory_order_acquire);
+    if (overlay_enabled.load(std::memory_order_acquire) && (flags & 1U) != 0U) {
+        draw_native_hud_reticle(flags);
+    }
+    if ((flags & 2U) != 0U || (drawn % 180ULL) == 0ULL) {
+        std::unique_lock<std::mutex> lock(overlay_mutex, std::try_to_lock);
+        if (lock.owns_lock() && overlay_enabled.load(std::memory_order_acquire)
+                && !overlay_shutting_down.load(std::memory_order_acquire)) {
+            repair_patched_slots_locked();
+        }
+    }
+    SwapBuffersFn orig = real_swap_buffers.load(std::memory_order_acquire);
+    if (orig == nullptr) {
+        HMODULE gdi = GetModuleHandleA("gdi32.dll");
+        orig = gdi != nullptr ? reinterpret_cast<SwapBuffersFn>(GetProcAddress(gdi, "SwapBuffers")) : nullptr;
+    }
+    return orig != nullptr ? orig(hdc) : FALSE;
+}
+
+void patch_module_iat(HMODULE mod) {
+    if (mod == nullptr) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(mod);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (dir.VirtualAddress == 0 || dir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR)) return;
+
+    auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+    for (; desc->Name != 0; ++desc) {
+        const char* dll_name = reinterpret_cast<const char*>(base + desc->Name);
+        const bool is_gl_or_gdi = iequals(dll_name, "GDI32.dll") || iequals(dll_name, "opengl32.dll");
+        const bool is_user32 = iequals(dll_name, "USER32.dll");
+        if (!is_gl_or_gdi && !is_user32) {
+            continue;
+        }
+        if (desc->OriginalFirstThunk == 0 || desc->FirstThunk == 0) continue;
+        const auto* orig_thunk = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + desc->OriginalFirstThunk);
+        auto* iat_thunk = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + desc->FirstThunk);
+        for (; orig_thunk->u1.AddressOfData != 0; ++orig_thunk, ++iat_thunk) {
+            if ((orig_thunk->u1.Ordinal & IMAGE_ORDINAL_FLAG64) != 0) continue;
+            const auto* by_name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
+                    base + orig_thunk->u1.AddressOfData);
+            const char* fn_name = reinterpret_cast<const char*>(by_name->Name);
+            void* hook_ptr = nullptr;
+            if (is_gl_or_gdi && (std::strcmp(fn_name, "SwapBuffers") == 0
+                    || std::strcmp(fn_name, "wglSwapBuffers") == 0)) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_swap_buffers);
+            } else if (is_user32 && std::strcmp(fn_name, "ShowCursor") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_show_cursor);
+            } else if (is_user32 && std::strcmp(fn_name, "ClipCursor") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_clip_cursor);
+            } else if (is_user32 && std::strcmp(fn_name, "SetCursor") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_set_cursor);
+            }
+            if (hook_ptr == nullptr) {
+                continue;
+            }
+            void** slot = reinterpret_cast<void**>(&iat_thunk->u1.Function);
+            bool already = false;
+            for (const auto& entry : patched_slots) {
+                if (entry.slot == slot) {
+                    already = true;
+                    break;
+                }
+            }
+            if (already || *slot == hook_ptr) continue;
+            ScopedSelfProtect self_protect;
+            DWORD old_prot = 0;
+            if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+                void* orig_fn = *slot;
+                if (std::strcmp(fn_name, "SwapBuffers") == 0) {
+                    SwapBuffersFn exp = nullptr;
+                    real_swap_buffers.compare_exchange_strong(exp, reinterpret_cast<SwapBuffersFn>(orig_fn));
+                } else if (std::strcmp(fn_name, "ShowCursor") == 0) {
+                    ShowCursorFn exp = nullptr;
+                    real_show_cursor.compare_exchange_strong(exp, reinterpret_cast<ShowCursorFn>(orig_fn));
+                } else if (std::strcmp(fn_name, "ClipCursor") == 0) {
+                    ClipCursorFn exp = nullptr;
+                    real_clip_cursor.compare_exchange_strong(exp, reinterpret_cast<ClipCursorFn>(orig_fn));
+                } else if (std::strcmp(fn_name, "SetCursor") == 0) {
+                    SetCursorFn exp = nullptr;
+                    real_set_cursor.compare_exchange_strong(exp, reinterpret_cast<SetCursorFn>(orig_fn));
+                }
+                *slot = hook_ptr;
+                VirtualProtect(slot, sizeof(void*), old_prot, &old_prot);
+                patched_slots.push_back({slot, orig_fn, hook_ptr});
+            }
+        }
+    }
+}
+
+void install_if_loaded_locked() {
+    if (!overlay_enabled.load(std::memory_order_acquire) || overlay_shutting_down.load(std::memory_order_acquire)) {
+        return;
+    }
+    static constexpr const char* kClientModules[] = {"glfw.dll", "lwjgl.dll", "lwjgl_opengl.dll"};
+    for (const char* name : kClientModules) {
+        HMODULE mod = GetModuleHandleA(name);
+        if (mod != nullptr) {
+            patch_module_iat(mod);
+        }
+    }
+    snapshot_swap_prologue_locked("gdi32.dll", "SwapBuffers");
+    snapshot_swap_prologue_locked("opengl32.dll", "wglSwapBuffers");
+    snapshot_swap_prologue_locked("opengl32.dll", "wglMakeCurrent");
+    snapshot_swap_prologue_locked("opengl32.dll", "glDrawElements");
+    snapshot_swap_prologue_locked("opengl32.dll", "glDrawArrays");
+    snapshot_swap_prologue_locked("opengl32.dll", "glClear");
+    snapshot_swap_prologue_locked("user32.dll", "ShowCursor");
+    snapshot_swap_prologue_locked("user32.dll", "ClipCursor");
+    snapshot_swap_prologue_locked("user32.dll", "SetCursor");
+}
+
+}  // namespace
+
+void init_gl_overlay(bool enabled) {
+    std::lock_guard<std::mutex> lock(overlay_mutex);
+    overlay_enabled.store(enabled, std::memory_order_release);
+    overlay_shutting_down.store(false, std::memory_order_release);
+    if (enabled) {
+        install_if_loaded_locked();
+    }
+}
+
+void audit_gl_overlay() {
+    std::lock_guard<std::mutex> lock(overlay_mutex);
+    if (!overlay_enabled.load(std::memory_order_acquire) || overlay_shutting_down.load(std::memory_order_acquire)) {
+        return;
+    }
+    install_if_loaded_locked();
+    repair_patched_slots_locked();
+}
+
+int set_gl_overlay_state(int flags) {
+    current_state_flags.store(static_cast<std::uint32_t>(flags), std::memory_order_release);
+    if (!overlay_enabled.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    int hooked_count = 0;
+    if (!hooks_installed.load(std::memory_order_acquire)) {
+        if (GetModuleHandleA("glfw.dll") == nullptr && GetModuleHandleA("opengl32.dll") == nullptr) {
+            return 0;
+        }
+        std::lock_guard<std::mutex> lock(overlay_mutex);
+        install_if_loaded_locked();
+        hooked_count = static_cast<int>(patched_slots.size());
+        if (hooked_count > 0) {
+            hooks_installed.store(true, std::memory_order_release);
+        }
+    } else {
+        std::lock_guard<std::mutex> lock(overlay_mutex);
+        if ((flags & 2) != 0) {
+            repair_patched_slots_locked();
+        }
+        hooked_count = static_cast<int>(patched_slots.size());
+    }
+    return hooked_count;
+}
+
+void shutdown_gl_overlay() {
+    std::lock_guard<std::mutex> lock(overlay_mutex);
+    overlay_shutting_down.store(true, std::memory_order_release);
+    current_state_flags.store(0U, std::memory_order_release);
+    for (const auto& entry : patched_slots) {
+        if (entry.slot != nullptr && *entry.slot == entry.hook) {
+            ScopedSelfProtect self_protect;
+            DWORD old_prot = 0;
+            if (VirtualProtect(entry.slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+                *entry.slot = entry.original;
+                VirtualProtect(entry.slot, sizeof(void*), old_prot, &old_prot);
+            }
+        }
+    }
+    patched_slots.clear();
+}
+
+GlOverlayMetrics snapshot_gl_metrics() {
+    std::lock_guard<std::mutex> lock(overlay_mutex);
+    return {
+        overlay_enabled.load(std::memory_order_acquire),
+        !patched_slots.empty(),
+        static_cast<std::uint32_t>(patched_slots.size()),
+        iat_heals.load(std::memory_order_relaxed),
+        current_state_flags.load(std::memory_order_acquire),
+        frames_drawn.load(std::memory_order_relaxed),
+    };
+}
+
+}  // namespace noc::platform

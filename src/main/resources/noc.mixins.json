@@ -1,0 +1,9 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "package": "scorn.noc.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "mixins": ["EntityStateMixin", "ServerLevelMixin", "LookupMixin"],
+  "client": ["ClientTickMixin"],
+  "injectors": {"defaultRequire": 0}
+}
