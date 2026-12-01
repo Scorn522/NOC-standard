@@ -20,8 +20,12 @@ struct HotSpotMetrics {
     std::uint32_t env_count{0};
     std::uint32_t muted_envs{0};
     std::uint32_t stripped_envs{0};
+    std::uint32_t shadowed_envs{0};
     std::uint32_t jvmti_tamper_count{0};
     std::uint32_t jni_tamper_count{0};
+    std::uint32_t disk_recoveries{0};
+    std::uint32_t shadow_table_heals{0};
+    std::uint32_t hidden_unflags{0};
     std::uint32_t inline_probes{0};
     std::uint32_t inline_tamper_count{0};
     std::uint32_t inline_healed_count{0};
@@ -88,6 +92,9 @@ struct HotSpotMetrics {
     std::uint64_t env_retx_mask{0};
     std::int32_t env_redef_offset{-1};
     std::uint64_t env_redef_mask{0};
+    std::int64_t klass_access_flags_offset{-1};
+    std::int64_t af_flags_offset{-1};
+    std::int32_t mirror_klass_offset{-1};
 };
 
 // Initializes VMStructs dynamic offsets, dispatch/inline baselines, and JvmtiEnv link offsets.
@@ -180,5 +187,29 @@ bool arm_oop_klass_trap(JNIEnv* jni, jvmtiEnv* env, jclass target_cls, bool enab
 
 // Verifies whether an object pointer falls outside JVM CollectedHeap bounds and neutralizes its InstanceKlass (#11).
 bool verify_and_sweep_offheap_instance(JNIEnv* jni, jvmtiEnv* env, jobject candidate);
+
+// Returns a private clean copy of the baseline jvmtiInterface_1 dispatch table.
+const jvmtiInterface_1* get_trusted_jvmti_iface();
+
+// Checks whether the 8 overridden slots of shadow_jvmti_table match their initialized baseline.
+bool is_shadow_table_intact();
+
+// Actively walks and shadows any delayed foreign JvmtiEnv attached after startup.
+void adopt_delayed_foreign_envs();
+
+// Temporarily clears HotSpot Klass::JVM_ACC_IS_HIDDEN_CLASS (0x04000000u) for retransformation, restoring on scope exit.
+class HiddenClassRetransformScope {
+public:
+    HiddenClassRetransformScope(JNIEnv* jni, jvmtiEnv* env, jclass target_cls);
+    ~HiddenClassRetransformScope();
+    HiddenClassRetransformScope(const HiddenClassRetransformScope&) = delete;
+    HiddenClassRetransformScope& operator=(const HiddenClassRetransformScope&) = delete;
+    bool unflagged() const { return restored_flag_; }
+
+private:
+    std::uintptr_t flags_addr_{0};
+    std::int32_t original_flags_{0};
+    bool restored_flag_{false};
+};
 
 }  // namespace noc::hotspot

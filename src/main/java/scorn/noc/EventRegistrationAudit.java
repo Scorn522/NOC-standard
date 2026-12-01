@@ -14,29 +14,62 @@ public final class EventRegistrationAudit {
         private int seen;
         void combat() { seen |= 1; }
         void holder() { seen |= 2; }
+        void revival() { seen |= 4; }
         int observed() { return seen; }
     }
 
     static void reset() { server = null; lastTick = Long.MIN_VALUE; state = "NOT_OBSERVED"; }
     static String report() { return state; }
 
+    private static volatile java.lang.reflect.Field busShutdownField;
+    private static volatile boolean busShutdownResolved;
+
+    static void resetBusShutdownIfNeeded(Object bus) {
+        if (bus == null) return;
+        java.lang.reflect.Field f = busShutdownField;
+        if (f == null && !busShutdownResolved) {
+            busShutdownResolved = true;
+            try {
+                java.lang.reflect.Field candidate = bus.getClass().getDeclaredField("shutdown");
+                if (candidate.getType() == boolean.class) {
+                    candidate.setAccessible(true);
+                    busShutdownField = candidate;
+                    f = candidate;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (f != null) {
+            try {
+                if (f.getBoolean(bus)) {
+                    f.setBoolean(bus, false);
+                    StealthEscalation.writeBooleanField(bus, "shutdown", "shutdown", false);
+                    CombatHooks.mark("events.shutdown_reset");
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     static void tick(ServerLevel level) {
         var current = level.getServer();
         if (!current.isSameThread() || !current.isRunning() || current.overworld() != level) return;
         long now = level.getGameTime();
-        if (server == current && now >= lastTick && now - lastTick < 100) return;
+        if (server == current && now >= lastTick && now - lastTick < 20) return;
         server = current;
         lastTick = now;
+        resetBusShutdownIfNeeded(MinecraftForge.EVENT_BUS);
         Pulse pulse = new Pulse();
         MinecraftForge.EVENT_BUS.post(pulse);
-        if (pulse.seen != 3) {
+        if (pulse.seen != 7) {
             // Forge 6.2 register(Class) is idempotent for already registered targets.
             if ((pulse.seen & 1) == 0) MinecraftForge.EVENT_BUS.register(Combat.class);
             if ((pulse.seen & 2) == 0) MinecraftForge.EVENT_BUS.register(HolderGuard.class);
+            if ((pulse.seen & 4) == 0) MinecraftForge.EVENT_BUS.register(RevivalLinks.class);
             pulse = new Pulse();
             MinecraftForge.EVENT_BUS.post(pulse);
             CombatHooks.mark("events.registration_repaired");
         }
-        state = pulse.seen == 3 ? "VERIFIED combat,holder" : "FAILED missing listeners mask=" + pulse.seen;
+        state = pulse.seen == 7 ? "VERIFIED combat,holder,revival" : "FAILED missing listeners mask=" + pulse.seen;
     }
 }

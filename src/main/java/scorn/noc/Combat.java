@@ -47,6 +47,7 @@ public final class Combat {
     static void request(ServerPlayer actor, BladeNetwork.Attack request) {
         CombatHooks.mark("attack.request");
         if (!NativeBridge.kernelReady()) { CombatHooks.mark("attack.reject_kernel_unavailable"); return; }
+        HolderGuard.maintainNative(actor);
         if (!HolderGuard.holding(actor) || !actor.isAlive()) {
             CombatHooks.mark("attack.reject_holder");
             return;
@@ -61,17 +62,42 @@ public final class Combat {
         }
         Entity target = Aim.pick(actor);
         boolean ghostPicked = false;
-        if (target == null || target.getId() != request.id() || !target.getUUID().equals(request.uuid())) {
+        int targetRawId = target == null ? -1 : StealthEscalation.rawEntityId(target);
+        UUID targetRawUuid = target == null ? null : StealthEscalation.rawEntityUuid(target);
+        if (target == null || targetRawId != request.id()
+                || (request.uuid() != null && !request.uuid().equals(targetRawUuid))) {
             Entity requested = request.uuid() != null ? level.getEntity(request.uuid()) : level.getEntity(request.id());
             if (requested == null) {
+                for (Entity raw : Aim.rawLevelEntities(level)) {
+                    int rawId = StealthEscalation.rawEntityId(raw);
+                    UUID rawUuid = StealthEscalation.rawEntityUuid(raw);
+                    if (rawId == request.id()
+                            || (request.uuid() != null && request.uuid().equals(rawUuid))) {
+                        requested = raw;
+                        ghostPicked = true;
+                        break;
+                    }
+                }
+            }
+            if (requested == null) {
                 for (Entity ghost : StealthEscalation.collectGhostEntities(level)) {
-                    if (ghost.getId() == request.id()
-                            || (request.uuid() != null && request.uuid().equals(ghost.getUUID()))) {
+                    int rawId = StealthEscalation.rawEntityId(ghost);
+                    UUID rawUuid = StealthEscalation.rawEntityUuid(ghost);
+                    if (rawId == request.id() || ghost.getId() == request.id()
+                            || (request.uuid() != null && (request.uuid().equals(rawUuid)
+                                    || request.uuid().equals(ghost.getUUID())))) {
                         requested = ghost;
                         ghostPicked = true;
                         break;
                     }
                 }
+            }
+            if (requested == null && target != null && !(target instanceof Player)
+                    && !target.getClass().getName().startsWith("net.minecraft.")
+                    && StealthEscalation.hasAnomalousIdentityOrBounds(target)
+                    && Aim.verifyFallbackTarget(actor, target, NocConfig.range())) {
+                requested = target;
+                ghostPicked = true;
             }
             if (requested == null && request.id() == 0 && request.uuid() != null && target != null) {
                 for (net.minecraft.server.level.ServerBossEvent boss : CombatHooks.snapshotServerBossEvents()) {
@@ -83,7 +109,8 @@ public final class Combat {
                     }
                 }
             }
-            if (requested != null && (ghostPicked || requested.getId() == request.id())
+            if (requested != null && (ghostPicked || StealthEscalation.rawEntityId(requested) == request.id()
+                    || requested.getId() == request.id())
                     && Aim.verifyFallbackTarget(actor, requested, NocConfig.range())) {
                 target = requested;
             } else {
@@ -96,25 +123,50 @@ public final class Combat {
                 CombatHooks.mark("attack.reject_aim");
                 return;
             }
-        } else if (level.getEntity(target.getId()) == null && level.getEntity(target.getUUID()) == null) {
+        } else if (level.getEntity(targetRawId) == null && level.getEntity(targetRawUuid) == null) {
             ghostPicked = true;
         }
         CombatHooks.mark("attack.accepted");
-        if (target instanceof Player player) {
-            executeAnyPlayer(level, actor, player);
-        } else {
-            CombatHooks.mark("attack.execute_dispatch");
-            boolean executed = ghostPicked ? CombatKernel.executeGhost(level, target) : execute(level, target);
-            CombatHooks.mark("attack.execute_returned");
-            NocturneMod.LOGGER.debug("noc attack result dimension={} uuid={} id={} executed={}",
-                    level.dimension().location(), request.uuid(), request.id(), executed);
-        }
+        CombatHooks.mark("attack.execute_dispatch");
+        boolean executed = dispatchTargetAction(level, actor, target, ghostPicked);
+        CombatHooks.mark("attack.execute_returned");
+        NocturneMod.LOGGER.debug("noc attack result dimension={} uuid={} id={} executed={} zeroHealth={} erase={}",
+                level.dimension().location(), request.uuid(), request.id(), executed,
+                NocConfig.zeroHealthEnabled(), NocConfig.eraseEnabled());
     }
 
-    /** Executes an area purge around the blade holder, clearing all eligible entities including other players and fake players. */
+    static boolean dispatchActionForTest(ServerLevel level, ServerPlayer actor,
+                                         Entity target, boolean ghostPicked) {
+        return dispatchTargetAction(level, actor, target, ghostPicked);
+    }
+
+    private static boolean dispatchTargetAction(ServerLevel level, ServerPlayer actor,
+                                                Entity target, boolean ghostPicked) {
+        boolean zeroHealth = NocConfig.zeroHealthEnabled();
+        boolean erase = NocConfig.eraseEnabled();
+        if (!zeroHealth && !erase) {
+            return false;
+        }
+        if (!erase) {
+            return CombatKernel.zeroHealthOnly(level, actor, target);
+        }
+        if (target instanceof Player player) {
+            return executeAnyPlayer(level, actor, player, zeroHealth);
+        }
+        return ghostPicked ? CombatKernel.executeGhost(level, target) : execute(level, target);
+    }
+
+    /** Executes an area action around the blade holder; both left and right click share zeroHealth & erase toggles. */
     static void sweepRequest(ServerPlayer actor, BladeNetwork.Sweep request) {
         CombatHooks.mark("attack.sweep_request");
-        if (!NativeBridge.kernelReady() || !HolderGuard.holding(actor) || !actor.isAlive()) {
+        if (!NativeBridge.kernelReady()) {
+            return;
+        }
+        HolderGuard.maintainNative(actor);
+        if (!HolderGuard.holding(actor) || !actor.isAlive()) {
+            return;
+        }
+        if (!NocConfig.zeroHealthEnabled() && !NocConfig.eraseEnabled()) {
             return;
         }
         ServerLevel level = actor.serverLevel();
@@ -126,22 +178,23 @@ public final class Combat {
         }
         int executedCount = 0;
         for (Entity target : Aim.sweepTargets(actor, NocConfig.range())) {
-            if (target instanceof Player player) {
-                if (executeAnyPlayer(level, actor, player)) {
-                    executedCount++;
-                }
-            } else if (execute(level, target) || CombatKernel.executeGhost(level, target)) {
+            if (dispatchTargetAction(level, actor, target, true)) {
                 executedCount++;
             }
         }
-        NocturneMod.LOGGER.debug("noc sweep dimension={} actor={} range={} cleared={}",
-                level.dimension().location(), actor.getScoreboardName(), NocConfig.range(), executedCount);
+        NocturneMod.LOGGER.debug("noc sweep dimension={} actor={} range={} cleared={} zeroHealth={} erase={}",
+                level.dimension().location(), actor.getScoreboardName(), NocConfig.range(), executedCount,
+                NocConfig.zeroHealthEnabled(), NocConfig.eraseEnabled());
     }
 
     /** Clears dropped items and experience orbs within the unified blade range. */
     static void clearDropsRequest(ServerPlayer actor, BladeNetwork.ClearDrops request) {
         CombatHooks.mark("attack.clear_drops_request");
-        if (!NativeBridge.kernelReady() || !HolderGuard.holding(actor) || !actor.isAlive()) {
+        if (!NativeBridge.kernelReady()) {
+            return;
+        }
+        HolderGuard.maintainNative(actor);
+        if (!HolderGuard.holding(actor) || !actor.isAlive()) {
             return;
         }
         ServerLevel level = actor.serverLevel();
@@ -172,7 +225,7 @@ public final class Combat {
             BladeNetwork.syncRangeToPlayer(actor);
             return;
         }
-        NocConfig.updateAndSave(request.range(), request.coneReach());
+        NocConfig.updateAndSave(request.range(), request.coneReach(), request.zeroHealth(), request.erase());
         BladeNetwork.broadcastRange(server);
     }
 
@@ -180,13 +233,27 @@ public final class Combat {
         return CombatKernel.execute(level, target);
     }
 
-    private static boolean executeAnyPlayer(ServerLevel level, ServerPlayer attacker, Player target) {
-        return CombatKernel.executeAnyPlayer(level, attacker, target);
+    private static boolean executeAnyPlayer(ServerLevel level, ServerPlayer attacker, Player target,
+                                            boolean zeroHealth) {
+        return CombatKernel.executeAnyPlayer(level, attacker, target, zeroHealth);
+    }
+
+    private static Component modeStatusComponent() {
+        return Component.translatable("msg.noc.modes_status",
+                Component.translatable(NocConfig.zeroHealthEnabled() ? "gui.noc.on" : "gui.noc.off"),
+                Component.translatable(NocConfig.eraseEnabled() ? "gui.noc.on" : "gui.noc.off"));
     }
 
     @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
     public static void join(EntityJoinLevelEvent event) {
         if (!(event.getLevel() instanceof ServerLevel level)) return;
+        if (CombatHooks.isExecutingEntityRemoval()
+                && (event.getEntity() instanceof net.minecraft.world.entity.item.ItemEntity
+                        || event.getEntity() instanceof net.minecraft.world.entity.ExperienceOrb)) {
+            event.setCanceled(true);
+            CombatHooks.mark("attack.erase_drop_suppressed");
+            return;
+        }
         if (CombatHooks.blockWorldEntry(event.getEntity())
                 || StealthEscalation.isQuarantinedClassSpawnBlocked(event.getEntity(), level.getGameTime())) {
             event.setCanceled(true);
@@ -239,6 +306,7 @@ public final class Combat {
     @SubscribeEvent
     public static void load(LevelEvent.Load event) {
         if (!(event.getLevel() instanceof ServerLevel level)) return;
+        StealthEscalation.recordBaselineServerLevel(level);
         var server = level.getServer();
         if (server.isSameThread()) {
             LevelWriteGuards.install(level);
@@ -257,6 +325,7 @@ public final class Combat {
     public static void unload(LevelEvent.Unload event) {
         if (event.getLevel() instanceof ServerLevel level) {
             Runnable release = () -> {
+                StealthEscalation.clearBaselineServerLevel(level);
                 LevelWriteGuards.uninstall(level);
                 CombatKernel.unloadLevel(level);
                 RetirementQuarantine.unload(level);
@@ -280,6 +349,31 @@ public final class Combat {
                     context.getSource().sendSuccess(() -> Component.literal(snapshot.report()), false);
                     return 1;
                 }))
+                .then(Commands.literal("mode")
+                        .executes(context -> {
+                            context.getSource().sendSuccess(Combat::modeStatusComponent, false);
+                            return 1;
+                        })
+                        .then(Commands.literal("zeroHealth")
+                                .then(Commands.argument("enabled", com.mojang.brigadier.arguments.BoolArgumentType.bool())
+                                        .executes(context -> {
+                                            boolean enabled = com.mojang.brigadier.arguments.BoolArgumentType.getBool(context, "enabled");
+                                            NocConfig.updateAndSave(NocConfig.range(), NocConfig.coneReach(),
+                                                    enabled, NocConfig.eraseEnabled());
+                                            BladeNetwork.broadcastRange(context.getSource().getServer());
+                                            context.getSource().sendSuccess(Combat::modeStatusComponent, false);
+                                            return 1;
+                                        })))
+                        .then(Commands.literal("erase")
+                                .then(Commands.argument("enabled", com.mojang.brigadier.arguments.BoolArgumentType.bool())
+                                        .executes(context -> {
+                                            boolean enabled = com.mojang.brigadier.arguments.BoolArgumentType.getBool(context, "enabled");
+                                            NocConfig.updateAndSave(NocConfig.range(), NocConfig.coneReach(),
+                                                    NocConfig.zeroHealthEnabled(), enabled);
+                                            BladeNetwork.broadcastRange(context.getSource().getServer());
+                                            context.getSource().sendSuccess(Combat::modeStatusComponent, false);
+                                            return 1;
+                                        }))))
                 .then(Commands.literal("probe")
                         .then(Commands.argument("uuid", StringArgumentType.word()).executes(context -> {
                             UUID uuid;

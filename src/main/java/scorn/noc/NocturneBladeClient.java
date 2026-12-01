@@ -14,14 +14,47 @@ import net.minecraftforge.client.extensions.common.IClientItemExtensions;
 
 final class NocturneBladeClient implements IClientItemExtensions {
     static final NocturneBladeClient INSTANCE = new NocturneBladeClient();
+    private static final HumanoidModel.ArmPose DUAL_SWING_POSE = HumanoidModel.ArmPose.create(
+            "NOC_DUAL_SWING",
+            false,
+            (model, entity, arm) -> {
+                var armPart = arm == HumanoidArm.RIGHT ? model.rightArm : model.leftArm;
+                armPart.xRot = armPart.xRot * 0.5F - ((float) Math.PI / 10F);
+                armPart.yRot = 0.0F;
+                float swing = model.attackTime;
+                if (swing > 0.0F) {
+                    float inv = 1.0F - swing;
+                    inv = inv * inv * inv * inv;
+                    float pitch = Mth.sin((1.0F - inv) * (float) Math.PI);
+                    float headPitch = Mth.sin(swing * (float) Math.PI) * -(model.head.xRot - 0.7F) * 0.75F;
+                    armPart.xRot -= pitch * 1.2F + headPitch;
+                    float armSign = arm == HumanoidArm.RIGHT ? 1.0F : -1.0F;
+                    armPart.yRot += armSign * Mth.sin(Mth.sqrt(swing) * ((float) Math.PI * 2F)) * 0.2F;
+                    armPart.zRot += armSign * Mth.sin(swing * (float) Math.PI) * -0.4F;
+                }
+            });
 
     private NocturneBladeClient() {}
 
+    static boolean isDualWielding(LivingEntity entity) {
+        return entity != null
+                && entity.getMainHandItem().is(NocturneMod.BLADE.get())
+                && entity.getOffhandItem().is(NocturneMod.BLADE.get());
+    }
+
     @Override
     public HumanoidModel.ArmPose getArmPose(LivingEntity entity, InteractionHand hand, ItemStack stack) {
-        if (hand == InteractionHand.MAIN_HAND && entity.isUsingItem()
-                && entity.getUsedItemHand() == hand && stack.getUseAnimation() == UseAnim.BLOCK) {
+        if (entity == null || !stack.is(NocturneMod.BLADE.get())) {
+            return null;
+        }
+        boolean dualWielding = isDualWielding(entity);
+        if (entity.isUsingItem() && stack.getUseAnimation() == UseAnim.BLOCK
+                && (entity.getUsedItemHand() == hand
+                        || (dualWielding && entity.getUseItem().is(NocturneMod.BLADE.get())))) {
             return HumanoidModel.ArmPose.BLOCK;
+        }
+        if (dualWielding && entity.swingTime > 0 && hand != entity.swingingArm) {
+            return DUAL_SWING_POSE;
         }
         return null;
     }
@@ -30,23 +63,49 @@ final class NocturneBladeClient implements IClientItemExtensions {
     public boolean applyForgeHandTransform(PoseStack poseStack, LocalPlayer player, HumanoidArm arm,
                                            ItemStack itemInHand, float partialTick, float equipProcess,
                                            float swingProcess) {
-        if (!player.isUsingItem() || player.getUsedItemHand() != InteractionHand.MAIN_HAND
-                || itemInHand.getUseAnimation() != UseAnim.BLOCK) {
+        if (player == null || !itemInHand.is(NocturneMod.BLADE.get())) {
             return false;
         }
+        InteractionHand hand = arm == player.getMainArm() ? InteractionHand.MAIN_HAND : InteractionHand.OFF_HAND;
+        boolean dualWielding = isDualWielding(player);
+        float effectiveSwing = (dualWielding && swingProcess <= 0.0F) ? player.getAttackAnim(partialTick) : swingProcess;
+        boolean blocking = player.isUsingItem()
+                && player.getUseItemRemainingTicks() > 0
+                && itemInHand.getUseAnimation() == UseAnim.BLOCK
+                && (player.getUsedItemHand() == hand
+                        || (dualWielding && player.getUseItem().is(NocturneMod.BLADE.get())));
         int horizontal = arm == HumanoidArm.RIGHT ? 1 : -1;
-        poseStack.translate(horizontal * 0.56F, -0.52F + equipProcess * -0.6F, -0.72F);
-        poseStack.translate(horizontal * -0.14142136F, 0.08F, 0.14142136F);
-        poseStack.mulPose(Axis.XP.rotationDegrees(-102.25F));
-        poseStack.mulPose(Axis.YP.rotationDegrees(horizontal * 13.365F));
-        poseStack.mulPose(Axis.ZP.rotationDegrees(horizontal * 78.05F));
-        if (swingProcess > 0.0F) {
-            float swingSin = Mth.sin(Mth.sqrt(swingProcess) * (float) Math.PI);
-            float swingSqSin = Mth.sin(swingProcess * swingProcess * (float) Math.PI);
-            poseStack.mulPose(Axis.YP.rotationDegrees(swingSqSin * -20.0F));
-            poseStack.mulPose(Axis.ZP.rotationDegrees(swingSin * -20.0F));
-            poseStack.mulPose(Axis.XP.rotationDegrees(swingSin * -80.0F));
+        if (blocking) {
+            poseStack.translate(horizontal * 0.56F, -0.52F + equipProcess * -0.6F, -0.72F);
+            float blockProgress = Mth.clamp((player.getTicksUsingItem() + partialTick) / 5.0F, 0.0F, 1.0F);
+            float blockInv = 1.0F - blockProgress;
+            float blockEase = 1.0F - blockInv * blockInv * blockInv * blockInv;
+            poseStack.translate(horizontal * -0.14142136F * blockEase, 0.08F * blockEase, 0.14142136F * blockEase);
+            poseStack.mulPose(Axis.XP.rotationDegrees(-102.25F * blockEase));
+            poseStack.mulPose(Axis.YP.rotationDegrees(horizontal * 13.365F * blockEase));
+            poseStack.mulPose(Axis.ZP.rotationDegrees(horizontal * 78.05F * blockEase));
+            if (effectiveSwing > 0.0F) {
+                float swingSin = Mth.sin(Mth.sqrt(effectiveSwing) * (float) Math.PI);
+                float swingSqSin = Mth.sin(effectiveSwing * effectiveSwing * (float) Math.PI);
+                poseStack.mulPose(Axis.YP.rotationDegrees(horizontal * swingSqSin * -20.0F));
+                poseStack.mulPose(Axis.ZP.rotationDegrees(horizontal * swingSin * -20.0F));
+                poseStack.mulPose(Axis.XP.rotationDegrees(swingSin * -80.0F));
+            }
+            return true;
         }
-        return true;
+        if (dualWielding && swingProcess <= 0.0F && effectiveSwing > 0.0F) {
+            float swingSqrtSin = Mth.sin(Mth.sqrt(effectiveSwing) * (float) Math.PI);
+            float swingDoublePiSin = Mth.sin(Mth.sqrt(effectiveSwing) * ((float) Math.PI * 2F));
+            float swingPiSin = Mth.sin(effectiveSwing * (float) Math.PI);
+            float swingSqSin = Mth.sin(effectiveSwing * effectiveSwing * (float) Math.PI);
+            poseStack.translate(horizontal * (-0.4F * swingSqrtSin), 0.2F * swingDoublePiSin, -0.2F * swingPiSin);
+            poseStack.translate(horizontal * 0.56F, -0.52F + equipProcess * -0.6F, -0.72F);
+            poseStack.mulPose(Axis.YP.rotationDegrees(horizontal * (45.0F + swingSqSin * -20.0F)));
+            poseStack.mulPose(Axis.ZP.rotationDegrees(horizontal * swingSqrtSin * -20.0F));
+            poseStack.mulPose(Axis.XP.rotationDegrees(swingSqrtSin * -80.0F));
+            poseStack.mulPose(Axis.YP.rotationDegrees(horizontal * -45.0F));
+            return true;
+        }
+        return false;
     }
 }

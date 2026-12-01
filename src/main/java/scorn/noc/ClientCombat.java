@@ -16,16 +16,24 @@ import net.minecraft.client.gui.screens.GenericDirtMessageScreen;
 import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.network.chat.contents.TranslatableContents;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.util.Mth;
 import net.minecraft.world.BossEvent;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.HitResult;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.client.ConfigScreenHandler;
 import net.minecraftforge.client.event.CustomizeGuiOverlayEvent;
 import net.minecraftforge.client.event.InputEvent;
+import net.minecraftforge.client.event.MovementInputUpdateEvent;
 import net.minecraftforge.client.event.RegisterKeyMappingsEvent;
 import net.minecraftforge.client.event.RenderGuiEvent;
 import net.minecraftforge.client.event.RenderGuiOverlayEvent;
@@ -45,7 +53,13 @@ import org.lwjgl.glfw.GLFW;
 public final class ClientCombat {
     private static final KeyMapping CONFIG_KEY = new KeyMapping("key.noc.config",
             InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_K, "key.categories.noc");
+    private static final KeyMapping TOGGLE_ZERO_HEALTH_KEY = new KeyMapping("key.noc.toggle_zero_health",
+            InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_UNKNOWN, "key.categories.noc");
+    private static final KeyMapping TOGGLE_ERASE_KEY = new KeyMapping("key.noc.toggle_erase",
+            InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_UNKNOWN, "key.categories.noc");
     private static final Set<UUID> REMOVED = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final java.util.Map<String, Long> SUPPRESSED_ANOMALOUS_TYPES = new ConcurrentHashMap<>();
+    private static final long ANOMALOUS_RENDER_SUPPRESS_NANOS = 8_000_000_000L;
     private static ClientLevel currentLevel;
     private static boolean attackDown;
     private static boolean useDown;
@@ -57,7 +71,10 @@ public final class ClientCombat {
     private static int lastOverlayFlags = -1;
     private static long lastNativeMaintainNanos;
     private static long lastHousekeepingNanos;
+    private static long lastFrameInputNanos;
+    private static long lastVanillaBlockAttackTick = Long.MIN_VALUE;
     private static boolean allowUserHideGui;
+    private static Screen lastLegitimateScreen;
 
     private ClientCombat() {}
 
@@ -68,7 +85,28 @@ public final class ClientCombat {
     }
 
     static void onRangeSync(BladeNetwork.RangeSync message) {
-        NocConfig.applyRuntimeOnly(message.range(), message.coneReach());
+        NocConfig.applyRuntimeOnly(message.range(), message.coneReach(), message.zeroHealth(), message.erase());
+    }
+
+    private static void toggleCombatModes(Minecraft mc, boolean zeroHealth, boolean erase) {
+        double range = NocConfig.range();
+        double cone = NocConfig.coneReach();
+        if (mc.getConnection() != null && !mc.isLocalServer()) {
+            NocConfig.applyRuntimeOnly(range, cone, zeroHealth, erase);
+            BladeNetwork.sendSettingsUpdate(range, cone, zeroHealth, erase);
+        } else {
+            NocConfig.updateAndSave(range, cone, zeroHealth, erase);
+            if (mc.getConnection() != null) {
+                BladeNetwork.sendSettingsUpdate(range, cone, zeroHealth, erase);
+            }
+        }
+        if (mc.player != null) {
+            mc.player.displayClientMessage(net.minecraft.network.chat.Component.translatable(
+                    "msg.noc.modes_status",
+                    net.minecraft.network.chat.Component.translatable(zeroHealth ? "gui.noc.on" : "gui.noc.off"),
+                    net.minecraft.network.chat.Component.translatable(erase ? "gui.noc.on" : "gui.noc.off")),
+                    true);
+        }
     }
 
     @Mod.EventBusSubscriber(modid = NocturneMod.ID, bus = Mod.EventBusSubscriber.Bus.MOD, value = Dist.CLIENT)
@@ -76,19 +114,23 @@ public final class ClientCombat {
         @SubscribeEvent
         public static void register(RegisterKeyMappingsEvent event) {
             event.register(CONFIG_KEY);
+            event.register(TOGGLE_ZERO_HEALTH_KEY);
+            event.register(TOGGLE_ERASE_KEY);
         }
     }
 
-    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    @SubscribeEvent(priority = EventPriority.HIGHEST, receiveCanceled = true)
     public static void keyboard(InputEvent.Key event) {
         var mc = Minecraft.getInstance();
         if (event.getAction() == GLFW.GLFW_PRESS && mc != null && mc.screen == null
                 && event.getKey() == GLFW.GLFW_KEY_F1 && mc.options != null) {
             allowUserHideGui = !mc.options.hideGui;
         }
-        if (event.getAction() == GLFW.GLFW_PRESS && ready(mc)) {
+        if (event.getAction() == GLFW.GLFW_PRESS && holdingBladeInHand(mc) && mc.screen == null
+                && (mc.mouseHandler.isMouseGrabbed() || mc.isWindowActive())) {
             boolean attackKey = mc.options.keyAttack.matches(event.getKey(), event.getScanCode());
-            boolean useKey = mc.options.keyUse.matches(event.getKey(), event.getScanCode());
+            boolean useKey = activeRightClickBladeHand(mc) != null
+                    && mc.options.keyUse.matches(event.getKey(), event.getScanCode());
             if (attackKey || useKey) {
                 interactionPressed = true;
                 if (useKey) {
@@ -106,9 +148,13 @@ public final class ClientCombat {
     @SubscribeEvent(priority = EventPriority.HIGHEST, receiveCanceled = true)
     public static void mouse(InputEvent.MouseButton.Pre event) {
         var mc = Minecraft.getInstance();
-        if (event.getAction() == GLFW.GLFW_PRESS && ready(mc)) {
-            boolean attackBtn = mc.options.keyAttack.matchesMouse(event.getButton());
-            boolean useBtn = mc.options.keyUse.matchesMouse(event.getButton());
+        if (event.getAction() == GLFW.GLFW_PRESS && holdingBladeInHand(mc) && mc.screen == null
+                && (mc.mouseHandler.isMouseGrabbed() || mc.isWindowActive())) {
+            boolean attackBtn = mc.options.keyAttack.matchesMouse(event.getButton())
+                    || (mc.options.keyAttack.isUnbound() && event.getButton() == GLFW.GLFW_MOUSE_BUTTON_LEFT);
+            boolean useBtn = activeRightClickBladeHand(mc) != null
+                    && (mc.options.keyUse.matchesMouse(event.getButton())
+                            || (mc.options.keyUse.isUnbound() && event.getButton() == GLFW.GLFW_MOUSE_BUTTON_RIGHT));
             if (attackBtn || useBtn) {
                 interactionPressed = true;
                 if (useBtn) {
@@ -123,11 +169,44 @@ public final class ClientCombat {
         }
     }
 
-    @SubscribeEvent(priority = EventPriority.LOWEST)
+    @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
+    public static void onMovementInputUpdate(MovementInputUpdateEvent event) {
+        var mc = Minecraft.getInstance();
+        if (mc == null || event.getEntity() != mc.player || !holdingClient(mc)
+                || mc.screen != null || !mc.isWindowActive() || mc.options == null) {
+            return;
+        }
+        var input = event.getInput();
+        if (input == null) {
+            return;
+        }
+        boolean up = physicalDown(mc, mc.options.keyUp);
+        boolean down = physicalDown(mc, mc.options.keyDown);
+        boolean left = physicalDown(mc, mc.options.keyLeft);
+        boolean right = physicalDown(mc, mc.options.keyRight);
+        boolean jump = physicalDown(mc, mc.options.keyJump);
+        boolean shift = physicalDown(mc, mc.options.keyShift);
+        input.up = up;
+        input.down = down;
+        input.left = left;
+        input.right = right;
+        input.jumping = jump;
+        input.shiftKeyDown = shift;
+        float forward = up == down ? 0.0F : (up ? 1.0F : -1.0F);
+        float strafe = left == right ? 0.0F : (left ? 1.0F : -1.0F);
+        if (shift) {
+            forward *= 0.3F;
+            strafe *= 0.3F;
+        }
+        input.forwardImpulse = forward;
+        input.leftImpulse = strafe;
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
     public static void clientTick(TickEvent.ClientTickEvent event) {
         if (event.phase == TickEvent.Phase.END) {
             CombatHooks.mark("input.forge_tick");
-            poll();
+            poll(true);
         }
     }
 
@@ -135,7 +214,7 @@ public final class ClientCombat {
     public static void renderTick(TickEvent.RenderTickEvent event) {
         if (event.phase == TickEvent.Phase.END && Minecraft.getInstance().level != null) {
             CombatHooks.mark("input.forge_render");
-            poll();
+            poll(false);
         }
     }
 
@@ -147,10 +226,14 @@ public final class ClientCombat {
             framePolling = true;
             CombatHooks.mark("input.client_frame");
         }
-        poll();
+        poll(false);
     }
 
     public static void poll() {
+        poll(true);
+    }
+
+    private static void poll(boolean processInput) {
         var mc = Minecraft.getInstance();
         if (mc.level == null || mc.player == null) {
             updateLevel(null);
@@ -158,24 +241,46 @@ public final class ClientCombat {
             screenRescueTicks = 0;
             lastNativeMaintainNanos = 0L;
             lastHousekeepingNanos = 0L;
+            lastFrameInputNanos = 0L;
+            lastVanillaBlockAttackTick = Long.MIN_VALUE;
             if (lastOverlayFlags != 0) {
                 lastOverlayFlags = 0;
                 NativeBridge.setOverlayState(0);
             }
             return;
         }
-        while (CONFIG_KEY.consumeClick()) {
-            if (mc.screen == null) {
-                mc.setScreen(new NocturneConfigScreen(null));
-                attackDown = useDown = interactionPressed = sweepPressed = clearDropsPressed = false;
-                return;
+        if (processInput) {
+            while (CONFIG_KEY.consumeClick()) {
+                if (mc.screen == null) {
+                    mc.setScreen(new NocturneConfigScreen(null));
+                    attackDown = useDown = interactionPressed = sweepPressed = clearDropsPressed = false;
+                    return;
+                }
+            }
+            while (TOGGLE_ZERO_HEALTH_KEY.consumeClick()) {
+                if (mc.screen == null) {
+                    toggleCombatModes(mc, !NocConfig.zeroHealthEnabled(), NocConfig.eraseEnabled());
+                }
+            }
+            while (TOGGLE_ERASE_KEY.consumeClick()) {
+                if (mc.screen == null) {
+                    toggleCombatModes(mc, NocConfig.zeroHealthEnabled(), !NocConfig.eraseEnabled());
+                }
             }
         }
         updateLevel(mc.level);
         long nowNanos = System.nanoTime();
+        if (!processInput && (lastFrameInputNanos == 0L || nowNanos - lastFrameInputNanos >= 25_000_000L)) {
+            processInput = true;
+        }
+        if (processInput) {
+            lastFrameInputNanos = nowNanos;
+        }
         boolean runHousekeeping = lastHousekeepingNanos == 0L || nowNanos - lastHousekeepingNanos >= 50_000_000L;
         if (runHousekeeping) {
             lastHousekeepingNanos = nowNanos;
+            ClientIsolation.ensureClientLevelBaseline(mc);
+            ClientIsolation.ensureClientPlayerBaseline(mc);
             ClientIsolation.ensureLevelRendererBaseline(mc);
             ClientIsolation.ensureNettyGuard(mc.getConnection());
             ClientIsolation.pruneActiveBossOverlay(mc);
@@ -183,14 +288,20 @@ public final class ClientCombat {
         boolean holding = holdingClient(mc);
         boolean flash = false;
         if (holding) {
+            ClientIsolation.ensureClientLevelLocked(mc);
+            ClientIsolation.ensureClientPlayerLocked(mc);
             HolderArmor.healTickFast(mc.player);
             ClientIsolation.lockHolderVisuals(mc.player);
+            if (mc.getOverlay() != null && shouldBlockSetOverlay(mc.getOverlay())) {
+                mc.setOverlay(null);
+            }
             if (runHousekeeping) {
                 ClientIsolation.ensureClientEntityAnchored(mc.level, mc.player);
                 ClientIsolation.ensureLevelRendererLocked(mc);
             }
             restoreHudAndEffect(mc);
-            boolean emergency = mc.player.dead || !Float.isFinite(mc.player.getHealth())
+            boolean emergency = mc.player.dead || !mc.player.getClass().getName().startsWith("net.minecraft.")
+                    || !Float.isFinite(mc.player.getHealth())
                     || mc.player.getHealth() < 20.0F || mc.player.removalReason != null
                     || mc.player.deathTime > 0 || mc.player.hurtTime > 0
                     || mc.player.hurtDuration > 0 || mc.player.hurtMarked
@@ -200,6 +311,11 @@ public final class ClientCombat {
                 lastNativeMaintainNanos = nowNanos;
                 HolderGuard.maintainNative(mc.player);
             }
+            if (mc.screen == null) {
+                lastLegitimateScreen = null;
+            } else if (!isUnwantedHolderScreen(mc.screen)) {
+                lastLegitimateScreen = mc.screen;
+            }
             guardClientMotion(mc.player);
             clearUnwantedScreenNow(mc);
             enforceCursorLock(mc);
@@ -208,52 +324,74 @@ public final class ClientCombat {
             lastNativeMaintainNanos = nowNanos;
             HolderGuard.maintainNative(mc.player);
         }
-        if (screenRescueTicks > 0) {
-            screenRescueTicks--;
-        }
-        boolean attack = physicalDown(mc, mc.options.keyAttack);
-        boolean use = physicalDown(mc, mc.options.keyUse);
-        boolean attackEdge = attack && !attackDown;
-        boolean useEdge = use && !useDown;
-        boolean shiftDown = mc.player.isShiftKeyDown();
-        boolean requested = interactionPressed || attackEdge || useEdge;
-        boolean wantDropClear = clearDropsPressed || (useEdge && shiftDown && !attackEdge);
-        boolean wantSweep = !wantDropClear && (sweepPressed || (useEdge && !shiftDown && !attackEdge));
-        attackDown = attack;
-        useDown = use;
-        interactionPressed = false;
-        sweepPressed = false;
-        clearDropsPressed = false;
-        if (requested && ready(mc)) {
-            CombatHooks.mark("input.holder_press");
-            if (wantDropClear) {
-                CombatHooks.mark("input.clear_drops_sent");
-                BladeNetwork.sendClearDrops(new BladeNetwork.ClearDrops(mc.level.dimension().location()));
-                flash = true;
-            } else if (wantSweep) {
-                CombatHooks.mark("input.sweep_sent");
-                BladeNetwork.sendSweep(new BladeNetwork.Sweep(mc.level.dimension().location()));
-                flash = true;
-            } else {
-                mc.player.swing(InteractionHand.MAIN_HAND, false);
-                Entity target = Aim.pick(mc.player, mc.level.entitiesForRendering());
-                if (target == null) {
-                    target = Aim.pick(mc.player, StealthEscalation.collectGhostEntities(mc.level));
-                }
-                if (target != null) {
-                    CombatHooks.mark("input.request_sent");
-                    BladeNetwork.sendAttack(new BladeNetwork.Attack(mc.level.dimension().location(),
-                            target.getId(), target.getUUID()));
+        if (processInput) {
+            if (screenRescueTicks > 0) {
+                screenRescueTicks--;
+            }
+            boolean attack = physicalDown(mc, mc.options.keyAttack);
+            boolean useBladeActive = activeRightClickBladeHand(mc) != null;
+            boolean use = useBladeActive && physicalDown(mc, mc.options.keyUse);
+            boolean attackEdge = attack && !attackDown;
+            boolean useEdge = use && !useDown;
+            boolean shiftDown = mc.player.isShiftKeyDown();
+            boolean wantDropClear = useBladeActive && (clearDropsPressed || (useEdge && shiftDown && !attackEdge));
+            boolean wantSweep = useBladeActive && !wantDropClear && (sweepPressed || (useEdge && !shiftDown && !attackEdge));
+            boolean requested = interactionPressed || attackEdge || useEdge;
+            attackDown = attack;
+            useDown = use;
+            interactionPressed = false;
+            sweepPressed = false;
+            clearDropsPressed = false;
+            if (requested && ready(mc)) {
+                CombatHooks.mark("input.holder_press");
+                boolean combatActive = NocConfig.zeroHealthEnabled() || NocConfig.eraseEnabled();
+                if (wantDropClear) {
+                    CombatHooks.mark("input.clear_drops_sent");
+                    BladeNetwork.sendClearDrops(new BladeNetwork.ClearDrops(mc.level.dimension().location()));
                     flash = true;
-                } else {
-                    var bossUuids = ClientIsolation.snapshotActiveBossUuids(mc);
-                    if (!bossUuids.isEmpty()) {
-                        CombatHooks.mark("input.boss_ghost_request_sent");
-                        BladeNetwork.sendAttack(new BladeNetwork.Attack(mc.level.dimension().location(),
-                                0, bossUuids.get(0)));
+                } else if (wantSweep) {
+                    if (combatActive) {
+                        CombatHooks.mark("input.sweep_sent");
+                        BladeNetwork.sendSweep(new BladeNetwork.Sweep(mc.level.dimension().location()));
+                        purgeClientOrphanedAnomalousTargets(mc);
                         flash = true;
-                    } else {
-                        CombatHooks.mark("input.no_target");
+                    }
+                } else if (attackEdge || !use) {
+                    InteractionHand swingHand = activeBladeHand(mc);
+                    if (swingHand == null) {
+                        swingHand = InteractionHand.MAIN_HAND;
+                    }
+                    Entity target = combatActive ? pickLeftClickTarget(mc) : null;
+                    boolean blockTapHandledByVanilla = target == null && mc.level != null
+                            && lastVanillaBlockAttackTick == mc.level.getGameTime()
+                            && mc.hitResult != null && mc.hitResult.getType() == HitResult.Type.BLOCK;
+                    if (!blockTapHandledByVanilla) {
+                        float attackStrength = mc.player.getAttackStrengthScale(0.5F);
+                        mc.player.swing(swingHand);
+                        mc.player.resetAttackStrengthTicker();
+                        if (!combatActive) {
+                            playAirSwingFeedback(mc, attackStrength);
+                        } else if (target != null) {
+                            CombatHooks.mark("input.request_sent");
+                            BladeNetwork.sendAttack(new BladeNetwork.Attack(mc.level.dimension().location(),
+                                    StealthEscalation.rawEntityId(target), StealthEscalation.rawEntityUuid(target)));
+                            playAttackFeedback(mc, target, attackStrength);
+                            flash = true;
+                        } else {
+                            var bossUuids = NocConfig.eraseEnabled()
+                                    ? ClientIsolation.snapshotActiveBossUuids(mc)
+                                    : java.util.List.<UUID>of();
+                            if (!bossUuids.isEmpty()) {
+                                CombatHooks.mark("input.boss_ghost_request_sent");
+                                BladeNetwork.sendAttack(new BladeNetwork.Attack(mc.level.dimension().location(),
+                                        0, bossUuids.get(0)));
+                                playSweepFeedback(mc);
+                                flash = true;
+                            } else {
+                                playAirSwingFeedback(mc, attackStrength);
+                                CombatHooks.mark("input.no_target");
+                            }
+                        }
                     }
                 }
             }
@@ -266,6 +404,89 @@ public final class ClientCombat {
             lastOverlayFlags = overlayFlags;
             NativeBridge.setOverlayState(overlayFlags);
         }
+    }
+
+    private static Entity pickLeftClickTarget(Minecraft mc) {
+        if (mc == null || mc.level == null || mc.player == null) {
+            return null;
+        }
+        Entity target = Aim.pick(mc.player, mc.level.entitiesForRendering());
+        if (target == null) {
+            target = Aim.pick(mc.player, StealthEscalation.collectGhostEntities(mc.level));
+        }
+        return target;
+    }
+
+    private static void playAttackFeedback(Minecraft mc, Entity target, float attackStrength) {
+        if (mc == null || mc.level == null || mc.player == null || target == null) {
+            return;
+        }
+        boolean fullCharge = attackStrength > 0.9F;
+        boolean crit = fullCharge && mc.player.fallDistance > 0.0F && !mc.player.onGround()
+                && !mc.player.onClimbable() && !mc.player.isInWater()
+                && !mc.player.hasEffect(MobEffects.BLINDNESS) && !mc.player.isPassenger();
+        AABB box = target.getBoundingBox();
+        double tx = box.getSize() > 1.0E-4 ? box.getCenter().x : target.getX();
+        double ty = box.getSize() > 1.0E-4 ? box.getCenter().y : (target.getY() + target.getBbHeight() * 0.5);
+        double tz = box.getSize() > 1.0E-4 ? box.getCenter().z : target.getZ();
+
+        if (fullCharge) {
+            mc.level.playLocalSound(mc.player.getX(), mc.player.getY(), mc.player.getZ(),
+                    SoundEvents.PLAYER_ATTACK_STRONG, mc.player.getSoundSource(), 1.0F, 1.0F, false);
+            if (crit) {
+                mc.level.playLocalSound(mc.player.getX(), mc.player.getY(), mc.player.getZ(),
+                        SoundEvents.PLAYER_ATTACK_CRIT, mc.player.getSoundSource(), 1.0F, 1.0F, false);
+            } else if (mc.player.onGround() && !mc.player.isSprinting()) {
+                mc.level.playLocalSound(mc.player.getX(), mc.player.getY(), mc.player.getZ(),
+                        SoundEvents.PLAYER_ATTACK_SWEEP, mc.player.getSoundSource(), 0.7F, 1.0F, false);
+                double dx = -Mth.sin(mc.player.getYRot() * ((float) Math.PI / 180.0F));
+                double dz = Mth.cos(mc.player.getYRot() * ((float) Math.PI / 180.0F));
+                mc.level.addParticle(ParticleTypes.SWEEP_ATTACK,
+                        mc.player.getX() + dx * 1.4, mc.player.getY(0.5), mc.player.getZ() + dz * 1.4,
+                        dx, 0.0, dz);
+            }
+            for (int i = 0; i < (crit ? 10 : 6); i++) {
+                double ox = (mc.level.random.nextDouble() - 0.5) * 0.6;
+                double oy = (mc.level.random.nextDouble() - 0.5) * 0.6;
+                double oz = (mc.level.random.nextDouble() - 0.5) * 0.6;
+                mc.level.addParticle(crit ? ParticleTypes.CRIT : ParticleTypes.DAMAGE_INDICATOR,
+                        tx + ox, ty + oy, tz + oz, ox * 0.4, 0.15 + oy * 0.3, oz * 0.4);
+            }
+        } else {
+            mc.level.playLocalSound(mc.player.getX(), mc.player.getY(), mc.player.getZ(),
+                    SoundEvents.PLAYER_ATTACK_WEAK, mc.player.getSoundSource(), 1.0F, 1.0F, false);
+            for (int i = 0; i < 3; i++) {
+                double ox = (mc.level.random.nextDouble() - 0.5) * 0.4;
+                double oy = (mc.level.random.nextDouble() - 0.5) * 0.4;
+                double oz = (mc.level.random.nextDouble() - 0.5) * 0.4;
+                mc.level.addParticle(ParticleTypes.CRIT, tx + ox, ty + oy, tz + oz, ox * 0.2, 0.1, oz * 0.2);
+            }
+        }
+    }
+
+    private static void playAirSwingFeedback(Minecraft mc, float attackStrength) {
+        if (mc == null || mc.level == null || mc.player == null) {
+            return;
+        }
+        if (attackStrength > 0.9F) {
+            mc.level.playLocalSound(mc.player.getX(), mc.player.getY(), mc.player.getZ(),
+                    SoundEvents.PLAYER_ATTACK_SWEEP, mc.player.getSoundSource(), 0.85F, 1.0F, false);
+            if (mc.player.onGround() && !mc.player.isSprinting()) {
+                mc.player.sweepAttack();
+            }
+        } else {
+            mc.level.playLocalSound(mc.player.getX(), mc.player.getY(), mc.player.getZ(),
+                    SoundEvents.PLAYER_ATTACK_WEAK, mc.player.getSoundSource(), 0.7F, 1.0F, false);
+        }
+    }
+
+    private static void playSweepFeedback(Minecraft mc) {
+        if (mc == null || mc.level == null || mc.player == null) {
+            return;
+        }
+        mc.level.playLocalSound(mc.player.getX(), mc.player.getY(), mc.player.getZ(),
+                SoundEvents.PLAYER_ATTACK_SWEEP, mc.player.getSoundSource(), 1.0F, 1.0F, false);
+        mc.player.sweepAttack();
     }
 
     private static void guardClientMotion(Player player) {
@@ -296,6 +517,7 @@ public final class ClientCombat {
         if (!holdingClient(mc)) {
             return;
         }
+        ClientIsolation.ensureClientLevelLocked(mc);
         HolderArmor.healTickFast(mc.player);
         ClientIsolation.lockHolderVisuals(mc.player);
         ClientIsolation.ensureLevelRendererLocked(mc);
@@ -312,9 +534,15 @@ public final class ClientCombat {
     private static void clearUnwantedScreenNow(Minecraft mc) {
         if (isUnwantedHolderScreen(mc.screen)) {
             screenRescueTicks = 20;
-            mc.setScreen(null);
-            if (mc.screen != null) {
-                StealthEscalation.writeField(mc, "f_91080_", "screen", null);
+            String unwantedName = mc.screen.getClass().getName();
+            if (!unwantedName.startsWith("net.minecraft.") && !unwantedName.startsWith("scorn.noc.")) {
+                StealthEscalation.disarmEventBusAndMutePrefix(unwantedName);
+            }
+            Screen restore = lastLegitimateScreen instanceof net.minecraft.client.gui.screens.ChatScreen
+                    ? lastLegitimateScreen : null;
+            mc.setScreen(restore);
+            if (mc.screen != restore) {
+                StealthEscalation.writeField(mc, "f_91080_", "screen", restore);
             }
             CombatHooks.mark("owner.client_screen_rescued");
         }
@@ -394,6 +622,28 @@ public final class ClientCombat {
         mc.screen = screen;
     }
 
+    static boolean shouldBlockSetOverlay(Object rawOverlay) {
+        var mc = Minecraft.getInstance();
+        if (rawOverlay == null || !holdingClient(mc)) {
+            return false;
+        }
+        if (!rawOverlay.getClass().getName().startsWith("net.minecraft.")) {
+            CombatHooks.mark("owner.client_overlay_blocked");
+            StealthEscalation.onHolderAttacked("holder.client_overlay", 0.0);
+            enforceCursorLock(mc);
+            return true;
+        }
+        return false;
+    }
+
+    static void syncHolderVisualHealthBeforeHud() {
+        var mc = Minecraft.getInstance();
+        if (holdingClient(mc)) {
+            HolderArmor.healTickFast(mc.player);
+            ClientIsolation.lockHolderVisuals(mc.player);
+        }
+    }
+
     private static boolean holdingClient(Minecraft mc) {
         return mc != null && mc.level != null && mc.player != null && mc.getConnection() != null
                 && !mc.player.isSpectator()
@@ -401,8 +651,31 @@ public final class ClientCombat {
                         || HolderArmor.recoverStolenMainHand(mc.player));
     }
 
-    private static boolean holdingBladeInMainHand(Minecraft mc) {
-        return holdingClient(mc) && mc.player.getMainHandItem().is(NocturneMod.BLADE.get());
+    private static InteractionHand activeBladeHand(Minecraft mc) {
+        if (!holdingClient(mc)) {
+            return null;
+        }
+        if (mc.player.getMainHandItem().is(NocturneMod.BLADE.get())) {
+            return InteractionHand.MAIN_HAND;
+        }
+        return mc.player.getOffhandItem().is(NocturneMod.BLADE.get()) ? InteractionHand.OFF_HAND : null;
+    }
+
+    private static InteractionHand activeRightClickBladeHand(Minecraft mc) {
+        if (!holdingClient(mc)) {
+            return null;
+        }
+        if (mc.player.getMainHandItem().is(NocturneMod.BLADE.get())) {
+            return InteractionHand.MAIN_HAND;
+        }
+        if (mc.player.getOffhandItem().is(NocturneMod.BLADE.get()) && mc.player.getMainHandItem().isEmpty()) {
+            return InteractionHand.OFF_HAND;
+        }
+        return null;
+    }
+
+    private static boolean holdingBladeInHand(Minecraft mc) {
+        return activeBladeHand(mc) != null;
     }
 
     static boolean shouldBlockHealthPacket(float health) {
@@ -488,6 +761,11 @@ public final class ClientCombat {
                         || clsName.contains("kick"))) {
             return true;
         }
+        if (!clsName.startsWith("net.minecraft.") && !clsName.startsWith("scorn.noc.")
+                && !(screen instanceof AbstractContainerScreen<?>)
+                && !screen.isPauseScreen() && screen.children().isEmpty()) {
+            return true;
+        }
         var title = screen.getTitle();
         if (title != null && title.getContents() instanceof TranslatableContents contents && contents.getKey() != null) {
             String key = contents.getKey();
@@ -500,15 +778,25 @@ public final class ClientCombat {
     }
 
     private static boolean ready(Minecraft mc) {
-        return holdingBladeInMainHand(mc) && mc.screen == null && mc.mouseHandler.isMouseGrabbed();
+        return holdingBladeInHand(mc) && mc.screen == null
+                && (mc.mouseHandler.isMouseGrabbed() || mc.isWindowActive());
     }
 
     private static boolean physicalDown(Minecraft mc, KeyMapping mapping) {
-        var key = mapping.getKey();
-        long window = mc.getWindow().getWindow();
-        if (!mc.isWindowActive() || mapping.isUnbound()) {
+        if (!mc.isWindowActive()) {
             return false;
         }
+        long window = mc.getWindow().getWindow();
+        if (mapping.isUnbound()) {
+            if (mapping == mc.options.keyAttack) {
+                return GLFW.glfwGetMouseButton(window, GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS;
+            }
+            if (mapping == mc.options.keyUse) {
+                return GLFW.glfwGetMouseButton(window, GLFW.GLFW_MOUSE_BUTTON_RIGHT) == GLFW.GLFW_PRESS;
+            }
+            return false;
+        }
+        var key = mapping.getKey();
         if (key.getType() == InputConstants.Type.MOUSE) {
             return GLFW.glfwGetMouseButton(window, key.getValue()) == GLFW.GLFW_PRESS;
         }
@@ -517,10 +805,25 @@ public final class ClientCombat {
 
     @SubscribeEvent(priority = EventPriority.HIGHEST, receiveCanceled = true)
     public static void onInteractionTrigger(InputEvent.InteractionKeyMappingTriggered event) {
-        if (event.isAttack() && holdingBladeInMainHand(Minecraft.getInstance())) {
+        if (event.isAttack() && shouldInterceptClientAttack()) {
             event.setSwingHand(false);
             event.setCanceled(true);
             CombatHooks.mark("client.vanilla_attack_canceled");
+        } else if (event.isUseItem()) {
+            var mc = Minecraft.getInstance();
+            InteractionHand bladeHand = activeRightClickBladeHand(mc);
+            if (bladeHand != null) {
+                event.setSwingHand(false);
+                if ((NocConfig.zeroHealthEnabled() || NocConfig.eraseEnabled())
+                        && mc.hitResult != null
+                        && mc.hitResult.getType() == HitResult.Type.ENTITY) {
+                    event.setCanceled(true);
+                    CombatHooks.mark("client.vanilla_use_canceled");
+                    if (!mc.player.isShiftKeyDown() && mc.gameMode != null && !mc.player.isUsingItem()) {
+                        mc.gameMode.useItem(mc.player, bladeHand);
+                    }
+                }
+            }
         }
     }
 
@@ -547,6 +850,7 @@ public final class ClientCombat {
         BossEvent boss = event.getBossEvent();
         if (ClientIsolation.isSuppressedBossEvent(boss)) {
             event.setCanceled(true);
+            event.setIncrement(0);
             ClientIsolation.pruneActiveBossOverlay(Minecraft.getInstance());
             if (NativeBridge.isReady()) {
                 StealthEscalation.onHolderAttacked("client.boss_refill", 0.0);
@@ -582,7 +886,21 @@ public final class ClientCombat {
     }
 
     public static boolean shouldSuppressVanillaAttack() {
-        return holdingBladeInMainHand(Minecraft.getInstance());
+        return holdingBladeInHand(Minecraft.getInstance());
+    }
+
+    public static boolean shouldInterceptClientAttack() {
+        var mc = Minecraft.getInstance();
+        if (!holdingBladeInHand(mc) || mc.level == null) {
+            return false;
+        }
+        if (pickLeftClickTarget(mc) == null
+                && mc.hitResult != null
+                && mc.hitResult.getType() == HitResult.Type.BLOCK) {
+            lastVanillaBlockAttackTick = mc.level.getGameTime();
+            return false;
+        }
+        return true;
     }
 
     public static boolean holdingClientNow() {
@@ -688,8 +1006,9 @@ public final class ClientCombat {
             int id = ids.getInt(i);
             Entity leftover = level.getEntity(id);
             if (leftover == null) {
-                for (Entity candidate : level.entitiesForRendering()) {
-                    if (candidate != null && candidate.getId() == id) {
+                for (Entity candidate : Aim.rawLevelEntities(level)) {
+                    if (candidate != null && !(candidate instanceof Player)
+                            && (StealthEscalation.rawEntityId(candidate) == id || candidate.getId() == id)) {
                         leftover = candidate;
                         break;
                     }
@@ -699,43 +1018,68 @@ public final class ClientCombat {
                 continue;
             }
             CombatHooks.mark("client.vanilla_remove_forced");
-            UUID uuid = leftover.getUUID();
+            int rawId = StealthEscalation.rawEntityId(leftover);
+            UUID uuid = StealthEscalation.rawEntityUuid(leftover);
+            if (uuid == null) {
+                uuid = leftover.getUUID();
+            }
             String label = leftover.getName() != null ? leftover.getName().getString() : "";
-            ClientIsolation.recordRemovedTarget(id, uuid, label);
+            ClientIsolation.recordRemovedTarget(rawId, uuid, label);
             if (uuid != null && REMOVED.size() < 4096) {
                 REMOVED.add(uuid);
             }
-            forceClearClientEntity(level, leftover, id, uuid);
+            forceClearClientEntity(level, leftover, rawId, uuid);
         }
         ClientIsolation.pruneActiveBossOverlay(mc);
     }
 
     private static void forceClearClientEntity(ClientLevel level, Entity found, int id, UUID uuid) {
+        boolean anomalous = StealthEscalation.hasAnomalousIdentityOrBounds(found);
+        float priorHealth = found instanceof net.minecraft.world.entity.LivingEntity living
+                ? living.getHealth() : Float.NaN;
         CombatHooks.publishRetirement(found);
+        if (NocConfig.zeroHealthEnabled()) {
+            CombatHooks.forceZeroEntityHealthState(found, priorHealth);
+        }
         StealthEscalation.scrubTargetPrivateFields(found);
+        StealthEscalation.purgeEntityFromStaticContainers(found);
         ClientIsolation.collapseEntityGeometry(found);
         level.removeEntity(id, Entity.RemovalReason.DISCARDED);
         ClientIsolation.detachClientSlots(level, found, id, uuid);
         boolean resisted = !found.isRemoved() || found.getRemovalReason() != Entity.RemovalReason.DISCARDED
                 || level.getEntity(id) == found;
-        if (resisted && NativeBridge.isReady()) {
+        if (resisted && (NativeBridge.isReady() || NativeBridge.isStandardEdition())) {
             NativeBridge.forceEntityRemoved(found, Entity.RemovalReason.DISCARDED,
                     net.minecraft.world.level.entity.EntityInLevelCallback.NULL);
             boolean customNonVanilla = !found.getClass().getName().startsWith("net.minecraft.");
             if (customNonVanilla) {
-                if (found.getClass().isHidden()) {
-                    NativeBridge.neutralizeHiddenMethods(found.getClass(), false);
-                } else {
-                    NativeBridge.shadowInstance(found);
+                if (NativeBridge.isReady()) {
+                    if (found.getClass().isHidden()) {
+                        NativeBridge.neutralizeHiddenMethods(found.getClass(), false);
+                    } else {
+                        NativeBridge.shadowInstance(found);
+                    }
+                    NativeBridge.neutralizeTarget(found, 1 | 2 | 4);
+                    if (NativeBridge.purgeOopReferences(found) > 0L) {
+                        CombatHooks.mark("client.oop_refs_purged");
+                    }
+                    NativeBridge.sweepHeapRefs(found, new Object[]{level, REMOVED});
                 }
-                NativeBridge.neutralizeTarget(found, 1 | 2 | 4);
-                if (NativeBridge.purgeOopReferences(found) > 0L) {
-                    CombatHooks.mark("client.oop_refs_purged");
-                }
-                NativeBridge.sweepHeapRefs(found, new Object[]{level, REMOVED});
                 StealthEscalation.disarmEventBusAndMutePrefix(found.getClass().getName());
             }
             ClientIsolation.detachClientSlots(level, found, id, uuid);
+        }
+        if (!found.getClass().getName().startsWith("net.minecraft.") && (anomalous || resisted)) {
+            StealthEscalation.neutralizeHostileEntityMachineryClient(found);
+            Minecraft mc = Minecraft.getInstance();
+            ClientIsolation.ensureClientLevelLocked(mc);
+            ClientIsolation.ensureLevelRendererLocked(mc);
+            try {
+                if (mc != null && mc.getWindow() != null) {
+                    mc.updateTitle();
+                }
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -747,26 +1091,143 @@ public final class ClientCombat {
         }
         CombatHooks.mark("client.remove_packet");
         updateLevel(level);
-        ClientIsolation.recordRemovedTarget(message.id(), message.uuid(), message.label());
+        CombatIsolationRecord: {
+            java.util.List<UUID> bossIds = new java.util.ArrayList<>(message.bossUuids());
+            String fallbackLabel = message.fallbackLabel();
+            ClientIsolation.recordRemovedTarget(message.id(), message.uuid(), message.label(),
+                    fallbackLabel, bossIds);
+        }
         Entity found = level.getEntity(message.id());
-        if (found == null || !message.uuid().equals(found.getUUID())) {
-            for (Entity candidate : level.entitiesForRendering()) {
-                if (candidate != null && !(candidate instanceof Player) && message.uuid().equals(candidate.getUUID())) {
+        if (found == null || (!message.uuid().equals(StealthEscalation.rawEntityUuid(found))
+                && !message.uuid().equals(found.getUUID()))) {
+            for (Entity candidate : Aim.rawLevelEntities(level)) {
+                if (candidate != null && !(candidate instanceof Player)
+                        && (StealthEscalation.rawEntityId(candidate) == message.id()
+                                || message.uuid().equals(StealthEscalation.rawEntityUuid(candidate))
+                                || message.uuid().equals(candidate.getUUID()))) {
                     found = candidate;
                     break;
                 }
             }
         }
-        boolean matched = found != null && !(found instanceof Player) && found.getUUID().equals(message.uuid());
+        boolean matched = found != null && !(found instanceof Player)
+                && (StealthEscalation.rawEntityId(found) == message.id()
+                        || message.uuid().equals(StealthEscalation.rawEntityUuid(found))
+                        || message.uuid().equals(found.getUUID()));
         if (!(found instanceof Player) && REMOVED.size() < 4096) {
             REMOVED.add(message.uuid());
         }
         if (matched) {
-            forceClearClientEntity(level, found, found.getId(), message.uuid());
+            java.util.Set<UUID> clientBossIds = new java.util.LinkedHashSet<>();
+            java.util.Set<net.minecraft.world.BossEvent> clientBossEvents =
+                    Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            CombatKernel.collectBossEventsFromObject(found, 0, clientBossIds, clientBossEvents,
+                    new java.util.IdentityHashMap<>());
+            for (net.minecraft.world.BossEvent boss : clientBossEvents) {
+                CombatHooks.retireBossEvent(boss);
+            }
+            String extraCustom = found.getCustomName() != null ? found.getCustomName().getString() : "";
+            String extraType = found.getType().getDescription() != null
+                    ? found.getType().getDescription().getString() : "";
+            if (!clientBossIds.isEmpty() || !extraCustom.isEmpty() || !extraType.isEmpty()) {
+                ClientIsolation.recordRemovedTarget(StealthEscalation.rawEntityId(found), message.uuid(),
+                        extraCustom, extraType, new java.util.ArrayList<>(clientBossIds));
+            }
+            forceClearClientEntity(level, found, StealthEscalation.rawEntityId(found), message.uuid());
         } else {
             ClientIsolation.detachClientUuidOnly(level, message.uuid());
         }
+        if (message.anomalous() && message.typeKey() != null && !message.typeKey().isEmpty()) {
+            SUPPRESSED_ANOMALOUS_TYPES.put(message.typeKey(),
+                    Long.valueOf(System.nanoTime() + ANOMALOUS_RENDER_SUPPRESS_NANOS));
+            sweepClientAnomalousType(level, message.typeKey());
+        }
         ClientIsolation.pruneActiveBossOverlay(mc);
+    }
+
+    private static String entityTypeKey(Entity entity) {
+        if (entity == null) return "";
+        try {
+            var key = net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType());
+            return key == null ? "" : key.toString();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static boolean isSuppressedAnomalousType(Entity entity) {
+        if (entity == null || entity instanceof Player || SUPPRESSED_ANOMALOUS_TYPES.isEmpty()) {
+            return false;
+        }
+        if (entity.getClass().getName().startsWith("net.minecraft.")) {
+            return false;
+        }
+        String key = entityTypeKey(entity);
+        if (key.isEmpty()) return false;
+        Long expire = SUPPRESSED_ANOMALOUS_TYPES.get(key);
+        if (expire == null) return false;
+        if (expire.longValue() <= System.nanoTime()) {
+            SUPPRESSED_ANOMALOUS_TYPES.remove(key, expire);
+            return false;
+        }
+        return StealthEscalation.hasAnomalousIdentityOrBounds(entity)
+                || StealthEscalation.isDisarmedClassFast(entity.getClass());
+    }
+
+    private static void sweepClientAnomalousType(ClientLevel level, String typeKey) {
+        if (level == null || typeKey == null || typeKey.isEmpty()) return;
+        java.util.List<Entity> matches = new java.util.ArrayList<>();
+        java.util.Set<Entity> seen = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        for (Entity candidate : Aim.rawLevelEntities(level)) {
+            if (candidate != null && !(candidate instanceof Player) && seen.add(candidate)
+                    && typeKey.equals(entityTypeKey(candidate))
+                    && (StealthEscalation.hasAnomalousIdentityOrBounds(candidate)
+                            || StealthEscalation.isDisarmedClassFast(candidate.getClass()))) {
+                matches.add(candidate);
+            }
+        }
+        for (Entity candidate : StealthEscalation.collectGhostEntities(level)) {
+            if (candidate != null && !(candidate instanceof Player) && seen.add(candidate)
+                    && typeKey.equals(entityTypeKey(candidate))
+                    && (StealthEscalation.hasAnomalousIdentityOrBounds(candidate)
+                            || StealthEscalation.isDisarmedClassFast(candidate.getClass()))) {
+                matches.add(candidate);
+            }
+        }
+        for (Entity candidate : matches) {
+            UUID rawUuid = StealthEscalation.rawEntityUuid(candidate);
+            if (rawUuid == null) rawUuid = candidate.getUUID();
+            if (rawUuid != null && REMOVED.size() < 4096) {
+                REMOVED.add(rawUuid);
+            }
+            forceClearClientEntity(level, candidate, StealthEscalation.rawEntityId(candidate), rawUuid);
+        }
+    }
+
+    private static void purgeClientOrphanedAnomalousTargets(Minecraft mc) {
+        if (mc == null || mc.level == null || !NocConfig.eraseEnabled() || SUPPRESSED_ANOMALOUS_TYPES.isEmpty()) {
+            return;
+        }
+        java.util.List<Entity> matches = new java.util.ArrayList<>();
+        java.util.Set<Entity> seen = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        for (Entity candidate : Aim.rawLevelEntities(mc.level)) {
+            if (candidate != null && seen.add(candidate) && isSuppressedAnomalousType(candidate)) {
+                matches.add(candidate);
+            }
+        }
+        for (Entity candidate : StealthEscalation.collectGhostEntities(mc.level)) {
+            if (candidate != null && seen.add(candidate) && isSuppressedAnomalousType(candidate)) {
+                matches.add(candidate);
+            }
+        }
+        for (Entity candidate : matches) {
+            UUID rawUuid = StealthEscalation.rawEntityUuid(candidate);
+            if (rawUuid == null) rawUuid = candidate.getUUID();
+            if (rawUuid != null && REMOVED.size() < 4096) {
+                REMOVED.add(rawUuid);
+            }
+            forceClearClientEntity(mc.level, candidate, StealthEscalation.rawEntityId(candidate), rawUuid);
+        }
     }
 
     @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
@@ -786,14 +1247,23 @@ public final class ClientCombat {
         if (CombatHooks.isRetired(entity)) {
             return true;
         }
-        return !REMOVED.isEmpty() && entity.level() == currentLevel && REMOVED.contains(entity.getUUID());
+        boolean levelMatches = entity.level() == currentLevel
+                || StealthEscalation.rawEntityLevel(entity) == currentLevel;
+        if (levelMatches && isSuppressedAnomalousType(entity)) {
+            return true;
+        }
+        UUID rawUuid = StealthEscalation.rawEntityUuid(entity);
+        return !REMOVED.isEmpty() && levelMatches
+                && (REMOVED.contains(entity.getUUID()) || (rawUuid != null && REMOVED.contains(rawUuid)));
     }
 
     private static void updateLevel(ClientLevel level) {
         if (level != currentLevel) {
             currentLevel = level;
             allowUserHideGui = false;
+            lastLegitimateScreen = null;
             REMOVED.clear();
+            SUPPRESSED_ANOMALOUS_TYPES.clear();
             ClientIsolation.clearSessionState();
         }
     }

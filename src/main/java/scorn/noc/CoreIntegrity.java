@@ -54,7 +54,8 @@ final class CoreIntegrity {
         Status asm = asmActive() ? Status.VERIFIED : packaged ? Status.FAILED : Status.NOT_APPLICABLE;
         Status bridge = nativeState.ready() && nativeState.counters() != null ? Status.VERIFIED
                 : expected ? Status.FAILED : Status.NOT_APPLICABLE;
-        String mode = standard ? "standard" : (expected ? "packaged" : "userdev");
+        String mode = standard ? "standard"
+                : (NativeBridge.isNoArgEdition() ? "noarg" : (expected ? "packaged" : "userdev"));
         return new Snapshot(mode, asm, nativeState.ready(),
                 nativeState.kernelReady(), bridge, nativeState.verifiedPorts(), nativeState.counters(), List.of(
                         FMLEnvironment.dist == Dist.CLIENT

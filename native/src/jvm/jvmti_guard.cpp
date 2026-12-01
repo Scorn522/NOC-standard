@@ -6,6 +6,7 @@
 #include "noc/heap_sweep.hpp"
 #include "noc/hotspot_stealth.hpp"
 #include "noc/hotspot_structs.hpp"
+#include "noc/jvm_recovery.hpp"
 #include "noc/win_guard.hpp"
 
 #include <algorithm>
@@ -25,6 +26,8 @@ std::mutex baseline_mutex;
 std::mutex client_snapshot_mutex;
 std::mutex late_guard_mutex;
 std::atomic<bool> game_baselines_ready{false};
+std::atomic<bool> in_heartbeat_probe{false};
+std::atomic<std::uint64_t> cflh_heartbeat_ticks{0};
 
 enum class BpAction : std::uint8_t { VoidReturn = 0, FalseReturn = 1, TrueReturn = 2, ZeroFloatReturn = 3 };
 
@@ -459,6 +462,11 @@ void apply_jdk_guard(jvmtiEnv* env, JNIEnv* jni, const char* name, jint length,
 void JNICALL class_file_load(jvmtiEnv* env, JNIEnv* jni, jclass redefining, jobject loader,
         const char* name, jobject, jint length, const unsigned char* bytes,
         jint* output_length, unsigned char** output) {
+    if (in_heartbeat_probe.load(std::memory_order_acquire)
+            && name != nullptr && std::strcmp(name, "java/lang/Object") == 0) {
+        cflh_heartbeat_ticks.fetch_add(1, std::memory_order_release);
+        return;
+    }
     if (!is_in_class_hook() && env == runtime && loader == nullptr && name != nullptr
             && jdk_guard_method != nullptr && transform_host != nullptr
             && length > 0 && bytes != nullptr && output_length != nullptr && output != nullptr && *output == nullptr
@@ -715,6 +723,76 @@ void JNICALL on_native_method_bind(jvmtiEnv* env, JNIEnv* jni, jthread, jmethodI
 void JNICALL prepare_game_bridge(jvmtiEnv* env, JNIEnv* jni, jthread thread, jclass host);
 void JNICALL on_thread_start(jvmtiEnv* jvmti, JNIEnv* jni, jthread thread);
 
+void check_and_recover_cflh_heartbeat(JNIEnv* jni) {
+    if (jni == nullptr || runtime == nullptr || jni->ExceptionCheck()) return;
+    static std::atomic<jclass> obj_cls_ref{nullptr};
+    jclass obj_cls = obj_cls_ref.load(std::memory_order_acquire);
+    if (obj_cls == nullptr) {
+        jclass local = jni->FindClass("java/lang/Object");
+        clear_jni_exception(jni);
+        if (local == nullptr) return;
+        auto global = static_cast<jclass>(jni->NewGlobalRef(local));
+        jni->DeleteLocalRef(local);
+        if (global == nullptr) return;
+        jclass expected = nullptr;
+        if (!obj_cls_ref.compare_exchange_strong(expected, global, std::memory_order_acq_rel)) {
+            jni->DeleteGlobalRef(global);
+            obj_cls = expected;
+        } else {
+            obj_cls = global;
+        }
+    }
+    jvmtiEnv* probe_env = late_guard.load(std::memory_order_acquire);
+    if (probe_env == nullptr) probe_env = runtime;
+
+    const std::uint64_t before = cflh_heartbeat_ticks.load(std::memory_order_acquire);
+    in_heartbeat_probe.store(true, std::memory_order_release);
+    const jvmtiError err = probe_env->RetransformClasses(1, &obj_cls);
+    in_heartbeat_probe.store(false, std::memory_order_release);
+    clear_jni_exception(jni);
+
+    if (err == JVMTI_ERROR_NONE && cflh_heartbeat_ticks.load(std::memory_order_acquire) != before) {
+        return;
+    }
+
+    hotspot::recover_jvm_dispatch_from_disk(java_vm, runtime, true);
+    auto rearm_cflh = [&](jvmtiEnv* target_env, jvmtiEventCallbacks* cbs) {
+        if (target_env == nullptr) return;
+        hotspot::recover_jvm_dispatch_from_disk(java_vm, target_env, true);
+        target_env->SetEventCallbacks(cbs, sizeof(*cbs));
+        target_env->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_FILE_LOAD_HOOK, nullptr);
+    };
+    jvmtiEventCallbacks rcbs{};
+    rcbs.ClassFileLoadHook = class_file_load;
+    rcbs.ClassPrepare = prepare_game_bridge;
+    rcbs.ThreadStart = on_thread_start;
+    rcbs.GarbageCollectionStart = on_gc_start;
+    rcbs.GarbageCollectionFinish = on_gc_finish;
+    rcbs.NativeMethodBind = on_native_method_bind;
+    rearm_cflh(runtime, &rcbs);
+    runtime->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_NATIVE_METHOD_BIND, nullptr);
+
+    if (game_hooks_ready.load(std::memory_order_acquire)) {
+        if (jvmtiEnv* weaver = weaver_guard.load(std::memory_order_acquire)) {
+            jvmtiEventCallbacks wcbs{};
+            wcbs.ClassFileLoadHook = weave_game_class;
+            rearm_cflh(weaver, &wcbs);
+        }
+    }
+    if (jvmtiEnv* late = late_guard.load(std::memory_order_acquire)) {
+        jvmtiEventCallbacks lcbs{};
+        lcbs.ClassFileLoadHook = class_file_load;
+        rearm_cflh(late, &lcbs);
+    }
+    if (tag_env != nullptr) {
+        hotspot::recover_jvm_dispatch_from_disk(java_vm, tag_env, true);
+    }
+    if (bp_env != nullptr) {
+        hotspot::recover_jvm_dispatch_from_disk(java_vm, bp_env, true);
+    }
+    hotspot::adopt_delayed_foreign_envs();
+}
+
 jvmtiError repair_loaded_game_hooks(JNIEnv* jni) {
     std::vector<jclass> targets;
     auto maybe_add = [&](jclass host) {
@@ -774,6 +852,9 @@ jvmtiError repair_loaded_game_hooks(JNIEnv* jni) {
                 tag_env, late_guard.load(std::memory_order_acquire), jni, false);
     };
 
+    if (!targets.empty()) {
+        check_and_recover_cflh_heartbeat(jni);
+    }
     jvmtiError err = JVMTI_ERROR_NONE;
     for (int attempt = 0; attempt < 3; ++attempt) {
         ensure_repair_callbacks();
@@ -952,6 +1033,7 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
         std::fprintf(stdout,
                 "Nocturne late guard SERVICE=%zu baselineWrites=%u repairStatus=%d hiddenJNI=3/3"
                 " vmStructs=%u/%u dispatch=%s inline=%u(healed=%u) envs=%u muted=%u stripped=%u attach=%u portHeals=%u"
+                " diskRec=%u shadowHeals=%u hiddenUnflags=%u"
                 " klassRestores=%u klassSwaps=%u vtable=%u bpHits=%u glHooks=%u(heals=%u)"
                 " text=%s ntdll=%s directSyscall=%u tacticalHits=%llu drHits=%llu blocked=%llu armedThreads=%u watchdog=%s\n",
                 service_baselines.size(), service_replacements.load(), guard_error.load(),
@@ -960,6 +1042,7 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
                 hs_check.inline_probes, hs_check.inline_healed_count,
                 hs_check.env_count, hs_check.muted_envs, hs_check.stripped_envs,
                 hs_check.attach_detected ? 1U : 0U, port_field_heals.load(),
+                hs_check.disk_recoveries, hs_check.shadow_table_heals, hs_check.hidden_unflags,
                 hs_check.klass_restores, hs_check.klass_swaps,
                 hs_check.vtable_redirects, hs_check.bp_hits,
                 gl.module_hooks, gl.iat_heals,
@@ -1013,6 +1096,11 @@ void JNICALL on_thread_start(jvmtiEnv* jvmti, JNIEnv* jni, jthread thread) {
     }
 }
 
+void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
+    platform::shutdown_gl_overlay();
+    platform::shutdown_win_guard();
+}
+
 }  // namespace
 
 void verify_and_heal_java_ports(JNIEnv* jni) {
@@ -1045,6 +1133,14 @@ void verify_and_heal_java_ports(JNIEnv* jni) {
         ULONGLONG prev = last_foreign_audit_ms.load(std::memory_order_acquire);
         if (now - prev >= 500ULL && last_foreign_audit_ms.compare_exchange_strong(prev, now, std::memory_order_acq_rel)) {
             hotspot::audit_hotspot_state(runtime, weaver_guard.load(), tag_env, late_guard.load(), jni, true);
+        }
+    }
+    if (game_hooks_ready.load(std::memory_order_acquire)) {
+        static std::atomic<ULONGLONG> last_heartbeat_ms{0};
+        const ULONGLONG now = GetTickCount64();
+        ULONGLONG prev = last_heartbeat_ms.load(std::memory_order_acquire);
+        if (now - prev >= 5000ULL && last_heartbeat_ms.compare_exchange_strong(prev, now, std::memory_order_acq_rel)) {
+            check_and_recover_cflh_heartbeat(jni);
         }
     }
 }
@@ -1162,7 +1258,8 @@ jint JNICALL install_guard(JNIEnv* jni, jclass, jbyteArray canonical, jobjectArr
             JvmtiBuffer<char> signature;
             if (runtime->GetClassSignature(host, &signature.bytes, nullptr) != JVMTI_ERROR_NONE) return -6;
             std::string name(signature.bytes);
-            if (name.rfind("Lscorn/noc/launch/", 0) != 0 || name.back() != ';') return -6;
+            if ((name.rfind("Lscorn/noc/launch/", 0) != 0 && name.rfind("Lcpw/mods/earlyext/", 0) != 0)
+                    || name.back() != ';') return -6;
             const jsize size = jni->GetArrayLength(image);
             if (size < 8) return -6;
             std::vector<unsigned char> content(size);
@@ -1192,6 +1289,7 @@ jint JNICALL install_guard(JNIEnv* jni, jclass, jbyteArray canonical, jobjectArr
     callbacks.GarbageCollectionStart = on_gc_start;
     callbacks.GarbageCollectionFinish = on_gc_finish;
     callbacks.NativeMethodBind = on_native_method_bind;
+    callbacks.VMDeath = on_vm_death;
     auto error = runtime->SetEventCallbacks(&callbacks, sizeof(callbacks));
     if (error != JVMTI_ERROR_NONE) return error;
     reference_length = length;
@@ -1235,6 +1333,7 @@ jint JNICALL install_guard(JNIEnv* jni, jclass, jbyteArray canonical, jobjectArr
     runtime->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_GARBAGE_COLLECTION_START, nullptr);
     runtime->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_GARBAGE_COLLECTION_FINISH, nullptr);
     runtime->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_NATIVE_METHOD_BIND, nullptr);
+    runtime->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     hotspot::audit_hotspot_state(runtime, weaver_guard.load(), tag_env, late_guard.load(),
             jni, should_mute_foreign_envs());
     platform::audit_win_guard();
@@ -1268,6 +1367,7 @@ void JNICALL shutdown_guard_for_relaunch(JNIEnv*, jclass) {
         runtime->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_GARBAGE_COLLECTION_FINISH, nullptr);
         runtime->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_CLASS_PREPARE, nullptr);
         runtime->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_CLASS_FILE_LOAD_HOOK, nullptr);
+        runtime->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_VM_DEATH, nullptr);
     }
     if (jvmtiEnv* weaver = weaver_guard.load(std::memory_order_acquire)) {
         weaver->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_CLASS_FILE_LOAD_HOOK, nullptr);
@@ -1667,6 +1767,7 @@ jint arm_target_breakpoints(JNIEnv* jni, jclass target_cls) {
 bool retransform_class_safe(JNIEnv* jni, jclass target_cls) {
     if (jni == nullptr || target_cls == nullptr || runtime == nullptr) return false;
     if (install_late_guard() != JVMTI_ERROR_NONE || late_guard.load() == nullptr) return false;
+    hotspot::HiddenClassRetransformScope hidden_scope(jni, runtime, target_cls);
     jboolean modifiable = JNI_FALSE;
     if (runtime->IsModifiableClass(target_cls, &modifiable) != JVMTI_ERROR_NONE || modifiable != JNI_TRUE) {
         return false;

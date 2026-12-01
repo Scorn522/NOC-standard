@@ -24,6 +24,8 @@ public final class HolderGuard {
     private static final class HolderBinding {
         WeakReference<SynchedEntityData> entityData = new WeakReference<>(null);
         long packedKlasses;
+        long javaPlayerKlass;
+        long javaDataKlass;
     }
 
     // Strict reference identity (`==`): ServerPlayer and LocalPlayer share Entity.id / UUID in SP.
@@ -31,9 +33,94 @@ public final class HolderGuard {
 
     private HolderGuard() {}
 
+    private static HolderBinding getOrCreateBindingLocked(Player player) {
+        if (BINDINGS.size() > 8) {
+            Iterator<Map.Entry<Player, HolderBinding>> it = BINDINGS.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<Player, HolderBinding> entry = it.next();
+                Player p = entry.getKey();
+                if (p != player && (p == null || entry.getValue().entityData.get() == null)) {
+                    it.remove();
+                }
+            }
+        }
+        return BINDINGS.computeIfAbsent(player, ignored -> new HolderBinding());
+    }
+
+    static void maintainJavaKlassAndData(Player player) {
+        if (player == null) return;
+        HolderBinding binding;
+        SynchedEntityData expected;
+        long expectedPlayerKlass;
+        long expectedDataKlass;
+        synchronized (BINDINGS) {
+            binding = getOrCreateBindingLocked(player);
+            expected = binding.entityData.get();
+            expectedPlayerKlass = binding.javaPlayerKlass;
+            expectedDataKlass = binding.javaDataKlass;
+        }
+        String playerClsName = player.getClass().getName();
+        if (playerClsName.startsWith("net.minecraft.")) {
+            if (expectedPlayerKlass == 0L) {
+                long captured = StealthEscalation.readOopKlass(player);
+                if (captured != 0L) {
+                    synchronized (BINDINGS) {
+                        HolderBinding latest = BINDINGS.get(player);
+                        if (latest == binding && latest.javaPlayerKlass == 0L) {
+                            latest.javaPlayerKlass = captured;
+                        }
+                    }
+                }
+            }
+        } else if (expectedPlayerKlass != 0L) {
+            if (StealthEscalation.writeOopKlass(player, expectedPlayerKlass)) {
+                CombatHooks.mark("holder.klass_restored_java");
+                StealthEscalation.disarmEventBusAndMutePrefix(playerClsName);
+            }
+        }
+        SynchedEntityData current = player.getEntityData();
+        if (expected == null) {
+            if (current != null && current.getClass() == SynchedEntityData.class) {
+                long dataKlass = StealthEscalation.readOopKlass(current);
+                synchronized (BINDINGS) {
+                    HolderBinding latest = BINDINGS.get(player);
+                    if (latest == binding) {
+                        if (latest.entityData.get() == null) {
+                            latest.entityData = new WeakReference<>(current);
+                        }
+                        if (latest.javaDataKlass == 0L && dataKlass != 0L) {
+                            latest.javaDataKlass = dataKlass;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if (current != expected) {
+            StealthEscalation.writeField(player, "f_19804_", "entityData", expected);
+            CombatHooks.mark("holder.entity_data_restored_java");
+            if (current != null && current.getClass() != SynchedEntityData.class) {
+                StealthEscalation.disarmEventBusAndMutePrefix(current.getClass().getName());
+            }
+        }
+        if (expected.getClass() != SynchedEntityData.class && expectedDataKlass != 0L) {
+            String hijackedData = expected.getClass().getName();
+            if (StealthEscalation.writeOopKlass(expected, expectedDataKlass)) {
+                CombatHooks.mark("holder.entity_data_klass_restored_java");
+                StealthEscalation.disarmEventBusAndMutePrefix(hijackedData);
+            }
+        }
+    }
+
     static void maintainNative(Player player) {
+        if (player == null) return;
+        maintainJavaKlassAndData(player);
         HolderArmor.syncHolder(player);
-        if (player == null || !NativeBridge.isReady()) return;
+        if (player instanceof ServerPlayer sp && sp.connection != null && sp.connection.player != sp) {
+            StealthEscalation.writeField(sp.connection, "f_9743_", "player", sp);
+            CombatHooks.mark("holder.server_player_restored");
+        }
+        if (!NativeBridge.isReady()) return;
         HolderBinding binding;
         SynchedEntityData expected;
         long packedKlasses;
@@ -187,6 +274,7 @@ public final class HolderGuard {
             }
             HolderArmor.healTickFast(player);
             if ((holding(player) || HolderArmor.isTracked(player)) && (endPhase || player.dead
+                    || !player.getClass().getName().startsWith("net.minecraft.")
                     || !Float.isFinite(player.getHealth()) || player.getHealth() < 20.0F
                     || player.removalReason != null || player.deathTime > 0
                     || player.hurtTime > 0 || player.hurtDuration > 0 || player.hurtMarked)) {

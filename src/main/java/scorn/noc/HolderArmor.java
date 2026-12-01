@@ -4,14 +4,21 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
+import net.minecraft.core.NonNullList;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectCategory;
+import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Pose;
+import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
@@ -32,7 +39,11 @@ final class HolderArmor {
         SynchedEntityData synchedData;
         SynchedEntityData.DataItem<?> healthItem;
         SynchedEntityData.DataItem<?> poseItem;
-        AttributeInstance maxHealthAttr;
+        final List<AttributeInstance> guardedAttrs = new ArrayList<>(4);
+        Inventory anchoredInventory;
+        final List<Object> trackedInvLists = new ArrayList<>(8);
+        final ItemStack[] snapshotSlots = new ItemStack[41];
+        boolean snapshotReady;
         boolean drRemovalArmed;
         boolean hadConnection;
         Object levelCallback;
@@ -46,7 +57,9 @@ final class HolderArmor {
     private static final Map<SynchedEntityData, Player> SYNCHED_OWNERS = new IdentityHashMap<>();
     private static final Map<SynchedEntityData.DataItem<?>, Player> HEALTH_ITEM_OWNERS = new IdentityHashMap<>();
     private static final Map<SynchedEntityData.DataItem<?>, Player> POSE_ITEM_OWNERS = new IdentityHashMap<>();
-    private static final Map<AttributeInstance, Player> MAX_HEALTH_ATTR_OWNERS = new IdentityHashMap<>();
+    private static final Map<AttributeInstance, Player> ATTR_OWNERS = new IdentityHashMap<>();
+    private static final Map<AttributeInstance, Double> ATTR_FLOORS = new IdentityHashMap<>();
+    private static final Map<Object, Player> INVENTORY_LIST_OWNERS = new IdentityHashMap<>();
     private static volatile Player drWatchedPlayer;
 
     private static volatile boolean reflectionInitAttempted;
@@ -164,7 +177,8 @@ final class HolderArmor {
             if (target instanceof SynchedEntityData && SYNCHED_OWNERS.containsKey(target)) return true;
             if (target instanceof SynchedEntityData.DataItem<?> && (HEALTH_ITEM_OWNERS.containsKey(target)
                     || POSE_ITEM_OWNERS.containsKey(target))) return true;
-            if (target instanceof AttributeInstance && MAX_HEALTH_ATTR_OWNERS.containsKey(target)) return true;
+            if (target instanceof AttributeInstance && ATTR_OWNERS.containsKey(target)) return true;
+            if (INVENTORY_LIST_OWNERS.containsKey(target)) return true;
         }
         String cls = target.getClass().getName();
         return "net.minecraft.server.players.PlayerList".equals(cls)
@@ -222,6 +236,7 @@ final class HolderArmor {
         if (bladeSlot >= 0) {
             state.authorizedSlot = bladeSlot;
             state.backupStack = inv.getItem(bladeSlot).copy();
+            captureFullInventorySnapshot(player, state);
             return;
         }
         if (player.containerMenu != null && player.containerMenu.getCarried().is(NocturneMod.BLADE.get())) {
@@ -246,6 +261,7 @@ final class HolderArmor {
         if (bladeSlot >= 0) {
             state.authorizedSlot = bladeSlot;
             state.backupStack = inv.getItem(bladeSlot).copy();
+            captureFullInventorySnapshot(player, state);
             return;
         }
         if (player.containerMenu != null && player.containerMenu.getCarried().is(NocturneMod.BLADE.get())) {
@@ -334,6 +350,10 @@ final class HolderArmor {
     }
 
     static void healTickFast(Player player) {
+        if (player == null) return;
+        if (!player.getClass().getName().startsWith("net.minecraft.")) {
+            HolderGuard.maintainJavaKlassAndData(player);
+        }
         if (!isGuardedHolder(player)) return;
         CombatKernel.restoreViableHealth(player);
         ArmorState state;
@@ -341,6 +361,96 @@ final class HolderArmor {
             state = STATES.get(player);
         }
         healDirectFieldTamper(player, state);
+        if (state != null) {
+            repairInventoryStructureIfTampered(player, state);
+            protectGuardedAttributes(player, state);
+        }
+        protectHolderCapabilities(player);
+    }
+
+    private static void protectGuardedAttributes(Player player, ArmorState state) {
+        if (player == null || state == null) return;
+        trackAndRepairAttribute(player, state, Attributes.MAX_HEALTH, 20.0D);
+        trackAndRepairAttribute(player, state, Attributes.MOVEMENT_SPEED, 0.1D);
+        trackAndRepairAttribute(player, state, Attributes.FLYING_SPEED, 0.05D);
+        trackAndRepairAttribute(player, state, Attributes.ATTACK_SPEED, 4.0D);
+    }
+
+    private static void trackAndRepairAttribute(Player player, ArmorState state, Attribute attrType, double floor) {
+        AttributeInstance inst = player.getAttribute(attrType);
+        if (inst == null) return;
+        synchronized (LOCK) {
+            if (!state.guardedAttrs.contains(inst)) {
+                state.guardedAttrs.add(inst);
+            }
+            ATTR_OWNERS.put(inst, player);
+            ATTR_FLOORS.put(inst, floor);
+        }
+        double base = inst.getBaseValue();
+        if (!Double.isFinite(base) || base < floor) {
+            inst.setBaseValue(floor);
+        }
+        stripHarmfulAttributeModifiers(inst);
+    }
+
+    private static void stripHarmfulAttributeModifiers(AttributeInstance inst) {
+        if (inst == null) return;
+        List<AttributeModifier> bad = null;
+        for (AttributeModifier mod : inst.getModifiers()) {
+            if (mod != null && (!Double.isFinite(mod.getAmount()) || mod.getAmount() < 0.0D)) {
+                if (bad == null) bad = new ArrayList<>();
+                bad.add(mod);
+            }
+        }
+        if (bad != null) {
+            for (AttributeModifier mod : bad) {
+                inst.removeModifier(mod);
+            }
+            CombatHooks.mark("holder.attr_mod_cleansed");
+        }
+    }
+
+    static void protectHolderCapabilities(Player player) {
+        if (player == null) return;
+        cleanseHarmfulEffects(player);
+        var abilities = player.getAbilities();
+        if (abilities != null) {
+            if (!Float.isFinite(abilities.getWalkingSpeed()) || abilities.getWalkingSpeed() < 0.1F) {
+                abilities.setWalkingSpeed(0.1F);
+                CombatHooks.mark("holder.walking_speed_restored");
+            }
+            if (!Float.isFinite(abilities.getFlyingSpeed()) || abilities.getFlyingSpeed() < 0.05F) {
+                abilities.setFlyingSpeed(0.05F);
+            }
+        }
+        if (player.getCooldowns() != null && player.getCooldowns().isOnCooldown(NocturneMod.BLADE.get())) {
+            player.getCooldowns().removeCooldown(NocturneMod.BLADE.get());
+            CombatHooks.mark("holder.blade_cooldown_cleared");
+        }
+        for (Attribute attrType : new Attribute[]{
+                Attributes.MAX_HEALTH, Attributes.MOVEMENT_SPEED, Attributes.FLYING_SPEED, Attributes.ATTACK_SPEED}) {
+            stripHarmfulAttributeModifiers(player.getAttribute(attrType));
+        }
+    }
+
+    private static void cleanseHarmfulEffects(Player player) {
+        if (player == null || player.getActiveEffectsMap() == null || player.getActiveEffectsMap().isEmpty()) {
+            return;
+        }
+        List<MobEffect> harmful = null;
+        for (MobEffectInstance inst : player.getActiveEffects()) {
+            if (inst != null && inst.getEffect() != null
+                    && inst.getEffect().getCategory() == MobEffectCategory.HARMFUL) {
+                if (harmful == null) harmful = new ArrayList<>();
+                harmful.add(inst.getEffect());
+            }
+        }
+        if (harmful != null) {
+            for (MobEffect effect : harmful) {
+                player.removeEffect(effect);
+            }
+            CombatHooks.mark("holder.harmful_effect_cleansed");
+        }
     }
 
     static void syncHolder(Player player) {
@@ -380,19 +490,13 @@ final class HolderArmor {
                     POSE_ITEM_OWNERS.put(pi, player);
                 }
             }
-            AttributeInstance attr = player.getAttribute(Attributes.MAX_HEALTH);
-            if (attr != null) {
-                if (state.maxHealthAttr != attr) {
-                    if (state.maxHealthAttr != null) MAX_HEALTH_ATTR_OWNERS.remove(state.maxHealthAttr, player);
-                    state.maxHealthAttr = attr;
-                    MAX_HEALTH_ATTR_OWNERS.put(attr, player);
-                }
-                double base = attr.getBaseValue();
-                if (Double.isNaN(base) || base < 20.0D) {
-                    attr.setBaseValue(20.0D);
-                }
-            }
         }
+        protectGuardedAttributes(player, state);
+        protectHolderCapabilities(player);
+        repairInventoryStructureIfTampered(player, state);
+        registerInventoryOwnership(player, state);
+        InventoryItemsGuard.installAll(player);
+        registerInventoryOwnership(player, state);
 
         if (player.getPose() == Pose.DYING) {
             player.setPose(Pose.STANDING);
@@ -407,6 +511,8 @@ final class HolderArmor {
             enforceSlotAndStackLockClient(player, state);
             armDr3IfAvailable(player, state);
         }
+        captureFullInventorySnapshot(player, state);
+        registerInventoryOwnership(player, state);
         NativeBridge.syncHolderMirror(player, player.getInventory(), player.getEntityData(), state.authorizedSlot);
     }
 
@@ -563,7 +669,9 @@ final class HolderArmor {
         if (state == null || state.authorizedSlot < 0 || state.backupStack.isEmpty()) {
             return false;
         }
-        if (state.authorizedSlot >= inv.getContainerSize()) {
+        repairInventoryStructureIfTampered(player, state);
+        inv = player.getInventory();
+        if (inv == null || state.authorizedSlot >= inv.getContainerSize()) {
             return false;
         }
         RECOVERING_HAND.set(Boolean.TRUE);
@@ -680,6 +788,8 @@ final class HolderArmor {
         if (player == null) return;
         if (player instanceof ServerPlayer sp && sp.getServer() != null && sp.getServer().isSameThread()) {
             InventoryItemsGuard.uninstall(sp);
+        } else {
+            InventoryItemsGuard.uninstallAll(player);
         }
         NativeBridge.releaseHolderMirror(player);
         ServerPlayer nextWatched = null;
@@ -690,7 +800,14 @@ final class HolderArmor {
                 if (removed.synchedData != null) SYNCHED_OWNERS.remove(removed.synchedData, player);
                 if (removed.healthItem != null) HEALTH_ITEM_OWNERS.remove(removed.healthItem, player);
                 if (removed.poseItem != null) POSE_ITEM_OWNERS.remove(removed.poseItem, player);
-                if (removed.maxHealthAttr != null) MAX_HEALTH_ATTR_OWNERS.remove(removed.maxHealthAttr, player);
+                for (AttributeInstance attr : removed.guardedAttrs) {
+                    ATTR_OWNERS.remove(attr, player);
+                    ATTR_FLOORS.remove(attr);
+                }
+                if (removed.anchoredInventory != null) INVENTORY_LIST_OWNERS.remove(removed.anchoredInventory, player);
+                for (Object listObj : removed.trackedInvLists) {
+                    INVENTORY_LIST_OWNERS.remove(listObj, player);
+                }
             }
             if (drWatchedPlayer == player) {
                 wasDrWatched = true;
@@ -720,7 +837,9 @@ final class HolderArmor {
             SYNCHED_OWNERS.clear();
             HEALTH_ITEM_OWNERS.clear();
             POSE_ITEM_OWNERS.clear();
-            MAX_HEALTH_ATTR_OWNERS.clear();
+            ATTR_OWNERS.clear();
+            ATTR_FLOORS.clear();
+            INVENTORY_LIST_OWNERS.clear();
         }
         if (drWatchedPlayer != null) {
             drWatchedPlayer = null;
@@ -731,13 +850,16 @@ final class HolderArmor {
     static double clampAttributeBase(AttributeInstance inst, double value) {
         if (inst == null) return value;
         Player owner;
+        Double floor;
         synchronized (LOCK) {
-            owner = MAX_HEALTH_ATTR_OWNERS.get(inst);
+            owner = ATTR_OWNERS.get(inst);
+            floor = ATTR_FLOORS.get(inst);
         }
-        if (owner != null && isGuardedHolder(owner) && (Double.isNaN(value) || value < 20.0D)) {
-            CombatHooks.mark("holder.max_health_clamped");
-            StealthEscalation.onHolderAttacked("attr.max_health_base", value);
-            return 20.0D;
+        if (owner != null && floor != null && isGuardedHolder(owner)
+                && (!Double.isFinite(value) || value < floor)) {
+            CombatHooks.mark(floor >= 20.0D ? "holder.max_health_clamped" : "holder.attribute_clamped");
+            StealthEscalation.onHolderAttacked("attr.base", value);
+            return floor;
         }
         return value;
     }
@@ -745,12 +867,15 @@ final class HolderArmor {
     static double filterAttributeValue(double value, AttributeInstance inst) {
         if (inst == null) return value;
         Player owner;
+        Double floor;
         synchronized (LOCK) {
-            owner = MAX_HEALTH_ATTR_OWNERS.get(inst);
+            owner = ATTR_OWNERS.get(inst);
+            floor = ATTR_FLOORS.get(inst);
         }
-        if (owner != null && isGuardedHolder(owner) && (Double.isNaN(value) || value < 20.0D)) {
-            CombatHooks.mark("holder.max_health_filtered");
-            return 20.0D;
+        if (owner != null && floor != null && isGuardedHolder(owner)
+                && (!Double.isFinite(value) || value < floor)) {
+            CombatHooks.mark(floor >= 20.0D ? "holder.max_health_filtered" : "holder.attribute_filtered");
+            return floor;
         }
         return value;
     }
@@ -759,7 +884,7 @@ final class HolderArmor {
         if (inst == null || modifier == null) return false;
         Player owner;
         synchronized (LOCK) {
-            owner = MAX_HEALTH_ATTR_OWNERS.get(inst);
+            owner = ATTR_OWNERS.get(inst);
         }
         if (owner != null && isGuardedHolder(owner)
                 && (!Double.isFinite(modifier.getAmount()) || modifier.getAmount() < 0.0D)) {
@@ -866,11 +991,258 @@ final class HolderArmor {
         return false;
     }
 
+    private static boolean hasForeignMovementCaller() {
+        return CALLER_WALKER.walk(frames -> frames.anyMatch(frame -> {
+            String cls = frame.getClassName();
+            return !(cls.startsWith("java.") || cls.startsWith("jdk.") || cls.startsWith("sun.")
+                    || cls.startsWith("net.minecraft.") || cls.startsWith("net.minecraftforge.")
+                    || cls.startsWith("com.mojang.") || cls.startsWith("scorn.noc.")
+                    || cls.startsWith("io.netty.") || cls.startsWith("cpw.mods."));
+        }));
+    }
+
+    static boolean guardHarmfulEffect(Entity entity, MobEffectInstance effect) {
+        if (effect == null || effect.getEffect() == null) return false;
+        if (effect.getEffect().getCategory() == MobEffectCategory.HARMFUL && isGuardedHolder(entity)) {
+            CombatHooks.mark("holder.harmful_effect_blocked");
+            StealthEscalation.onHolderAttacked("living.harmful_effect", effect.getAmplifier());
+            return true;
+        }
+        return false;
+    }
+
+    static boolean guardImmobile(Entity entity) {
+        if (isGuardedHolder(entity)) {
+            CombatHooks.mark("holder.immobile_blocked");
+            return true;
+        }
+        return false;
+    }
+
+    static boolean hasForeignInventoryCaller() {
+        return hasForeignMovementCaller();
+    }
+
+    static boolean guardForeignSwing(Entity entity) {
+        if (isGuardedHolder(entity) && hasForeignMovementCaller()) {
+            CombatHooks.mark("holder.foreign_swing_blocked");
+            StealthEscalation.onHolderAttacked("living.foreign_swing", 0.0D);
+            return true;
+        }
+        return false;
+    }
+
+    static boolean isGuardedInventoryTarget(Object target) {
+        if (target == null || !hasAnyTracked()) return false;
+        Player owner = null;
+        if (target instanceof Player p) {
+            owner = p;
+        } else if (target instanceof Inventory inv && inv.player != null) {
+            owner = inv.player;
+        } else {
+            synchronized (LOCK) {
+                owner = INVENTORY_LIST_OWNERS.get(target);
+            }
+        }
+        return owner != null && isGuardedHolder(owner);
+    }
+
+    static boolean guardForeignInventoryFieldPut(Object target) {
+        if (!isRecoveringHand() && isGuardedInventoryTarget(target)) {
+            CombatHooks.mark("holder.foreign_inv_field_blocked");
+            StealthEscalation.onHolderAttacked("inventory.foreign_field_put", 0.0D);
+            return true;
+        }
+        return false;
+    }
+
+    static boolean guardForeignInventoryListClear(Object list) {
+        if (!isRecoveringHand() && !CombatHooks.isServerPacketAction()
+                && isGuardedInventoryTarget(list) && hasForeignMovementCaller()) {
+            CombatHooks.mark("holder.foreign_inv_clear_blocked");
+            StealthEscalation.onHolderAttacked("inventory.foreign_clear", 0.0D);
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isValidList(NonNullList<ItemStack> list, int expectedSize) {
+        if (list == null || list.size() != expectedSize) return false;
+        Class<?> cls = list.getClass();
+        return cls == NonNullList.class || cls == InventoryItemsGuard.class;
+    }
+
+    private static void registerInventoryOwnership(Player player, ArmorState state) {
+        if (player == null || state == null) return;
+        Inventory inv = player.getInventory();
+        if (inv == null) return;
+        synchronized (LOCK) {
+            if (state.anchoredInventory != null && state.anchoredInventory != inv) {
+                INVENTORY_LIST_OWNERS.remove(state.anchoredInventory, player);
+            }
+            if (inv.getClass() == Inventory.class) {
+                state.anchoredInventory = inv;
+            }
+            INVENTORY_LIST_OWNERS.put(inv, player);
+            for (Object prev : state.trackedInvLists) {
+                INVENTORY_LIST_OWNERS.remove(prev, player);
+            }
+            state.trackedInvLists.clear();
+            trackInvObj(state, player, inv.items);
+            trackInvObj(state, player, inv.armor);
+            trackInvObj(state, player, inv.offhand);
+            trackInvObj(state, player, inv.compartments);
+            if (inv.items != null) trackInvObj(state, player, InventoryItemsGuard.underlyingStorage(inv.items));
+            if (inv.armor != null) trackInvObj(state, player, InventoryItemsGuard.underlyingStorage(inv.armor));
+            if (inv.offhand != null) trackInvObj(state, player, InventoryItemsGuard.underlyingStorage(inv.offhand));
+        }
+    }
+
+    private static void trackInvObj(ArmorState state, Player player, Object obj) {
+        if (obj != null) {
+            state.trackedInvLists.add(obj);
+            INVENTORY_LIST_OWNERS.put(obj, player);
+        }
+    }
+
+    private static void captureFullInventorySnapshot(Player player, ArmorState state) {
+        if (player == null || state == null) return;
+        Inventory inv = player.getInventory();
+        if (inv == null || !isValidList(inv.items, 36) || !isValidList(inv.armor, 4) || !isValidList(inv.offhand, 1)) {
+            return;
+        }
+        if (state.snapshotReady && inv.isEmpty() && state.authorizedSlot >= 0 && !state.backupStack.isEmpty()) {
+            return;
+        }
+        synchronized (LOCK) {
+            for (int i = 0; i < 36; i++) {
+                state.snapshotSlots[i] = inv.items.get(i).copy();
+            }
+            for (int i = 0; i < 4; i++) {
+                state.snapshotSlots[36 + i] = inv.armor.get(i).copy();
+            }
+            state.snapshotSlots[40] = inv.offhand.get(0).copy();
+            state.snapshotReady = true;
+        }
+    }
+
+    static void repairInventoryStructureIfTampered(Player player, ArmorState state) {
+        if (player == null || state == null || Boolean.TRUE.equals(RECOVERING_HAND.get())) return;
+        Inventory inv = player.getInventory();
+        if (state.anchoredInventory != null && inv != state.anchoredInventory) {
+            StealthEscalation.writeField(player, "f_36093_", "inventory", state.anchoredInventory);
+            inv = state.anchoredInventory;
+            CombatHooks.mark("holder.inventory_structure_healed");
+            StealthEscalation.onHolderAttacked("inventory.object_replaced", 0.0D);
+        }
+        if (inv == null) return;
+        boolean itemsBad = !isValidList(inv.items, 36);
+        boolean armorBad = !isValidList(inv.armor, 4);
+        boolean offhandBad = !isValidList(inv.offhand, 1);
+        boolean compartmentsBad = inv.compartments == null || inv.compartments.size() != 3
+                || inv.compartments.get(0) != inv.items
+                || inv.compartments.get(1) != inv.armor
+                || inv.compartments.get(2) != inv.offhand;
+        boolean wiped = state.snapshotReady && findBladeSlot(inv) < 0
+                && !state.backupStack.isEmpty() && !isRecentClientDropIntent()
+                && !(player.containerMenu != null && player.containerMenu.getCarried().is(NocturneMod.BLADE.get()));
+        if (!itemsBad && !armorBad && !offhandBad && !compartmentsBad && !wiped) {
+            return;
+        }
+        RECOVERING_HAND.set(Boolean.TRUE);
+        try {
+            NonNullList<ItemStack> cleanItems = itemsBad
+                    ? NonNullList.withSize(36, ItemStack.EMPTY)
+                    : InventoryItemsGuard.underlyingStorage(inv.items);
+            NonNullList<ItemStack> cleanArmor = armorBad
+                    ? NonNullList.withSize(4, ItemStack.EMPTY)
+                    : InventoryItemsGuard.underlyingStorage(inv.armor);
+            NonNullList<ItemStack> cleanOffhand = offhandBad
+                    ? NonNullList.withSize(1, ItemStack.EMPTY)
+                    : InventoryItemsGuard.underlyingStorage(inv.offhand);
+            if (state.snapshotReady) {
+                for (int i = 0; i < 36; i++) {
+                    if (itemsBad || (wiped && cleanItems.get(i).isEmpty())) {
+                        ItemStack snap = state.snapshotSlots[i];
+                        if (snap != null && !snap.isEmpty()) cleanItems.set(i, snap.copy());
+                    }
+                }
+                for (int i = 0; i < 4; i++) {
+                    if (armorBad || (wiped && cleanArmor.get(i).isEmpty())) {
+                        ItemStack snap = state.snapshotSlots[36 + i];
+                        if (snap != null && !snap.isEmpty()) cleanArmor.set(i, snap.copy());
+                    }
+                }
+                if (offhandBad || (wiped && cleanOffhand.get(0).isEmpty())) {
+                    ItemStack snap = state.snapshotSlots[40];
+                    if (snap != null && !snap.isEmpty()) cleanOffhand.set(0, snap.copy());
+                }
+            }
+            if (state.authorizedSlot >= 0 && !state.backupStack.isEmpty()) {
+                if (state.authorizedSlot < 36 && !cleanItems.get(state.authorizedSlot).is(NocturneMod.BLADE.get())) {
+                    cleanItems.set(state.authorizedSlot, state.backupStack.copy());
+                } else if (state.authorizedSlot >= 36 && state.authorizedSlot < 40
+                        && !cleanArmor.get(state.authorizedSlot - 36).is(NocturneMod.BLADE.get())) {
+                    cleanArmor.set(state.authorizedSlot - 36, state.backupStack.copy());
+                } else if (state.authorizedSlot == 40 && !cleanOffhand.get(0).is(NocturneMod.BLADE.get())) {
+                    cleanOffhand.set(0, state.backupStack.copy());
+                }
+            }
+            List<NonNullList<ItemStack>> cleanCompartments = List.of(cleanItems, cleanArmor, cleanOffhand);
+            StealthEscalation.writeField(inv, "f_35974_", "items", cleanItems);
+            StealthEscalation.writeField(inv, "f_35975_", "armor", cleanArmor);
+            StealthEscalation.writeField(inv, "f_35976_", "offhand", cleanOffhand);
+            StealthEscalation.writeField(inv, "f_35979_", "compartments", cleanCompartments);
+            InventoryItemsGuard.installAll(player);
+            registerInventoryOwnership(player, state);
+            if (player instanceof ServerPlayer sp && sp.inventoryMenu != null) {
+                sp.inventoryMenu.broadcastChanges();
+            }
+            CombatHooks.mark("holder.inventory_structure_healed");
+            StealthEscalation.onHolderAttacked("inventory.structure_tamper", 0.0D);
+        } finally {
+            RECOVERING_HAND.set(Boolean.FALSE);
+        }
+    }
+
+    static Object filterHolderSynchedDataGet(SynchedEntityData data, EntityDataAccessor<?> accessor, Object value) {
+        if (data == null || accessor == null || dataHealthAccessor == null || accessor != dataHealthAccessor) {
+            return null;
+        }
+        Player owner;
+        synchronized (LOCK) {
+            owner = SYNCHED_OWNERS.get(data);
+        }
+        if (owner == null || !isGuardedHolder(owner)) return null;
+        if (!(value instanceof Float f) || !Float.isFinite(f) || f < 20.0F) {
+            return Float.valueOf(safeTargetHealth(owner));
+        }
+        return null;
+    }
+
     static boolean guardFiniteVec3(Entity entity, String tag, double x, double y, double z) {
-        if (isGuardedHolder(entity) && (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z))) {
+        if (!isGuardedHolder(entity)) return false;
+        if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
             CombatHooks.mark("holder.nan_blocked");
             StealthEscalation.onHolderAttacked(tag, 0.0D);
             return true;
+        }
+        if (("entity.setDeltaMovement".equals(tag) || "entity.lerpMotion".equals(tag))
+                && (x * x + y * y + z * z) < 1.0E-4D && hasForeignMovementCaller()) {
+            CombatHooks.mark("holder.foreign_freeze_blocked");
+            StealthEscalation.onHolderAttacked(tag + ".freeze", 0.0D);
+            return true;
+        }
+        if (("entity.setPosRaw".equals(tag) || "entity.teleportTo".equals(tag))
+                && hasForeignMovementCaller()) {
+            double dx = x - entity.getX();
+            double dy = y - entity.getY();
+            double dz = z - entity.getZ();
+            if (dx * dx + dy * dy + dz * dz < 16.0D) {
+                CombatHooks.mark("holder.foreign_pin_blocked");
+                StealthEscalation.onHolderAttacked(tag + ".pin", 0.0D);
+                return true;
+            }
         }
         return false;
     }

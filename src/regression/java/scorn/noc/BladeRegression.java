@@ -558,9 +558,10 @@ public final class BladeRegression {
     public static void eventRegistrationIsObservableAndIdempotent(GameTestHelper test) {
         MinecraftForge.EVENT_BUS.register(Combat.class);
         MinecraftForge.EVENT_BUS.register(HolderGuard.class);
+        MinecraftForge.EVENT_BUS.register(RevivalLinks.class);
         var pulse = new EventRegistrationAudit.Pulse();
         MinecraftForge.EVENT_BUS.post(pulse);
-        test.assertTrue(pulse.observed() == 3, "combat/holder registration not observable");
+        test.assertTrue(pulse.observed() == 7, "combat/holder/revival registration not observable");
         test.assertTrue(!CombatHooks.guardConnectionDisconnect(null), "missing connection was guarded");
         test.succeed();
     }
@@ -829,6 +830,486 @@ public final class BladeRegression {
             player.setLevelCallback(prevCallback);
             HolderArmor.releasePlayer(player);
             playerIndex.remove(player.getUUID());
+        }
+        test.succeed();
+    }
+
+    @GameTest(template = "regression")
+    public static void shieldedEncryptedHealthDelegatesAndBridgeZeroed(GameTestHelper test) {
+        var level = test.getLevel();
+        var target = new OffensiveFixtures.ShieldedHealthMob(EntityType.SHEEP, level);
+        var neighbor = new OffensiveFixtures.ShieldedHealthMob(EntityType.SHEEP, level);
+        target.moveTo(test.absoluteVec(new Vec3(2, 2, 2)));
+        neighbor.moveTo(test.absoluteVec(new Vec3(3, 2, 2)));
+        test.assertTrue(level.addFreshEntity(target) && level.addFreshEntity(neighbor),
+                "shielded health fixtures did not spawn");
+        try {
+            // External call to healthDispatch must be rejected by StackWalker caller check
+            test.assertTrue(target.healthDispatch("alpha", Float.valueOf(0.0F)) == null,
+                    "external caller unexpectedly bypassed StackWalker check");
+            test.assertTrue("alpha".equals(CombatHooks.readFirstStaticToken(
+                    OffensiveFixtures.ShieldedHealthMob.class,
+                    OffensiveFixtures.ShieldedHealthMob.class.getName(), "TOKENS")),
+                    "readFirstStaticToken failed to resolve inherited static token list");
+            test.assertTrue(target.getHealth() == 10.0F && neighbor.getHealth() == 10.0F,
+                    "unexpected initial shielded health");
+            target.remove(net.minecraft.world.entity.Entity.RemovalReason.DISCARDED);
+            test.assertTrue(!target.isRemoved(), "remove bypassed initial positive shielded health");
+
+            if (CoreIntegrity.asmActive()) {
+                test.assertTrue(Combat.execute(level, target), "execution failed on shielded health mob");
+                test.assertTrue(target.getHealth() == 0.0F,
+                        "executed shielded entity getHealth() remained non-zero: " + target.getHealth());
+                test.assertTrue(!target.isAlive(),
+                        "executed shielded entity internal-delegate isAlive() remained true");
+                Object[] delegated = target.healthDispatch();
+                test.assertTrue(delegated != null && delegated.length > 0 && ((Float) delegated[0]).floatValue() == 0.0F,
+                        "internal 1-hop health delegate did not return 0.0F for retired target");
+                test.assertTrue(OffensiveFixtures.ShieldedHealthMob.expectedZeroToken().equals(target.rawEncryptedState()),
+                        "encrypted backing synched key was not rewritten to 0.0F via self-class bridge: "
+                                + target.rawEncryptedState());
+            } else {
+                test.assertTrue(!Combat.execute(level, target),
+                        "expected shielded remove() refusal in userdev without ASM active");
+            }
+            // Same-class unattacked sibling must remain untouched
+            test.assertTrue(neighbor.getHealth() == 10.0F && neighbor.isAlive(),
+                    "same-class sibling health was poisoned");
+        } finally {
+            StealthEscalation.purgeEntityFromStaticContainers(neighbor);
+            if (!neighbor.isRemoved()) {
+                Combat.execute(level, neighbor);
+            }
+        }
+        test.succeed();
+    }
+
+    @GameTest(template = "regression")
+    public static void stubbedSetHealthDataItemZeroedAndMapArrayPurged(GameTestHelper test) {
+        var level = test.getLevel();
+        var target = new OffensiveFixtures.LegacyStubHealthMob(EntityType.SHEEP, level);
+        target.moveTo(test.absoluteVec(new Vec3(2, 2, 2)));
+        test.assertTrue(level.addFreshEntity(target), "legacy stub mob did not spawn");
+        OffensiveFixtures.MapArrayStaticHolder.BUCKETS[0].put(
+                42L, new OffensiveFixtures.SnapshotWrapper(
+                        target, target.getType(), level, target.getUUID(), new long[]{1L, 2L}));
+        try {
+            EntityDataAccessor<Float> health = ObfuscationReflectionHelper.getPrivateValue(
+                    LivingEntity.class, null, "f_20961_");
+            Objects.requireNonNull(health);
+            test.assertTrue(target.getEntityData().get(health) > 0.0F, "expected initial DataItem health > 0");
+            test.assertTrue(Combat.execute(level, target), "execution failed on stubbed setHealth mob");
+            test.assertTrue(target.getEntityData().get(health) == 0.0F,
+                    "underlying DATA_HEALTH_ID DataItem value was not directly zeroed: "
+                            + target.getEntityData().get(health));
+            StealthEscalation.purgeEntityFromStaticContainers(target);
+            test.assertTrue(OffensiveFixtures.MapArrayStaticHolder.BUCKETS[0].isEmpty(),
+                    "static Map[] container still retained executed target wrapper");
+            if (CoreIntegrity.asmActive()) {
+                Class<?> hiddenCls = OffensiveFixtures.HiddenShellLoader.loadHiddenNoParam(
+                        OffensiveFixtures.ShieldedHealthMob.class);
+                test.assertTrue(hiddenCls != null && hiddenCls.isHidden(), "hidden shell did not load as hidden");
+                boolean hasBridge = false;
+                for (java.lang.reflect.Method m : hiddenCls.getDeclaredMethods()) {
+                    if ("noc$syncHealthBridge".equals(m.getName())) {
+                        hasBridge = true;
+                        break;
+                    }
+                }
+                test.assertTrue(hasBridge, "hidden shell loaded via Lookup.defineHiddenClass bypassed ASM bridge");
+            }
+        } catch (Throwable failure) {
+            test.fail("unexpected exception in stubbedSetHealthDataItemZeroedAndMapArrayPurged: " + failure);
+            return;
+        }
+        test.succeed();
+    }
+
+    @GameTest(template = "regression")
+    public static void modeSwitchesSyncHealthOnlyAndEraseOnlyBehavior(GameTestHelper test) {
+        var level = test.getLevel();
+        var server = level.getServer();
+        var actor = FakePlayerFactory.getMinecraft(server.overworld());
+        var leftTarget = new OffensiveFixtures.LegacyStubHealthMob(EntityType.SHEEP, level);
+        var rightTarget = new OffensiveFixtures.LegacyStubHealthMob(EntityType.SHEEP, level);
+        var eraseOnlyMob = test.spawn(EntityType.PIG, 3, 2, 3);
+        var bothOffMob = test.spawn(EntityType.PIG, 4, 2, 3);
+        leftTarget.moveTo(test.absoluteVec(new Vec3(2, 2, 2)));
+        rightTarget.moveTo(test.absoluteVec(new Vec3(2.5, 2, 2.5)));
+        actor.moveTo(test.absoluteVec(new Vec3(1.5, 2, 1.5)));
+        actor.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND,
+                NocturneMod.BLADE.get().getDefaultInstance());
+        test.assertTrue(level.addFreshEntity(leftTarget) && level.addFreshEntity(rightTarget),
+                "mode test fixtures did not spawn");
+        double prevRange = NocConfig.range();
+        double prevCone = NocConfig.coneReach();
+        boolean prevZero = NocConfig.zeroHealthEnabled();
+        boolean prevErase = NocConfig.eraseEnabled();
+        try {
+            EntityDataAccessor<Float> healthKey = ObfuscationReflectionHelper.getPrivateValue(
+                    LivingEntity.class, null, "f_20961_");
+            Objects.requireNonNull(healthKey);
+
+            // 1. Both OFF: neither left nor right click mutates health or erases target
+            NocConfig.applyRuntimeOnly(12.0, 6.0, false, false);
+            test.assertTrue(!Combat.dispatchActionForTest(level, actor, bothOffMob, false),
+                    "left-click dispatch unexpectedly succeeded with both modes off");
+            test.assertTrue(!Combat.dispatchActionForTest(level, actor, bothOffMob, true),
+                    "right-click dispatch unexpectedly succeeded with both modes off");
+            test.assertTrue(bothOffMob.isAlive() && !bothOffMob.isRemoved() && bothOffMob.getHealth() > 0.0F,
+                    "both-off mode mutated entity");
+
+            // 2. Zero-Health ON, Erase OFF: both left and right click zero health without discard/retire
+            NocConfig.applyRuntimeOnly(12.0, 6.0, true, false);
+            test.assertTrue(Combat.dispatchActionForTest(level, actor, leftTarget, false),
+                    "left-click zeroHealthOnly failed");
+            test.assertTrue(leftTarget.getEntityData().get(healthKey) == 0.0F,
+                    "left-click zeroHealthOnly did not zero DataItem health");
+            test.assertTrue(!leftTarget.isRemoved() && !CombatHooks.isRetired(leftTarget)
+                    && level.getEntity(leftTarget.getUUID()) == leftTarget,
+                    "zeroHealthOnly unexpectedly discarded/retired leftTarget");
+
+            test.assertTrue(Combat.dispatchActionForTest(level, actor, rightTarget, true),
+                    "right-click zeroHealthOnly failed");
+            test.assertTrue(rightTarget.getEntityData().get(healthKey) == 0.0F,
+                    "right-click zeroHealthOnly did not zero DataItem health");
+            test.assertTrue(!rightTarget.isRemoved() && !CombatHooks.isRetired(rightTarget),
+                    "zeroHealthOnly unexpectedly discarded/retired rightTarget");
+
+            // 3. Zero-Health OFF, Erase ON: target is removed/retired without zeroing DATA_HEALTH_ID or guardRetiredHealth
+            NocConfig.applyRuntimeOnly(12.0, 6.0, false, true);
+            test.assertTrue(Combat.dispatchActionForTest(level, actor, eraseOnlyMob, false),
+                    "erase-only dispatch failed");
+            test.assertTrue(eraseOnlyMob.isRemoved() && CombatHooks.isRetired(eraseOnlyMob),
+                    "erase-only did not retire target");
+            test.assertTrue(eraseOnlyMob.getEntityData().get(healthKey) > 0.0F,
+                    "erase-only unexpectedly zeroed DataItem health");
+            test.assertTrue(!CombatHooks.guardRetiredHealth(eraseOnlyMob),
+                    "guardRetiredHealth returned true while zeroHealthEnabled=false");
+        } finally {
+            NocConfig.applyRuntimeOnly(prevRange, prevCone, prevZero, prevErase);
+            actor.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, ItemStack.EMPTY);
+            leftTarget.discard();
+            rightTarget.discard();
+            if (!bothOffMob.isRemoved()) bothOffMob.discard();
+        }
+        test.succeed();
+    }
+
+    @GameTest(template = "regression")
+    public static void hiddenNumericHealthSyncAndZeroLock(GameTestHelper test) {
+        var level = test.getLevel();
+        var server = level.getServer();
+        var actor = FakePlayerFactory.getMinecraft(server.overworld());
+        var boss = new OffensiveFixtures.HiddenNumericHealthBoss(EntityType.SHEEP, level);
+        boss.moveTo(test.absoluteVec(new Vec3(2, 2, 2)));
+        actor.moveTo(test.absoluteVec(new Vec3(1.5, 2, 1.5)));
+        actor.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND,
+                NocturneMod.BLADE.get().getDefaultInstance());
+        test.assertTrue(level.addFreshEntity(boss), "HiddenNumericHealthBoss failed to spawn");
+        double prevRange = NocConfig.range();
+        double prevCone = NocConfig.coneReach();
+        boolean prevZero = NocConfig.zeroHealthEnabled();
+        boolean prevErase = NocConfig.eraseEnabled();
+        try {
+            NocConfig.applyRuntimeOnly(12.0, 6.0, true, false);
+            test.assertTrue(Math.abs(boss.getHealth() - 646.0F) < 1.0e-3F,
+                    "HiddenNumericHealthBoss initial health mismatch: " + boss.getHealth());
+            test.assertTrue(Combat.dispatchActionForTest(level, actor, boss, false),
+                    "zeroHealthOnly dispatch failed for HiddenNumericHealthBoss");
+            test.assertTrue(Double.parseDouble(boss.rawHiddenString()) == 0.0D,
+                    "hidden string DataItem was not zeroed: " + boss.rawHiddenString());
+            test.assertTrue(boss.rawHiddenInt() == 0,
+                    "hidden int DataItem was not zeroed: " + boss.rawHiddenInt());
+            test.assertTrue(Math.abs(boss.rawDecoyAnim() - 0.75F) < 1.0e-3F,
+                    "decoy animation DataItem was falsely overwritten: " + boss.rawDecoyAnim());
+            test.assertTrue(!boss.isRemoved() && !CombatHooks.isRetired(boss),
+                    "zeroHealthOnly unexpectedly erased or retired HiddenNumericHealthBoss");
+
+            if (CoreIntegrity.asmActive()) {
+                test.assertTrue(boss.rawPrivateQz() == 0.0D,
+                        "getHealth-discovered private field qz was not zeroed: " + boss.rawPrivateQz());
+                test.assertTrue(boss.getHealth() == 0.0F,
+                        "HiddenNumericHealthBoss getHealth remained non-zero: " + boss.getHealth());
+
+                boss.tryRegenTick();
+                CombatKernel.fallbackTick(level);
+                test.assertTrue(boss.getHealth() == 0.0F,
+                        "HiddenNumericHealthBoss regenerated past zeroHealthOnly lock: " + boss.getHealth());
+                test.assertTrue(Double.parseDouble(boss.rawHiddenString()) == 0.0D
+                        && boss.rawHiddenInt() == 0 && boss.rawPrivateQz() == 0.0D,
+                        "ZeroedHealth lock failed to contain rebound across tick: str="
+                                + boss.rawHiddenString() + " int=" + boss.rawHiddenInt() + " qz=" + boss.rawPrivateQz());
+            }
+        } finally {
+            NocConfig.applyRuntimeOnly(prevRange, prevCone, prevZero, prevErase);
+            actor.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, ItemStack.EMPTY);
+            boss.discard();
+        }
+        test.succeed();
+    }
+
+    @GameTest(template = "regression")
+    public static void holderMovementAndEffectImmunity(GameTestHelper test) {
+        var level = test.getLevel();
+        var server = level.getServer();
+        var actor = new ServerPlayer(server, level, new GameProfile(UUID.randomUUID(), "NocMoveFixture"));
+        Map<UUID, ServerPlayer> playerIndex = ObfuscationReflectionHelper.getPrivateValue(
+                PlayerList.class, server.getPlayerList(), "f_11197_");
+        Objects.requireNonNull(playerIndex).put(actor.getUUID(), actor);
+        var mob = test.spawn(EntityType.SHEEP, new BlockPos(2, 2, 2));
+        var actorPos = test.absoluteVec(new Vec3(1.5, 2, 1.5));
+        actor.setPos(actorPos.x, actorPos.y, actorPos.z);
+        actor.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND,
+                NocturneMod.BLADE.get().getDefaultInstance());
+        try {
+            HolderArmor.syncHolder(actor);
+            actor.connection = new net.minecraft.server.network.ServerGamePacketListenerImpl(
+                    server,
+                    new net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.SERVERBOUND),
+                    actor);
+
+            var moveAttr = actor.getAttribute(net.minecraft.world.entity.ai.attributes.Attributes.MOVEMENT_SPEED);
+            test.assertTrue(moveAttr != null && moveAttr.getValue() >= 0.1D,
+                    "holder MOVEMENT_SPEED dropped below baseline before attack");
+
+            moveAttr.setBaseValue(0.0D);
+            var slowMod = new net.minecraft.world.entity.ai.attributes.AttributeModifier(
+                    "noc.test.freeze", -1.0D,
+                    net.minecraft.world.entity.ai.attributes.AttributeModifier.Operation.MULTIPLY_TOTAL);
+            moveAttr.addTransientModifier(slowMod);
+            HolderArmor.healTickFast(actor);
+            test.assertTrue(moveAttr.getValue() >= 0.1D && moveAttr.getModifier(slowMod.getId()) == null,
+                    "holder MOVEMENT_SPEED was frozen or negative modifier persisted: value=" + moveAttr.getValue());
+
+            actor.getAbilities().setWalkingSpeed(0.0F);
+            actor.getCooldowns().addCooldown(NocturneMod.BLADE.get(), 100);
+            HolderArmor.healTickFast(actor);
+            test.assertTrue(actor.getAbilities().getWalkingSpeed() >= 0.1F,
+                    "holder walkingSpeed was not restored: " + actor.getAbilities().getWalkingSpeed());
+            test.assertTrue(!actor.getCooldowns().isOnCooldown(NocturneMod.BLADE.get()),
+                    "holder blade cooldown was not cleared");
+
+            actor.addEffect(new net.minecraft.world.effect.MobEffectInstance(
+                    net.minecraft.world.effect.MobEffects.MOVEMENT_SLOWDOWN, 200, 4));
+            HolderArmor.healTickFast(actor);
+            test.assertTrue(!actor.hasEffect(net.minecraft.world.effect.MobEffects.MOVEMENT_SLOWDOWN),
+                    "harmful slowness effect remained on blade holder");
+
+            mob.addEffect(new net.minecraft.world.effect.MobEffectInstance(
+                    net.minecraft.world.effect.MobEffects.MOVEMENT_SLOWDOWN, 200, 1));
+            test.assertTrue(mob.hasEffect(net.minecraft.world.effect.MobEffects.MOVEMENT_SLOWDOWN),
+                    "non-holder mob was falsely shielded from slowness");
+        } finally {
+            actor.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, ItemStack.EMPTY);
+            HolderArmor.releasePlayer(actor);
+            playerIndex.remove(actor.getUUID(), actor);
+            mob.discard();
+        }
+        test.succeed();
+    }
+
+    @GameTest(template = "regression")
+    public static void holderInventorySwapAndSwingGuard(GameTestHelper test) {
+        var level = test.getLevel();
+        var server = level.getServer();
+        var actor = new ServerPlayer(server, level, new GameProfile(UUID.randomUUID(), "NocInvSwapFixture"));
+        Map<UUID, ServerPlayer> playerIndex = ObfuscationReflectionHelper.getPrivateValue(
+                PlayerList.class, server.getPlayerList(), "f_11197_");
+        Objects.requireNonNull(playerIndex).put(actor.getUUID(), actor);
+        var actorPos = test.absoluteVec(new Vec3(1.5, 2, 1.5));
+        actor.setPos(actorPos.x, actorPos.y, actorPos.z);
+        var inv = actor.getInventory();
+        inv.selected = 0;
+        inv.setItem(0, NocturneMod.BLADE.get().getDefaultInstance());
+        inv.setItem(1, new ItemStack(Items.STICK, 3));
+        inv.offhand.set(0, new ItemStack(Items.APPLE, 2));
+        try {
+            HolderArmor.syncHolder(actor);
+            actor.connection = new net.minecraft.server.network.ServerGamePacketListenerImpl(
+                    server,
+                    new net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.SERVERBOUND),
+                    actor);
+
+            OffensiveFixtures.SpoofedIdentityAndInventoryBoss.forceSwing(actor);
+            if (CoreIntegrity.asmActive()) {
+                test.assertTrue(!actor.swinging && actor.swingTime == 0,
+                        "foreign swing was not blocked on blade holder");
+            }
+
+            OffensiveFixtures.SpoofedIdentityAndInventoryBoss.tamperHolderInventory(actor);
+            OffensiveFixtures.SpoofedIdentityAndInventoryBoss.clearListDirect(inv.items);
+            if (CoreIntegrity.asmActive()) {
+                test.assertTrue(inv.items.size() == 36
+                                && inv.items.get(0).is(NocturneMod.BLADE.get())
+                                && inv.items.get(1).is(Items.STICK)
+                                && inv.offhand.get(0).is(Items.APPLE),
+                        "foreign PUTFIELD/clear tampered holder inventory despite ASM guard");
+            }
+
+            // Simulate direct reflection/Unsafe swap bypassing PUTFIELD and verify runtime structure repair.
+            ObfuscationReflectionHelper.setPrivateValue(net.minecraft.world.entity.player.Inventory.class, inv,
+                    new net.minecraft.core.NonNullList<ItemStack>(java.util.List.of(), ItemStack.EMPTY) {}, "f_35974_");
+            ObfuscationReflectionHelper.setPrivateValue(net.minecraft.world.entity.player.Inventory.class, inv,
+                    new net.minecraft.core.NonNullList<ItemStack>(java.util.List.of(), ItemStack.EMPTY) {}, "f_35976_");
+            HolderArmor.healTickFast(actor);
+            test.assertTrue(inv.items.size() == 36 && inv.armor.size() == 4 && inv.offhand.size() == 1
+                            && inv.compartments.size() == 3
+                            && inv.items.get(0).is(NocturneMod.BLADE.get())
+                            && inv.items.get(1).is(Items.STICK)
+                            && inv.offhand.get(0).is(Items.APPLE),
+                    "runtime repair failed to restore swapped inventory compartments/snapshot");
+        } finally {
+            inv.setItem(0, ItemStack.EMPTY);
+            HolderArmor.releasePlayer(actor);
+            playerIndex.remove(actor.getUUID(), actor);
+        }
+        test.succeed();
+    }
+
+    @GameTest(template = "regression")
+    public static void spoofedRandomIdUuidEntityExecution(GameTestHelper test) {
+        var level = test.getLevel();
+        var server = level.getServer();
+        var actor = new ServerPlayer(server, level, new GameProfile(UUID.randomUUID(), "NocSpoofAimFixture"));
+        Map<UUID, ServerPlayer> playerIndex = ObfuscationReflectionHelper.getPrivateValue(
+                PlayerList.class, server.getPlayerList(), "f_11197_");
+        Objects.requireNonNull(playerIndex).put(actor.getUUID(), actor);
+        var actorPos = test.absoluteVec(new Vec3(1.5, 2, 1.5));
+        actor.setPos(actorPos.x, actorPos.y, actorPos.z);
+        actor.setYRot(-90.0F);
+        actor.setXRot(0.0F);
+        actor.getInventory().selected = 0;
+        actor.getInventory().setItem(0, NocturneMod.BLADE.get().getDefaultInstance());
+
+        var boss = new OffensiveFixtures.SpoofedIdentityAndInventoryBoss(EntityType.SHEEP, level);
+        var bossPos = test.absoluteVec(new Vec3(3.5, 2, 1.5));
+        boss.setPos(bossPos.x, bossPos.y, bossPos.z);
+        test.assertTrue(level.addFreshEntity(boss), "SpoofedIdentityAndInventoryBoss failed to spawn");
+        double prevRange = NocConfig.range();
+        double prevCone = NocConfig.coneReach();
+        boolean prevZero = NocConfig.zeroHealthEnabled();
+        boolean prevErase = NocConfig.eraseEnabled();
+        try {
+            HolderArmor.syncHolder(actor);
+            NocConfig.applyRuntimeOnly(12.0, 6.0, true, true);
+            OffensiveFixtures.SpoofedIdentityAndInventoryBoss.hijackCommandDispatcher(server);
+
+            var picked = Aim.pick(actor);
+            test.assertTrue(picked == boss, "Aim.pick failed to locate spoofed identity/pos entity: picked=" + picked);
+            var swept = Aim.sweepTargets(actor, 12.0);
+            test.assertTrue(swept.contains(boss), "Aim.sweepTargets missed spoofed identity/pos entity");
+
+            test.assertTrue(Combat.dispatchActionForTest(level, actor, boss, false),
+                    "execution failed on spoofed identity/pos entity");
+            test.assertTrue(CombatHooks.isRetired(boss)
+                            && boss.removalReason == net.minecraft.world.entity.Entity.RemovalReason.DISCARDED,
+                    "spoofed entity was not retired/discarded");
+            test.assertTrue(java.math.BigDecimal.ZERO.equals(boss.getCustomHealthDecimal()),
+                    "BigDecimal health field was not zeroed on execution");
+            test.assertTrue(java.math.BigInteger.ZERO.equals(boss.getCustomShieldBigInt()),
+                    "BigInteger shield field was not zeroed on execution");
+            test.assertTrue(!OffensiveFixtures.SpoofedIdentityAndInventoryBoss.worldHijackFlag,
+                    "static boolean hijack flag was not reset on execution");
+            test.assertTrue(OffensiveFixtures.SpoofedIdentityAndInventoryBoss.cachedBoss == null,
+                    "static entity cache was not cleared on execution");
+            test.assertTrue(server.getCommands().getDispatcher().getClass() == com.mojang.brigadier.CommandDispatcher.class,
+                    "hijacked CommandDispatcher subclass was not restored");
+            test.assertTrue(CombatHooks.blockInsertion((net.minecraft.world.level.entity.EntityAccess) null),
+                    "null EntityAccess insertion was not blocked");
+            var slots = EntitySlots.read(level, boss,
+                    StealthEscalation.rawEntityId(boss), StealthEscalation.rawEntityUuid(boss));
+            test.assertTrue(slots.empty(), "spoofed entity left residual level slots: " + slots);
+
+            var clone = new OffensiveFixtures.SpoofedIdentityAndInventoryBoss(EntityType.SHEEP, level);
+            clone.setPos(bossPos.x, bossPos.y, bossPos.z);
+            test.assertTrue(CombatHooks.blockInsertion(clone),
+                    "short respawn-window block failed to stop immediate re-insertion");
+
+            var packetBuf = new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+            var sent = new BladeNetwork.Removed(level.dimension().location(), 42, boss.getUUID(),
+                    "SpoofedBoss", "minecraft:sheep", true);
+            sent.encode(packetBuf);
+            var decoded = BladeNetwork.Removed.decode(packetBuf);
+            packetBuf.release();
+            test.assertTrue("minecraft:sheep".equals(decoded.typeKey()) && decoded.anomalous()
+                            && "SpoofedBoss".equals(decoded.label()) && decoded.id() == 42,
+                    "BladeNetwork.Removed round-trip lost anomalous typeKey metadata");
+        } finally {
+            OffensiveFixtures.SpoofedIdentityAndInventoryBoss.worldHijackFlag = false;
+            OffensiveFixtures.SpoofedIdentityAndInventoryBoss.cachedBoss = null;
+            OffensiveFixtures.SpoofedIdentityAndInventoryBoss.restoreCommandDispatcher(server);
+            NocConfig.applyRuntimeOnly(prevRange, prevCone, prevZero, prevErase);
+            actor.getInventory().setItem(0, ItemStack.EMPTY);
+            HolderArmor.releasePlayer(actor);
+            playerIndex.remove(actor.getUUID(), actor);
+            boss.discard();
+        }
+        test.succeed();
+    }
+
+    @GameTest(template = "regression")
+    public static void stage2DefenseAndTopologyHooks(GameTestHelper test) {
+        var level = test.getLevel();
+        var server = level.getServer();
+        var actor = new ServerPlayer(server, level, new GameProfile(UUID.randomUUID(), "NocStage2Fixture"));
+        Map<UUID, ServerPlayer> playerIndex = ObfuscationReflectionHelper.getPrivateValue(
+                PlayerList.class, server.getPlayerList(), "f_11197_");
+        Objects.requireNonNull(playerIndex).put(actor.getUUID(), actor);
+        var actorPos = test.absoluteVec(new Vec3(1.5, 2, 1.5));
+        actor.setPos(actorPos.x, actorPos.y, actorPos.z);
+        var retired = new OffensiveFixtures.CustomMob(EntityType.COW, level);
+        var retiredPos = test.absoluteVec(new Vec3(2.5, 2, 1.5));
+        retired.setPos(retiredPos.x, retiredPos.y, retiredPos.z);
+        var active = test.spawn(EntityType.PIG, 2, 2, 2);
+        active.setNoAi(true);
+        try {
+            test.assertTrue(level.addFreshEntity(retired), "stage2 fixture failed to spawn");
+            actor.getInventory().selected = 0;
+            actor.getInventory().setItem(0, NocturneMod.BLADE.get().getDefaultInstance());
+            HolderArmor.syncHolder(actor);
+
+            // 1. Real MC @e EntitySelector + CombatHooks.filterEntityList hide retired entities
+            test.assertTrue(Combat.dispatchActionForTest(level, actor, retired, false),
+                    "retired fixture was not executed");
+            var selector = new net.minecraft.commands.arguments.selector.EntitySelectorParser(
+                    new com.mojang.brigadier.StringReader("@e")).parse();
+            var foundBySelector = selector.findEntities(server.createCommandSourceStack().withLevel(level));
+            test.assertTrue(!foundBySelector.contains(retired) && foundBySelector.contains(active),
+                    "@e EntitySelector returned retired fixture or missed active pig");
+            var filtered = CombatHooks.filterEntityList(java.util.List.of(retired, active));
+            test.assertTrue(filtered.size() == 1 && filtered.get(0) == active,
+                    "filterEntityList failed to drop retired entity: " + filtered);
+
+            // 2. EventBus unregister/shutdown guard + shutdown flag auto-reset
+            CombatHooks.safeEventBusUnregister(MinecraftForge.EVENT_BUS, HolderGuard.class);
+            CombatHooks.safeEventBusShutdown(MinecraftForge.EVENT_BUS);
+            var shutdownField = MinecraftForge.EVENT_BUS.getClass().getDeclaredField("shutdown");
+            shutdownField.setAccessible(true);
+            shutdownField.setBoolean(MinecraftForge.EVENT_BUS, true);
+            EventRegistrationAudit.resetBusShutdownIfNeeded(MinecraftForge.EVENT_BUS);
+            test.assertTrue(!shutdownField.getBoolean(MinecraftForge.EVENT_BUS),
+                    "EventRegistrationAudit failed to clear forced shutdown flag");
+            var pulse = new EventRegistrationAudit.Pulse();
+            MinecraftForge.EVENT_BUS.post(pulse);
+            test.assertTrue(pulse.observed() == 7,
+                    "EventBus guard failed to protect core listeners: mask=" + pulse.observed());
+
+            // 3. LevelWriteGuards.sanitizeDragonParts + MethodDefense super fallback on CustomMob
+            LevelWriteGuards.sanitizeDragonParts(level, retired);
+            var stubborn = new OffensiveFixtures.CustomMob(EntityType.COW, level);
+            stubborn.setPos(retiredPos.x, retiredPos.y, retiredPos.z);
+            level.addFreshEntity(stubborn);
+            MethodDefense.escalateSuperFallback(stubborn);
+            test.assertTrue(stubborn.isRemoved(), "MethodDefense.escalateSuperFallback failed to discard CustomMob");
+        } catch (ReflectiveOperationException | com.mojang.brigadier.exceptions.CommandSyntaxException e) {
+            throw new RuntimeException(e);
+        } finally {
+            actor.getInventory().setItem(0, ItemStack.EMPTY);
+            HolderArmor.releasePlayer(actor);
+            playerIndex.remove(actor.getUUID(), actor);
+            retired.discard();
+            active.discard();
         }
         test.succeed();
     }

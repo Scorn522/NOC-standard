@@ -23,22 +23,36 @@ public final class NocWindowProvider implements ImmediateWindowProvider {
     private volatile ImmediateWindowProvider fallback;
     private volatile boolean fallbackResolved;
 
+    static {
+        bootstrapEarly();
+    }
+
     public NocWindowProvider() {
-        Path gameDirectory = FMLPaths.GAMEDIR.get();
-        if (gameDirectory != null) {
-            boolean alreadyReady = EarlyBridge.isInitialized();
-            EarlyBridge.initialize(gameDirectory, "immediate-window");
-            EarlyBridge.completeAgentHandoff();
-            if (!alreadyReady && EarlyBridge.isInitialized()) {
-                LoggerFactory.getLogger(NocWindowProvider.class)
-                        .info("Nocturne Layer 1 initialized from ImmediateWindowProvider");
+        bootstrapEarly();
+    }
+
+    private static void bootstrapEarly() {
+        try {
+            Path gameDirectory = FMLPaths.GAMEDIR.get();
+            if (gameDirectory != null) {
+                boolean alreadyReady = EarlyBridge.isInitialized();
+                EarlyBridge.initialize(gameDirectory, "immediate-window");
+                EarlyBridge.completeAgentHandoff();
+                if (!alreadyReady && EarlyBridge.isInitialized()) {
+                    LoggerFactory.getLogger(NocWindowProvider.class)
+                            .info("Nocturne Layer 1 initialized from ImmediateWindowProvider");
+                }
             }
+            LaunchPipelineGuard.installModLauncherGuards();
+            LaunchPipelineGuard.protectServiceLayerCatalog();
+        } catch (Throwable ignored) {
+            // FMLPaths may not be bound during speculative ServiceLoader initialization.
         }
     }
 
     @Override
     public String name() {
-        return "noc-bootstrap";
+        return NocModLocator.isNoArgEdition() ? STOCK_PROVIDER : "noc-bootstrap";
     }
 
     @Override
@@ -106,31 +120,37 @@ public final class NocWindowProvider implements ImmediateWindowProvider {
     }
 
     private static ImmediateWindowProvider resolveFallbackProvider() {
-        ModuleLayer serviceLayer = Optional.ofNullable(Launcher.INSTANCE)
+        ModuleLayer bootLayer = Optional.ofNullable(Launcher.INSTANCE)
                 .flatMap(Launcher::findLayerManager)
-                .flatMap(manager -> manager.getLayer(IModuleLayerManager.Layer.SERVICE))
-                .orElse(NocWindowProvider.class.getModule().getLayer());
-        if (serviceLayer == null) {
+                .flatMap(manager -> manager.getLayer(IModuleLayerManager.Layer.BOOT))
+                .orElseGet(() -> ImmediateWindowProvider.class.getModule().getLayer());
+        if (bootLayer == null) {
             return null;
         }
-        ImmediateWindowProvider anyOther = null;
-        var iterator = ServiceLoader.load(serviceLayer, ImmediateWindowProvider.class).iterator();
-        while (iterator.hasNext()) {
-            try {
-                ImmediateWindowProvider candidate = iterator.next();
-                if (candidate.getClass() == NocWindowProvider.class || "noc-bootstrap".equals(candidate.name())) {
-                    continue;
+        try {
+            var iterator = ServiceLoader.load(bootLayer, ImmediateWindowProvider.class).iterator();
+            while (iterator.hasNext()) {
+                try {
+                    ImmediateWindowProvider candidate = iterator.next();
+                    if (candidate.getClass().getModule().getLayer() == bootLayer
+                            && STOCK_PROVIDER.equals(candidate.name())) {
+                        return candidate;
+                    }
+                } catch (Throwable ignored) {
                 }
-                if (STOCK_PROVIDER.equals(candidate.name())) {
-                    return candidate;
-                }
-                if (anyOther == null) {
-                    anyOther = candidate;
-                }
-            } catch (Throwable ignored) {
-                // Skip broken third-party providers while looking for the stock window handler.
             }
+        } catch (Throwable ignored) {
         }
-        return anyOther;
+        try {
+            Optional<Module> earlyDisplay = bootLayer.findModule("fmlearlydisplay");
+            if (earlyDisplay.isPresent()) {
+                Class<?> cls = Class.forName(earlyDisplay.get(), "net.minecraftforge.fml.earlydisplay.DisplayWindow");
+                if (cls != null && ImmediateWindowProvider.class.isAssignableFrom(cls)) {
+                    return (ImmediateWindowProvider) cls.getDeclaredConstructor().newInstance();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 }

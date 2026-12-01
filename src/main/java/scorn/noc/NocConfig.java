@@ -18,9 +18,13 @@ final class NocConfig {
     static final ForgeConfigSpec COMMON_SPEC;
     private static final ForgeConfigSpec.DoubleValue RANGE_VALUE;
     private static final ForgeConfigSpec.DoubleValue CONE_REACH_VALUE;
+    private static final ForgeConfigSpec.BooleanValue ZERO_HEALTH_VALUE;
+    private static final ForgeConfigSpec.BooleanValue ERASE_VALUE;
 
     private static volatile double cachedRange = DEFAULT_RANGE;
     private static volatile double cachedConeReach = DEFAULT_CONE_REACH;
+    private static volatile boolean cachedZeroHealth = true;
+    private static volatile boolean cachedErase = true;
 
     static {
         var builder = new ForgeConfigSpec.Builder();
@@ -31,6 +35,12 @@ final class NocConfig {
         CONE_REACH_VALUE = builder
                 .comment("Left-click near-range cone compensation radius in blocks (0.0 to 12.0).")
                 .defineInRange("coneReach", DEFAULT_CONE_REACH, MIN_CONE_REACH, MAX_CONE_REACH);
+        ZERO_HEALTH_VALUE = builder
+                .comment("Enable direct target health zeroing (write-bridge, SynchedEntityData DataItem, and zero-health read guards) for both left and right click.")
+                .define("zeroHealthEnabled", true);
+        ERASE_VALUE = builder
+                .comment("Enable forced entity discard, index detachment, retirement quarantine, and client cleanup for both left and right click.")
+                .define("eraseEnabled", true);
         builder.pop();
         COMMON_SPEC = builder.build();
     }
@@ -59,6 +69,14 @@ final class NocConfig {
         return cachedConeReach;
     }
 
+    static boolean zeroHealthEnabled() {
+        return cachedZeroHealth;
+    }
+
+    static boolean eraseEnabled() {
+        return cachedErase;
+    }
+
     static double clampRange(double value) {
         if (!Double.isFinite(value)) {
             return DEFAULT_RANGE;
@@ -85,22 +103,38 @@ final class NocConfig {
         if (COMMON_SPEC.isLoaded()) {
             cachedRange = clampRange(RANGE_VALUE.get());
             cachedConeReach = clampConeReach(CONE_REACH_VALUE.get());
+            cachedZeroHealth = ZERO_HEALTH_VALUE.get();
+            cachedErase = ERASE_VALUE.get();
         }
     }
 
     static void applyRuntimeOnly(double range, double coneReach) {
+        applyRuntimeOnly(range, coneReach, cachedZeroHealth, cachedErase);
+    }
+
+    static void applyRuntimeOnly(double range, double coneReach, boolean zeroHealthEnabled, boolean eraseEnabled) {
         cachedRange = clampRange(range);
         cachedConeReach = clampConeReach(coneReach);
+        cachedZeroHealth = zeroHealthEnabled;
+        cachedErase = eraseEnabled;
     }
 
     static void updateAndSave(double range, double coneReach) {
+        updateAndSave(range, coneReach, cachedZeroHealth, cachedErase);
+    }
+
+    static void updateAndSave(double range, double coneReach, boolean zeroHealthEnabled, boolean eraseEnabled) {
         double safeRange = clampRange(range);
         double safeCone = clampConeReach(coneReach);
         cachedRange = safeRange;
         cachedConeReach = safeCone;
+        cachedZeroHealth = zeroHealthEnabled;
+        cachedErase = eraseEnabled;
         if (COMMON_SPEC.isLoaded()) {
             RANGE_VALUE.set(safeRange);
             CONE_REACH_VALUE.set(safeCone);
+            ZERO_HEALTH_VALUE.set(zeroHealthEnabled);
+            ERASE_VALUE.set(eraseEnabled);
             COMMON_SPEC.save();
         }
     }

@@ -34,6 +34,7 @@ final class NativeBridge {
     private static volatile boolean ready;
     private static volatile boolean kernelReady;
     private static volatile Boolean standardEdition;
+    private static volatile Boolean noArgEdition;
     // Published by ClassPrepare. Only JDK types cross the SERVICE/GAME boundary.
     private static volatile MethodHandle portAccess;
     private static volatile String payloadState = "NOT_OBSERVED";
@@ -53,6 +54,22 @@ final class NativeBridge {
         } catch (IOException ignored) {
         }
         standardEdition = Boolean.valueOf(result);
+        return result;
+    }
+
+    static boolean isNoArgEdition() {
+        Boolean cached = noArgEdition;
+        if (cached != null) return cached.booleanValue();
+        boolean result = false;
+        try (InputStream in = NativeBridge.class.getResourceAsStream("/META-INF/noc/edition.properties")) {
+            if (in != null) {
+                var props = new java.util.Properties();
+                props.load(in);
+                result = "noarg".equalsIgnoreCase(props.getProperty("edition", "").trim());
+            }
+        } catch (IOException ignored) {
+        }
+        noArgEdition = Boolean.valueOf(result);
         return result;
     }
 

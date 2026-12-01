@@ -22,6 +22,24 @@ final class RetiredEntities {
         return entries.containsKey(new Key(entity, null));
     }
 
+    boolean isEmpty() {
+        drain();
+        return entries.isEmpty();
+    }
+
+    void forEachLive(java.util.function.Consumer<Entity> action) {
+        if (entries.isEmpty() || action == null) {
+            return;
+        }
+        drain();
+        for (Key key : entries.keySet()) {
+            Entity entity = key.get();
+            if (entity != null) {
+                action.accept(entity);
+            }
+        }
+    }
+
     private void drain() {
         Key expired;
         while ((expired = (Key) collected.poll()) != null) {

@@ -32,6 +32,11 @@ public final class RevivalLinks {
         return true;
     }
 
+    @SubscribeEvent
+    public static void registrationPulse(EventRegistrationAudit.Pulse pulse) {
+        pulse.revival();
+    }
+
     @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
     public static void beforeConversion(LivingConversionEvent.Pre event) {
         if (CombatHooks.isRetired(event.getEntity())) {

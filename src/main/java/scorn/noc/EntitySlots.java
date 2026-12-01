@@ -1,9 +1,11 @@
 package scorn.noc;
 
 import java.util.UUID;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.phys.Vec3;
 
 final class EntitySlots {
     private EntitySlots() {}
@@ -11,15 +13,34 @@ final class EntitySlots {
     static State read(ServerLevel level, Entity target, int id, UUID uuid) {
         var lookup = level.entityManager.visibleEntityStorage;
         var ticks = level.entityTickList;
-        var tracker = LevelWriteGuards.raw(level.getChunkSource().chunkMap.entityMap).get(id);
-        var pos = target.blockPosition();
-        var section = pos == null ? null : level.entityManager.sectionStorage.getSection(SectionPos.asLong(pos));
-        return new State(
-                LevelWriteGuards.raw(lookup.byId).get(id) == target,
-                LevelWriteGuards.raw(lookup.byUuid).get(uuid) == target,
-                LevelWriteGuards.raw(ticks.active).get(id) == target,
-                tracker != null && tracker.entity == target,
-                section != null && section.getEntities().anyMatch(entity -> entity == target));
+        var byIdMap = LevelWriteGuards.raw(lookup.byId);
+        var byUuidMap = LevelWriteGuards.raw(lookup.byUuid);
+        var activeMap = LevelWriteGuards.raw(ticks.active);
+        var entityMap = LevelWriteGuards.raw(level.getChunkSource().chunkMap.entityMap);
+        var tracker = entityMap.get(id);
+        Vec3 rawPos = StealthEscalation.rawEntityPos(target);
+        BlockPos bp = rawPos != null && Double.isFinite(rawPos.x) && Double.isFinite(rawPos.y) && Double.isFinite(rawPos.z)
+                ? BlockPos.containing(rawPos)
+                : target.blockPosition();
+        var section = bp == null ? null : level.entityManager.sectionStorage.getSection(SectionPos.asLong(bp));
+        boolean idHit = byIdMap.get(id) == target || LevelWriteGuards.containsIntMapIdentity(byIdMap, target);
+        boolean uuidHit = byUuidMap.get(uuid) == target || LevelWriteGuards.containsUuidMapIdentity(byUuidMap, target);
+        boolean tickHit = activeMap.get(id) == target || LevelWriteGuards.containsIntMapIdentity(activeMap, target);
+        boolean trackHit = (tracker != null && tracker.entity == target)
+                || LevelWriteGuards.containsTrackedIdentity(entityMap, target);
+        boolean sectionHit = section != null && section.getEntities().anyMatch(entity -> entity == target);
+        if (!sectionHit) {
+            for (long chunkKey : level.entityManager.sectionStorage.getAllChunksWithExistingSections().toLongArray()) {
+                for (var sec : level.entityManager.sectionStorage.getExistingSectionsInChunk(chunkKey).toList()) {
+                    if (sec.getEntities().anyMatch(entity -> entity == target)) {
+                        sectionHit = true;
+                        break;
+                    }
+                }
+                if (sectionHit) break;
+            }
+        }
+        return new State(idHit, uuidHit, tickHit, trackHit, sectionHit);
     }
 
     static void detachStaleSlots(ServerLevel level, Entity target, int id, UUID uuid) {

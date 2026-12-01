@@ -48,14 +48,51 @@ import sun.misc.Unsafe;
  * Minimal read-only in-memory NIO FileSystem backing the decrypted game JAR without disk extraction.
  */
 final class NocMemoryFs extends FileSystem {
-    private static final FileTime EPOCH = FileTime.fromMillis(0L);
-    private static final Provider SHARED_PROVIDER = new Provider();
-    private static final Map<String, NocMemoryFs> MOUNTED = new ConcurrentHashMap<>();
+    private static volatile FileTime epochTime = FileTime.fromMillis(0L);
+    private static volatile Provider sharedProviderInstance = new Provider();
+    private static volatile Map<String, NocMemoryFs> mountedMounts = new ConcurrentHashMap<>();
     private static volatile NocMemoryFs defaultMount;
     private static volatile boolean providerRegistered;
 
     static {
         ensureProviderRegistered();
+    }
+
+    private static FileTime epoch() {
+        FileTime t = epochTime;
+        if (t == null) {
+            t = FileTime.fromMillis(0L);
+            epochTime = t;
+        }
+        return t;
+    }
+
+    private static Provider sharedProvider() {
+        Provider p = sharedProviderInstance;
+        if (p == null) {
+            synchronized (NocMemoryFs.class) {
+                p = sharedProviderInstance;
+                if (p == null) {
+                    p = new Provider();
+                    sharedProviderInstance = p;
+                }
+            }
+        }
+        return p;
+    }
+
+    private static Map<String, NocMemoryFs> mounted() {
+        Map<String, NocMemoryFs> m = mountedMounts;
+        if (m == null) {
+            synchronized (NocMemoryFs.class) {
+                m = mountedMounts;
+                if (m == null) {
+                    m = new ConcurrentHashMap<>();
+                    mountedMounts = m;
+                }
+            }
+        }
+        return m;
     }
 
     private final String entryName;
@@ -72,10 +109,21 @@ final class NocMemoryFs extends FileSystem {
 
     static Path mountJar(String filename, byte[] content) {
         ensureProviderRegistered();
+        preloadNested();
         NocMemoryFs fs = new NocMemoryFs(filename, content);
-        MOUNTED.put(fs.entryPath.normalized, fs);
+        mounted().put(fs.entryPath.normalized, fs);
         defaultMount = fs;
         return fs.entryPath;
+    }
+
+    static void preloadNested() {
+        Class<?>[] nested = {
+            Provider.class, MemPath.class, MemAttrs.class,
+            MemChannel.class, MemDirStream.class, MemAttrView.class
+        };
+        if (nested.length == 0) {
+            throw new IllegalStateException();
+        }
     }
 
     static void ensureProviderRegistered() {
@@ -112,7 +160,7 @@ final class NocMemoryFs extends FileSystem {
                 }
                 List<FileSystemProvider> updated = new ArrayList<>(latest.size() + 1);
                 updated.addAll(latest);
-                updated.add(SHARED_PROVIDER);
+                updated.add(sharedProvider());
                 unsafe.putObjectVolatile(base, offset, Collections.unmodifiableList(updated));
                 providerRegistered = true;
             }
@@ -124,11 +172,12 @@ final class NocMemoryFs extends FileSystem {
         if (uri != null) {
             String path = uri.getPath();
             if (path != null && !path.isEmpty()) {
-                NocMemoryFs exact = MOUNTED.get(path);
+                Map<String, NocMemoryFs> map = mounted();
+                NocMemoryFs exact = map.get(path);
                 if (exact != null) {
                     return exact;
                 }
-                for (Map.Entry<String, NocMemoryFs> entry : MOUNTED.entrySet()) {
+                for (Map.Entry<String, NocMemoryFs> entry : map.entrySet()) {
                     String prefix = entry.getKey();
                     if (path.equals(prefix) || path.startsWith(prefix + "/")) {
                         return entry.getValue();
@@ -149,7 +198,7 @@ final class NocMemoryFs extends FileSystem {
 
     @Override
     public FileSystemProvider provider() {
-        return SHARED_PROVIDER;
+        return sharedProvider();
     }
 
     @Override
@@ -380,9 +429,9 @@ final class NocMemoryFs extends FileSystem {
             map.put("isSymbolicLink", false);
             map.put("isOther", false);
             map.put("size", attrs.size());
-            map.put("lastModifiedTime", EPOCH);
-            map.put("lastAccessTime", EPOCH);
-            map.put("creationTime", EPOCH);
+            map.put("lastModifiedTime", epoch());
+            map.put("lastAccessTime", epoch());
+            map.put("creationTime", epoch());
             return map;
         }
 
@@ -564,17 +613,17 @@ final class NocMemoryFs extends FileSystem {
 
         @Override
         public FileTime lastModifiedTime() {
-            return EPOCH;
+            return epoch();
         }
 
         @Override
         public FileTime lastAccessTime() {
-            return EPOCH;
+            return epoch();
         }
 
         @Override
         public FileTime creationTime() {
-            return EPOCH;
+            return epoch();
         }
 
         @Override

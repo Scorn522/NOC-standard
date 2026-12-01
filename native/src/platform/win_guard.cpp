@@ -86,36 +86,99 @@ bool contains_ci(const wchar_t* hay, const wchar_t* needle) {
     return false;
 }
 
-bool is_whitelisted_dll_name(const LdrUnicodeString* full_name, const LdrUnicodeString* base_name) {
-    wchar_t buf[260]{};
-    const LdrUnicodeString* src = base_name != nullptr && base_name->Buffer != nullptr ? base_name : full_name;
-    if (src == nullptr || src->Buffer == nullptr || src->Length == 0) return true;
-    const std::size_t chars = std::min<std::size_t>(src->Length / sizeof(wchar_t), 259);
-    std::memcpy(buf, src->Buffer, chars * sizeof(wchar_t));
-    buf[chars] = L'\0';
+bool starts_with_ci(const wchar_t* s, const wchar_t* prefix, std::size_t prefix_chars) {
+    if (s == nullptr || prefix == nullptr || prefix_chars == 0) return false;
+    return _wcsnicmp(s, prefix, prefix_chars) == 0;
+}
+
+const wchar_t* cached_jvm_bin_dir(std::size_t* out_len) {
+    static wchar_t dir[520]{};
+    static std::size_t dir_len = 0;
+    static std::once_flag once;
+    std::call_once(once, []() {
+        HMODULE jvm = GetModuleHandleW(L"jvm.dll");
+        if (jvm == nullptr) return;
+        DWORD n = GetModuleFileNameW(jvm, dir, 519);
+        if (n == 0 || n >= 519) {
+            dir[0] = L'\0';
+            return;
+        }
+        dir[n] = L'\0';
+        for (DWORD i = n; i > 0; --i) {
+            if (dir[i - 1] == L'\\' || dir[i - 1] == L'/') {
+                dir[i] = L'\0';
+                dir_len = i;
+                break;
+            }
+        }
+    });
+    if (out_len != nullptr) *out_len = dir_len;
+    return dir;
+}
+
+bool is_whitelisted_dll_wide(const wchar_t* full_buf, const wchar_t* base_buf) {
+    const wchar_t* src = (base_buf != nullptr && base_buf[0] != L'\0') ? base_buf : full_buf;
+    if (src == nullptr || src[0] == L'\0') return true;
     static constexpr const wchar_t* kAllowSubstrings[] = {
         L"ntdll", L"kernel32", L"kernelbase", L"user32", L"gdi32", L"opengl32",
         L"advapi32", L"ucrtbase", L"msvcrt", L"vcruntime", L"msvcp", L"sechost",
         L"rpcrt4", L"ws2_32", L"crypt32", L"bcrypt", L"win32u", L"ole32", L"shell32",
         L"shlwapi", L"combase", L"imm32", L"winmm", L"dbghelp", L"psapi",
+        L"api-ms-win-", L"ext-ms-win-", L"msimg32", L"uxtheme", L"dwmapi",
         L"jvm.dll", L"java.dll", L"zip.dll", L"net.dll", L"nio.dll", L"verify.dll",
-        L"awt.dll", L"fontmanager", L"instrument.dll", L"management", L"lwjgl", L"glfw",
-        L"openal", L"jemalloc", L"nvoglv", L"atiogl", L"ig9icd", L"ig11icd", L"d3d",
-        L"dxgi", L"vulkan", L"noc_stage1"
+        L"awt.dll", L"fontmanager", L"freetype", L"harfbuzz", L"lcms", L"jawt",
+        L"sunec", L"jsound", L"extnet", L"prefs", L"sunmscapi",
+        L"instrument.dll", L"management", L"lwjgl", L"glfw",
+        L"openal", L"jemalloc", L"nvoglv", L"nvapi", L"nvldumdx", L"atiogl", L"amd",
+        L"ig9icd", L"ig11icd", L"igc", L"d3d", L"dxgi", L"vulkan",
+        L"discord", L"gameoverlay", L"steam", L"obs-", L"rtss", L"sogou", L"noc_stage1"
     };
     for (const wchar_t* pat : kAllowSubstrings) {
-        if (contains_ci(buf, pat)) return true;
+        if (contains_ci(src, pat)) return true;
     }
-    if (full_name != nullptr && full_name->Buffer != nullptr && full_name->Length > 0) {
-        wchar_t fbuf[520]{};
-        const std::size_t fchars = std::min<std::size_t>(full_name->Length / sizeof(wchar_t), 519);
-        std::memcpy(fbuf, full_name->Buffer, fchars * sizeof(wchar_t));
-        fbuf[fchars] = L'\0';
-        if (contains_ci(fbuf, L"\\windows\\system32\\") || contains_ci(fbuf, L"\\windows\\syswow64\\")) {
+    if (full_buf != nullptr && full_buf[0] != L'\0') {
+        if (contains_ci(full_buf, L"\\windows\\")
+                || contains_ci(full_buf, L"\\microsoft visual studio")
+                || contains_ci(full_buf, L"\\nvidia corporation\\")) {
+            return true;
+        }
+        std::size_t jvm_dir_len = 0;
+        const wchar_t* jvm_dir = cached_jvm_bin_dir(&jvm_dir_len);
+        if (jvm_dir_len > 0 && starts_with_ci(full_buf, jvm_dir, jvm_dir_len)) {
             return true;
         }
     }
     return false;
+}
+
+bool is_whitelisted_dll_name(const LdrUnicodeString* full_name, const LdrUnicodeString* base_name) {
+    wchar_t base_buf[260]{};
+    wchar_t full_buf[520]{};
+    if (base_name != nullptr && base_name->Buffer != nullptr && base_name->Length > 0) {
+        const std::size_t chars = std::min<std::size_t>(base_name->Length / sizeof(wchar_t), 259);
+        std::memcpy(base_buf, base_name->Buffer, chars * sizeof(wchar_t));
+        base_buf[chars] = L'\0';
+    }
+    if (full_name != nullptr && full_name->Buffer != nullptr && full_name->Length > 0) {
+        const std::size_t fchars = std::min<std::size_t>(full_name->Length / sizeof(wchar_t), 519);
+        std::memcpy(full_buf, full_name->Buffer, fchars * sizeof(wchar_t));
+        full_buf[fchars] = L'\0';
+    }
+    return is_whitelisted_dll_wide(full_buf, base_buf);
+}
+
+void register_foreign_mod_span(std::uintptr_t base, std::uintptr_t end) {
+    if (base == 0 || end <= base) return;
+    for (const auto& slot : foreign_mods) {
+        if (slot.base.load(std::memory_order_acquire) == base) return;
+    }
+    for (auto& slot : foreign_mods) {
+        std::uintptr_t exp = 0;
+        if (slot.base.compare_exchange_strong(exp, base, std::memory_order_acq_rel)) {
+            slot.end.store(end, std::memory_order_release);
+            return;
+        }
+    }
 }
 
 VOID CALLBACK ldr_dll_callback(ULONG reason, const LdrDllNotificationData* data, PVOID) {
@@ -124,13 +187,7 @@ VOID CALLBACK ldr_dll_callback(ULONG reason, const LdrDllNotificationData* data,
     const auto end = base + static_cast<std::uintptr_t>(data->SizeOfImage);
     if (reason == 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */) {
         if (is_whitelisted_dll_name(data->FullDllName, data->BaseDllName)) return;
-        for (auto& slot : foreign_mods) {
-            std::uintptr_t exp = 0;
-            if (slot.base.compare_exchange_strong(exp, base, std::memory_order_acq_rel)) {
-                slot.end.store(end, std::memory_order_release);
-                return;
-            }
-        }
+        register_foreign_mod_span(base, end);
     } else if (reason == 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */) {
         for (auto& slot : foreign_mods) {
             if (slot.base.load(std::memory_order_acquire) == base) {
@@ -170,6 +227,7 @@ std::uint32_t record_rogue_strike(DWORD tid, std::uint32_t weight) {
 }
 
 std::atomic<bool> guard_active{false};
+std::atomic<bool> guard_shutting_down{false};
 std::atomic<bool> heal_ntdll_stubs{true};
 std::atomic<std::uintptr_t> core_range_base{0};
 std::atomic<std::uintptr_t> core_range_end{0};
@@ -297,11 +355,47 @@ bool is_foreign_or_anon_exec(std::uintptr_t ip) {
 
 std::uintptr_t find_foreign_caller_on_stack(std::uintptr_t rsp) {
     if (rsp < 0x10000 || (rsp & 7ULL) != 0ULL) return 0;
-    std::uintptr_t slots[20]{};
-    if (!is_readable_ptr(rsp, sizeof(slots))) return 0;
-    std::memcpy(slots, reinterpret_cast<const void*>(rsp), sizeof(slots));
-    for (std::uintptr_t ip : slots) {
-        if (is_foreign_or_anon_exec(ip)) return ip;
+    std::uintptr_t slots[48]{};
+    std::size_t count = 48;
+    if (!is_readable_ptr(rsp, sizeof(slots))) {
+        count = 16;
+        if (!is_readable_ptr(rsp, count * sizeof(std::uintptr_t))) return 0;
+    }
+    std::memcpy(slots, reinterpret_cast<const void*>(rsp), count * sizeof(std::uintptr_t));
+    for (std::size_t i = 0; i < count; ++i) {
+        if (is_foreign_or_anon_exec(slots[i])) return slots[i];
+    }
+    return 0;
+}
+
+std::uintptr_t unwind_find_foreign_caller(const CONTEXT* start_ctx, int max_frames, bool check_frame0) {
+    if (start_ctx == nullptr || max_frames <= 0) return 0;
+    CONTEXT walk_ctx = *start_ctx;
+    for (int frame = 0; frame < max_frames; ++frame) {
+        const auto rip = static_cast<std::uintptr_t>(walk_ctx.Rip);
+        if (rip < 0x10000) break;
+        if ((frame > 0 || check_frame0) && (ip_in_foreign_mod(rip) || is_foreign_or_anon_exec(rip))) {
+            return rip;
+        }
+        const auto prev_rsp = static_cast<std::uintptr_t>(walk_ctx.Rsp);
+        if (prev_rsp < 0x10000 || !is_readable_ptr(prev_rsp, sizeof(std::uintptr_t))) break;
+        DWORD64 image_base = 0;
+        PRUNTIME_FUNCTION rt_fn = RtlLookupFunctionEntry(walk_ctx.Rip, &image_base, nullptr);
+        if (rt_fn != nullptr) {
+            PVOID handler_data = nullptr;
+            DWORD64 establisher_frame = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, walk_ctx.Rip, rt_fn,
+                    &walk_ctx, &handler_data, &establisher_frame, nullptr);
+        } else {
+            std::uintptr_t ret_ip = 0;
+            std::memcpy(&ret_ip, reinterpret_cast<const void*>(prev_rsp), sizeof(ret_ip));
+            walk_ctx.Rip = static_cast<DWORD64>(ret_ip);
+            walk_ctx.Rsp = static_cast<DWORD64>(prev_rsp + sizeof(std::uintptr_t));
+        }
+        if (walk_ctx.Rip < 0x10000 || walk_ctx.Rsp <= prev_rsp
+                || (walk_ctx.Rsp - prev_rsp) > (1ULL << 20)) {
+            break;
+        }
     }
     return 0;
 }
@@ -463,6 +557,14 @@ TermPatchSlot k32_exit_proc_patch{};
 void restore_12byte_jump(TermPatchSlot* slot);
 
 bool is_terminate_caller_foreign() {
+    CONTEXT cap_ctx{};
+    RtlCaptureContext(&cap_ctx);
+    if (find_foreign_caller_on_stack(cap_ctx.Rsp) != 0) {
+        return true;
+    }
+    if (unwind_find_foreign_caller(&cap_ctx, 24, false) != 0) {
+        return true;
+    }
     void* frames[20]{};
     const USHORT count = RtlCaptureStackBackTrace(1, 20, frames, nullptr);
     for (USHORT i = 0; i < count; ++i) {
@@ -584,8 +686,24 @@ void suspend_repeat_rogue_strikers() {
 }
 
 LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
-    if (!guard_active.load(std::memory_order_acquire) || info == nullptr
-            || info->ExceptionRecord == nullptr || info->ContextRecord == nullptr) {
+    if (info == nullptr || info->ExceptionRecord == nullptr || info->ContextRecord == nullptr) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (guard_shutting_down.load(std::memory_order_acquire)) {
+        if (info->ExceptionRecord->ExceptionCode == EXCEPTION_SINGLE_STEP
+                && (info->ContextRecord->Dr6 & 0xFULL) != 0) {
+            info->ContextRecord->Dr0 = 0;
+            info->ContextRecord->Dr1 = 0;
+            info->ContextRecord->Dr2 = 0;
+            info->ContextRecord->Dr3 = 0;
+            info->ContextRecord->Dr7 &= ~0xFFFF00FFULL;
+            info->ContextRecord->Dr6 &= ~0xFULL;
+            info->ContextRecord->EFlags |= 0x10000U;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (!guard_active.load(std::memory_order_acquire)) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     const DWORD exc_code = info->ExceptionRecord->ExceptionCode;
@@ -624,6 +742,12 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
                         PAGE_READWRITE, &old_prot);
                 if (hit_slot >= 0) {
                     atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+                    if (!is_self_tid_authorized(cur_tid) && !is_protected_tid(cur_tid)) {
+                        if (is_foreign_or_anon_exec(static_cast<std::uintptr_t>(ctx->Rip))
+                                || find_foreign_caller_on_stack(ctx->Rsp) != 0) {
+                            record_rogue_strike(cur_tid, 2U);
+                        }
+                    }
                 }
                 ctx->EFlags |= 0x100U;
                 return EXCEPTION_CONTINUE_EXECUTION;
@@ -738,18 +862,18 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
                         || overlaps_metaspace_ro(target_base, target_size)));
         std::uintptr_t caller_ip = 0;
         const bool track_caller = !is_authorized_tid && !is_protected_tid(cur_tid);
-        if (track_caller) {
-            caller_ip = find_foreign_caller_on_stack(ctx->Rsp);
-            if (!block && caller_ip != 0 && target_base >= 0x10000) {
-                const DWORD req_prot = static_cast<DWORD>(ctx->R9 & 0xFFU);
-                const bool requests_access = req_prot == PAGE_READONLY || req_prot == PAGE_READWRITE
-                        || req_prot == PAGE_WRITECOPY || req_prot == PAGE_EXECUTE_READ
-                        || req_prot == PAGE_EXECUTE_READWRITE || req_prot == PAGE_EXECUTE_WRITECOPY;
-                if (requests_access) {
-                    MEMORY_BASIC_INFORMATION tgt_mbi{};
-                    if (VirtualQuery(reinterpret_cast<LPCVOID>(target_base), &tgt_mbi, sizeof(tgt_mbi)) == sizeof(tgt_mbi)
-                            && tgt_mbi.State == MEM_COMMIT && tgt_mbi.Type == MEM_PRIVATE
-                            && (tgt_mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        if (!block && track_caller && target_base >= 0x10000) {
+            const DWORD req_prot = static_cast<DWORD>(ctx->R9 & 0xFFU);
+            const bool requests_access = req_prot == PAGE_READONLY || req_prot == PAGE_READWRITE
+                    || req_prot == PAGE_WRITECOPY || req_prot == PAGE_EXECUTE_READ
+                    || req_prot == PAGE_EXECUTE_READWRITE || req_prot == PAGE_EXECUTE_WRITECOPY;
+            if (requests_access) {
+                MEMORY_BASIC_INFORMATION tgt_mbi{};
+                if (VirtualQuery(reinterpret_cast<LPCVOID>(target_base), &tgt_mbi, sizeof(tgt_mbi)) == sizeof(tgt_mbi)
+                        && tgt_mbi.State == MEM_COMMIT && tgt_mbi.Type == MEM_PRIVATE
+                        && (tgt_mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+                    caller_ip = find_foreign_caller_on_stack(ctx->Rsp);
+                    if (caller_ip != 0) {
                         block = true;
                     }
                 }
@@ -757,6 +881,9 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
         }
         if (block) {
             if (track_caller) {
+                if (caller_ip == 0) {
+                    caller_ip = find_foreign_caller_on_stack(ctx->Rsp);
+                }
                 if (caller_ip == 0 && is_readable_ptr(ctx->Rsp, sizeof(caller_ip))) {
                     std::memcpy(&caller_ip, reinterpret_cast<const void*>(ctx->Rsp), sizeof(caller_ip));
                 }
@@ -830,6 +957,9 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
                 if (in_dr0 != dr0 || in_dr1 != dr1 || in_dr2 != dr2 || in_dr3 != dr3
                         || (in_dr7 & req_enable) != req_enable
                         || (in_dr7 & (0xFULL << 28)) != dr3_rw_len) {
+                    if (!is_protected_tid(cur_tid) && find_foreign_caller_on_stack(ctx->Rsp) != 0) {
+                        record_rogue_strike(cur_tid, 2U);
+                    }
                     if (deny_syscall_stub(ctx)) {
                         atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
                         return EXCEPTION_CONTINUE_EXECUTION;
@@ -848,6 +978,9 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
             const DWORD target_tid = GetThreadId(reinterpret_cast<HANDLE>(ctx->Rcx));
             const bool unverified_term_handle = (target_tid == 0 && GetLastError() == ERROR_ACCESS_DENIED);
             if (unverified_term_handle || is_protected_tid(target_tid)) {
+                if (!is_protected_tid(cur_tid) && find_foreign_caller_on_stack(ctx->Rsp) != 0) {
+                    record_rogue_strike(cur_tid, 2U);
+                }
                 if (deny_syscall_stub(ctx)) {
                     atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
                     return EXCEPTION_CONTINUE_EXECUTION;
@@ -1020,6 +1153,267 @@ void verify_ntdll_stubs_locked() {
     metrics.ntdll_intact = (tampered == 0);
 }
 
+using JvmStopThreadFn = void(JNICALL*)(JNIEnv* env, jobject thread, jobject throwable);
+using JvmSuspendThreadFn = void(JNICALL*)(JNIEnv* env, jobject thread);
+using JvmGetAllThreadsFn = jobjectArray(JNICALL*)(JNIEnv* env, jclass dummy);
+
+struct WinIatSlot {
+    void** slot{nullptr};
+    void* original{nullptr};
+    void* hook{nullptr};
+};
+
+std::vector<WinIatSlot> java_iat_slots;
+std::atomic<JvmStopThreadFn> orig_jvm_stop_thread{nullptr};
+std::atomic<JvmSuspendThreadFn> orig_jvm_suspend_thread{nullptr};
+std::atomic<JvmGetAllThreadsFn> orig_jvm_get_all_threads{nullptr};
+std::atomic<bool> initial_mod_scan_done{false};
+thread_local bool in_java_thread_iat_hook = false;
+
+bool read_java_thread_name(JNIEnv* env, jobject thread_obj, char* out, std::size_t cap) {
+    if (env == nullptr || thread_obj == nullptr || cap == 0 || env->ExceptionCheck()) return false;
+    out[0] = '\0';
+    static std::atomic<jclass> thread_cls_ref{nullptr};
+    static std::atomic<jmethodID> get_name_mid_ref{nullptr};
+    jclass tcls = thread_cls_ref.load(std::memory_order_acquire);
+    if (tcls == nullptr) {
+        jclass local = env->FindClass("java/lang/Thread");
+        if (env->ExceptionCheck()) { env->ExceptionClear(); return false; }
+        if (local != nullptr) {
+            auto global = static_cast<jclass>(env->NewGlobalRef(local));
+            env->DeleteLocalRef(local);
+            if (global != nullptr) {
+                jclass exp = nullptr;
+                if (!thread_cls_ref.compare_exchange_strong(exp, global, std::memory_order_acq_rel)) {
+                    env->DeleteGlobalRef(global);
+                    tcls = exp;
+                } else {
+                    tcls = global;
+                }
+            }
+        }
+    }
+    if (tcls == nullptr) return false;
+    jmethodID mid = get_name_mid_ref.load(std::memory_order_acquire);
+    if (mid == nullptr) {
+        mid = env->GetMethodID(tcls, "getName", "()Ljava/lang/String;");
+        if (env->ExceptionCheck()) { env->ExceptionClear(); return false; }
+        if (mid != nullptr) get_name_mid_ref.store(mid, std::memory_order_release);
+    }
+    if (mid == nullptr) return false;
+    auto jstr = static_cast<jstring>(env->CallObjectMethod(thread_obj, mid));
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return false; }
+    if (jstr == nullptr) return false;
+    const char* chars = env->GetStringUTFChars(jstr, nullptr);
+    if (chars != nullptr) {
+        std::strncpy(out, chars, cap - 1);
+        out[cap - 1] = '\0';
+        env->ReleaseStringUTFChars(jstr, chars);
+    }
+    env->DeleteLocalRef(jstr);
+    return out[0] != '\0';
+}
+
+bool is_protected_java_thread_name(const char* name, bool hide_only_internal) {
+    if (name == nullptr || name[0] == '\0') return false;
+    if (_strnicmp(name, "Nocturne", 8) == 0 || _strnicmp(name, "noc-", 4) == 0) {
+        return true;
+    }
+    if (hide_only_internal) return false;
+    return std::strcmp(name, "main") == 0
+            || std::strcmp(name, "Render thread") == 0
+            || std::strcmp(name, "Server thread") == 0
+            || _strnicmp(name, "Watchdog", 8) == 0;
+}
+
+void JNICALL hooked_jvm_stop_thread(JNIEnv* env, jobject thread_obj, jobject throwable) {
+    JvmStopThreadFn orig = orig_jvm_stop_thread.load(std::memory_order_acquire);
+    if (orig == nullptr) {
+        HMODULE jvm = GetModuleHandleA("jvm.dll");
+        orig = jvm != nullptr ? reinterpret_cast<JvmStopThreadFn>(GetProcAddress(jvm, "JVM_StopThread")) : nullptr;
+    }
+    if (!in_java_thread_iat_hook && env != nullptr && thread_obj != nullptr && !env->ExceptionCheck()) {
+        in_java_thread_iat_hook = true;
+        char name[128]{};
+        const bool got = read_java_thread_name(env, thread_obj, name, sizeof(name));
+        in_java_thread_iat_hook = false;
+        if (got && is_protected_java_thread_name(name, false)) {
+            atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    if (orig != nullptr) orig(env, thread_obj, throwable);
+}
+
+void JNICALL hooked_jvm_suspend_thread(JNIEnv* env, jobject thread_obj) {
+    JvmSuspendThreadFn orig = orig_jvm_suspend_thread.load(std::memory_order_acquire);
+    if (orig == nullptr) {
+        HMODULE jvm = GetModuleHandleA("jvm.dll");
+        orig = jvm != nullptr ? reinterpret_cast<JvmSuspendThreadFn>(GetProcAddress(jvm, "JVM_SuspendThread")) : nullptr;
+    }
+    if (!in_java_thread_iat_hook && env != nullptr && thread_obj != nullptr && !env->ExceptionCheck()) {
+        in_java_thread_iat_hook = true;
+        char name[128]{};
+        const bool got = read_java_thread_name(env, thread_obj, name, sizeof(name));
+        in_java_thread_iat_hook = false;
+        if (got && is_protected_java_thread_name(name, false)) {
+            atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    if (orig != nullptr) orig(env, thread_obj);
+}
+
+jobjectArray JNICALL hooked_jvm_get_all_threads(JNIEnv* env, jclass dummy) {
+    JvmGetAllThreadsFn orig = orig_jvm_get_all_threads.load(std::memory_order_acquire);
+    if (orig == nullptr) {
+        HMODULE jvm = GetModuleHandleA("jvm.dll");
+        orig = jvm != nullptr ? reinterpret_cast<JvmGetAllThreadsFn>(GetProcAddress(jvm, "JVM_GetAllThreads")) : nullptr;
+    }
+    if (orig == nullptr) return nullptr;
+    jobjectArray arr = orig(env, dummy);
+    if (arr == nullptr || env == nullptr || in_java_thread_iat_hook || env->ExceptionCheck()) {
+        return arr;
+    }
+    in_java_thread_iat_hook = true;
+    const jsize len = env->GetArrayLength(arr);
+    if (len > 0 && env->PushLocalFrame(len + 16) == JNI_OK) {
+        std::vector<jobject> kept;
+        kept.reserve(static_cast<std::size_t>(len));
+        bool stripped_any = false;
+        for (jsize i = 0; i < len; ++i) {
+            jobject t = env->GetObjectArrayElement(arr, i);
+            if (t == nullptr) continue;
+            char name[128]{};
+            if (read_java_thread_name(env, t, name, sizeof(name))
+                    && is_protected_java_thread_name(name, true)) {
+                stripped_any = true;
+                continue;
+            }
+            kept.push_back(t);
+        }
+        jobjectArray result = arr;
+        if (stripped_any) {
+            jclass tcls = env->FindClass("java/lang/Thread");
+            if (tcls != nullptr && !env->ExceptionCheck()) {
+                jobjectArray filtered = env->NewObjectArray(static_cast<jsize>(kept.size()), tcls, nullptr);
+                if (filtered != nullptr && !env->ExceptionCheck()) {
+                    for (jsize idx = 0; idx < static_cast<jsize>(kept.size()); ++idx) {
+                        env->SetObjectArrayElement(filtered, idx, kept[static_cast<std::size_t>(idx)]);
+                    }
+                    result = filtered;
+                }
+            }
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+        in_java_thread_iat_hook = false;
+        return static_cast<jobjectArray>(env->PopLocalFrame(result));
+    }
+    in_java_thread_iat_hook = false;
+    return arr;
+}
+
+void install_java_iat_guards_locked() {
+    if (!java_iat_slots.empty()) return;
+    HMODULE java_mod = GetModuleHandleA("java.dll");
+    if (java_mod == nullptr) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(java_mod);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (!is_readable_ptr(base, sizeof(IMAGE_DOS_HEADER)) || dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (!is_readable_ptr(reinterpret_cast<std::uintptr_t>(nt), sizeof(IMAGE_NT_HEADERS64))
+            || nt->Signature != IMAGE_NT_SIGNATURE) {
+        return;
+    }
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (dir.VirtualAddress == 0 || dir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR)) return;
+
+    const auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+    for (; desc->Name != 0; ++desc) {
+        const char* dll_name = reinterpret_cast<const char*>(base + desc->Name);
+        if (_stricmp(dll_name, "jvm.dll") != 0) continue;
+        if (desc->OriginalFirstThunk == 0 || desc->FirstThunk == 0) continue;
+        const auto* orig_thunk = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + desc->OriginalFirstThunk);
+        auto* iat_thunk = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + desc->FirstThunk);
+        for (; orig_thunk->u1.AddressOfData != 0; ++orig_thunk, ++iat_thunk) {
+            if ((orig_thunk->u1.Ordinal & IMAGE_ORDINAL_FLAG64) != 0) continue;
+            const auto* by_name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
+                    base + orig_thunk->u1.AddressOfData);
+            const char* fn_name = reinterpret_cast<const char*>(by_name->Name);
+            void* hook_ptr = nullptr;
+            if (std::strcmp(fn_name, "JVM_StopThread") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_jvm_stop_thread);
+            } else if (std::strcmp(fn_name, "JVM_SuspendThread") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_jvm_suspend_thread);
+            } else if (std::strcmp(fn_name, "JVM_GetAllThreads") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_jvm_get_all_threads);
+            }
+            if (hook_ptr == nullptr) continue;
+            void** slot = reinterpret_cast<void**>(&iat_thunk->u1.Function);
+            void* orig_fn = *slot;
+            if (orig_fn == nullptr || orig_fn == hook_ptr) continue;
+            ScopedSelfProtect auth;
+            DWORD old_prot = 0;
+            if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+                if (hook_ptr == reinterpret_cast<void*>(&hooked_jvm_stop_thread)) {
+                    orig_jvm_stop_thread.store(reinterpret_cast<JvmStopThreadFn>(orig_fn), std::memory_order_release);
+                } else if (hook_ptr == reinterpret_cast<void*>(&hooked_jvm_suspend_thread)) {
+                    orig_jvm_suspend_thread.store(reinterpret_cast<JvmSuspendThreadFn>(orig_fn), std::memory_order_release);
+                } else if (hook_ptr == reinterpret_cast<void*>(&hooked_jvm_get_all_threads)) {
+                    orig_jvm_get_all_threads.store(reinterpret_cast<JvmGetAllThreadsFn>(orig_fn), std::memory_order_release);
+                }
+                *slot = hook_ptr;
+                VirtualProtect(slot, sizeof(void*), old_prot, &old_prot);
+                java_iat_slots.push_back({slot, orig_fn, hook_ptr});
+            }
+        }
+    }
+}
+
+void verify_java_iat_guards_locked() {
+    for (const auto& entry : java_iat_slots) {
+        if (entry.slot == nullptr || *entry.slot == entry.hook) continue;
+        ScopedSelfProtect auth;
+        DWORD old_prot = 0;
+        if (VirtualProtect(entry.slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+            *entry.slot = entry.hook;
+            VirtualProtect(entry.slot, sizeof(void*), old_prot, &old_prot);
+        }
+    }
+}
+
+void restore_java_iat_guards_locked() {
+    for (const auto& entry : java_iat_slots) {
+        if (entry.slot == nullptr || entry.original == nullptr) continue;
+        DWORD old_prot = 0;
+        if (VirtualProtect(entry.slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+            *entry.slot = entry.original;
+            VirtualProtect(entry.slot, sizeof(void*), old_prot, &old_prot);
+        }
+    }
+    java_iat_slots.clear();
+}
+
+void scan_existing_foreign_modules() {
+    if (initial_mod_scan_done.exchange(true, std::memory_order_acq_rel)) return;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) return;
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    const auto self_lo = core_range_base.load(std::memory_order_acquire);
+    const auto self_hi = core_range_end.load(std::memory_order_acquire);
+    if (Module32FirstW(snap, &me)) {
+        do {
+            const auto base = reinterpret_cast<std::uintptr_t>(me.modBaseAddr);
+            const auto end = base + static_cast<std::uintptr_t>(me.modBaseSize);
+            if (self_lo != 0 && base >= self_lo && base < self_hi) continue;
+            if (is_whitelisted_dll_wide(me.szExePath, me.szModule)) continue;
+            register_foreign_mod_span(base, end);
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+}
+
 void audit_locked() {
     if (metrics.text_baseline_ready) {
         bool regions_ok = false;
@@ -1029,6 +1423,7 @@ void audit_locked() {
         if (!match) ++metrics.text_tamper_count;
     }
     verify_ntdll_stubs_locked();
+    verify_java_iat_guards_locked();
 }
 
 std::atomic<std::uintptr_t> arm_epoch{1};
@@ -1187,11 +1582,15 @@ void init_win_guard(jvmtiEnv* runtime_env, void* anchor_fn, std::uintptr_t jvm_b
         jvm_ro_ranges.clear();
     }
     if (extreme_enabled && !deferred && ldr_dll_cookie == nullptr && ntdll != nullptr) {
+        scan_existing_foreign_modules();
         auto reg_ldr = reinterpret_cast<LdrRegisterDllNotificationFn>(
                 GetProcAddress(ntdll, "LdrRegisterDllNotification"));
         if (reg_ldr != nullptr) {
             reg_ldr(0, ldr_dll_callback, nullptr, &ldr_dll_cookie);
         }
+    }
+    if (extreme_enabled && !deferred) {
+        install_java_iat_guards_locked();
     }
     if (extreme_enabled && !deferred && !metrics.veh_armed) {
         if (ntdll != nullptr) {
@@ -1218,6 +1617,7 @@ void init_win_guard(jvmtiEnv* runtime_env, void* anchor_fn, std::uintptr_t jvm_b
         }
         if (veh_handle != nullptr) {
             record_protected_tid(GetCurrentThreadId());
+            guard_shutting_down.store(false, std::memory_order_release);
             guard_active.store(true, std::memory_order_release);
             need_initial_arm = true;
             metrics.veh_armed = true;
@@ -1273,7 +1673,7 @@ void audit_win_guard() {
 }
 
 void arm_current_thread() {
-    if (!guard_active.load(std::memory_order_acquire)) return;
+    if (!guard_active.load(std::memory_order_acquire) || guard_shutting_down.load(std::memory_order_acquire)) return;
     const DWORD slot = arm_tls_slot();
     const std::uintptr_t epoch = arm_epoch.load(std::memory_order_acquire);
     if (slot != TLS_OUT_OF_INDEXES
@@ -1299,7 +1699,7 @@ void shutdown_win_guard() {
     HANDLE event_to_close = nullptr;
     {
         std::lock_guard<std::mutex> lock(guard_mutex);
-        guard_active.store(false, std::memory_order_release);
+        guard_shutting_down.store(true, std::memory_order_release);
         dr0_protect_addr.store(0, std::memory_order_release);
         dr1_write_addr.store(0, std::memory_order_release);
         dr2_setctx_addr.store(0, std::memory_order_release);
@@ -1339,6 +1739,7 @@ void shutdown_win_guard() {
     }
     arm_all_process_threads();
     std::lock_guard<std::mutex> lock(guard_mutex);
+    guard_active.store(false, std::memory_order_release);
     if (!thread_exited) {
         if (watchdog_thread == nullptr) watchdog_thread = thread_to_join;
         if (watchdog_stop_event == nullptr) watchdog_stop_event = event_to_close;
@@ -1349,6 +1750,7 @@ void shutdown_win_guard() {
     }
     restore_12byte_jump(&k32_exit_proc_patch);
     restore_12byte_jump(&nt_term_proc_patch);
+    restore_java_iat_guards_locked();
     if (ldr_dll_cookie != nullptr) {
         HMODULE ntdll = GetModuleHandleA("ntdll.dll");
         if (ntdll != nullptr) {

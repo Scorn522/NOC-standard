@@ -432,14 +432,27 @@ void install_if_loaded_locked() {
         }
     }
     snapshot_swap_prologue_locked("gdi32.dll", "SwapBuffers");
+    snapshot_swap_prologue_locked("gdi32.dll", "BitBlt");
+    snapshot_swap_prologue_locked("gdi32.dll", "StretchBlt");
+    snapshot_swap_prologue_locked("gdi32.dll", "SetPixel");
     snapshot_swap_prologue_locked("opengl32.dll", "wglSwapBuffers");
     snapshot_swap_prologue_locked("opengl32.dll", "wglMakeCurrent");
+    snapshot_swap_prologue_locked("opengl32.dll", "wglGetCurrentContext");
     snapshot_swap_prologue_locked("opengl32.dll", "glDrawElements");
     snapshot_swap_prologue_locked("opengl32.dll", "glDrawArrays");
+    snapshot_swap_prologue_locked("opengl32.dll", "glDrawBuffer");
+    snapshot_swap_prologue_locked("opengl32.dll", "glFlush");
     snapshot_swap_prologue_locked("opengl32.dll", "glClear");
     snapshot_swap_prologue_locked("user32.dll", "ShowCursor");
     snapshot_swap_prologue_locked("user32.dll", "ClipCursor");
     snapshot_swap_prologue_locked("user32.dll", "SetCursor");
+    snapshot_swap_prologue_locked("user32.dll", "EnableWindow");
+    snapshot_swap_prologue_locked("user32.dll", "FillRect");
+    snapshot_swap_prologue_locked("user32.dll", "SetWindowLongPtrA");
+    snapshot_swap_prologue_locked("user32.dll", "SetWindowLongPtrW");
+    snapshot_swap_prologue_locked("msimg32.dll", "AlphaBlend");
+    snapshot_swap_prologue_locked("glfw.dll", "glfwCreateWindow");
+    snapshot_swap_prologue_locked("glfw3.dll", "glfwCreateWindow");
 }
 
 }  // namespace

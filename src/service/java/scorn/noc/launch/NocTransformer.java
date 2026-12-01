@@ -13,6 +13,7 @@ import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.FrameNode;
+import org.objectweb.asm.tree.IincInsnNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.IntInsnNode;
@@ -32,12 +33,31 @@ final class NocTransformer implements Opcodes {
     private static final Logger LOGGER = LoggerFactory.getLogger(NocTransformer.class);
     private static volatile boolean standardGuards;
     private static final ConcurrentHashMap<String, Boolean> ENTITY_HIERARCHY = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Boolean> BOSS_EVENT_HIERARCHY = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Boolean> LEVEL_HIERARCHY = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, String> SUPER_NAME_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, java.util.Set<String>> HEALTH_DELEGATES_BY_OWNER =
+            new ConcurrentHashMap<>();
+    private static final String ENTITY_DATA_ACCESSOR_DESC = "Lnet/minecraft/network/syncher/EntityDataAccessor;";
+    private static final ConcurrentHashMap<String, List<FieldRefSpec>> HEALTH_ACCESSORS_BY_OWNER =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, List<FieldRefSpec>> HEALTH_FIELDS_BY_OWNER =
+            new ConcurrentHashMap<>();
+    private static final java.util.Set<String> HEALTH_BRIDGE_OWNERS = ConcurrentHashMap.newKeySet();
+    private static final String HEALTH_BRIDGE_METHOD = "noc$syncHealthBridge";
+
+    private record FieldRefSpec(String owner, String name, String desc) {
+        String key() {
+            return owner + "." + name + ":" + desc;
+        }
+    }
 
     static void enableStandardGuards() {
         standardGuards = true;
     }
 
     static {
+        LaunchPipelineReplay.publishHelpers();
         for (String base : new String[]{
                 "net/minecraft/world/entity/Entity",
                 "net/minecraft/world/entity/LivingEntity",
@@ -77,6 +97,11 @@ final class NocTransformer implements Opcodes {
             "net/minecraft/client/renderer/MultiBufferSource$BufferSource",
             "net/minecraft/client/gui/components/BossHealthOverlay",
             "net/minecraft/world/level/entity/EntityLookup", "net/minecraft/world/level/entity/EntitySection",
+            "net/minecraft/world/level/entity/EntitySectionStorage",
+            "net/minecraft/commands/arguments/selector/EntitySelector",
+            "net/minecraft/client/renderer/LevelRenderer",
+            "net/minecraft/client/gui/Gui",
+            "net/minecraft/client/KeyboardHandler",
             "net/minecraft/world/level/entity/LevelEntityGetterAdapter",
             "net/minecraft/world/level/entity/PersistentEntitySectionManager",
             "net/minecraft/world/level/entity/TransientEntitySectionManager",
@@ -122,10 +147,34 @@ final class NocTransformer implements Opcodes {
         return writer.toByteArray();
     }
 
+    static byte[] guardEarlyClass(String name, byte[] source) {
+        if (name == null || source == null || !standardGuards) {
+            return null;
+        }
+        ClassReader reader = new ClassReader(source);
+        String actualName = reader.getClassName();
+        if (actualName == null) {
+            return null;
+        }
+        ClassNode node = new ClassNode();
+        reader.accept(node, 0);
+        if (!guardDynamicInstrumentation(node, false)) {
+            return null;
+        }
+        ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+        node.accept(writer);
+        return writer.toByteArray();
+    }
+
     static boolean transformNode(ClassNode node, String name, boolean rewriting, byte[] firstLoad) {
-        if (rewriting && firstLoad != null && "net/minecraft/client/Minecraft".equals(name)) {
+        if (name != null && node.superName != null) {
+            SUPER_NAME_CACHE.putIfAbsent(name, node.superName);
+        }
+        if (rewriting && "net/minecraft/client/Minecraft".equals(name)) {
             restoreClientBodies(node, firstLoad);
         }
+        boolean downgradedAllSuper = LaunchPipelineReplay.isAllSuperTarget(name)
+                && LaunchPipelineReplay.allSuperDowngrade(node);
         boolean changed = true;
         // Hidden classes cannot be linked by name from LambdaMetafactory-generated helpers.
         switch (name) {
@@ -136,6 +185,11 @@ final class NocTransformer implements Opcodes {
             case "net/minecraft/world/level/Level" -> level(node);
             case "net/minecraft/client/Minecraft" -> client(node);
             case "net/minecraft/client/renderer/entity/EntityRenderDispatcher" -> renderer(node);
+            case "net/minecraft/client/renderer/LevelRenderer" -> levelRenderer(node);
+            case "net/minecraft/client/gui/Gui" -> gui(node);
+            case "net/minecraft/client/KeyboardHandler" -> keyboardHandler(node);
+            case "net/minecraft/commands/arguments/selector/EntitySelector" -> entitySelector(node);
+            case "net/minecraft/world/level/entity/EntitySectionStorage" -> sectionStorage(node);
             case "net/minecraft/client/renderer/entity/EntityRenderer" -> entityRenderer(node);
             case "net/minecraft/client/renderer/entity/LivingEntityRenderer" -> livingEntityRenderer(node);
             case "net/minecraft/client/renderer/MultiBufferSource$BufferSource" -> bufferSource(node);
@@ -175,6 +229,7 @@ final class NocTransformer implements Opcodes {
                 changed = guardDirectScreenAccess(node);
                 changed |= guardDynamicInstrumentation(node);
                 changed |= guardForeignUnsafeCalls(node);
+                changed |= guardForeignInventoryMutations(node);
                 if ("net/minecraft/client/gui/screens/DeathScreen".equals(name)
                         || "net/minecraft/client/gui/screens/DeathScreen".equals(node.superName)) {
                     changed |= deathScreen(node);
@@ -182,6 +237,13 @@ final class NocTransformer implements Opcodes {
                 if (isEntityHierarchy(node.name, node.superName)) {
                     changed |= entitySubclass(node);
                 }
+                if (isBossEventSubclass(node.name, node.superName)) {
+                    changed |= guardCustomBossEvent(node);
+                }
+                if (isLevelHierarchy(node.name, node.superName)) {
+                    changed |= levelSubclass(node);
+                }
+                changed |= downgradedAllSuper;
             }
         }
         if (changed && "net/minecraft/client/Minecraft".equals(name)) {
@@ -200,15 +262,32 @@ final class NocTransformer implements Opcodes {
     }
 
     private static void restoreClientBodies(ClassNode node, byte[] firstLoad) {
+        if (firstLoad == null) {
+            firstLoad = LaunchPipelineReplay.replayPluginsOnly(node.name, Thread.currentThread().getContextClassLoader());
+        }
+        if (firstLoad == null || firstLoad.length < 16) return;
         ClassNode baseline = new ClassNode();
         new ClassReader(firstLoad).accept(baseline, 0);
         for (MethodNode target : node.methods) {
             if (!(target.name.equals("tick") || target.name.equals("m_91398_")
                     || target.name.equals("runTick") || target.name.equals("m_91383_")
-                    || target.name.equals("setScreen") || target.name.equals("m_91152_"))) continue;
+                    || target.name.equals("setScreen") || target.name.equals("m_91152_")
+                    || target.name.equals("forceSetScreen") || target.name.equals("m_91346_")
+                    || target.name.equals("setOverlay") || target.name.equals("m_91150_")
+                    || target.name.equals("handleKeybinds") || target.name.equals("m_91279_")
+                    || target.name.equals("startAttack") || target.name.equals("m_202354_"))) continue;
             AbstractInsnNode first = opcode(target.instructions.getFirst(), true);
-            if (first == null || first.getOpcode() != RETURN) continue;
-            MethodNode original = method(baseline, target.name, target.name, target.desc);
+            if (first == null) continue;
+            boolean stubbedVoid = first.getOpcode() == RETURN;
+            boolean stubbedConstRet = false;
+            if ((first.getOpcode() >= ICONST_M1 && first.getOpcode() <= ICONST_5)
+                    || first.getOpcode() == ACONST_NULL) {
+                AbstractInsnNode second = opcode(first.getNext(), true);
+                stubbedConstRet = second != null && (second.getOpcode() == IRETURN || second.getOpcode() == ARETURN);
+            }
+            if (!stubbedVoid && !stubbedConstRet) continue;
+            MethodNode original = optionalMethod(baseline, target.name, target.name, target.desc);
+            if (original == null) continue;
             target.instructions = original.instructions;
             target.tryCatchBlocks = original.tryCatchBlocks;
             target.localVariables = original.localVariables;
@@ -291,6 +370,25 @@ final class NocTransformer implements Opcodes {
                     new VarInsnNode(ALOAD, 0), new VarInsnNode(DLOAD, 1),
                     new VarInsnNode(DLOAD, 3), new VarInsnNode(DLOAD, 5));
         }
+        MethodNode lerpMotion = optionalMethod(node, "lerpMotion", "m_6001_", "(DDD)V");
+        if (lerpMotion != null) {
+            guard(lerpMotion, null, "guardFiniteMotion", "(" + ENTITY + "DDD)Z", RETURN,
+                    new VarInsnNode(ALOAD, 0), new VarInsnNode(DLOAD, 1),
+                    new VarInsnNode(DLOAD, 3), new VarInsnNode(DLOAD, 5));
+        }
+        MethodNode teleportDdd = optionalMethod(node, "teleportTo", "m_6021_", "(DDD)V");
+        if (teleportDdd != null) {
+            guard(teleportDdd, null, "guardForeignTeleport", "(" + ENTITY + "DDD)Z", RETURN,
+                    new VarInsnNode(ALOAD, 0), new VarInsnNode(DLOAD, 1),
+                    new VarInsnNode(DLOAD, 3), new VarInsnNode(DLOAD, 5));
+        }
+        MethodNode teleportFull = optionalMethod(node, "teleportTo", "m_264318_",
+                "(Lnet/minecraft/server/level/ServerLevel;DDDLjava/util/Set;FF)Z");
+        if (teleportFull != null) {
+            guard(teleportFull, null, "guardForeignTeleport", "(" + ENTITY + "DDD)Z", IRETURN,
+                    new VarInsnNode(ALOAD, 0), new VarInsnNode(DLOAD, 2),
+                    new VarInsnNode(DLOAD, 4), new VarInsnNode(DLOAD, 6));
+        }
         MethodNode restore = method(node, "restoreFrom", "m_20361_", "(" + ENTITY + ")V");
         if (!startsWithCall(restore, NOC + "RevivalLinks", "retireReplacement", "(" + ENTITY + ENTITY + ")Z")) {
             InsnList code = new InsnList();
@@ -328,6 +426,37 @@ final class NocTransformer implements Opcodes {
             guard(setAbs, null, "guardAbsorption", "(" + ENTITY + "F)Z", RETURN,
                     new VarInsnNode(ALOAD, 0), new VarInsnNode(FLOAD, 1));
         }
+        MethodNode isImmobile = optionalMethod(node, "isImmobile", "m_6107_", "()Z");
+        if (isImmobile != null) {
+            guard(isImmobile, "holder.immobile.woven", "guardImmobile", "(" + ENTITY + ")Z", IRETURN,
+                    new VarInsnNode(ALOAD, 0));
+        }
+        for (MethodNode swing : new MethodNode[]{
+                optionalMethod(node, "swing", "m_6674_", "(Lnet/minecraft/world/InteractionHand;)V"),
+                optionalMethod(node, "swing", "m_21011_", "(Lnet/minecraft/world/InteractionHand;Z)V")}) {
+            if (swing != null) {
+                guard(swing, "holder.swing.woven", "guardHolderSwing", "(" + ENTITY + ")Z", RETURN,
+                        new VarInsnNode(ALOAD, 0));
+            }
+        }
+        String mobEffectDesc = "(Lnet/minecraft/world/effect/MobEffectInstance;)Z";
+        String mobEffectHookDesc = "(" + ENTITY + "Lnet/minecraft/world/effect/MobEffectInstance;)Z";
+        for (MethodNode m : new MethodNode[]{
+                optionalMethod(node, "canBeAffected", "m_7301_", mobEffectDesc),
+                optionalMethod(node, "addEffect", "m_7292_", mobEffectDesc),
+                optionalMethod(node, "addEffect", "m_147207_",
+                        "(Lnet/minecraft/world/effect/MobEffectInstance;" + ENTITY + ")Z")}) {
+            if (m != null) {
+                guard(m, "holder.harmful_effect.woven", "guardHarmfulEffect", mobEffectHookDesc, IRETURN,
+                        new VarInsnNode(ALOAD, 0), new VarInsnNode(ALOAD, 1));
+            }
+        }
+        MethodNode forceAddEffect = optionalMethod(node, "forceAddEffect", "m_147215_",
+                "(Lnet/minecraft/world/effect/MobEffectInstance;" + ENTITY + ")V");
+        if (forceAddEffect != null) {
+            guard(forceAddEffect, "holder.force_harmful_effect.woven", "guardHarmfulEffect", mobEffectHookDesc,
+                    RETURN, new VarInsnNode(ALOAD, 0), new VarInsnNode(ALOAD, 1));
+        }
         MethodNode getMaxHealth = optionalMethod(node, "getMaxHealth", "m_21233_", "()F");
         if (getMaxHealth != null && !startsWithMarker(getMaxHealth, "owner.getMaxHealth")) {
             getMaxHealth.instructions.insert(marker("owner.getMaxHealth"));
@@ -353,6 +482,9 @@ final class NocTransformer implements Opcodes {
                 }
             }
             wrapHolderFloatNpeShield(node, getHealth, "recoverHolderHealthOnNpe");
+        }
+        if (getHealth != null) {
+            guardRetiredZeroFloat(getHealth);
         }
         guardRetired(method(node, "tick", "m_8119_", "()V"), RETURN);
         guardRetiredBoolean(method(node, "isAlive", "m_6084_", "()Z"), false);
@@ -393,7 +525,8 @@ final class NocTransformer implements Opcodes {
         return internalName.startsWith("java/") || internalName.startsWith("jdk/")
                 || internalName.startsWith("sun/") || internalName.startsWith("net/minecraft/")
                 || internalName.startsWith("net/minecraftforge/") || internalName.startsWith("com/mojang/")
-                || internalName.startsWith("scorn/noc/") || internalName.startsWith("cpw/mods/")
+                || internalName.startsWith("scorn/noc/") || internalName.startsWith("scorn/noc/runtime/")
+                || internalName.startsWith("cpw/mods/")
                 || internalName.startsWith("io/netty/") || internalName.startsWith("it/unimi/")
                 || internalName.startsWith("org/lwjgl/") || internalName.startsWith("org/objectweb/")
                 || internalName.startsWith("org/spongepowered/") || internalName.startsWith("com/google/")
@@ -443,11 +576,73 @@ final class NocTransformer implements Opcodes {
         for (MethodNode m : node.methods) {
             if ((m.access & (ACC_ABSTRACT | ACC_NATIVE)) != 0 || m.instructions.size() == 0) continue;
             for (AbstractInsnNode insn : m.instructions.toArray()) {
-                if (insn instanceof MethodInsnNode call && call.getOpcode() == INVOKEVIRTUAL
-                        && ("sun/misc/Unsafe".equals(call.owner) || "jdk/internal/misc/Unsafe".equals(call.owner))) {
-                    String mappedDesc = matchUnsafeWrapperDesc(call.name, call.desc);
-                    if (mappedDesc != null) {
-                        m.instructions.set(insn, invoke(HOOKS, "unsafe_" + call.name, mappedDesc));
+                if (insn instanceof MethodInsnNode call) {
+                    if (call.getOpcode() == INVOKEVIRTUAL
+                            && ("sun/misc/Unsafe".equals(call.owner) || "jdk/internal/misc/Unsafe".equals(call.owner))) {
+                        String mappedDesc = matchUnsafeWrapperDesc(call.name, call.desc);
+                        if (mappedDesc != null) {
+                            m.instructions.set(insn, invoke(HOOKS, "unsafe_" + call.name, mappedDesc));
+                            modified = true;
+                        }
+                    } else if (("net/minecraftforge/eventbus/api/IEventBus".equals(call.owner)
+                            || "net/minecraftforge/eventbus/EventBus".equals(call.owner))) {
+                        if ("unregister".equals(call.name) && "(Ljava/lang/Object;)V".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "safeEventBusUnregister",
+                                    "(Ljava/lang/Object;Ljava/lang/Object;)V"));
+                            modified = true;
+                        } else if ("shutdown".equals(call.name) && "()V".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "safeEventBusShutdown",
+                                    "(Ljava/lang/Object;)V"));
+                            modified = true;
+                        }
+                    }
+                }
+            }
+        }
+        return modified;
+    }
+
+    private static boolean guardForeignInventoryMutations(ClassNode node) {
+        if (node == null || isTrustedUnsafeCaller(node.name)) return false;
+        String playerCls = "net/minecraft/world/entity/player/Player";
+        String invCls = "net/minecraft/world/entity/player/Inventory";
+        String invDesc = "L" + invCls + ";";
+        String nonNullListCls = "net/minecraft/core/NonNullList";
+        String nonNullListDesc = "L" + nonNullListCls + ";";
+        boolean modified = false;
+        for (MethodNode m : node.methods) {
+            if ((m.access & (ACC_ABSTRACT | ACC_NATIVE)) != 0 || m.instructions.size() == 0) continue;
+            for (AbstractInsnNode insn : m.instructions.toArray()) {
+                if (insn.getOpcode() == PUTFIELD && insn instanceof FieldInsnNode field) {
+                    if (playerCls.equals(field.owner)
+                            && ("f_36093_".equals(field.name) || "inventory".equals(field.name))
+                            && invDesc.equals(field.desc)) {
+                        m.instructions.set(insn, invoke(HOOKS, "guardedPutPlayerInventory",
+                                "(L" + playerCls + ";" + invDesc + ")V"));
+                        modified = true;
+                    } else if (invCls.equals(field.owner) && nonNullListDesc.equals(field.desc)) {
+                        int kind = -1;
+                        if ("f_35974_".equals(field.name) || "items".equals(field.name)) kind = 0;
+                        else if ("f_35975_".equals(field.name) || "armor".equals(field.name)) kind = 1;
+                        else if ("f_35976_".equals(field.name) || "offhand".equals(field.name)) kind = 2;
+                        if (kind >= 0) {
+                            m.instructions.insertBefore(insn, new InsnNode(ICONST_0 + kind));
+                            m.instructions.set(insn, invoke(HOOKS, "guardedPutInventoryList",
+                                    "(" + invDesc + nonNullListDesc + "I)V"));
+                            modified = true;
+                        }
+                    } else if (invCls.equals(field.owner)
+                            && ("f_35979_".equals(field.name) || "compartments".equals(field.name))
+                            && "Ljava/util/List;".equals(field.desc)) {
+                        m.instructions.set(insn, invoke(HOOKS, "guardedPutInventoryCompartments",
+                                "(" + invDesc + "Ljava/util/List;)V"));
+                        modified = true;
+                    }
+                } else if (insn instanceof MethodInsnNode call && "clear".equals(call.name) && "()V".equals(call.desc)) {
+                    if ((call.getOpcode() == INVOKEVIRTUAL && nonNullListCls.equals(call.owner))
+                            || (call.getOpcode() == INVOKEINTERFACE && "java/util/List".equals(call.owner)
+                                    && isEntityHierarchy(node.name, node.superName))) {
+                        m.instructions.set(insn, invoke(HOOKS, "guardedClearList", "(Ljava/util/List;)V"));
                         modified = true;
                     }
                 }
@@ -492,6 +687,8 @@ final class NocTransformer implements Opcodes {
         if (aiStep != null) changed |= guardRetired(aiStep, RETURN);
         MethodNode unset = optionalMethod(node, "unsetRemoved", "m_146912_", "()V");
         if (unset != null) changed |= guardRetired(unset, RETURN);
+        MethodNode onRemovedFromWorld = optionalMethod(node, "onRemovedFromWorld", "onRemovedFromWorld", "()V");
+        if (onRemovedFromWorld != null) changed |= guardRetired(onRemovedFromWorld, RETURN);
         MethodNode alive = optionalMethod(node, "isAlive", "m_6084_", "()Z");
         if (alive != null) changed |= guardRetiredBoolean(alive, false);
         MethodNode removed = optionalMethod(node, "isRemoved", "m_213877_", "()Z");
@@ -503,6 +700,10 @@ final class NocTransformer implements Opcodes {
             changed |= guardRetiredZeroFloat(getHealth);
             changed |= filterHolderFloatReturn(getHealth, "owner.getHealth", "filterHolderHealth");
             wrapHolderFloatNpeShield(node, getHealth, "recoverHolderHealthOnNpe");
+        }
+        if (isCustomNonVanillaEntity(node.name)) {
+            changed |= guardHealthDelegates(node, getHealth);
+            changed |= weaveHealthWriteBridge(node);
         }
         MethodNode getMaxHealth = optionalMethod(node, "getMaxHealth", "m_21233_", "()F");
         if (getMaxHealth != null) {
@@ -546,6 +747,42 @@ final class NocTransformer implements Opcodes {
         if (setAbs != null) {
             changed |= guard(setAbs, null, "guardAbsorption", "(" + ENTITY + "F)Z", RETURN,
                     new VarInsnNode(ALOAD, 0), new VarInsnNode(FLOAD, 1));
+        }
+        for (MethodNode swing : new MethodNode[]{
+                optionalMethod(node, "swing", "m_6674_", "(Lnet/minecraft/world/InteractionHand;)V"),
+                optionalMethod(node, "swing", "m_21011_", "(Lnet/minecraft/world/InteractionHand;Z)V")}) {
+            if (swing != null) {
+                changed |= guard(swing, "holder.swing.woven", "guardHolderSwing", "(" + ENTITY + ")Z", RETURN,
+                        new VarInsnNode(ALOAD, 0));
+            }
+        }
+        if (isCustomNonVanillaEntity(node.name)) {
+            MethodNode getId = optionalMethod(node, "getId", "m_19879_", "()I");
+            if (getId != null && !startsWithMarker(getId, "noc.raw_id")) {
+                getId.instructions.insert(marker("noc.raw_id"));
+                for (AbstractInsnNode insn : getId.instructions.toArray()) {
+                    if (insn.getOpcode() == IRETURN) {
+                        InsnList wrap = new InsnList();
+                        append(wrap, new VarInsnNode(ALOAD, 0), new InsnNode(SWAP),
+                                invoke(HOOKS, "filterEntityId", "(" + ENTITY + "I)I"));
+                        getId.instructions.insertBefore(insn, wrap);
+                    }
+                }
+                changed = true;
+            }
+            MethodNode getUuid = optionalMethod(node, "getUUID", "m_20148_", "()Ljava/util/UUID;");
+            if (getUuid != null && !startsWithMarker(getUuid, "noc.raw_uuid")) {
+                getUuid.instructions.insert(marker("noc.raw_uuid"));
+                for (AbstractInsnNode insn : getUuid.instructions.toArray()) {
+                    if (insn.getOpcode() == ARETURN) {
+                        InsnList wrap = new InsnList();
+                        append(wrap, new VarInsnNode(ALOAD, 0), new InsnNode(SWAP),
+                                invoke(HOOKS, "filterEntityUuid", "(" + ENTITY + "Ljava/util/UUID;)Ljava/util/UUID;"));
+                        getUuid.instructions.insertBefore(insn, wrap);
+                    }
+                }
+                changed = true;
+            }
         }
         changed |= holderLife(node);
         changed |= isolation(node);
@@ -745,6 +982,18 @@ final class NocTransformer implements Opcodes {
             guardOn(setScreen, combat, null, "guardSetScreen", "(Lnet/minecraft/client/gui/screens/Screen;)Z",
                     RETURN, new VarInsnNode(ALOAD, 1));
         }
+        MethodNode forceSetScreen = optionalMethod(node, "forceSetScreen", "m_91346_",
+                "(Lnet/minecraft/client/gui/screens/Screen;)V");
+        if (forceSetScreen != null) {
+            guardOn(forceSetScreen, combat, null, "guardSetScreen", "(Lnet/minecraft/client/gui/screens/Screen;)Z",
+                    RETURN, new VarInsnNode(ALOAD, 1));
+        }
+        MethodNode setOverlay = optionalMethod(node, "setOverlay", "m_91150_",
+                "(Lnet/minecraft/client/gui/screens/Overlay;)V");
+        if (setOverlay != null) {
+            guardOn(setOverlay, HOOKS, null, "guardClientSetOverlay", "(Ljava/lang/Object;)Z",
+                    RETURN, new VarInsnNode(ALOAD, 1));
+        }
         MethodNode startAttack = optionalMethod(node, "startAttack", "m_202354_", "()Z");
         if (startAttack != null) {
             guardOn(startAttack, HOOKS, null, "guardClientAttack", "()Z", IRETURN);
@@ -754,6 +1003,61 @@ final class NocTransformer implements Opcodes {
             appendCallBeforeReturns(handleKeybinds, HOOKS, "onClientKeybindActivity", "(Ljava/lang/Object;)V");
         }
         wrapMainThreadExceptionShield(node, frame);
+    }
+
+    private static void levelRenderer(ClassNode node) {
+        String desc = "(" + ENTITY + "DDDFLcom/mojang/blaze3d/vertex/PoseStack;"
+                + "Lnet/minecraft/client/renderer/MultiBufferSource;)V";
+        MethodNode renderEntity = optionalMethod(node, "renderEntity", "m_109517_", desc);
+        if (renderEntity != null) {
+            guardOn(renderEntity, NOC + "ClientCombat", null, "suppressRender", "(" + ENTITY + ")Z",
+                    RETURN, new VarInsnNode(ALOAD, 1));
+        }
+    }
+
+    private static void gui(ClassNode node) {
+        MethodNode renderHealth = optionalMethod(node, "renderPlayerHealth", "m_280173_",
+                "(Lnet/minecraft/client/gui/GuiGraphics;)V");
+        if (renderHealth != null && !startsWithCall(renderHealth, HOOKS, "onClientRenderPlayerHealth", "()V")) {
+            renderHealth.instructions.insert(invoke(HOOKS, "onClientRenderPlayerHealth", "()V"));
+        }
+        MethodNode renderHearts = optionalMethod(node, "renderHearts", "m_168688_",
+                "(Lnet/minecraft/client/gui/GuiGraphics;Lnet/minecraft/world/entity/player/Player;IIIIFIIIZ)V");
+        if (renderHearts != null && !startsWithCall(renderHearts, HOOKS, "onClientRenderPlayerHealth", "()V")) {
+            renderHearts.instructions.insert(invoke(HOOKS, "onClientRenderPlayerHealth", "()V"));
+        }
+    }
+
+    private static void keyboardHandler(ClassNode node) {
+        MethodNode keyPress = optionalMethod(node, "keyPress", "m_90893_", "(JIIII)V");
+        if (keyPress != null) {
+            appendCallBeforeReturns(keyPress, HOOKS, "onClientKeybindActivity", "(Ljava/lang/Object;)V");
+        }
+    }
+
+    private static void entitySelector(ClassNode node) {
+        String desc = "(Lnet/minecraft/commands/CommandSourceStack;)Ljava/util/List;";
+        for (MethodNode m : new MethodNode[]{
+                optionalMethod(node, "findEntities", "m_121160_", desc),
+                optionalMethod(node, "findEntitiesRaw", "m_245733_", desc)}) {
+            if (m != null) {
+                filter(m, "selector.entities", "filterEntityList", "Ljava/util/List;");
+            }
+        }
+    }
+
+    private static void sectionStorage(ClassNode node) {
+        MethodNode getByAabb = optionalMethod(node, "getEntities", "m_261111_",
+                "(Lnet/minecraft/world/phys/AABB;Lnet/minecraft/util/AbortableIterationConsumer;)V");
+        if (getByAabb != null) {
+            wrapConsumerParam(getByAabb, 2);
+        }
+        MethodNode getByType = optionalMethod(node, "getEntities", "m_261191_",
+                "(Lnet/minecraft/world/level/entity/EntityTypeTest;Lnet/minecraft/world/phys/AABB;"
+                        + "Lnet/minecraft/util/AbortableIterationConsumer;)V");
+        if (getByType != null) {
+            wrapConsumerParam(getByType, 3);
+        }
     }
 
     private static void appendCallBeforeReturns(MethodNode method, String owner, String name, String desc) {
@@ -1047,6 +1351,24 @@ final class NocTransformer implements Opcodes {
                     new VarInsnNode(ASTORE, 1));
             assignValues.instructions.insert(head);
         }
+        MethodNode getMethod = optionalMethod(node, "get", "m_135370_",
+                "(" + accessor + ")Ljava/lang/Object;");
+        if (getMethod != null && !startsWithMarker(getMethod, "holder.synched_get.woven")) {
+            getMethod.instructions.insert(marker("holder.synched_get.woven"));
+            int valSlot = getMethod.maxLocals++;
+            for (AbstractInsnNode insn : getMethod.instructions.toArray()) {
+                if (insn.getOpcode() == ARETURN) {
+                    InsnList filter = new InsnList();
+                    append(filter, new VarInsnNode(ASTORE, valSlot),
+                            new VarInsnNode(ALOAD, 0),
+                            new VarInsnNode(ALOAD, 1),
+                            new VarInsnNode(ALOAD, valSlot),
+                            invoke(HOOKS, "filterSynchedDataGet",
+                                    "(" + data + accessor + "Ljava/lang/Object;)Ljava/lang/Object;"));
+                    getMethod.instructions.insertBefore(insn, filter);
+                }
+            }
+        }
     }
 
     private static void dataItem(ClassNode node) {
@@ -1264,6 +1586,61 @@ final class NocTransformer implements Opcodes {
         return false;
     }
 
+    private static boolean isTamperMethod(ClassNode owner, MethodNode m) {
+        if ("cpw/mods/modlauncher/LaunchPluginHandler".equals(owner.superName)) {
+            return true;
+        }
+        boolean hasInternalUnsafe = false;
+        boolean hasModuleConfig = false;
+        boolean hasNameToModule = false;
+        boolean hasModulesField = false;
+        boolean hasCompletedLayers = false;
+        boolean hasModuleLayerHandler = false;
+        boolean hasTransformationServicesHandler = false;
+        boolean hasServiceLookup = false;
+        boolean hasLaunchPlugins = false;
+        boolean hasPlugins = false;
+        boolean usesLowLevelHandle = false;
+        for (AbstractInsnNode insn : m.instructions) {
+            if (insn instanceof LdcInsnNode ldc && ldc.cst instanceof org.objectweb.asm.Type t
+                    && "java/lang/module/Configuration".equals(t.getInternalName())) {
+                hasModuleConfig = true;
+            } else if (insn instanceof LdcInsnNode ldc && ldc.cst instanceof String s) {
+                if ("jdk.internal.misc.Unsafe".equals(s) || "jdk/internal/misc/Unsafe".equals(s)) {
+                    hasInternalUnsafe = true;
+                } else if ("java.lang.module.Configuration".equals(s) || "java/lang/module/Configuration".equals(s)) {
+                    hasModuleConfig = true;
+                } else if ("nameToModule".equals(s)) {
+                    hasNameToModule = true;
+                } else if ("modules".equals(s)) {
+                    hasModulesField = true;
+                } else if ("completedLayers".equals(s)) {
+                    hasCompletedLayers = true;
+                } else if ("cpw.mods.modlauncher.ModuleLayerHandler".equals(s)
+                        || "cpw/mods/modlauncher/ModuleLayerHandler".equals(s)
+                        || "moduleLayerHandler".equals(s)) {
+                    hasModuleLayerHandler = true;
+                } else if ("transformationServicesHandler".equals(s)) {
+                    hasTransformationServicesHandler = true;
+                } else if ("serviceLookup".equals(s)) {
+                    hasServiceLookup = true;
+                } else if ("launchPlugins".equals(s)) {
+                    hasLaunchPlugins = true;
+                } else if ("plugins".equals(s)) {
+                    hasPlugins = true;
+                }
+            } else if (insn instanceof MethodInsnNode call && ("java/lang/invoke/MethodHandle".equals(call.owner)
+                    || "java/lang/invoke/VarHandle".equals(call.owner)
+                    || "java/lang/invoke/MethodHandles$Lookup".equals(call.owner)
+                    || "sun/misc/Unsafe".equals(call.owner))) {
+                usesLowLevelHandle = true;
+            }
+        }
+        return (hasInternalUnsafe && !hasModuleConfig && !hasCompletedLayers)
+                || (hasTransformationServicesHandler && hasServiceLookup)
+                || (hasLaunchPlugins && hasPlugins);
+    }
+
     private static java.util.Set<String> collectInstrumentationFields(ClassNode node) {
         java.util.Set<String> flagged = new java.util.HashSet<>();
         if (node.fields != null) {
@@ -1303,11 +1680,16 @@ final class NocTransformer implements Opcodes {
     }
 
     private static boolean guardDynamicInstrumentation(ClassNode node) {
+        return guardDynamicInstrumentation(node, true);
+    }
+
+    private static boolean guardDynamicInstrumentation(ClassNode node, boolean allowCombatHooks) {
         if (!standardGuards || node == null || node.name == null
                 || node.name.startsWith("net/minecraft/")
                 || node.name.startsWith("net/minecraftforge/")
                 || node.name.startsWith("com/mojang/")
-                || node.name.startsWith("scorn/noc/")) {
+                || node.name.startsWith("scorn/noc/")
+                || node.name.startsWith("scorn/noc/runtime/")) {
             return false;
         }
         boolean controllerClass = node.interfaces != null
@@ -1376,7 +1758,7 @@ final class NocTransformer implements Opcodes {
                         || (m.access & (ACC_ABSTRACT | ACC_NATIVE)) != 0 || m.instructions.size() < 2) {
                     continue;
                 }
-                if (isInstrumentationMethod(m, isCft, flaggedFields)) {
+                if (isInstrumentationMethod(m, isCft, flaggedFields) || isTamperMethod(node, m)) {
                     toStub.add(m);
                     stubKeys.add(m.name + m.desc);
                 }
@@ -1412,14 +1794,30 @@ final class NocTransformer implements Opcodes {
             }
             return modified;
         }
-        if (!dynamicLoaderClass) {
-            return false;
+        boolean tamperModified = false;
+        for (MethodNode m : node.methods) {
+            if ("<init>".equals(m.name) || "<clinit>".equals(m.name)
+                    || (m.access & (ACC_ABSTRACT | ACC_NATIVE)) != 0 || m.instructions.size() < 2) {
+                continue;
+            }
+            if (isTamperMethod(node, m)) {
+                tamperModified |= stubMethodDefaultReturn(m);
+            }
+        }
+        if (tamperModified) {
+            LOGGER.info("Nocturne tamper guard stubbed targeted methods in class={}", node.name);
+        }
+        if (!allowCombatHooks || !dynamicLoaderClass) {
+            return tamperModified;
         }
         boolean wrapped = false;
         for (MethodNode m : node.methods) {
             if ("<init>".equals(m.name) || "<clinit>".equals(m.name)
-                    || (m.access & (ACC_ABSTRACT | ACC_NATIVE)) != 0
-                    || m.desc == null || !m.desc.contains("[B")
+                    || (m.access & (ACC_ABSTRACT | ACC_NATIVE)) != 0) {
+                continue;
+            }
+            wrapped |= wrapDynamicDefineCallSites(m);
+            if (m.desc == null || !m.desc.contains("[B")
                     || startsWithCall(m, HOOKS, "sanitizeClassBytes", "([B)[B")) {
                 continue;
             }
@@ -1442,7 +1840,7 @@ final class NocTransformer implements Opcodes {
         if (wrapped) {
             LOGGER.info("Nocturne dynamic loader guard wrapped class={}", node.name);
         }
-        return wrapped;
+        return wrapped || tamperModified;
     }
 
     public static byte[] sanitizeLoadedBytes(byte[] source) {
@@ -1451,7 +1849,8 @@ final class NocTransformer implements Opcodes {
         }
         try {
             String internalName = new ClassReader(source).getClassName();
-            if (internalName == null || internalName.startsWith("scorn/noc/")) {
+            if (internalName == null || internalName.startsWith("scorn/noc/")
+                    || internalName.startsWith("scorn/noc/runtime/")) {
                 return null;
             }
             return transform(internalName, source, false, null);
@@ -1659,18 +2058,777 @@ final class NocTransformer implements Opcodes {
         return false;
     }
 
+    private static boolean isLevelHierarchy(String internalName, String superName) {
+        if (internalName == null || superName == null || !isCustomNonVanillaEntity(internalName)) {
+            return false;
+        }
+        Boolean cached = LEVEL_HIERARCHY.get(internalName);
+        if (cached != null) return cached.booleanValue();
+        List<String> chain = new ArrayList<>();
+        chain.add(internalName);
+        String cur = superName;
+        Boolean resolved = null;
+        ClassLoader ctxLoader = Thread.currentThread().getContextClassLoader();
+        ClassLoader selfLoader = NocTransformer.class.getClassLoader();
+        for (int depth = 0; depth < 16 && cur != null; depth++) {
+            if ("net/minecraft/server/level/ServerLevel".equals(cur)
+                    || "net/minecraft/client/multiplayer/ClientLevel".equals(cur)
+                    || "net/minecraft/world/level/Level".equals(cur)) {
+                resolved = Boolean.TRUE;
+                break;
+            }
+            Boolean known = LEVEL_HIERARCHY.get(cur);
+            if (known != null) {
+                resolved = known;
+                break;
+            }
+            if ("java/lang/Object".equals(cur) || cur.startsWith("java/") || cur.startsWith("net/minecraft/")) {
+                resolved = Boolean.FALSE;
+                break;
+            }
+            chain.add(cur);
+            cur = readSuperName(cur, ctxLoader, selfLoader);
+        }
+        if (resolved != null) {
+            for (String cls : chain) {
+                LEVEL_HIERARCHY.putIfAbsent(cls, resolved);
+            }
+            return resolved.booleanValue();
+        }
+        return false;
+    }
+
+    private static boolean levelSubclass(ClassNode node) {
+        boolean changed = false;
+        MethodNode byId = optionalMethod(node, "getEntity", "m_6815_", "(I)" + ENTITY);
+        if (byId != null && !startsWithMarker(byId, "level.id")) {
+            filter(byId, "level.id", "filterEntity", ENTITY);
+            changed = true;
+        }
+        MethodNode byUuid = optionalMethod(node, "getEntity", "m_8791_", "(Ljava/util/UUID;)" + ENTITY);
+        if (byUuid != null && !startsWithMarker(byUuid, "level.uuid")) {
+            filter(byUuid, "level.uuid", "filterEntity", ENTITY);
+            changed = true;
+        }
+        MethodNode all = optionalMethod(node, "getAllEntities", "m_8583_", "()Ljava/lang/Iterable;");
+        if (all != null && !startsWithMarker(all, "level.all")) {
+            filter(all, "level.all", "filterAll", "Ljava/lang/Iterable;");
+            changed = true;
+        }
+        MethodNode forRender = optionalMethod(node, "entitiesForRendering", "m_104735_", "()Ljava/lang/Iterable;");
+        if (forRender != null && !startsWithMarker(forRender, "level.render_all")) {
+            filter(forRender, "level.render_all", "filterAll", "Ljava/lang/Iterable;");
+            changed = true;
+        }
+        MethodNode listQuery = optionalMethod(node, "getEntities", "m_261178_",
+                "(Lnet/minecraft/world/level/entity/EntityTypeTest;Ljava/util/function/Predicate;Ljava/util/List;I)V");
+        if (listQuery != null && !startsWithMarker(listQuery, "level.entities")) {
+            purgeListOnReturn(listQuery, "level.entities", 3);
+            changed = true;
+        }
+        MethodNode aabbQuery = optionalMethod(node, "getEntities", "m_260826_",
+                "(Lnet/minecraft/world/level/entity/EntityTypeTest;Lnet/minecraft/world/phys/AABB;Ljava/util/function/Predicate;Ljava/util/List;I)V");
+        if (aabbQuery != null && !startsWithMarker(aabbQuery, "baselevel.entities")) {
+            purgeListOnReturn(aabbQuery, "baselevel.entities", 4);
+            changed = true;
+        }
+        MethodNode typedList = optionalMethod(node, "getEntities", "m_142425_",
+                "(Lnet/minecraft/world/level/entity/EntityTypeTest;Lnet/minecraft/world/phys/AABB;Ljava/util/function/Predicate;)Ljava/util/List;");
+        if (typedList != null && !startsWithMarker(typedList, "baselevel.typed_list")) {
+            filter(typedList, "baselevel.typed_list", "filterList", "Ljava/util/List;");
+            changed = true;
+        }
+        MethodNode predList = optionalMethod(node, "getEntities", "m_6249_",
+                "(" + ENTITY + "Lnet/minecraft/world/phys/AABB;Ljava/util/function/Predicate;)Ljava/util/List;");
+        if (predList != null && !startsWithMarker(predList, "baselevel.pred_list")) {
+            filter(predList, "baselevel.pred_list", "filterList", "Ljava/util/List;");
+            changed = true;
+        }
+        String reason = "Lnet/minecraft/world/entity/Entity$RemovalReason;";
+        MethodNode removeEntity = optionalMethod(node, "removeEntity", "m_171642_", "(I" + reason + ")V");
+        if (removeEntity != null) {
+            changed |= guard(removeEntity, "holder.client_remove.woven", "guardClientRemoveEntity",
+                    "(Lnet/minecraft/world/level/Level;I" + reason + ")Z", RETURN,
+                    new VarInsnNode(ALOAD, 0), new VarInsnNode(ILOAD, 1), new VarInsnNode(ALOAD, 2));
+        }
+        return changed;
+    }
+
     private static String readSuperName(String internalName, ClassLoader primary, ClassLoader fallback) {
+        String cachedSuper = SUPER_NAME_CACHE.get(internalName);
+        if (cachedSuper != null) {
+            return cachedSuper;
+        }
         String resource = internalName + ".class";
         for (ClassLoader loader : new ClassLoader[]{primary, fallback}) {
             if (loader == null) continue;
             try (InputStream in = loader.getResourceAsStream(resource)) {
                 if (in != null) {
-                    return new ClassReader(in).getSuperName();
+                    String resolved = new ClassReader(in).getSuperName();
+                    if (resolved != null) {
+                        SUPER_NAME_CACHE.putIfAbsent(internalName, resolved);
+                    }
+                    return resolved;
                 }
             } catch (Throwable ignored) {
             }
         }
         return null;
+    }
+
+    private static boolean isCustomNonVanillaEntity(String internalName) {
+        return internalName != null
+                && !internalName.startsWith("net/minecraft/")
+                && !internalName.startsWith("net/minecraftforge/")
+                && !internalName.startsWith("com/mojang/")
+                && !internalName.startsWith("scorn/noc/")
+                && !internalName.startsWith("java/")
+                && !internalName.startsWith("javax/");
+    }
+
+    private static boolean isBossEventSubclass(String internalName, String superName) {
+        if (internalName == null || superName == null || !isCustomNonVanillaEntity(internalName)) {
+            return false;
+        }
+        Boolean cached = BOSS_EVENT_HIERARCHY.get(internalName);
+        if (cached != null) return cached.booleanValue();
+        List<String> chain = new ArrayList<>();
+        chain.add(internalName);
+        String cur = superName;
+        Boolean resolved = null;
+        ClassLoader ctxLoader = Thread.currentThread().getContextClassLoader();
+        ClassLoader selfLoader = NocTransformer.class.getClassLoader();
+        for (int depth = 0; depth < 16 && cur != null; depth++) {
+            if ("net/minecraft/world/BossEvent".equals(cur)
+                    || "net/minecraft/server/level/ServerBossEvent".equals(cur)) {
+                resolved = Boolean.TRUE;
+                break;
+            }
+            Boolean known = BOSS_EVENT_HIERARCHY.get(cur);
+            if (known != null) {
+                resolved = known;
+                break;
+            }
+            if ("java/lang/Object".equals(cur) || cur.startsWith("java/") || cur.startsWith("net/minecraft/")) {
+                resolved = Boolean.FALSE;
+                break;
+            }
+            chain.add(cur);
+            cur = readSuperName(cur, ctxLoader, selfLoader);
+        }
+        if (resolved != null) {
+            for (String cls : chain) {
+                BOSS_EVENT_HIERARCHY.putIfAbsent(cls, resolved);
+            }
+            return resolved.booleanValue();
+        }
+        return false;
+    }
+
+    private static boolean guardCustomBossEvent(ClassNode node) {
+        MethodNode progress = optionalMethod(node, "getProgress", "m_142717_", "()F");
+        if (progress == null || startsWithCall(progress, HOOKS, "isBossEventRetired", "(Ljava/lang/Object;)Z")) {
+            return false;
+        }
+        InsnList code = new InsnList();
+        LabelNode resume = new LabelNode();
+        append(code,
+                new VarInsnNode(ALOAD, 0),
+                invoke(HOOKS, "isBossEventRetired", "(Ljava/lang/Object;)Z"),
+                new JumpInsnNode(IFEQ, resume),
+                new InsnNode(FCONST_0),
+                new InsnNode(FRETURN),
+                resume);
+        insertGuard(progress, code);
+        return true;
+    }
+
+    private static boolean guardHealthDelegates(ClassNode node, MethodNode getHealth) {
+        if (node == null || !isCustomNonVanillaEntity(node.name)) return false;
+        java.util.Set<String> candidateKeys = new java.util.HashSet<>();
+        java.util.Set<String> pending = HEALTH_DELEGATES_BY_OWNER.get(node.name);
+        if (pending != null) {
+            candidateKeys.addAll(pending);
+        }
+        if (getHealth != null && getHealth.instructions != null) {
+            for (AbstractInsnNode insn : getHealth.instructions) {
+                if (!(insn instanceof MethodInsnNode call)) continue;
+                int op = call.getOpcode();
+                if ((op != INVOKEVIRTUAL && op != INVOKESPECIAL) || call.name == null || call.desc == null) {
+                    continue;
+                }
+                if (!call.owner.equals(node.name) && !call.owner.equals(node.superName)) {
+                    continue;
+                }
+                if ("<init>".equals(call.name) || "<clinit>".equals(call.name)
+                        || "getHealth".equals(call.name) || "m_21223_".equals(call.name)
+                        || "getMaxHealth".equals(call.name) || "m_21233_".equals(call.name)
+                        || "getAbsorptionAmount".equals(call.name) || "m_6103_".equals(call.name)) {
+                    continue;
+                }
+                if (!isSupportedHealthDelegateDesc(call.desc)) {
+                    continue;
+                }
+                String key = call.name + call.desc;
+                candidateKeys.add(key);
+                if (call.owner.equals(node.superName) && isCustomNonVanillaEntity(call.owner)) {
+                    HEALTH_DELEGATES_BY_OWNER
+                            .computeIfAbsent(call.owner, ignored -> ConcurrentHashMap.newKeySet())
+                            .add(key);
+                }
+            }
+        }
+        if (candidateKeys.isEmpty()) return false;
+        boolean modified = false;
+        for (MethodNode m : node.methods) {
+            if ((m.access & (ACC_STATIC | ACC_ABSTRACT | ACC_NATIVE)) != 0 || m.instructions.size() == 0) {
+                continue;
+            }
+            if (candidateKeys.contains(m.name + m.desc)) {
+                modified |= guardRetiredZeroDelegate(node, m);
+            }
+        }
+        return modified;
+    }
+
+    private static boolean isSupportedHealthDelegateDesc(String desc) {
+        return "()F".equals(desc)
+                || "()D".equals(desc)
+                || "()Ljava/lang/Float;".equals(desc)
+                || "()Ljava/lang/Double;".equals(desc)
+                || "()[F".equals(desc)
+                || "()[Ljava/lang/Object;".equals(desc)
+                || "([Ljava/lang/Object;)F".equals(desc)
+                || "([Ljava/lang/Object;)Ljava/lang/Float;".equals(desc)
+                || "([Ljava/lang/Object;)Ljava/lang/Object;".equals(desc)
+                || "([Ljava/lang/Object;)[Ljava/lang/Object;".equals(desc);
+    }
+
+    private static boolean guardRetiredZeroDelegate(ClassNode owner, MethodNode method) {
+        if (startsWithCall(method, HOOKS, "guardRetiredHealth", "(" + ENTITY + ")Z")) {
+            return false;
+        }
+        boolean hasVarargsObjArray = method.desc != null && method.desc.startsWith("([Ljava/lang/Object;)");
+        String retDesc = org.objectweb.asm.Type.getReturnType(method.desc).getDescriptor();
+        InsnList code = new InsnList();
+        LabelNode resume = new LabelNode();
+        append(code,
+                new VarInsnNode(ALOAD, 0),
+                invoke(HOOKS, "guardRetiredHealth", "(" + ENTITY + ")Z"),
+                new JumpInsnNode(IFEQ, resume));
+        if (hasVarargsObjArray) {
+            LabelNode returnZero = new LabelNode();
+            append(code,
+                    new VarInsnNode(ALOAD, 1),
+                    new JumpInsnNode(IFNULL, returnZero),
+                    new VarInsnNode(ALOAD, 1),
+                    new InsnNode(ARRAYLENGTH),
+                    new JumpInsnNode(IFNE, resume),
+                    returnZero);
+            if ((owner.version & 0xFFFF) >= V1_6) {
+                code.add(new FrameNode(F_SAME, 0, null, 0, null));
+            }
+        }
+        switch (retDesc) {
+            case "F" -> {
+                code.add(new InsnNode(FCONST_0));
+                code.add(new InsnNode(FRETURN));
+            }
+            case "D" -> {
+                code.add(new InsnNode(DCONST_0));
+                code.add(new InsnNode(DRETURN));
+            }
+            case "Ljava/lang/Float;" -> {
+                code.add(invoke(HOOKS, "zeroDelegateBoxedFloat", "()Ljava/lang/Float;"));
+                code.add(new InsnNode(ARETURN));
+            }
+            case "Ljava/lang/Double;" -> {
+                code.add(invoke(HOOKS, "zeroDelegateBoxedDouble", "()Ljava/lang/Double;"));
+                code.add(new InsnNode(ARETURN));
+            }
+            case "[F" -> {
+                code.add(invoke(HOOKS, "zeroDelegateFloatArray", "()[F"));
+                code.add(new InsnNode(ARETURN));
+            }
+            case "[Ljava/lang/Object;", "Ljava/lang/Object;" -> {
+                code.add(invoke(HOOKS, "zeroDelegateObjectArray", "()[Ljava/lang/Object;"));
+                code.add(new InsnNode(ARETURN));
+            }
+            default -> {
+                return false;
+            }
+        }
+        code.add(resume);
+        insertGuard(method, code);
+        return true;
+    }
+
+    private static boolean weaveHealthWriteBridge(ClassNode node) {
+        if (node == null || !isCustomNonVanillaEntity(node.name)) return false;
+        for (MethodNode existing : node.methods) {
+            if (HEALTH_BRIDGE_METHOD.equals(existing.name) && "(F)Z".equals(existing.desc)) {
+                return false;
+            }
+        }
+
+        List<FieldRefSpec> healthAccessors = new ArrayList<>();
+        List<FieldRefSpec> healthFields = new ArrayList<>();
+        collectHealthBackingSources(node, healthAccessors, healthFields);
+
+        java.util.Set<String> knownAccessorKeys = new java.util.HashSet<>();
+        for (FieldRefSpec acc : healthAccessors) {
+            knownAccessorKeys.add(acc.key());
+        }
+        java.util.Set<String> knownFieldKeys = new java.util.HashSet<>();
+        for (FieldRefSpec fld : healthFields) {
+            knownFieldKeys.add(fld.key());
+        }
+
+        MethodNode bestTarget = null;
+        FieldInsnNode bestTokenField = null;
+        int bestPriority = 0; // 4 = confirmed health accessor/field write, 3 = tokenized synched write, 2 = health-named setter
+
+        for (MethodNode m : node.methods) {
+            if ("<init>".equals(m.name) || "<clinit>".equals(m.name)
+                    || (m.access & (ACC_STATIC | ACC_ABSTRACT | ACC_NATIVE)) != 0
+                    || m.instructions == null || m.instructions.size() == 0) {
+                continue;
+            }
+            if ("setHealth".equals(m.name) || "m_21153_".equals(m.name)
+                    || "setAbsorptionAmount".equals(m.name) || "m_7911_".equals(m.name)
+                    || "heal".equals(m.name) || "m_5634_".equals(m.name)) {
+                continue;
+            }
+            if (!isSupportedHealthSetterDesc(m.desc)) {
+                continue;
+            }
+            boolean callsSynchedSet = false;
+            boolean writesKnownAccessor = false;
+            boolean writesKnownField = false;
+            boolean writesAnyNumericField = false;
+            FieldInsnNode staticToken = null;
+            for (AbstractInsnNode insn : m.instructions) {
+                if (insn instanceof MethodInsnNode call
+                        && "net/minecraft/network/syncher/SynchedEntityData".equals(call.owner)
+                        && ("set".equals(call.name) || "m_135381_".equals(call.name) || "m_276349_".equals(call.name))) {
+                    callsSynchedSet = true;
+                } else if (insn instanceof FieldInsnNode field && field.getOpcode() == GETSTATIC) {
+                    if (ENTITY_DATA_ACCESSOR_DESC.equals(field.desc)
+                            && knownAccessorKeys.contains(new FieldRefSpec(field.owner, field.name, field.desc).key())) {
+                        writesKnownAccessor = true;
+                    } else if (staticToken == null
+                            && isCustomNonVanillaEntity(field.owner)
+                            && ("Ljava/util/List;".equals(field.desc) || "[Ljava/lang/String;".equals(field.desc))) {
+                        staticToken = field;
+                    }
+                } else if (insn instanceof FieldInsnNode field && field.getOpcode() == PUTFIELD) {
+                    if ("F".equals(field.desc) || "D".equals(field.desc) || "I".equals(field.desc)) {
+                        writesAnyNumericField = true;
+                    }
+                    if (knownFieldKeys.contains(new FieldRefSpec(field.owner, field.name, field.desc).key())) {
+                        writesKnownField = true;
+                    }
+                }
+            }
+
+            int score = 0;
+            FieldInsnNode tokenForCandidate = null;
+            if ((callsSynchedSet && writesKnownAccessor) || writesKnownField) {
+                score = staticToken != null && isTokenizedHealthSetterDesc(m.desc) ? 5 : 4;
+                tokenForCandidate = staticToken;
+            } else if (callsSynchedSet && staticToken != null && isTokenizedHealthSetterDesc(m.desc)) {
+                score = 3;
+                tokenForCandidate = staticToken;
+            } else if ((callsSynchedSet || writesAnyNumericField)
+                    && isNumericHealthSetterDesc(m.desc) && isExplicitHealthSetterName(m.name)) {
+                score = 2;
+            }
+            if (score > bestPriority) {
+                bestTarget = m;
+                bestTokenField = tokenForCandidate;
+                bestPriority = score;
+            }
+        }
+
+        boolean hasSuperBridge = node.superName != null && HEALTH_BRIDGE_OWNERS.contains(node.superName);
+        if (healthAccessors.isEmpty() && healthFields.isEmpty() && bestTarget == null) {
+            return false;
+        }
+
+        MethodNode bridge = new MethodNode(ACC_PUBLIC | ACC_SYNTHETIC, HEALTH_BRIDGE_METHOD, "(F)Z", null, null);
+        InsnList insns = bridge.instructions;
+        append(insns,
+                new InsnNode(ICONST_0),
+                new VarInsnNode(ISTORE, 2),
+                new InsnNode(ACONST_NULL),
+                new VarInsnNode(ASTORE, 3));
+
+        for (FieldRefSpec acc : healthAccessors) {
+            append(insns,
+                    new VarInsnNode(ALOAD, 0),
+                    new FieldInsnNode(GETSTATIC, acc.owner(), acc.name(), acc.desc()),
+                    new VarInsnNode(FLOAD, 1),
+                    invoke(HOOKS, "writeSynchedHealthAccessor",
+                            "(" + ENTITY + ENTITY_DATA_ACCESSOR_DESC + "F)Z"),
+                    new VarInsnNode(ILOAD, 2),
+                    new InsnNode(IOR),
+                    new VarInsnNode(ISTORE, 2));
+        }
+
+        for (FieldRefSpec fld : healthFields) {
+            if (isOwnedNonFinalInstanceField(node, fld)) {
+                insns.add(new VarInsnNode(ALOAD, 0));
+                insns.add(new VarInsnNode(FLOAD, 1));
+                if ("D".equals(fld.desc())) {
+                    insns.add(new InsnNode(F2D));
+                } else if ("I".equals(fld.desc())) {
+                    insns.add(new InsnNode(F2I));
+                } else if ("J".equals(fld.desc())) {
+                    insns.add(new InsnNode(F2L));
+                }
+                append(insns,
+                        new FieldInsnNode(PUTFIELD, fld.owner(), fld.name(), fld.desc()),
+                        new InsnNode(ICONST_1),
+                        new VarInsnNode(ILOAD, 2),
+                        new InsnNode(IOR),
+                        new VarInsnNode(ISTORE, 2));
+            } else {
+                append(insns,
+                        new VarInsnNode(ALOAD, 0),
+                        new LdcInsnNode(fld.owner().replace('/', '.')),
+                        new LdcInsnNode(fld.name()),
+                        new VarInsnNode(FLOAD, 1),
+                        invoke(HOOKS, "zeroInstanceField",
+                                "(" + ENTITY + "Ljava/lang/String;Ljava/lang/String;F)Z"),
+                        new VarInsnNode(ILOAD, 2),
+                        new InsnNode(IOR),
+                        new VarInsnNode(ISTORE, 2));
+            }
+        }
+
+        if (bestTarget != null) {
+            int invokeOp = (bestTarget.access & ACC_PRIVATE) != 0 ? INVOKESPECIAL : INVOKEVIRTUAL;
+            LabelNode skipBest = null;
+            if (isTokenizedHealthSetterDesc(bestTarget.desc) && bestTokenField != null) {
+                skipBest = new LabelNode();
+                append(insns,
+                        new FieldInsnNode(GETSTATIC, bestTokenField.owner, bestTokenField.name, bestTokenField.desc),
+                        invoke(HOOKS, "firstStaticTokenElement", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+                        new VarInsnNode(ASTORE, 3),
+                        new VarInsnNode(ALOAD, 3),
+                        new JumpInsnNode(IFNULL, skipBest));
+                if (bestTarget.desc.startsWith("([Ljava/lang/Object;)")) {
+                    append(insns,
+                            new VarInsnNode(ALOAD, 0),
+                            new InsnNode(ICONST_2),
+                            new TypeInsnNode(ANEWARRAY, "java/lang/Object"),
+                            new InsnNode(DUP),
+                            new InsnNode(ICONST_0),
+                            new VarInsnNode(ALOAD, 3),
+                            new InsnNode(AASTORE),
+                            new InsnNode(DUP),
+                            new InsnNode(ICONST_1),
+                            new VarInsnNode(FLOAD, 1),
+                            new MethodInsnNode(INVOKESTATIC, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;", false),
+                            new InsnNode(AASTORE),
+                            new MethodInsnNode(invokeOp, node.name, bestTarget.name, bestTarget.desc, false));
+                } else {
+                    append(insns, new VarInsnNode(ALOAD, 0), new VarInsnNode(ALOAD, 3));
+                    if (bestTarget.desc.startsWith("(Ljava/lang/String;")) {
+                        insns.add(new TypeInsnNode(CHECKCAST, "java/lang/String"));
+                    }
+                    insns.add(new VarInsnNode(FLOAD, 1));
+                    insns.add(new MethodInsnNode(invokeOp, node.name, bestTarget.name, bestTarget.desc, false));
+                }
+            } else {
+                append(insns, new VarInsnNode(ALOAD, 0), new VarInsnNode(FLOAD, 1));
+                switch (bestTarget.desc) {
+                    case "(D)V" -> insns.add(new InsnNode(F2D));
+                    case "(I)V" -> insns.add(new InsnNode(F2I));
+                    case "(Ljava/lang/Float;)V" -> insns.add(
+                            new MethodInsnNode(INVOKESTATIC, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;", false));
+                    case "(Ljava/lang/Double;)V" -> append(insns,
+                            new InsnNode(F2D),
+                            new MethodInsnNode(INVOKESTATIC, "java/lang/Double", "valueOf", "(D)Ljava/lang/Double;", false));
+                    default -> {
+                    }
+                }
+                insns.add(new MethodInsnNode(invokeOp, node.name, bestTarget.name, bestTarget.desc, false));
+            }
+            int retSize = org.objectweb.asm.Type.getReturnType(bestTarget.desc).getSize();
+            if (retSize == 1) {
+                insns.add(new InsnNode(POP));
+            } else if (retSize == 2) {
+                insns.add(new InsnNode(POP2));
+            }
+            append(insns,
+                    new InsnNode(ICONST_1),
+                    new VarInsnNode(ILOAD, 2),
+                    new InsnNode(IOR),
+                    new VarInsnNode(ISTORE, 2));
+            if (skipBest != null) {
+                insns.add(skipBest);
+                if ((node.version & 0xFFFF) >= V1_6) {
+                    insns.add(new FrameNode(F_APPEND, 2, new Object[]{INTEGER, "java/lang/Object"}, 0, null));
+                }
+            }
+        }
+
+        if (hasSuperBridge) {
+            append(insns,
+                    new VarInsnNode(ALOAD, 0),
+                    new VarInsnNode(FLOAD, 1),
+                    new MethodInsnNode(INVOKESPECIAL, node.superName, HEALTH_BRIDGE_METHOD, "(F)Z", false),
+                    new VarInsnNode(ILOAD, 2),
+                    new InsnNode(IOR),
+                    new VarInsnNode(ISTORE, 2));
+        }
+
+        append(insns, new VarInsnNode(ILOAD, 2), new InsnNode(IRETURN));
+        node.methods.add(bridge);
+        HEALTH_BRIDGE_OWNERS.add(node.name);
+        return true;
+    }
+
+    private static void collectHealthBackingSources(ClassNode node, List<FieldRefSpec> accessorsOut,
+            List<FieldRefSpec> fieldsOut) {
+        java.util.Set<String> seenAccKeys = new java.util.HashSet<>();
+        java.util.Set<String> seenFldKeys = new java.util.HashSet<>();
+        for (String cur = node.superName; cur != null && isCustomNonVanillaEntity(cur); cur = SUPER_NAME_CACHE.get(cur)) {
+            List<FieldRefSpec> inheritedAcc = HEALTH_ACCESSORS_BY_OWNER.get(cur);
+            if (inheritedAcc != null) {
+                for (FieldRefSpec acc : inheritedAcc) {
+                    if (seenAccKeys.add(acc.key())) accessorsOut.add(acc);
+                }
+            }
+            List<FieldRefSpec> inheritedFlds = HEALTH_FIELDS_BY_OWNER.get(cur);
+            if (inheritedFlds != null) {
+                for (FieldRefSpec fld : inheritedFlds) {
+                    if (seenFldKeys.add(fld.key())) fieldsOut.add(fld);
+                }
+            }
+        }
+
+        java.util.Map<String, MethodNode> methodsByKey = new java.util.HashMap<>();
+        for (MethodNode m : node.methods) {
+            methodsByKey.put(m.name + m.desc, m);
+        }
+        java.util.ArrayDeque<MethodNode> queue = new java.util.ArrayDeque<>();
+        java.util.Set<String> visited = new java.util.HashSet<>();
+        MethodNode getHealth = optionalMethod(node, "getHealth", "m_21223_", "()F");
+        if (getHealth != null) {
+            queue.add(getHealth);
+            visited.add(getHealth.name + getHealth.desc);
+        }
+        java.util.Set<String> delegateKeys = HEALTH_DELEGATES_BY_OWNER.get(node.name);
+        if (delegateKeys != null) {
+            for (String key : delegateKeys) {
+                MethodNode dm = methodsByKey.get(key);
+                if (dm != null && visited.add(key)) {
+                    queue.add(dm);
+                }
+            }
+        }
+
+        int inspected = 0;
+        while (!queue.isEmpty() && inspected < 10) {
+            MethodNode m = queue.poll();
+            if (m == null || m.instructions == null) continue;
+            inspected++;
+            boolean readsSynched = false;
+            for (AbstractInsnNode insn : m.instructions) {
+                if (insn instanceof MethodInsnNode call
+                        && "net/minecraft/network/syncher/SynchedEntityData".equals(call.owner)
+                        && ("get".equals(call.name) || "m_135370_".equals(call.name))) {
+                    readsSynched = true;
+                }
+            }
+            for (AbstractInsnNode insn : m.instructions) {
+                if (readsSynched && insn instanceof FieldInsnNode gf && gf.getOpcode() == GETSTATIC
+                        && ENTITY_DATA_ACCESSOR_DESC.equals(gf.desc)) {
+                    FieldRefSpec spec = new FieldRefSpec(gf.owner, gf.name, gf.desc);
+                    if (seenAccKeys.add(spec.key())) {
+                        accessorsOut.add(spec);
+                    }
+                } else if (insn instanceof FieldInsnNode gf && gf.getOpcode() == GETFIELD
+                        && (gf.owner.equals(node.name) || isCustomNonVanillaEntity(gf.owner))
+                        && isCandidateHealthBackingField(node, gf)) {
+                    FieldRefSpec spec = new FieldRefSpec(gf.owner, gf.name, gf.desc);
+                    if (seenFldKeys.add(spec.key())) {
+                        fieldsOut.add(spec);
+                    }
+                } else if (insn instanceof MethodInsnNode call
+                        && (call.getOpcode() == INVOKEVIRTUAL || call.getOpcode() == INVOKESPECIAL)
+                        && call.owner.equals(node.name)
+                        && !isSkippedHealthHelperName(call.name)) {
+                    String key = call.name + call.desc;
+                    MethodNode target = methodsByKey.get(key);
+                    if (target != null && visited.add(key)) {
+                        queue.add(target);
+                    }
+                }
+            }
+        }
+
+        if (!accessorsOut.isEmpty()) {
+            HEALTH_ACCESSORS_BY_OWNER.put(node.name, List.copyOf(accessorsOut));
+        }
+        if (!fieldsOut.isEmpty()) {
+            HEALTH_FIELDS_BY_OWNER.put(node.name, List.copyOf(fieldsOut));
+        }
+    }
+
+    private static boolean isSkippedHealthHelperName(String name) {
+        return "<init>".equals(name) || "<clinit>".equals(name)
+                || "getHealth".equals(name) || "m_21223_".equals(name)
+                || "getMaxHealth".equals(name) || "m_21233_".equals(name)
+                || "getAbsorptionAmount".equals(name) || "m_6103_".equals(name)
+                || "isAlive".equals(name) || "m_6084_".equals(name)
+                || "isRemoved".equals(name) || "m_213877_".equals(name)
+                || "isDeadOrDying".equals(name) || "m_21224_".equals(name);
+    }
+
+    private static boolean isCandidateHealthBackingField(ClassNode node, FieldInsnNode gf) {
+        if (!"F".equals(gf.desc) && !"D".equals(gf.desc) && !"I".equals(gf.desc) && !"J".equals(gf.desc)) {
+            return false;
+        }
+        if (gf.owner.equals(node.name) && node.fields != null) {
+            for (FieldNode fn : node.fields) {
+                if (gf.name.equals(fn.name) && gf.desc.equals(fn.desc)
+                        && (fn.access & (ACC_STATIC | ACC_FINAL)) != 0) {
+                    return false;
+                }
+            }
+        }
+        String low = gf.name.toLowerCase(java.util.Locale.ROOT);
+        if (low.contains("max") || low.contains("cap") || low.contains("limit")
+                || low.contains("scale") || low.contains("ratio") || low.contains("tick")
+                || low.contains("time") || low.contains("cooldown") || low.contains("delay")
+                || low.contains("phase") || low.contains("stage") || low.contains("state")
+                || low.contains("mode") || low.contains("type") || low.contains("index")
+                || low.contains("count") || low.contains("anim") || low.contains("render")) {
+            return false;
+        }
+        if ("I".equals(gf.desc) || "J".equals(gf.desc)) {
+            return gf.name.length() <= 3 || low.contains("health") || low.contains("hp")
+                    || low.contains("life") || low.contains("shield") || low.contains("barrier");
+        }
+        return true;
+    }
+
+    private static boolean isOwnedNonFinalInstanceField(ClassNode node, FieldRefSpec fld) {
+        if (!fld.owner().equals(node.name) || node.fields == null) {
+            return false;
+        }
+        for (FieldNode fn : node.fields) {
+            if (fld.name().equals(fn.name) && fld.desc().equals(fn.desc)) {
+                return (fn.access & (ACC_STATIC | ACC_FINAL)) == 0;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isTokenizedHealthSetterDesc(String desc) {
+        return desc != null && (desc.startsWith("([Ljava/lang/Object;)")
+                || "(Ljava/lang/String;F)V".equals(desc)
+                || "(Ljava/lang/Object;F)V".equals(desc));
+    }
+
+    private static boolean isNumericHealthSetterDesc(String desc) {
+        return "(F)V".equals(desc) || "(Ljava/lang/Float;)V".equals(desc)
+                || "(D)V".equals(desc) || "(Ljava/lang/Double;)V".equals(desc)
+                || "(I)V".equals(desc);
+    }
+
+    private static boolean isSupportedHealthSetterDesc(String desc) {
+        return isTokenizedHealthSetterDesc(desc) || isNumericHealthSetterDesc(desc);
+    }
+
+    private static boolean isExplicitHealthSetterName(String name) {
+        if (name == null) return false;
+        String low = name.toLowerCase(java.util.Locale.ROOT);
+        return low.contains("health") || low.contains("hp") || low.contains("life")
+                || low.contains("vital") || low.contains("blood");
+    }
+
+    private static int computeMaxLocalSlot(MethodNode m) {
+        int next = (m.access & ACC_STATIC) == 0 ? 1 : 0;
+        if (m.desc != null) {
+            for (org.objectweb.asm.Type arg : org.objectweb.asm.Type.getArgumentTypes(m.desc)) {
+                next += arg.getSize();
+            }
+        }
+        next = Math.max(next, m.maxLocals);
+        if (m.instructions != null) {
+            for (AbstractInsnNode insn : m.instructions) {
+                if (insn instanceof VarInsnNode varInsn) {
+                    int op = varInsn.getOpcode();
+                    int width = (op == LLOAD || op == DLOAD || op == LSTORE || op == DSTORE) ? 2 : 1;
+                    next = Math.max(next, varInsn.var + width);
+                } else if (insn instanceof IincInsnNode iinc) {
+                    next = Math.max(next, iinc.var + 1);
+                }
+            }
+        }
+        return next;
+    }
+
+    private static boolean wrapDynamicDefineCallSites(MethodNode m) {
+        if (m == null || m.instructions == null || m.instructions.size() == 0) return false;
+        boolean modified = false;
+        int nextLocal = -1;
+        for (AbstractInsnNode insn : m.instructions.toArray()) {
+            if (!(insn instanceof MethodInsnNode call)) continue;
+            AbstractInsnNode prev = insn.getPrevious();
+            while (prev != null && prev.getOpcode() < 0) prev = prev.getPrevious();
+            if ("java/lang/invoke/MethodHandles$Lookup".equals(call.owner)
+                    && "defineClass".equals(call.name) && "([B)Ljava/lang/Class;".equals(call.desc)) {
+                if (prev != null && calls(prev, HOOKS, "sanitizeClassBytes", "([B)[B")) continue;
+                m.instructions.insertBefore(insn, invoke(HOOKS, "sanitizeClassBytes", "([B)[B"));
+                modified = true;
+            } else if ("java/lang/invoke/MethodHandles$Lookup".equals(call.owner)
+                    && "defineHiddenClass".equals(call.name) && call.desc != null && call.desc.startsWith("([BZ")) {
+                if (nextLocal < 0) nextLocal = computeMaxLocalSlot(m);
+                InsnList patch = new InsnList();
+                append(patch,
+                        new VarInsnNode(ASTORE, nextLocal),
+                        new VarInsnNode(ISTORE, nextLocal + 1),
+                        invoke(HOOKS, "sanitizeClassBytes", "([B)[B"),
+                        new VarInsnNode(ILOAD, nextLocal + 1),
+                        new VarInsnNode(ALOAD, nextLocal));
+                m.instructions.insertBefore(insn, patch);
+                nextLocal += 2;
+                m.maxLocals = Math.max(m.maxLocals, nextLocal);
+                modified = true;
+            } else if ("java/lang/invoke/MethodHandles$Lookup".equals(call.owner)
+                    && "defineHiddenClassWithClassData".equals(call.name)
+                    && call.desc != null && call.desc.startsWith("([BLjava/lang/Object;Z")) {
+                if (nextLocal < 0) nextLocal = computeMaxLocalSlot(m);
+                InsnList patch = new InsnList();
+                append(patch,
+                        new VarInsnNode(ASTORE, nextLocal),
+                        new VarInsnNode(ISTORE, nextLocal + 1),
+                        new VarInsnNode(ASTORE, nextLocal + 2),
+                        invoke(HOOKS, "sanitizeClassBytes", "([B)[B"),
+                        new VarInsnNode(ALOAD, nextLocal + 2),
+                        new VarInsnNode(ILOAD, nextLocal + 1),
+                        new VarInsnNode(ALOAD, nextLocal));
+                m.instructions.insertBefore(insn, patch);
+                nextLocal += 3;
+                m.maxLocals = Math.max(m.maxLocals, nextLocal);
+                modified = true;
+            } else if ("java/lang/reflect/Method".equals(call.owner) && "invoke".equals(call.name)
+                    && "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;".equals(call.desc)) {
+                if (prev != null && calls(prev, HOOKS, "sanitizeReflectiveDefineArgs",
+                        "([Ljava/lang/Object;)[Ljava/lang/Object;")) {
+                    continue;
+                }
+                m.instructions.insertBefore(insn,
+                        invoke(HOOKS, "sanitizeReflectiveDefineArgs", "([Ljava/lang/Object;)[Ljava/lang/Object;"));
+                modified = true;
+            }
+        }
+        return modified;
     }
 
     private static boolean guardRetired(MethodNode method, int result) {
@@ -1689,10 +2847,10 @@ final class NocTransformer implements Opcodes {
     }
 
     private static boolean guardRetiredZeroFloat(MethodNode method) {
-        if (startsWithCall(method, HOOKS, "guardRetired", "(" + ENTITY + ")Z")) return false;
+        if (startsWithCall(method, HOOKS, "guardRetiredHealth", "(" + ENTITY + ")Z")) return false;
         InsnList code = new InsnList();
         LabelNode resume = new LabelNode();
-        append(code, new VarInsnNode(ALOAD, 0), invoke(HOOKS, "guardRetired", "(" + ENTITY + ")Z"),
+        append(code, new VarInsnNode(ALOAD, 0), invoke(HOOKS, "guardRetiredHealth", "(" + ENTITY + ")Z"),
                 new JumpInsnNode(IFEQ, resume), new InsnNode(FCONST_0), new InsnNode(FRETURN), resume);
         insertGuard(method, code);
         return true;
@@ -1799,6 +2957,11 @@ final class NocTransformer implements Opcodes {
     }
 
     static byte[] guardJdkClass(String name, byte[] source, boolean guardExit, boolean blockAttach) {
+        return guardJdkClass(name, source, guardExit, blockAttach, null);
+    }
+
+    static byte[] guardJdkClass(String name, byte[] source, boolean guardExit, boolean blockAttach,
+                                String postTransformPropKey) {
         if (name == null || source == null) return null;
         ClassReader reader = new ClassReader(source);
         ClassNode node = new ClassNode();
@@ -1806,7 +2969,7 @@ final class NocTransformer implements Opcodes {
         boolean changed = false;
         switch (name) {
             case "java/lang/Runtime" -> {
-                if (guardExit) {
+                if (guardExit || postTransformPropKey != null) {
                     changed |= guardCallerStack(method(node, "exit", null, "(I)V"),
                             true, true, "Blocked unauthorized VM exit");
                     changed |= guardCallerStack(method(node, "halt", null, "(I)V"),
@@ -1820,7 +2983,7 @@ final class NocTransformer implements Opcodes {
                 }
             }
             case "java/lang/ProcessImpl" -> {
-                if (guardExit || blockAttach) {
+                if (guardExit || blockAttach || postTransformPropKey != null) {
                     changed |= guardJvmLaunch(method(node, "start", null,
                             "([Ljava/lang/String;Ljava/util/Map;Ljava/lang/String;[Ljava/lang/ProcessBuilder$Redirect;Z)Ljava/lang/Process;"),
                             "Blocked unauthorized child JVM launch");
@@ -1832,6 +2995,15 @@ final class NocTransformer implements Opcodes {
                             "(Ljava/lang/String;Ljava/lang/String;)V"));
                     changed |= blockAgentMethod(method(node, "loadAgent", null, "(Ljava/lang/String;)V"));
                 }
+                if (postTransformPropKey != null && !postTransformPropKey.isEmpty()) {
+                    changed |= protectRemoveTransformer(method(node, "removeTransformer", null,
+                            "(Ljava/lang/instrument/ClassFileTransformer;)Z"));
+                    changed |= protectRetransformClasses(method(node, "retransformClasses", null,
+                            "([Ljava/lang/Class;)V"));
+                    changed |= hookInstrumentationTransform(method(node, "transform", null,
+                            "(Ljava/lang/Module;Ljava/lang/ClassLoader;Ljava/lang/String;Ljava/lang/Class;Ljava/security/ProtectionDomain;[BZ)[B"),
+                            postTransformPropKey);
+                }
             }
             default -> {
                 return null;
@@ -1841,6 +3013,250 @@ final class NocTransformer implements Opcodes {
         ClassWriter writer = new SafeClassWriter(reader, ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
         node.accept(writer);
         return writer.toByteArray();
+    }
+
+    private static boolean protectRemoveTransformer(MethodNode method) {
+        if (method == null || method.instructions == null || method.instructions.size() == 0) return false;
+        if (hasLdc(method, "scorn.noc.")) return false;
+        LabelNode allowLabel = new LabelNode();
+        InsnList code = new InsnList();
+        append(code,
+                new VarInsnNode(ALOAD, 1),
+                new JumpInsnNode(IFNULL, allowLabel),
+                new VarInsnNode(ALOAD, 1),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/Object", "getClass", "()Ljava/lang/Class;", false),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/Class", "getName", "()Ljava/lang/String;", false),
+                new LdcInsnNode("scorn.noc."),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false),
+                new JumpInsnNode(IFEQ, allowLabel),
+                new InsnNode(ICONST_0),
+                new InsnNode(IRETURN),
+                allowLabel);
+        method.instructions.insert(code);
+        return true;
+    }
+
+    private static boolean protectRetransformClasses(MethodNode method) {
+        if (method == null || method.instructions == null || method.instructions.size() == 0) return false;
+        if (hasLdc(method, "sun.instrument.InstrumentationImpl")) return false;
+        int base = Math.max(method.maxLocals, 2);
+        int lenVar = base;
+        int keptVar = base + 1;
+        int idxVar = base + 2;
+        int clsVar = base + 3;
+        int nameVar = base + 4;
+        int outVar = base + 5;
+        int outIdxVar = base + 6;
+
+        LabelNode allowLabel = new LabelNode();
+        LabelNode loop1 = new LabelNode();
+        LabelNode incKept1 = new LabelNode();
+        LabelNode next1 = new LabelNode();
+        LabelNode afterLoop1 = new LabelNode();
+        LabelNode loop2 = new LabelNode();
+        LabelNode copyNull2 = new LabelNode();
+        LabelNode copyCls2 = new LabelNode();
+        LabelNode next2 = new LabelNode();
+        LabelNode afterLoop2 = new LabelNode();
+
+        InsnList code = new InsnList();
+        append(code,
+                new VarInsnNode(ALOAD, 1),
+                new JumpInsnNode(IFNULL, allowLabel),
+                new VarInsnNode(ALOAD, 1),
+                new InsnNode(ARRAYLENGTH),
+                new InsnNode(DUP),
+                new VarInsnNode(ISTORE, lenVar),
+                new JumpInsnNode(IFEQ, allowLabel),
+                new InsnNode(ICONST_0),
+                new VarInsnNode(ISTORE, keptVar),
+                new InsnNode(ICONST_0),
+                new VarInsnNode(ISTORE, idxVar),
+                loop1,
+                new VarInsnNode(ILOAD, idxVar),
+                new VarInsnNode(ILOAD, lenVar),
+                new JumpInsnNode(IF_ICMPGE, afterLoop1),
+                new VarInsnNode(ALOAD, 1),
+                new VarInsnNode(ILOAD, idxVar),
+                new InsnNode(AALOAD),
+                new VarInsnNode(ASTORE, clsVar),
+                new VarInsnNode(ALOAD, clsVar),
+                new JumpInsnNode(IFNULL, incKept1),
+                new VarInsnNode(ALOAD, clsVar),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/Class", "getName", "()Ljava/lang/String;", false),
+                new VarInsnNode(ASTORE, nameVar),
+                new VarInsnNode(ALOAD, nameVar),
+                new LdcInsnNode("scorn.noc."),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false),
+                new JumpInsnNode(IFNE, next1));
+        String[] protectedJdk = new String[]{
+                "java.lang.ProcessImpl",
+                "sun.instrument.InstrumentationImpl",
+                "java.lang.Runtime",
+                "java.lang.Thread"
+        };
+        for (String target : protectedJdk) {
+            append(code,
+                    new VarInsnNode(ALOAD, nameVar),
+                    new LdcInsnNode(target),
+                    new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "equals", "(Ljava/lang/Object;)Z", false),
+                    new JumpInsnNode(IFNE, next1));
+        }
+        append(code,
+                incKept1,
+                new IincInsnNode(keptVar, 1),
+                next1,
+                new IincInsnNode(idxVar, 1),
+                new JumpInsnNode(GOTO, loop1),
+                afterLoop1,
+                new VarInsnNode(ILOAD, keptVar),
+                new VarInsnNode(ILOAD, lenVar),
+                new JumpInsnNode(IF_ICMPEQ, allowLabel),
+                new VarInsnNode(ILOAD, keptVar),
+                new JumpInsnNode(IFNE, loop2),
+                new InsnNode(RETURN),
+                loop2);
+        // Replace loop2 target: initialize outVar, outIdxVar, idxVar before loop2
+        InsnList prefix2 = new InsnList();
+        LabelNode loop2Start = new LabelNode();
+        append(prefix2,
+                new VarInsnNode(ILOAD, keptVar),
+                new TypeInsnNode(ANEWARRAY, "java/lang/Class"),
+                new VarInsnNode(ASTORE, outVar),
+                new InsnNode(ICONST_0),
+                new VarInsnNode(ISTORE, outIdxVar),
+                new InsnNode(ICONST_0),
+                new VarInsnNode(ISTORE, idxVar),
+                loop2Start,
+                new VarInsnNode(ILOAD, idxVar),
+                new VarInsnNode(ILOAD, lenVar),
+                new JumpInsnNode(IF_ICMPGE, afterLoop2),
+                new VarInsnNode(ALOAD, 1),
+                new VarInsnNode(ILOAD, idxVar),
+                new InsnNode(AALOAD),
+                new VarInsnNode(ASTORE, clsVar),
+                new VarInsnNode(ALOAD, clsVar),
+                new JumpInsnNode(IFNULL, copyNull2),
+                new VarInsnNode(ALOAD, clsVar),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/Class", "getName", "()Ljava/lang/String;", false),
+                new VarInsnNode(ASTORE, nameVar),
+                new VarInsnNode(ALOAD, nameVar),
+                new LdcInsnNode("scorn.noc."),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false),
+                new JumpInsnNode(IFNE, next2));
+        for (String target : protectedJdk) {
+            append(prefix2,
+                    new VarInsnNode(ALOAD, nameVar),
+                    new LdcInsnNode(target),
+                    new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "equals", "(Ljava/lang/Object;)Z", false),
+                    new JumpInsnNode(IFNE, next2));
+        }
+        append(prefix2,
+                new JumpInsnNode(GOTO, copyCls2),
+                copyNull2,
+                new VarInsnNode(ALOAD, outVar),
+                new VarInsnNode(ILOAD, outIdxVar),
+                new InsnNode(ACONST_NULL),
+                new InsnNode(AASTORE),
+                new IincInsnNode(outIdxVar, 1),
+                new JumpInsnNode(GOTO, next2),
+                copyCls2,
+                new VarInsnNode(ALOAD, outVar),
+                new VarInsnNode(ILOAD, outIdxVar),
+                new VarInsnNode(ALOAD, clsVar),
+                new InsnNode(AASTORE),
+                new IincInsnNode(outIdxVar, 1),
+                next2,
+                new IincInsnNode(idxVar, 1),
+                new JumpInsnNode(GOTO, loop2Start),
+                afterLoop2,
+                new VarInsnNode(ALOAD, outVar),
+                new VarInsnNode(ASTORE, 1),
+                allowLabel);
+        code.add(prefix2);
+        method.instructions.insert(code);
+        return true;
+    }
+
+    private static boolean hookInstrumentationTransform(MethodNode method, String propKey) {
+        if (method == null || method.instructions == null || method.instructions.size() == 0) return false;
+        if (hasLdc(method, propKey)) return false;
+        int base = Math.max(method.maxLocals, 9);
+        int resVar = base;
+        int fnVar = base + 1;
+        int outObjVar = base + 2;
+        boolean modified = false;
+        for (AbstractInsnNode insn : method.instructions.toArray()) {
+            if (insn.getOpcode() != ARETURN) continue;
+            LabelNode passThrough = new LabelNode();
+            LabelNode fastReturn = new LabelNode();
+            InsnList hook = new InsnList();
+            append(hook,
+                    new VarInsnNode(ASTORE, resVar),
+                    new VarInsnNode(ILOAD, 7),
+                    new JumpInsnNode(IFEQ, passThrough),
+                    new VarInsnNode(ALOAD, resVar),
+                    new JumpInsnNode(IFNULL, passThrough),
+                    new VarInsnNode(ALOAD, 3),
+                    new JumpInsnNode(IFNULL, passThrough),
+                    new VarInsnNode(ALOAD, 3),
+                    new LdcInsnNode("java/"),
+                    new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false),
+                    new JumpInsnNode(IFNE, passThrough),
+                    new VarInsnNode(ALOAD, 3),
+                    new LdcInsnNode("jdk/"),
+                    new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false),
+                    new JumpInsnNode(IFNE, passThrough),
+                    new VarInsnNode(ALOAD, 3),
+                    new LdcInsnNode("sun/"),
+                    new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false),
+                    new JumpInsnNode(IFNE, passThrough),
+                    new VarInsnNode(ALOAD, 3),
+                    new LdcInsnNode("com/sun/"),
+                    new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false),
+                    new JumpInsnNode(IFNE, passThrough),
+                    new MethodInsnNode(INVOKESTATIC, "java/lang/System", "getProperties", "()Ljava/util/Properties;", false),
+                    new LdcInsnNode(propKey),
+                    new MethodInsnNode(INVOKEVIRTUAL, "java/util/Properties", "get", "(Ljava/lang/Object;)Ljava/lang/Object;", false),
+                    new VarInsnNode(ASTORE, fnVar),
+                    new VarInsnNode(ALOAD, fnVar),
+                    new TypeInsnNode(INSTANCEOF, "java/util/function/Function"),
+                    new JumpInsnNode(IFEQ, passThrough),
+                    new VarInsnNode(ALOAD, fnVar),
+                    new TypeInsnNode(CHECKCAST, "java/util/function/Function"),
+                    new InsnNode(ICONST_4),
+                    new TypeInsnNode(ANEWARRAY, "java/lang/Object"),
+                    new InsnNode(DUP),
+                    new InsnNode(ICONST_0),
+                    new VarInsnNode(ALOAD, 3),
+                    new InsnNode(AASTORE),
+                    new InsnNode(DUP),
+                    new InsnNode(ICONST_1),
+                    new VarInsnNode(ALOAD, resVar),
+                    new InsnNode(AASTORE),
+                    new InsnNode(DUP),
+                    new InsnNode(ICONST_2),
+                    new VarInsnNode(ALOAD, 6),
+                    new InsnNode(AASTORE),
+                    new InsnNode(DUP),
+                    new InsnNode(ICONST_3),
+                    new VarInsnNode(ALOAD, 4),
+                    new InsnNode(AASTORE),
+                    new MethodInsnNode(INVOKEINTERFACE, "java/util/function/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", true),
+                    new VarInsnNode(ASTORE, outObjVar),
+                    new VarInsnNode(ALOAD, outObjVar),
+                    new TypeInsnNode(INSTANCEOF, "[B"),
+                    new JumpInsnNode(IFEQ, passThrough),
+                    new VarInsnNode(ALOAD, outObjVar),
+                    new TypeInsnNode(CHECKCAST, "[B"),
+                    new JumpInsnNode(GOTO, fastReturn),
+                    passThrough,
+                    new VarInsnNode(ALOAD, resVar),
+                    fastReturn);
+            method.instructions.insertBefore(insn, hook);
+            modified = true;
+        }
+        return modified;
     }
 
     private static boolean hasLdc(MethodNode method, String literal) {
@@ -1905,6 +3321,10 @@ final class NocTransformer implements Opcodes {
                     new JumpInsnNode(IFNE, allowLabel),
                     new VarInsnNode(ALOAD, clsVar),
                     new LdcInsnNode("net.minecraftforge.fml."),
+                    new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false),
+                    new JumpInsnNode(IFNE, allowLabel),
+                    new VarInsnNode(ALOAD, clsVar),
+                    new LdcInsnNode("net.minecraftforge.server.ServerLifecycleHooks"),
                     new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false),
                     new JumpInsnNode(IFNE, allowLabel));
         }

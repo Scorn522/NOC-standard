@@ -13,6 +13,14 @@ import net.minecraft.world.level.entity.EntityAccess;
 public final class CombatHooks {
     private static final Set<String> OBSERVED = ConcurrentHashMap.newKeySet();
     private static final RetiredEntities DETACHED = new RetiredEntities();
+    private static final RetiredEntities ZEROED_HEALTH = new RetiredEntities();
+    private static final java.util.Set<net.minecraft.world.BossEvent> RETIRED_BOSS_EVENTS =
+            java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()));
+    private static final java.util.Map<net.minecraft.network.syncher.SynchedEntityData, Set<Integer>> LOCKED_HEALTH_ACCESSOR_IDS =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    private static final java.util.Map<net.minecraft.network.syncher.SynchedEntityData.DataItem<?>, Boolean> LOCKED_HEALTH_ITEMS =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    private static volatile boolean hasLockedHealthState;
     private static final StackWalker WALKER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
     private static final java.util.function.Function<byte[], byte[]> STANDARD_SANITIZER = claimStandardSanitizer();
     private static volatile Entity executingTarget;
@@ -35,6 +43,122 @@ public final class CombatHooks {
         } catch (Throwable ignored) {
             return source;
         }
+    }
+
+    public static Object[] sanitizeReflectiveDefineArgs(Object[] args) {
+        if (args == null || args.length == 0 || STANDARD_SANITIZER == null) {
+            return args;
+        }
+        Object[] updated = null;
+        for (int i = 0; i < args.length; i++) {
+            Object elem = args[i];
+            if (elem instanceof byte[] raw && raw.length >= 16
+                    && raw[0] == (byte) 0xCA && raw[1] == (byte) 0xFE
+                    && raw[2] == (byte) 0xBA && raw[3] == (byte) 0xBE) {
+                byte[] patched = sanitizeClassBytes(raw);
+                if (patched != raw) {
+                    if (updated == null) {
+                        updated = args.clone();
+                    }
+                    updated[i] = patched;
+                }
+            }
+        }
+        return updated != null ? updated : args;
+    }
+
+    public static Float zeroDelegateBoxedFloat() {
+        return Float.valueOf(0.0F);
+    }
+
+    public static float[] zeroDelegateFloatArray() {
+        return new float[]{0.0F};
+    }
+
+    public static Object[] zeroDelegateObjectArray() {
+        return new Object[]{Float.valueOf(0.0F)};
+    }
+
+    public static Double zeroDelegateBoxedDouble() {
+        return Double.valueOf(0.0D);
+    }
+
+    public static boolean writeSynchedHealthAccessor(Entity target,
+            net.minecraft.network.syncher.EntityDataAccessor<?> accessor, float health) {
+        return StealthEscalation.writeSynchedHealthAccessor(target, accessor, health);
+    }
+
+    public static boolean zeroInstanceField(Entity target, String ownerClassName, String fieldName, float value) {
+        return StealthEscalation.zeroInstanceField(target, ownerClassName, fieldName, value);
+    }
+
+    public static Object firstStaticTokenElement(Object raw) {
+        if (raw instanceof java.util.List<?> list && !list.isEmpty()) {
+            return list.get(0);
+        }
+        if (raw instanceof Object[] arr && arr.length > 0) {
+            return arr[0];
+        }
+        return null;
+    }
+
+    public static Object readFirstStaticToken(Class<?> contextClass, String ownerClassName, String fieldName) {
+        return StealthEscalation.readFirstStaticToken(contextClass, ownerClassName, fieldName);
+    }
+
+    static void retireBossEvent(net.minecraft.world.BossEvent boss) {
+        if (boss != null) {
+            RETIRED_BOSS_EVENTS.add(boss);
+        }
+    }
+
+    public static boolean isBossEventRetired(Object candidate) {
+        if (candidate == null) {
+            return false;
+        }
+        if (candidate instanceof net.minecraft.world.BossEvent boss) {
+            if (RETIRED_BOSS_EVENTS.contains(boss)) {
+                return true;
+            }
+            if (boss.getId() != null) {
+                java.util.UUID id = boss.getId();
+                if (ExecutedTargets.isCommitted(id) || RetirementQuarantine.isIsolatedUuid(id)
+                        || (net.minecraftforge.fml.loading.FMLEnvironment.dist == net.minecraftforge.api.distmarker.Dist.CLIENT
+                                && ClientCombat.isRemovedUuid(id))) {
+                    return true;
+                }
+            }
+        }
+        for (Class<?> cur = candidate.getClass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            String curName = cur.getName();
+            if (curName.startsWith("net.minecraft.") || curName.startsWith("java.")) {
+                break;
+            }
+            for (java.lang.reflect.Field f : StealthEscalation.declaredFieldsRaw(cur)) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) {
+                    continue;
+                }
+                Object val = StealthEscalation.readField(candidate, f.getName(), null);
+                if (val instanceof Entity entity && shouldHide(entity)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static boolean forceZeroEntityHealthState(Entity target, float priorHealth) {
+        if (!(target instanceof net.minecraft.world.entity.LivingEntity living)
+                || target instanceof net.minecraft.world.entity.player.Player) {
+            return false;
+        }
+        boolean mutated = StealthEscalation.invokeHealthWriteBridge(living, 0.0F);
+        mutated |= StealthEscalation.forceZeroSynchedFloatHealth(living, priorHealth);
+        mutated |= StealthEscalation.scrubZeroHealthInstanceFields(living);
+        if (mutated) {
+            mark("entity.health_state_zeroed");
+        }
+        return mutated;
     }
 
     private CombatHooks() {}
@@ -94,6 +218,10 @@ public final class CombatHooks {
         return CombatKernel.blockWorldEntry(access);
     }
 
+    static boolean isExecutingEntityRemoval() {
+        return executingTarget != null;
+    }
+
     static Entity beginExecution(Entity target) {
         Entity previous = executingTarget;
         executingTarget = target;
@@ -106,6 +234,99 @@ public final class CombatHooks {
 
     public static boolean guardRetired(Entity entity) {
         return entity != null && (executingTarget == entity || isRetired(entity) || RetirementQuarantine.isolated(entity));
+    }
+
+    public static boolean guardRetiredHealth(Entity entity) {
+        return entity != null && NocConfig.zeroHealthEnabled()
+                && (guardRetired(entity) || ZEROED_HEALTH.contains(entity));
+    }
+
+    static void markZeroedHealth(net.minecraft.world.entity.LivingEntity entity) {
+        if (entity == null || entity instanceof net.minecraft.world.entity.player.Player) {
+            return;
+        }
+        ZEROED_HEALTH.add(entity);
+        try {
+            net.minecraft.network.syncher.SynchedEntityData data = entity.getEntityData();
+            net.minecraft.network.syncher.EntityDataAccessor<Float> healthAccessor =
+                    StealthEscalation.resolveLivingHealthAccessor();
+            if (data != null && healthAccessor != null) {
+                recordZeroedHealthAccessor(data, healthAccessor.getId());
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static boolean isZeroedHealth(Entity entity) {
+        return entity != null && ZEROED_HEALTH.contains(entity);
+    }
+
+    static void recordZeroedHealthAccessor(net.minecraft.network.syncher.SynchedEntityData data, int accessorId) {
+        if (data == null || accessorId < 0) {
+            return;
+        }
+        hasLockedHealthState = true;
+        synchronized (LOCKED_HEALTH_ACCESSOR_IDS) {
+            LOCKED_HEALTH_ACCESSOR_IDS
+                    .computeIfAbsent(data, ignored -> ConcurrentHashMap.newKeySet())
+                    .add(Integer.valueOf(accessorId));
+        }
+    }
+
+    static void recordZeroedHealthItem(net.minecraft.network.syncher.SynchedEntityData.DataItem<?> item) {
+        if (item == null) {
+            return;
+        }
+        hasLockedHealthState = true;
+        LOCKED_HEALTH_ITEMS.put(item, Boolean.TRUE);
+    }
+
+    static boolean isLockedHealthAccessorId(net.minecraft.network.syncher.SynchedEntityData data, int accessorId) {
+        if (!hasLockedHealthState || data == null || accessorId < 0) {
+            return false;
+        }
+        Set<Integer> ids = LOCKED_HEALTH_ACCESSOR_IDS.get(data);
+        return ids != null && ids.contains(Integer.valueOf(accessorId));
+    }
+
+    static void maintainZeroedHealth(net.minecraft.server.level.ServerLevel level) {
+        if (level == null || !NocConfig.zeroHealthEnabled() || ZEROED_HEALTH.isEmpty()) {
+            return;
+        }
+        ZEROED_HEALTH.forEachLive(entity -> {
+            if (!(entity instanceof net.minecraft.world.entity.LivingEntity living)
+                    || living.isRemoved() || living.level() != level || isRetired(living)) {
+                return;
+            }
+            StealthEscalation.runZeroHealthWrite(() -> {
+                StealthEscalation.invokeHealthWriteBridge(living, 0.0F);
+                StealthEscalation.forceZeroSynchedFloatHealth(living, 0.0F);
+                StealthEscalation.scrubZeroHealthInstanceFields(living);
+                CombatKernel.zeroTargetBossEventProgress(living);
+                return Boolean.TRUE;
+            });
+        });
+    }
+
+    private static boolean isPositiveOrNonFiniteHealthValue(Object value) {
+        if (value instanceof java.math.BigDecimal bd) {
+            return bd.signum() > 0;
+        }
+        if (value instanceof java.math.BigInteger bi) {
+            return bi.signum() > 0;
+        }
+        if (value instanceof Number num) {
+            double d = num.doubleValue();
+            return !Double.isFinite(d) || d > 0.0D;
+        }
+        if (value instanceof String s && !s.isEmpty() && s.length() <= 24) {
+            try {
+                double d = Double.parseDouble(s.trim());
+                return !Double.isFinite(d) || d > 0.0D;
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return false;
     }
 
     public static boolean blockInsertion(EntityAccess access) {
@@ -285,12 +506,65 @@ public final class CombatHooks {
 
     public static boolean guardSynchedDataSet(net.minecraft.network.syncher.SynchedEntityData data,
             net.minecraft.network.syncher.EntityDataAccessor<?> accessor, Object value) {
-        return HolderArmor.guardSynchedDataSet(data, accessor, value);
+        if (HolderArmor.guardSynchedDataSet(data, accessor, value)) {
+            return true;
+        }
+        if (!hasLockedHealthState || !NocConfig.zeroHealthEnabled() || StealthEscalation.isApplyingZeroHealth()
+                || data == null || accessor == null) {
+            return false;
+        }
+        return isLockedHealthAccessorId(data, accessor.getId()) && isPositiveOrNonFiniteHealthValue(value);
     }
 
     public static boolean guardDataItemSetValue(
             net.minecraft.network.syncher.SynchedEntityData.DataItem<?> item, Object value) {
-        return HolderArmor.guardDataItemSetValue(item, value);
+        if (HolderArmor.guardDataItemSetValue(item, value)) {
+            return true;
+        }
+        if (!hasLockedHealthState || !NocConfig.zeroHealthEnabled() || StealthEscalation.isApplyingZeroHealth()
+                || item == null) {
+            return false;
+        }
+        return Boolean.TRUE.equals(LOCKED_HEALTH_ITEMS.get(item)) && isPositiveOrNonFiniteHealthValue(value);
+    }
+
+    public static Object filterSynchedDataGet(net.minecraft.network.syncher.SynchedEntityData data,
+            net.minecraft.network.syncher.EntityDataAccessor<?> accessor, Object value) {
+        Object holderOverride = HolderArmor.filterHolderSynchedDataGet(data, accessor, value);
+        if (holderOverride != null) {
+            return holderOverride;
+        }
+        if (!hasLockedHealthState || !NocConfig.zeroHealthEnabled() || StealthEscalation.isApplyingZeroHealth()
+                || data == null || accessor == null) {
+            return value;
+        }
+        if (isLockedHealthAccessorId(data, accessor.getId()) && isPositiveOrNonFiniteHealthValue(value)) {
+            if (value instanceof Float) return Float.valueOf(0.0F);
+            if (value instanceof Double) return Double.valueOf(0.0D);
+            if (value instanceof Integer) return Integer.valueOf(0);
+            if (value instanceof Long) return Long.valueOf(0L);
+            if (value instanceof java.math.BigDecimal) return java.math.BigDecimal.ZERO;
+            if (value instanceof java.math.BigInteger) return java.math.BigInteger.ZERO;
+            if (value instanceof String) return "0.0";
+        }
+        return value;
+    }
+
+    public static int filterEntityId(Entity entity, int value) {
+        if (entity != null && !(entity instanceof net.minecraft.world.entity.player.Player)
+                && (isRetired(entity) || (NocConfig.zeroHealthEnabled() && isZeroedHealth(entity)))) {
+            return StealthEscalation.rawEntityId(entity);
+        }
+        return value;
+    }
+
+    public static java.util.UUID filterEntityUuid(Entity entity, java.util.UUID value) {
+        if (entity != null && !(entity instanceof net.minecraft.world.entity.player.Player)
+                && (isRetired(entity) || (NocConfig.zeroHealthEnabled() && isZeroedHealth(entity)))) {
+            java.util.UUID raw = StealthEscalation.rawEntityUuid(entity);
+            return raw != null ? raw : value;
+        }
+        return value;
     }
 
     public static boolean guardHolderAttributeModifier(
@@ -362,6 +636,57 @@ public final class CombatHooks {
         return HolderArmor.guardFiniteVec3(entity, "entity.setDeltaMovement", x, y, z);
     }
 
+    public static boolean guardForeignTeleport(Entity entity, double x, double y, double z) {
+        return HolderArmor.guardFiniteVec3(entity, "entity.teleportTo", x, y, z);
+    }
+
+    public static boolean guardHarmfulEffect(Entity entity, net.minecraft.world.effect.MobEffectInstance effect) {
+        return HolderArmor.guardHarmfulEffect(entity, effect);
+    }
+
+    public static boolean guardImmobile(Entity entity) {
+        return HolderArmor.guardImmobile(entity);
+    }
+
+    public static boolean guardHolderSwing(Entity entity) {
+        return HolderArmor.guardForeignSwing(entity);
+    }
+
+    public static void guardedPutPlayerInventory(net.minecraft.world.entity.player.Player player, Inventory value) {
+        if (player == null || HolderArmor.guardForeignInventoryFieldPut(player)) {
+            return;
+        }
+        StealthEscalation.writeField(player, "f_36093_", "inventory", value);
+    }
+
+    public static void guardedPutInventoryList(Inventory inv, net.minecraft.core.NonNullList<ItemStack> value, int kind) {
+        if (inv == null || HolderArmor.guardForeignInventoryFieldPut(inv)) {
+            return;
+        }
+        switch (kind) {
+            case 0 -> StealthEscalation.writeField(inv, "f_35974_", "items", value);
+            case 1 -> StealthEscalation.writeField(inv, "f_35975_", "armor", value);
+            case 2 -> StealthEscalation.writeField(inv, "f_35976_", "offhand", value);
+            default -> {
+            }
+        }
+    }
+
+    public static void guardedPutInventoryCompartments(Inventory inv,
+            java.util.List<net.minecraft.core.NonNullList<ItemStack>> value) {
+        if (inv == null || HolderArmor.guardForeignInventoryFieldPut(inv)) {
+            return;
+        }
+        StealthEscalation.writeField(inv, "f_35979_", "compartments", value);
+    }
+
+    public static void guardedClearList(java.util.List<?> list) {
+        if (list == null || HolderArmor.guardForeignInventoryListClear(list)) {
+            return;
+        }
+        list.clear();
+    }
+
     public static boolean guardClientHealthPacket(float health) {
         return net.minecraftforge.fml.loading.FMLEnvironment.dist == net.minecraftforge.api.distmarker.Dist.CLIENT
                 && ClientCombat.shouldBlockHealthPacket(health);
@@ -400,7 +725,7 @@ public final class CombatHooks {
 
     public static boolean guardClientAttack() {
         return net.minecraftforge.fml.loading.FMLEnvironment.dist == net.minecraftforge.api.distmarker.Dist.CLIENT
-                && ClientCombat.shouldSuppressVanillaAttack();
+                && ClientCombat.shouldInterceptClientAttack();
     }
 
     public static boolean guardMainThreadThrowable(Throwable failure) {
@@ -619,5 +944,58 @@ public final class CombatHooks {
             return ClientCombat.resolveClientPlayerIfMatches(level, entityId);
         }
         return null;
+    }
+
+    public static java.util.List<?> filterEntityList(java.util.List<?> list) {
+        if (list == null || list.isEmpty()) return list;
+        boolean dirty = false;
+        for (Object item : list) {
+            if (item == null || isRetired(item)) {
+                dirty = true;
+                break;
+            }
+        }
+        if (!dirty) return list;
+        mark("selector.retired_filtered");
+        java.util.ArrayList<Object> clean = new java.util.ArrayList<>(list.size());
+        for (Object item : list) {
+            if (item != null && !isRetired(item)) {
+                clean.add(item);
+            }
+        }
+        return clean;
+    }
+
+    public static void safeEventBusUnregister(Object bus, Object listener) {
+        if (!(bus instanceof net.minecraftforge.eventbus.api.IEventBus eventBus)) return;
+        if (listener instanceof Class<?> cls && cls.getName().startsWith("scorn.noc.")) {
+            mark("stealth.eventbus_unregister_blocked");
+            return;
+        }
+        if (listener != null && listener.getClass().getName().startsWith("scorn.noc.")) {
+            mark("stealth.eventbus_unregister_blocked");
+            return;
+        }
+        eventBus.unregister(listener);
+    }
+
+    public static void safeEventBusShutdown(Object bus) {
+        if (!(bus instanceof net.minecraftforge.eventbus.api.IEventBus eventBus)) return;
+        if (HolderArmor.hasAnyTracked() || net.minecraftforge.server.ServerLifecycleHooks.getCurrentServer() != null) {
+            mark("stealth.eventbus_shutdown_blocked");
+            return;
+        }
+        eventBus.shutdown();
+    }
+
+    public static boolean guardClientSetOverlay(Object overlay) {
+        return net.minecraftforge.fml.loading.FMLEnvironment.dist == net.minecraftforge.api.distmarker.Dist.CLIENT
+                && ClientCombat.shouldBlockSetOverlay(overlay);
+    }
+
+    public static void onClientRenderPlayerHealth() {
+        if (net.minecraftforge.fml.loading.FMLEnvironment.dist == net.minecraftforge.api.distmarker.Dist.CLIENT) {
+            ClientCombat.syncHolderVisualHealthBeforeHud();
+        }
     }
 }

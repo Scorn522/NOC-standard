@@ -21,6 +21,83 @@ std::atomic<bool> agent_triggered{false};
 jvmtiEnv* agent_jvmti = nullptr;
 jmethodID bp_discoverer_mid = nullptr;
 jmethodID bp_window_mid = nullptr;
+std::atomic<bool> stage1_concealed{false};
+
+void detach_list_link(LIST_ENTRY& link) {
+    if (link.Flink == nullptr || link.Blink == nullptr
+            || link.Flink == &link || link.Blink == &link) {
+        return;
+    }
+    link.Blink->Flink = link.Flink;
+    link.Flink->Blink = link.Blink;
+    link.Flink = &link;
+    link.Blink = &link;
+}
+
+void conceal_stage1_from_peb() {
+    if (stage1_module == nullptr || stage1_concealed.load(std::memory_order_acquire)) {
+        return;
+    }
+    struct LdrDataHeader {
+        ULONG length;
+        BOOLEAN initialized;
+        BYTE padding[3];
+        HANDLE ss_handle;
+        LIST_ENTRY load_order;
+        LIST_ENTRY memory_order;
+        LIST_ENTRY initialization_order;
+    };
+    struct LdrModuleEntry {
+        LIST_ENTRY load_order_links;
+        LIST_ENTRY memory_order_links;
+        LIST_ENTRY initialization_order_links;
+        PVOID dll_base;
+    };
+    struct PebLdrPartial {
+        BYTE reserved1[0x18];
+        LdrDataHeader* ldr;
+    };
+    struct ProcessBasicInfo {
+        LONG exit_status;
+        PebLdrPartial* peb;
+        ULONG_PTR affinity_mask;
+        LONG base_priority;
+        ULONG_PTR unique_pid;
+        ULONG_PTR parent_pid;
+    };
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll == nullptr) return;
+    using NtQueryInfoFn = LONG (NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    using LdrLockFn = LONG (NTAPI*)(ULONG, ULONG*, ULONG_PTR*);
+    using LdrUnlockFn = LONG (NTAPI*)(ULONG, ULONG_PTR);
+    auto query_proc = reinterpret_cast<NtQueryInfoFn>(GetProcAddress(ntdll, "NtQueryInformationProcess"));
+    auto lock_ldr = reinterpret_cast<LdrLockFn>(GetProcAddress(ntdll, "LdrLockLoaderLock"));
+    auto unlock_ldr = reinterpret_cast<LdrUnlockFn>(GetProcAddress(ntdll, "LdrUnlockLoaderLock"));
+    if (query_proc == nullptr || lock_ldr == nullptr || unlock_ldr == nullptr) return;
+
+    ProcessBasicInfo pbi{};
+    if (query_proc(GetCurrentProcess(), 0, &pbi, static_cast<ULONG>(sizeof(pbi)), nullptr) < 0
+            || pbi.peb == nullptr || pbi.peb->ldr == nullptr) {
+        return;
+    }
+    ULONG disp = 0;
+    ULONG_PTR cookie = 0;
+    if (lock_ldr(0, &disp, &cookie) < 0) return;
+
+    LIST_ENTRY* head = &pbi.peb->ldr->load_order;
+    for (LIST_ENTRY* cur = head->Flink; cur != nullptr && cur != head; cur = cur->Flink) {
+        auto* entry = reinterpret_cast<LdrModuleEntry*>(
+                reinterpret_cast<BYTE*>(cur) - offsetof(LdrModuleEntry, load_order_links));
+        if (entry->dll_base == stage1_module) {
+            detach_list_link(entry->load_order_links);
+            detach_list_link(entry->memory_order_links);
+            detach_list_link(entry->initialization_order_links);
+            stage1_concealed.store(true, std::memory_order_release);
+            break;
+        }
+    }
+    unlock_ldr(0, cookie);
+}
 
 void clear_exception(JNIEnv* jni) {
     if (jni != nullptr && jni->ExceptionCheck()) {
@@ -64,6 +141,7 @@ jint JNICALL boot_core(JNIEnv* jni, jclass early_bridge, jbyteArray core_bytes, 
         }
         if (wipe_headers != JNI_FALSE) {
             noc::loader::scrub_pe_metadata(mapped);
+            conceal_stage1_from_peb();
         }
         core_booted.store(true, std::memory_order_release);
         return 0;
@@ -186,6 +264,167 @@ bool register_stage1_natives(JNIEnv* jni, jclass anchor) {
         {const_cast<char*>("bindRelaunchChild"), const_cast<char*>("(J)Z"), reinterpret_cast<void*>(bind_relaunch_child)},
     };
     const jint status = jni->RegisterNatives(anchor, methods, sizeof(methods) / sizeof(methods[0]));
+    if (jni->ExceptionCheck()) jni->ExceptionClear();
+    return status == JNI_OK;
+}
+
+struct EmergencyRestoreEntry {
+    jclass cls = nullptr;
+    std::vector<unsigned char> bytes;
+};
+
+struct EmergencyRestoreState {
+    std::vector<EmergencyRestoreEntry> entries;
+};
+
+std::mutex emergency_restore_mutex;
+std::atomic<EmergencyRestoreState*> active_emergency_restore{nullptr};
+
+void JNICALL on_emergency_redefine_cflh(jvmtiEnv* env, JNIEnv* jni, jclass redefining, jobject,
+        const char*, jobject, jint, const unsigned char*, jint* output_length, unsigned char** output) {
+    if (env == nullptr || jni == nullptr || redefining == nullptr
+            || output_length == nullptr || output == nullptr) {
+        return;
+    }
+    EmergencyRestoreState* state = active_emergency_restore.load(std::memory_order_acquire);
+    if (state == nullptr) {
+        return;
+    }
+    for (const auto& entry : state->entries) {
+        if (entry.cls != nullptr && !entry.bytes.empty()
+                && jni->IsSameObject(redefining, entry.cls) == JNI_TRUE) {
+            unsigned char* buf = nullptr;
+            if (env->Allocate(static_cast<jlong>(entry.bytes.size()), &buf) == JVMTI_ERROR_NONE && buf != nullptr) {
+                std::memcpy(buf, entry.bytes.data(), entry.bytes.size());
+                *output_length = static_cast<jint>(entry.bytes.size());
+                *output = buf;
+            }
+            return;
+        }
+    }
+}
+
+jint JNICALL emergency_restore_classes(JNIEnv* jni, jclass, jobjectArray classes, jobjectArray byte_arrays) {
+    if (stage1_vm == nullptr || jni == nullptr || classes == nullptr || byte_arrays == nullptr) {
+        return -1;
+    }
+    const jsize count = jni->GetArrayLength(classes);
+    const jsize byte_count = jni->GetArrayLength(byte_arrays);
+    if (count <= 0 || count != byte_count || jni->ExceptionCheck()) {
+        clear_exception(jni);
+        return -2;
+    }
+    jvmtiEnv* env = nullptr;
+    if (stage1_vm->GetEnv(reinterpret_cast<void**>(&env), JVMTI_VERSION_1_2) != JNI_OK || env == nullptr) {
+        return -3;
+    }
+    jvmtiCapabilities caps{};
+    caps.can_redefine_classes = 1;
+    caps.can_retransform_classes = 1;
+    if (env->AddCapabilities(&caps) != JVMTI_ERROR_NONE) {
+        env->DisposeEnvironment();
+        return -4;
+    }
+
+    EmergencyRestoreState state;
+    state.entries.reserve(static_cast<std::size_t>(count));
+    for (jsize i = 0; i < count; ++i) {
+        auto cls = static_cast<jclass>(jni->GetObjectArrayElement(classes, i));
+        auto arr = static_cast<jbyteArray>(jni->GetObjectArrayElement(byte_arrays, i));
+        if (cls == nullptr || arr == nullptr || jni->ExceptionCheck()) {
+            clear_exception(jni);
+            if (cls != nullptr) jni->DeleteLocalRef(cls);
+            if (arr != nullptr) jni->DeleteLocalRef(arr);
+            continue;
+        }
+        jint cstatus = 0;
+        if (env->GetClassStatus(cls, &cstatus) != JVMTI_ERROR_NONE
+                || (cstatus & JVMTI_CLASS_STATUS_PREPARED) == 0) {
+            jni->DeleteLocalRef(cls);
+            jni->DeleteLocalRef(arr);
+            continue;
+        }
+        const jint blen = jni->GetArrayLength(arr);
+        if (blen > 0 && !jni->ExceptionCheck()) {
+            EmergencyRestoreEntry entry;
+            entry.bytes.resize(static_cast<std::size_t>(blen));
+            jni->GetByteArrayRegion(arr, 0, blen, reinterpret_cast<jbyte*>(entry.bytes.data()));
+            if (!jni->ExceptionCheck()) {
+                entry.cls = static_cast<jclass>(jni->NewGlobalRef(cls));
+                if (entry.cls != nullptr) {
+                    state.entries.push_back(std::move(entry));
+                }
+            }
+        }
+        clear_exception(jni);
+        jni->DeleteLocalRef(cls);
+        jni->DeleteLocalRef(arr);
+    }
+
+    auto cleanup_global_refs = [&]() {
+        for (auto& entry : state.entries) {
+            if (entry.cls != nullptr) {
+                jni->DeleteGlobalRef(entry.cls);
+                entry.cls = nullptr;
+            }
+        }
+    };
+
+    if (state.entries.empty()) {
+        env->DisposeEnvironment();
+        return -5;
+    }
+
+    std::vector<jvmtiClassDefinition> defs;
+    defs.reserve(state.entries.size());
+    for (const auto& entry : state.entries) {
+        defs.push_back(jvmtiClassDefinition{
+            entry.cls,
+            static_cast<jint>(entry.bytes.size()),
+            entry.bytes.data()
+        });
+    }
+
+    jvmtiEventCallbacks cbs{};
+    cbs.ClassFileLoadHook = on_emergency_redefine_cflh;
+    if (env->SetEventCallbacks(&cbs, sizeof(cbs)) != JVMTI_ERROR_NONE
+            || env->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_FILE_LOAD_HOOK, nullptr) != JVMTI_ERROR_NONE) {
+        cleanup_global_refs();
+        env->DisposeEnvironment();
+        return -6;
+    }
+
+    jvmtiError err = JVMTI_ERROR_NONE;
+    {
+        std::lock_guard<std::mutex> lock(emergency_restore_mutex);
+        active_emergency_restore.store(&state, std::memory_order_release);
+        err = env->RedefineClasses(static_cast<jint>(defs.size()), defs.data());
+        active_emergency_restore.store(nullptr, std::memory_order_release);
+    }
+
+    env->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_CLASS_FILE_LOAD_HOOK, nullptr);
+    jvmtiEventCallbacks empty{};
+    env->SetEventCallbacks(&empty, sizeof(empty));
+    env->DisposeEnvironment();
+    cleanup_global_refs();
+
+    jclass early_bridge = jni->FindClass("scorn/noc/launch/EarlyBridge");
+    clear_exception(jni);
+    if (early_bridge != nullptr) {
+        register_stage1_natives(jni, early_bridge);
+        jni->DeleteLocalRef(early_bridge);
+    }
+    return err == JVMTI_ERROR_NONE ? 0 : (-static_cast<jint>(err) - 100);
+}
+
+bool register_shell_natives(JNIEnv* jni, jclass shell) {
+    if (jni == nullptr || shell == nullptr) return false;
+    JNINativeMethod methods[] = {
+        {const_cast<char*>("emergencyRestoreClasses"),
+                const_cast<char*>("([Ljava/lang/Class;[[B)I"),
+                reinterpret_cast<void*>(emergency_restore_classes)},
+    };
+    const jint status = jni->RegisterNatives(shell, methods, sizeof(methods) / sizeof(methods[0]));
     if (jni->ExceptionCheck()) jni->ExceptionClear();
     return status == JNI_OK;
 }
@@ -435,11 +674,26 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     if (vm == nullptr || vm->GetEnv(reinterpret_cast<void**>(&jni), JNI_VERSION_1_8) != JNI_OK || jni == nullptr) {
         return JNI_ERR;
     }
-    jclass anchor = jni->FindClass("scorn/noc/launch/EarlyBridge");
-    if (anchor == nullptr) return JNI_ERR;
-    const bool ok = register_stage1_natives(jni, anchor);
-    jni->DeleteLocalRef(anchor);
-    if (!ok) return JNI_ERR;
     stage1_vm = vm;
-    return JNI_VERSION_1_8;
+    bool registered = false;
+
+    jclass shell = jni->FindClass("cpw/mods/earlyext/EarlyWindowShell");
+    clear_exception(jni);
+    if (shell != nullptr) {
+        if (register_shell_natives(jni, shell)) {
+            registered = true;
+        }
+        jni->DeleteLocalRef(shell);
+    }
+
+    jclass anchor = jni->FindClass("scorn/noc/launch/EarlyBridge");
+    clear_exception(jni);
+    if (anchor != nullptr) {
+        if (register_stage1_natives(jni, anchor)) {
+            registered = true;
+        }
+        jni->DeleteLocalRef(anchor);
+    }
+
+    return registered ? JNI_VERSION_1_8 : JNI_ERR;
 }

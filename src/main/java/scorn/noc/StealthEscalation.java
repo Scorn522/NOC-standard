@@ -17,13 +17,16 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.server.level.ServerBossEvent;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.level.Level;
 
 /**
@@ -48,6 +51,8 @@ final class StealthEscalation {
     private static final Set<ClassLoader> QUARANTINED_CUSTOM_LOADERS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<EntityType<?>> QUARANTINED_CUSTOM_TYPES = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final ConcurrentHashMap<Class<?>, Long> QUARANTINED_SPAWN_AURA = new ConcurrentHashMap<>();
+    private static final Map<net.minecraft.resources.ResourceKey<Level>, net.minecraft.server.level.ServerLevel> BASELINE_SERVER_LEVELS =
+            new ConcurrentHashMap<>();
     private static volatile MethodHandle mhEventBusListeners;
     private static volatile long eventBusListenersOffset = -1L;
     private static volatile boolean eventBusInitAttempted;
@@ -61,6 +66,21 @@ final class StealthEscalation {
     private static final Set<Method> PINNED_DEFENSE_METHODS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final java.util.concurrent.atomic.AtomicInteger HOLDER_COUNTER_STRIKES =
             new java.util.concurrent.atomic.AtomicInteger();
+    private static final ThreadLocal<Integer> APPLYING_ZERO_HEALTH = ThreadLocal.withInitial(() -> 0);
+
+    static boolean isApplyingZeroHealth() {
+        return APPLYING_ZERO_HEALTH.get().intValue() > 0;
+    }
+
+    static <T> T runZeroHealthWrite(java.util.function.Supplier<T> action) {
+        int depth = APPLYING_ZERO_HEALTH.get().intValue();
+        APPLYING_ZERO_HEALTH.set(Integer.valueOf(depth + 1));
+        try {
+            return action.get();
+        } finally {
+            APPLYING_ZERO_HEALTH.set(Integer.valueOf(depth));
+        }
+    }
 
     private static volatile boolean unsafeInitAttempted;
     private static volatile Object unsafeInstance;
@@ -71,9 +91,130 @@ final class StealthEscalation {
     private static volatile MethodHandle mhPutDouble;
     private static volatile MethodHandle mhPutBoolean;
     private static volatile MethodHandle mhPutInt;
+    private static volatile MethodHandle mhPutLong;
     private static volatile MethodHandle mhGetInt;
+    private static volatile MethodHandle mhGetLong;
+    private static volatile int oopKlassMode = -1; // -1 = unprobed, 0 = unsupported, 4 = 32-bit, 8 = 64-bit
+    private static volatile long entityIdFieldOffset = -1L;
+    private static volatile long entityUuidFieldOffset = -1L;
+    private static volatile long entityPosFieldOffset = -1L;
+    private static volatile long entityBbFieldOffset = -1L;
+    private static volatile long entityLevelFieldOffset = -1L;
+    private static volatile boolean entityFieldOffsetsResolved;
+
+    private static void ensureEntityFieldOffsets() {
+        if (entityFieldOffsetsResolved || !ensureUnsafe()) return;
+        entityFieldOffsetsResolved = true;
+        entityIdFieldOffset = resolveCachedOffset(Entity.class, "f_19848_", "id");
+        entityUuidFieldOffset = resolveCachedOffset(Entity.class, "f_19820_", "uuid");
+        entityPosFieldOffset = resolveCachedOffset(Entity.class, "f_19825_", "position");
+        entityBbFieldOffset = resolveCachedOffset(Entity.class, "f_19828_", "bb");
+        entityLevelFieldOffset = resolveCachedOffset(Entity.class, "f_19853_", "level");
+    }
+
+    static int rawEntityId(Entity e) {
+        if (e == null) return -1;
+        ensureEntityFieldOffsets();
+        if (entityIdFieldOffset > 0L && mhGetInt != null) {
+            try {
+                return (int) mhGetInt.invoke(unsafeInstance, e, entityIdFieldOffset);
+            } catch (Throwable ignored) {
+            }
+        }
+        return e.getId();
+    }
+
+    static UUID rawEntityUuid(Entity e) {
+        if (e == null) return null;
+        ensureEntityFieldOffsets();
+        if (entityUuidFieldOffset > 0L && mhGetObject != null) {
+            try {
+                if (mhGetObject.invoke(unsafeInstance, e, entityUuidFieldOffset) instanceof UUID uuid) {
+                    return uuid;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return e.getUUID();
+    }
+
+    static net.minecraft.world.phys.Vec3 rawEntityPos(Entity e) {
+        if (e == null) return null;
+        ensureEntityFieldOffsets();
+        if (entityPosFieldOffset > 0L && mhGetObject != null) {
+            try {
+                if (mhGetObject.invoke(unsafeInstance, e, entityPosFieldOffset) instanceof net.minecraft.world.phys.Vec3 vec) {
+                    return vec;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return e.position();
+    }
+
+    static net.minecraft.world.phys.AABB rawEntityBb(Entity e) {
+        if (e == null) return null;
+        ensureEntityFieldOffsets();
+        if (entityBbFieldOffset > 0L && mhGetObject != null) {
+            try {
+                if (mhGetObject.invoke(unsafeInstance, e, entityBbFieldOffset) instanceof net.minecraft.world.phys.AABB box) {
+                    return box;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return e.getBoundingBox();
+    }
+
+    static Level rawEntityLevel(Entity e) {
+        if (e == null) return null;
+        ensureEntityFieldOffsets();
+        if (entityLevelFieldOffset > 0L && mhGetObject != null) {
+            try {
+                if (mhGetObject.invoke(unsafeInstance, e, entityLevelFieldOffset) instanceof Level lvl) {
+                    return lvl;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return e.level();
+    }
+
+    static boolean hasAnomalousIdentityOrBounds(Entity e) {
+        if (e == null) return false;
+        try {
+            int rawId = rawEntityId(e);
+            if (rawId != e.getId()) return true;
+            UUID rawUuid = rawEntityUuid(e);
+            if (rawUuid != null && !rawUuid.equals(e.getUUID())) return true;
+            net.minecraft.world.phys.Vec3 rawPos = rawEntityPos(e);
+            net.minecraft.world.phys.Vec3 virtPos = e.position();
+            if (virtPos == null || !Double.isFinite(virtPos.x) || !Double.isFinite(virtPos.y)
+                    || !Double.isFinite(virtPos.z)) {
+                return true;
+            }
+            if (rawPos != null && Double.isFinite(rawPos.x) && Double.isFinite(rawPos.y)
+                    && Double.isFinite(rawPos.z) && rawPos.distanceToSqr(virtPos) > 256.0D) {
+                return true;
+            }
+            net.minecraft.world.phys.AABB box = e.getBoundingBox();
+            if (box == null || !Double.isFinite(box.minX) || !Double.isFinite(box.minY)
+                    || !Double.isFinite(box.minZ) || !Double.isFinite(box.maxX)
+                    || !Double.isFinite(box.maxY) || !Double.isFinite(box.maxZ)) {
+                return true;
+            }
+            if (e instanceof LivingEntity living && !Float.isFinite(living.getHealth())) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+            return true;
+        }
+        return false;
+    }
     private static volatile MethodHandle mhStaticFieldOffset;
     private static volatile MethodHandle mhStaticFieldBase;
+    private static volatile MethodHandle mhGetDeclaredFields0;
+    private static volatile MethodHandle mhGetDeclaredMethods0;
     private static volatile long arrayListDataOffset = -1L;
     private static volatile long arrayListSizeOffset = -1L;
     private static volatile long classLoaderClassesOffset = -1L;
@@ -106,6 +247,8 @@ final class StealthEscalation {
         static final byte BOOL_FALSE = 3;
         static final byte BOOL_TRUE = 4;
         static final byte INT_ZERO = 5;
+        static final byte BIG_DECIMAL_ZERO = 6;
+        static final byte BIG_INTEGER_ZERO = 7;
     }
 
     private static final ClassValue<List<FieldOp>> FIELD_SCRUB_CACHE = new ClassValue<>() {
@@ -116,7 +259,7 @@ final class StealthEscalation {
             for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
                 String name = cur.getName();
                 if (isSystemOrEnginePackage(name)) break;
-                for (Field f : cur.getDeclaredFields()) {
+                for (Field f : declaredFieldsRaw(cur)) {
                     if (Modifier.isStatic(f.getModifiers())) continue;
                     String fn = f.getName().toLowerCase(Locale.ROOT);
                     Class<?> ft = f.getType();
@@ -127,6 +270,12 @@ final class StealthEscalation {
                     } else if (ft == double.class && (fn.contains("health") || fn.contains("hp")
                             || fn.contains("shield") || fn.contains("barrier"))) {
                         kind = FieldOp.DOUBLE_ZERO;
+                    } else if (ft == java.math.BigDecimal.class && (fn.contains("health") || fn.contains("hp")
+                            || fn.contains("shield") || fn.contains("barrier"))) {
+                        kind = FieldOp.BIG_DECIMAL_ZERO;
+                    } else if (ft == java.math.BigInteger.class && (fn.contains("health") || fn.contains("hp")
+                            || fn.contains("shield") || fn.contains("barrier"))) {
+                        kind = FieldOp.BIG_INTEGER_ZERO;
                     } else if (ft == boolean.class && (fn.contains("immortal") || fn.contains("invul")
                             || fn.contains("invincib") || fn.contains("undying") || fn.contains("god")
                             || fn.contains("reviv") || fn.contains("protect") || fn.contains("alive"))) {
@@ -150,6 +299,75 @@ final class StealthEscalation {
             return List.copyOf(ops);
         }
     };
+
+    private static int probeOopKlassMode() {
+        int cached = oopKlassMode;
+        if (cached >= 0) return cached;
+        if (!ensureUnsafe() || mhGetInt == null || mhPutInt == null) {
+            oopKlassMode = 0;
+            return 0;
+        }
+        try {
+            Integer i1 = Integer.valueOf(0x11111111);
+            Integer i2 = Integer.valueOf(0x22222222);
+            Object obj = new Object();
+            int k1 = (int) mhGetInt.invoke(unsafeInstance, (Object) i1, 8L);
+            int k2 = (int) mhGetInt.invoke(unsafeInstance, (Object) i2, 8L);
+            int v1 = (int) mhGetInt.invoke(unsafeInstance, (Object) i1, 12L);
+            int v2 = (int) mhGetInt.invoke(unsafeInstance, (Object) i2, 12L);
+            int ko = (int) mhGetInt.invoke(unsafeInstance, obj, 8L);
+            if (k1 != 0 && k1 == k2 && v1 != v2 && k1 != ko) {
+                oopKlassMode = 4;
+                return 4;
+            }
+            if (mhGetLong != null && mhPutLong != null) {
+                long lk1 = (long) mhGetLong.invoke(unsafeInstance, (Object) i1, 8L);
+                long lk2 = (long) mhGetLong.invoke(unsafeInstance, (Object) i2, 8L);
+                long lko = (long) mhGetLong.invoke(unsafeInstance, obj, 8L);
+                if (lk1 != 0L && lk1 == lk2 && lk1 != lko) {
+                    oopKlassMode = 8;
+                    return 8;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        oopKlassMode = 0;
+        return 0;
+    }
+
+    static long readOopKlass(Object obj) {
+        if (obj == null) return 0L;
+        int mode = probeOopKlassMode();
+        if (mode == 0) return 0L;
+        try {
+            if (mode == 4 && mhGetInt != null) {
+                return Integer.toUnsignedLong((int) mhGetInt.invoke(unsafeInstance, obj, 8L));
+            }
+            if (mode == 8 && mhGetLong != null) {
+                return (long) mhGetLong.invoke(unsafeInstance, obj, 8L);
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0L;
+    }
+
+    static boolean writeOopKlass(Object obj, long klassWord) {
+        if (obj == null || klassWord == 0L) return false;
+        int mode = probeOopKlassMode();
+        if (mode == 0) return false;
+        try {
+            if (mode == 4 && mhPutInt != null) {
+                mhPutInt.invoke(unsafeInstance, obj, 8L, (int) klassWord);
+                return true;
+            }
+            if (mode == 8 && mhPutLong != null) {
+                mhPutLong.invoke(unsafeInstance, obj, 8L, klassWord);
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
 
     private StealthEscalation() {}
 
@@ -185,8 +403,18 @@ final class StealthEscalation {
                     MethodType.methodType(void.class, Object.class, long.class, boolean.class));
             mhPutInt = lk.findVirtual(uCls, "putInt",
                     MethodType.methodType(void.class, Object.class, long.class, int.class));
+            try {
+                mhPutLong = lk.findVirtual(uCls, "putLong",
+                        MethodType.methodType(void.class, Object.class, long.class, long.class));
+            } catch (Throwable ignored) {
+            }
             mhGetInt = lk.findVirtual(uCls, "getInt",
                     MethodType.methodType(int.class, Object.class, long.class));
+            try {
+                mhGetLong = lk.findVirtual(uCls, "getLong",
+                        MethodType.methodType(long.class, Object.class, long.class));
+            } catch (Throwable ignored) {
+            }
             mhStaticFieldOffset = lk.findVirtual(uCls, "staticFieldOffset",
                     MethodType.methodType(long.class, Field.class));
             mhStaticFieldBase = lk.findVirtual(uCls, "staticFieldBase",
@@ -210,6 +438,19 @@ final class StealthEscalation {
                 }
             } catch (Throwable ignored) {
             }
+            MethodHandles.Lookup rawLookup = cachedImplLookup != null ? cachedImplLookup : lk;
+            if (rawLookup != null) {
+                try {
+                    mhGetDeclaredFields0 = rawLookup.findVirtual(Class.class, "getDeclaredFields0",
+                            MethodType.methodType(Field[].class, boolean.class));
+                } catch (Throwable ignored) {
+                }
+                try {
+                    mhGetDeclaredMethods0 = rawLookup.findVirtual(Class.class, "getDeclaredMethods0",
+                            MethodType.methodType(Method[].class, boolean.class));
+                } catch (Throwable ignored) {
+                }
+            }
             return true;
         } catch (Throwable failure) {
             return false;
@@ -222,20 +463,9 @@ final class StealthEscalation {
         String key = nameA + "|" + (nameB == null ? "" : nameB);
         Long cached = map.get(key);
         if (cached != null) return cached.longValue();
-        Field found = null;
-        for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
-            try {
-                found = cur.getDeclaredField(nameA);
-                break;
-            } catch (NoSuchFieldException ignored) {
-            }
-            if (nameB != null && !nameB.isEmpty()) {
-                try {
-                    found = cur.getDeclaredField(nameB);
-                    break;
-                } catch (NoSuchFieldException ignored) {
-                }
-            }
+        Field found = findDeclaredFieldDeep(cls, nameA);
+        if (found == null && nameB != null && !nameB.isEmpty()) {
+            found = findDeclaredFieldDeep(cls, nameB);
         }
         long off = found != null ? objectFieldOffset(found) : -1L;
         map.putIfAbsent(key, Long.valueOf(off));
@@ -349,15 +579,87 @@ final class StealthEscalation {
     }
 
     static void scrubTargetPrivateFields(Entity target) {
-        if (target == null || (!NativeBridge.isReady() && !NativeBridge.isStandardEdition()) || !ensureUnsafe()) return;
+        if (target == null || (!NativeBridge.isReady() && !NativeBridge.isStandardEdition()
+                && !hasAnomalousIdentityOrBounds(target)) || !ensureUnsafe()) return;
         List<FieldOp> ops = FIELD_SCRUB_CACHE.get(target.getClass());
         if (!ops.isEmpty()) {
             applyFieldScrub(target, ops);
             CombatHooks.mark("stealth.unsafe_scrub");
         }
+        scrubPendingDropCollections(target);
         if (NativeBridge.isReady() && NativeBridge.scrubNativeFields(target) > 0L) {
             CombatHooks.mark("stealth.native_field_scrub");
         }
+    }
+
+    private static void scrubPendingDropCollections(Entity target) {
+        if (target == null || mhGetObject == null) return;
+        for (Class<?> cur = target.getClass(); cur != null && cur != Object.class
+                && !isSystemOrEnginePackage(cur.getName()); cur = cur.getSuperclass()) {
+            for (Field f : declaredFieldsRaw(cur)) {
+                if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) continue;
+                try {
+                    long off = (long) mhObjectFieldOffset.invoke(unsafeInstance, f);
+                    if (off <= 0L) continue;
+                    Object val = mhGetObject.invoke(unsafeInstance, target, off);
+                    if (val instanceof Collection<?> col && !col.isEmpty()) {
+                        boolean hasDropItem = false;
+                        for (Object elem : col) {
+                            if (elem instanceof net.minecraft.world.entity.item.ItemEntity
+                                    || elem instanceof net.minecraft.world.entity.ExperienceOrb
+                                    || elem instanceof net.minecraft.world.item.ItemStack) {
+                                hasDropItem = true;
+                                break;
+                            }
+                        }
+                        if (hasDropItem) {
+                            col.clear();
+                            CombatHooks.mark("stealth.drop_collection_cleared");
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    static boolean scrubZeroHealthInstanceFields(LivingEntity target) {
+        if (target == null || target instanceof net.minecraft.world.entity.player.Player || !ensureUnsafe()) {
+            return false;
+        }
+        List<FieldOp> ops = FIELD_SCRUB_CACHE.get(target.getClass());
+        if (ops.isEmpty()) return false;
+        boolean changed = false;
+        for (FieldOp op : ops) {
+            try {
+                switch (op.kind()) {
+                    case FieldOp.FLOAT_ZERO -> {
+                        mhPutFloat.invoke(unsafeInstance, target, op.offset(), 0.0F);
+                        changed = true;
+                    }
+                    case FieldOp.DOUBLE_ZERO -> {
+                        mhPutDouble.invoke(unsafeInstance, target, op.offset(), 0.0D);
+                        changed = true;
+                    }
+                    case FieldOp.INT_ZERO -> {
+                        mhPutInt.invoke(unsafeInstance, target, op.offset(), 0);
+                        changed = true;
+                    }
+                    case FieldOp.BIG_DECIMAL_ZERO -> {
+                        mhPutObject.invoke(unsafeInstance, target, op.offset(), java.math.BigDecimal.ZERO);
+                        changed = true;
+                    }
+                    case FieldOp.BIG_INTEGER_ZERO -> {
+                        mhPutObject.invoke(unsafeInstance, target, op.offset(), java.math.BigInteger.ZERO);
+                        changed = true;
+                    }
+                    default -> {
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return changed;
     }
 
     private static void applyFieldScrub(Object instance, List<FieldOp> ops) {
@@ -369,6 +671,10 @@ final class StealthEscalation {
                     case FieldOp.BOOL_FALSE -> mhPutBoolean.invoke(unsafeInstance, instance, op.offset(), false);
                     case FieldOp.BOOL_TRUE -> mhPutBoolean.invoke(unsafeInstance, instance, op.offset(), true);
                     case FieldOp.INT_ZERO -> mhPutInt.invoke(unsafeInstance, instance, op.offset(), 0);
+                    case FieldOp.BIG_DECIMAL_ZERO ->
+                            mhPutObject.invoke(unsafeInstance, instance, op.offset(), java.math.BigDecimal.ZERO);
+                    case FieldOp.BIG_INTEGER_ZERO ->
+                            mhPutObject.invoke(unsafeInstance, instance, op.offset(), java.math.BigInteger.ZERO);
                 }
             } catch (Throwable ignored) {
             }
@@ -412,22 +718,30 @@ final class StealthEscalation {
             } catch (Throwable ignored) {
             }
         }
-        ClassLoader loader = ctrlCls.getClassLoader();
-        if (loader != null && classLoaderClassesOffset > 0L && mhGetObject != null) {
-            try {
-                Object rawClasses = mhGetObject.invoke(unsafeInstance, loader, classLoaderClassesOffset);
-                if (rawClasses instanceof Collection<?> col) {
-                    Object[] snapshot;
-                    synchronized (col) {
-                        snapshot = col.toArray();
-                    }
-                    for (Object item : snapshot) {
-                        if (item instanceof Class<?> cls && cls.getName().startsWith(prefixDot)) {
-                            collectStaticCollectionFieldsFromClass(cls, prefixDot, seen, result);
+        Set<ClassLoader> loaders = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Class<?> cur = ctrlCls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            if (cur.getClassLoader() != null) loaders.add(cur.getClassLoader());
+        }
+        ClassLoader ctxLoader = Thread.currentThread().getContextClassLoader();
+        if (ctxLoader != null) loaders.add(ctxLoader);
+        if (StealthEscalation.class.getClassLoader() != null) loaders.add(StealthEscalation.class.getClassLoader());
+        if (classLoaderClassesOffset > 0L && mhGetObject != null) {
+            for (ClassLoader loader : loaders) {
+                try {
+                    Object rawClasses = mhGetObject.invoke(unsafeInstance, loader, classLoaderClassesOffset);
+                    if (rawClasses instanceof Collection<?> col) {
+                        Object[] snapshot;
+                        synchronized (col) {
+                            snapshot = col.toArray();
+                        }
+                        for (Object item : snapshot) {
+                            if (item instanceof Class<?> cls && cls.getName().startsWith(prefixDot)) {
+                                collectStaticCollectionFieldsFromClass(cls, prefixDot, seen, result);
+                            }
                         }
                     }
+                } catch (Throwable ignored) {
                 }
-            } catch (Throwable ignored) {
             }
         }
         return List.copyOf(result);
@@ -438,7 +752,7 @@ final class StealthEscalation {
         if (cls == null || !seen.add(cls)) return;
         String name = cls.getName();
         if (!name.startsWith(prefixDot) || isSystemOrEnginePackage(name)) return;
-        for (Field f : cls.getDeclaredFields()) {
+        for (Field f : declaredFieldsRaw(cls)) {
             if (!Modifier.isStatic(f.getModifiers())) continue;
             Class<?> ft = f.getType();
             if (ft.isPrimitive() || ft == String.class || ft.isEnum()) continue;
@@ -501,6 +815,342 @@ final class StealthEscalation {
         }
     }
 
+    static void purgeEntityFromStaticContainers(Entity target) {
+        if (target == null || !ensureUnsafe()) return;
+        Set<Object> matchedWrappers = Collections.newSetFromMap(new IdentityHashMap<>());
+        Class<?> cls = target.getClass();
+        purgeControllerFromRegistries(cls, null, target, matchedWrappers);
+        String pkg = modPackagePrefix(cls.getName());
+        if (pkg == null) {
+            for (Class<?> cur = cls.getSuperclass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+                pkg = modPackagePrefix(cur.getName());
+                if (pkg != null) break;
+            }
+        }
+        purgeThreadLocalsAndLambdas(target, target.getUUID(), pkg, matchedWrappers);
+    }
+
+    static Object readFirstStaticToken(Class<?> contextClass, String ownerClassName, String fieldName) {
+        if (ownerClassName == null || fieldName == null || !ensureUnsafe()) return null;
+        try {
+            Class<?> owner = null;
+            if (contextClass != null) {
+                for (Class<?> cur = contextClass; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+                    if (ownerClassName.equals(cur.getName())) {
+                        owner = cur;
+                        break;
+                    }
+                }
+                if (owner == null && contextClass.getClassLoader() != null) {
+                    try {
+                        owner = Class.forName(ownerClassName, false, contextClass.getClassLoader());
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            if (owner == null) {
+                ClassLoader ctxLoader = Thread.currentThread().getContextClassLoader();
+                if (ctxLoader != null) {
+                    try {
+                        owner = Class.forName(ownerClassName, false, ctxLoader);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            Field f = owner != null ? findDeclaredFieldDeep(owner, fieldName) : null;
+            if (f == null && contextClass != null && contextClass != owner) {
+                f = findDeclaredFieldDeep(contextClass, fieldName);
+            }
+            if (f == null || !Modifier.isStatic(f.getModifiers())) return null;
+            Object raw = readStaticFieldAny(f);
+            if (raw instanceof List<?> list && !list.isEmpty()) {
+                return list.get(0);
+            }
+            if (raw instanceof Object[] arr && arr.length > 0) {
+                return arr[0];
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static Object readStaticFieldAny(Field f) {
+        if (f == null) return null;
+        try {
+            if (mhStaticFieldBase != null && mhStaticFieldOffset != null && mhGetObject != null) {
+                Object base = mhStaticFieldBase.invoke(unsafeInstance, f);
+                long off = (long) mhStaticFieldOffset.invoke(unsafeInstance, f);
+                if (base != null && off > 0L) {
+                    return mhGetObject.invoke(unsafeInstance, base, off);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        MethodHandles.Lookup trusted = cachedImplLookup != null ? cachedImplLookup : KlassShadow.implLookup();
+        if (trusted != null) {
+            try {
+                return trusted.unreflectGetter(f).invoke();
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            f.setAccessible(true);
+            return f.get(null);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static final ClassValue<Optional<MethodHandle>> HEALTH_BRIDGE_CACHE = new ClassValue<>() {
+        @Override
+        protected Optional<MethodHandle> computeValue(Class<?> cls) {
+            ensureUnsafe();
+            MethodHandles.Lookup trusted = cachedImplLookup != null ? cachedImplLookup : KlassShadow.implLookup();
+            MethodType bridgeType = MethodType.methodType(boolean.class, float.class);
+            if (trusted != null) {
+                try {
+                    return Optional.of(trusted.findVirtual(cls, "noc$syncHealthBridge", bridgeType));
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                return Optional.of(MethodHandles.lookup().findVirtual(cls, "noc$syncHealthBridge", bridgeType));
+            } catch (Throwable ignored) {
+            }
+            try {
+                Method m = null;
+                for (Method candidate : declaredMethodsRaw(cls)) {
+                    if ("noc$syncHealthBridge".equals(candidate.getName())
+                            && candidate.getParameterCount() == 1
+                            && candidate.getParameterTypes()[0] == float.class) {
+                        m = candidate;
+                        break;
+                    }
+                }
+                if (m == null) {
+                    return Optional.empty();
+                }
+                if (trusted != null) {
+                    try {
+                        return Optional.of(trusted.unreflect(m));
+                    } catch (Throwable ignored) {
+                    }
+                }
+                m.setAccessible(true);
+                return Optional.of(MethodHandles.lookup().unreflect(m));
+            } catch (Throwable ignored) {
+                return Optional.empty();
+            }
+        }
+    };
+
+    static boolean invokeHealthWriteBridge(LivingEntity target, float health) {
+        if (target == null || target instanceof net.minecraft.world.entity.player.Player) return false;
+        Optional<MethodHandle> handle = HEALTH_BRIDGE_CACHE.get(target.getClass());
+        if (handle.isEmpty()) return false;
+        try {
+            Object res = runZeroHealthWrite(() -> {
+                try {
+                    return handle.get().invoke(target, health);
+                } catch (Throwable err) {
+                    throw new RuntimeException(err);
+                }
+            });
+            return Boolean.TRUE.equals(res);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean zeroInstanceField(Entity target, String ownerClassName, String fieldName, float value) {
+        if (target == null || fieldName == null || !ensureUnsafe()) return false;
+        Class<?> searchRoot = target.getClass();
+        if (ownerClassName != null && !ownerClassName.isEmpty()) {
+            ClassLoader cl = searchRoot.getClassLoader();
+            try {
+                Class<?> resolved = cl != null
+                        ? Class.forName(ownerClassName, false, cl)
+                        : Class.forName(ownerClassName);
+                if (resolved.isInstance(target)) {
+                    searchRoot = resolved;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        Field field = findDeclaredFieldDeep(searchRoot, fieldName);
+        if (field == null && searchRoot != target.getClass()) {
+            field = findDeclaredFieldDeep(target.getClass(), fieldName);
+        }
+        if (field == null || Modifier.isStatic(field.getModifiers())) return false;
+        long off = objectFieldOffset(field);
+        if (off <= 0L) return false;
+        Class<?> type = field.getType();
+        try {
+            if (type == float.class && mhPutFloat != null) {
+                mhPutFloat.invoke(unsafeInstance, target, off, value);
+                return true;
+            }
+            if (type == double.class && mhPutDouble != null) {
+                mhPutDouble.invoke(unsafeInstance, target, off, (double) value);
+                return true;
+            }
+            if (type == int.class && mhPutInt != null) {
+                mhPutInt.invoke(unsafeInstance, target, off, (int) value);
+                return true;
+            }
+            if (type == long.class && mhPutLong != null) {
+                mhPutLong.invoke(unsafeInstance, target, off, (long) value);
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static boolean writeSynchedHealthAccessor(Entity target, EntityDataAccessor<?> accessor, float health) {
+        if (target == null || target instanceof net.minecraft.world.entity.player.Player || accessor == null || !ensureUnsafe()) {
+            return false;
+        }
+        net.minecraft.network.syncher.SynchedEntityData entityData;
+        try {
+            entityData = target.getEntityData();
+        } catch (Throwable ignored) {
+            return false;
+        }
+        if (entityData == null) return false;
+        int id = accessor.getId();
+        CombatHooks.recordZeroedHealthAccessor(entityData, id);
+        Object rawItems = readField(entityData, "f_135345_", "itemsById");
+        if (!(rawItems instanceof it.unimi.dsi.fastutil.ints.Int2ObjectMap<?> items)) {
+            return false;
+        }
+        Object rawItem = items.get(id);
+        if (!(rawItem instanceof net.minecraft.network.syncher.SynchedEntityData.DataItem<?> item)) {
+            return false;
+        }
+        CombatHooks.recordZeroedHealthItem(item);
+        Object curVal = readField(item, "f_135391_", "value");
+        Object nextVal = coerceZeroDataValue(curVal, health, false, Float.NaN);
+        if (nextVal == null) {
+            return false;
+        }
+        if (writeField(item, "f_135391_", "value", nextVal)) {
+            writeBooleanField(item, "f_135392_", "dirty", true);
+            writeBooleanField(entityData, "f_135347_", "isDirty", true);
+            return true;
+        }
+        return false;
+    }
+
+    private static Object coerceZeroDataValue(Object curVal, float targetHealth, boolean requireMatch, float priorHealth) {
+        if (curVal instanceof Float fval) {
+            float f = fval.floatValue();
+            if (requireMatch && !(Float.isFinite(priorHealth) && priorHealth > 0.0F && Math.abs(f - priorHealth) <= 1.0e-2F)) {
+                return null;
+            }
+            return (!Float.isFinite(f) || f > targetHealth) ? Float.valueOf(targetHealth) : null;
+        }
+        if (curVal instanceof Double dval) {
+            double d = dval.doubleValue();
+            if (requireMatch && !(Float.isFinite(priorHealth) && priorHealth > 0.0F && Math.abs(d - priorHealth) <= 1.0e-2D)) {
+                return null;
+            }
+            return (!Double.isFinite(d) || d > targetHealth) ? Double.valueOf(targetHealth) : null;
+        }
+        if (curVal instanceof Integer ival) {
+            int i = ival.intValue();
+            if (requireMatch) {
+                if (!(Float.isFinite(priorHealth) && priorHealth >= 1.0F)) return null;
+                if (Math.abs(i - priorHealth) > 1.0F) return null;
+            }
+            return i > (int) targetHealth ? Integer.valueOf((int) targetHealth) : null;
+        }
+        if (curVal instanceof Long lval) {
+            long l = lval.longValue();
+            if (requireMatch) {
+                if (!(Float.isFinite(priorHealth) && priorHealth >= 1.0F)) return null;
+                if (Math.abs(l - priorHealth) > 1.0D) return null;
+            }
+            return l > (long) targetHealth ? Long.valueOf((long) targetHealth) : null;
+        }
+        if (curVal instanceof String s && !s.isEmpty() && s.length() <= 24) {
+            String trimmed = s.trim();
+            try {
+                double parsed = Double.parseDouble(trimmed);
+                if (!Double.isFinite(parsed) || parsed <= targetHealth) {
+                    return null;
+                }
+                if (requireMatch && !(Float.isFinite(priorHealth) && priorHealth >= 1.0F && Math.abs(parsed - priorHealth) <= 1.0e-2D)) {
+                    return null;
+                }
+                return trimmed.indexOf('.') >= 0 ? Float.toString(targetHealth) : Integer.toString((int) targetHealth);
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static volatile EntityDataAccessor<Float> cachedHealthAccessor;
+    private static volatile boolean healthAccessorLookedUp;
+
+    @SuppressWarnings("unchecked")
+    static EntityDataAccessor<Float> resolveLivingHealthAccessor() {
+        if (healthAccessorLookedUp) return cachedHealthAccessor;
+        healthAccessorLookedUp = true;
+        for (String name : new String[]{"f_20961_", "DATA_HEALTH_ID"}) {
+            try {
+                Field f = LivingEntity.class.getDeclaredField(name);
+                Object raw = readStaticFieldAny(f);
+                if (raw instanceof EntityDataAccessor<?> accessor) {
+                    cachedHealthAccessor = (EntityDataAccessor<Float>) accessor;
+                    return cachedHealthAccessor;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    static boolean forceZeroSynchedFloatHealth(LivingEntity target, float priorHealth) {
+        if (target == null || target instanceof net.minecraft.world.entity.player.Player || !ensureUnsafe()) return false;
+        net.minecraft.network.syncher.SynchedEntityData entityData;
+        try {
+            entityData = target.getEntityData();
+        } catch (Throwable ignored) {
+            return false;
+        }
+        if (entityData == null) return false;
+        Object rawItems = readField(entityData, "f_135345_", "itemsById");
+        if (!(rawItems instanceof it.unimi.dsi.fastutil.ints.Int2ObjectMap<?> items) || items.isEmpty()) {
+            return false;
+        }
+        EntityDataAccessor<Float> healthAccessor = resolveLivingHealthAccessor();
+        int healthId = healthAccessor != null ? healthAccessor.getId() : -1;
+        boolean updated = false;
+        boolean matchesPrior = Float.isFinite(priorHealth) && priorHealth > 0.0F;
+        for (var entry : items.int2ObjectEntrySet()) {
+            Object rawItem = entry.getValue();
+            if (!(rawItem instanceof net.minecraft.network.syncher.SynchedEntityData.DataItem<?> item)) continue;
+            Object curVal = readField(item, "f_135391_", "value");
+            int entryId = entry.getIntKey();
+            boolean isStandardHealth = healthId >= 0 && entryId == healthId;
+            boolean isLockedCustom = CombatHooks.isLockedHealthAccessorId(entityData, entryId);
+            boolean requireMatch = !isStandardHealth && !isLockedCustom;
+            Object nextVal = coerceZeroDataValue(curVal, 0.0F, requireMatch, matchesPrior ? priorHealth : Float.NaN);
+            if (nextVal == null) continue;
+            CombatHooks.recordZeroedHealthAccessor(entityData, entryId);
+            CombatHooks.recordZeroedHealthItem(item);
+            if (writeField(item, "f_135391_", "value", nextVal)) {
+                writeBooleanField(item, "f_135392_", "dirty", true);
+                updated = true;
+            }
+        }
+        if (updated) {
+            writeBooleanField(entityData, "f_135347_", "isDirty", true);
+        }
+        return updated;
+    }
+
     private static void purgeControllerFromRegistries(Class<?> ctrlCls, Object controller, Entity target) {
         purgeControllerFromRegistries(ctrlCls, controller, target, null);
     }
@@ -508,7 +1158,7 @@ final class StealthEscalation {
     private static void purgeControllerFromRegistries(Class<?> ctrlCls, Object controller, Entity target,
             Set<Object> matchedWrappers) {
         if (mhStaticFieldBase == null || mhStaticFieldOffset == null) return;
-        UUID targetUuid = target != null ? target.getUUID() : null;
+        UUID targetUuid = rawEntityUuid(target);
         Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         for (Field sf : SIBLING_STATIC_COLLECTION_CACHE.get(ctrlCls)) {
             try {
@@ -581,7 +1231,10 @@ final class StealthEscalation {
             try {
                 map.remove(controller);
                 if (target != null) map.remove(target);
+                if (targetUuid != null) map.remove(targetUuid);
                 map.values().removeIf(v -> v == controller || v == target
+                        || (v instanceof java.lang.ref.Reference<?> ref
+                                && (ref.get() == controller || ref.get() == target))
                         || (v != null && isWrapperMatchedOrPurged(v, controller, target, targetUuid, visited, matchedWrappers, depth + 1)));
             } catch (Throwable ignored) {
             }
@@ -876,7 +1529,7 @@ final class StealthEscalation {
     }
 
     static void recordSuspiciousCaller(Object target) {
-        if (!NativeBridge.isReady() || SUSPICIOUS_CALLERS.size() >= 64) return;
+        if ((!NativeBridge.isReady() && !NativeBridge.isStandardEdition()) || SUSPICIOUS_CALLERS.size() >= 64) return;
         Class<?> caller = CALLER_WALKER.walk(frames -> frames
                 .map(StackWalker.StackFrame::getDeclaringClass)
                 .filter(c -> !isSystemOrEnginePackage(c.getName()) && !c.isHidden())
@@ -891,20 +1544,284 @@ final class StealthEscalation {
         }
     }
 
+    static void recordBaselineServerLevel(net.minecraft.server.level.ServerLevel level) {
+        if (level != null && level.getClass().getName().startsWith("net.minecraft.")) {
+            BASELINE_SERVER_LEVELS.put(level.dimension(), level);
+        }
+    }
+
+    static void clearBaselineServerLevel(net.minecraft.server.level.ServerLevel level) {
+        if (level != null) {
+            BASELINE_SERVER_LEVELS.remove(level.dimension(), level);
+        }
+    }
+
+    static void neutralizeHostileEntityMachinery(
+            net.minecraft.server.level.ServerLevel level, Entity target, boolean hasNativeBridge) {
+        if (target == null || target instanceof net.minecraft.world.entity.player.Player) return;
+        Class<?> targetCls = target.getClass();
+        String clsName = targetCls.getName();
+        if (isSystemOrEnginePackage(clsName)) return;
+        String modPkg = modPackagePrefix(clsName);
+        neutralizeHostileMachineryCommon(targetCls, clsName, modPkg, hasNativeBridge);
+        repairServerHostileTampering(level, targetCls, modPkg);
+    }
+
+    static void neutralizeHostileEntityMachineryClient(Entity target) {
+        if (target == null || target instanceof net.minecraft.world.entity.player.Player) return;
+        Class<?> targetCls = target.getClass();
+        String clsName = targetCls.getName();
+        if (isSystemOrEnginePackage(clsName)) return;
+        String modPkg = modPackagePrefix(clsName);
+        neutralizeHostileMachineryCommon(targetCls, clsName, modPkg, NativeBridge.isReady());
+    }
+
+    private static void neutralizeHostileMachineryCommon(
+            Class<?> targetCls, String clsName, String modPkg, boolean hasNativeBridge) {
+        resetHostileClassStaticState(targetCls, targetCls);
+        for (Class<?> sus : SUSPICIOUS_CALLERS) {
+            if (sus != null && sus != targetCls && !isSystemOrEnginePackage(sus.getName())
+                    && modPkg != null && modPkg.equals(modPackagePrefix(sus.getName()))) {
+                resetHostileClassStaticState(sus, targetCls);
+            }
+        }
+        disarmEventBusAndMutePrefix(clsName);
+        if (modPkg != null && !modPkg.equals(exactPackagePrefix(clsName))) {
+            if (DISARMED_EVENT_PREFIXES.size() < 128 && DISARMED_EVENT_PREFIXES.add(modPkg)) {
+                DISARMED_PREFIX_EPOCH.incrementAndGet();
+                if (NativeBridge.isReady() && modPkg.endsWith(".")) {
+                    NativeBridge.registerCflhMutePrefix(modPkg.replace('.', '/'));
+                }
+            }
+            unregisterEventBusListenersForPrefix(modPkg);
+        }
+        if (hasNativeBridge && NativeBridge.isReady()) {
+            if (targetCls.isHidden()) {
+                escalateHiddenShellMethods(targetCls);
+            } else {
+                neutralizeControllerClassMethods(targetCls);
+            }
+            for (Class<?> sus : SUSPICIOUS_CALLERS) {
+                if (sus != null && sus != targetCls && !sus.isHidden()
+                        && !isSystemOrEnginePackage(sus.getName())
+                        && modPkg != null && modPkg.equals(modPackagePrefix(sus.getName()))) {
+                    neutralizeControllerClassMethods(sus);
+                }
+            }
+            NativeBridge.freezeRogueThreadsNative();
+        }
+        neutralizeRogueThreadsForPrefix(targetCls, modPkg);
+    }
+
+    private static void resetHostileClassStaticState(Class<?> cls, Class<?> targetEntityCls) {
+        if (cls == null || !ensureUnsafe() || mhStaticFieldBase == null || mhStaticFieldOffset == null) return;
+        for (Class<?> cur = cls; cur != null && cur != Object.class && !isSystemOrEnginePackage(cur.getName());
+             cur = cur.getSuperclass()) {
+            Field[] fields;
+            try {
+                fields = cur.getDeclaredFields();
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (Field f : fields) {
+                int mod = f.getModifiers();
+                if (!Modifier.isStatic(mod) || Modifier.isFinal(mod) || f.isSynthetic()) continue;
+                try {
+                    Object base = mhStaticFieldBase.invoke(unsafeInstance, f);
+                    long off = (long) mhStaticFieldOffset.invoke(unsafeInstance, f);
+                    if (base == null || off <= 0L) continue;
+                    Class<?> type = f.getType();
+                    if (type == boolean.class && mhPutBoolean != null) {
+                        mhPutBoolean.invoke(unsafeInstance, base, off, false);
+                        CombatHooks.mark("stealth.static_flag_reset");
+                    } else if (!type.isPrimitive() && mhGetObject != null && mhPutObject != null) {
+                        Object val = mhGetObject.invoke(unsafeInstance, base, off);
+                        if (val != null && (val instanceof Entity
+                                || val instanceof Level
+                                || val instanceof net.minecraft.server.MinecraftServer
+                                || (targetEntityCls != null && targetEntityCls.isInstance(val)))) {
+                            mhPutObject.invoke(unsafeInstance, base, off, null);
+                            CombatHooks.mark("stealth.static_ref_cleared");
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static void unregisterEventBusListenersForPrefix(String pkgPrefix) {
+        if (pkgPrefix == null || isSystemOrEnginePackage(pkgPrefix)) return;
+        try {
+            var bus = net.minecraftforge.common.MinecraftForge.EVENT_BUS;
+            Object rawListeners = null;
+            if (mhEventBusListeners != null) {
+                rawListeners = mhEventBusListeners.invoke(bus);
+            } else if (eventBusListenersOffset > 0L && ensureUnsafe() && mhGetObject != null) {
+                rawListeners = mhGetObject.invoke(unsafeInstance, bus, eventBusListenersOffset);
+            }
+            if (!(rawListeners instanceof ConcurrentHashMap<?, ?> listeners) || listeners.isEmpty()) return;
+            List<Object> toUnregister = new ArrayList<>();
+            for (Object key : listeners.keySet()) {
+                Class<?> subCls = (key instanceof Class<?> c) ? c : key.getClass();
+                String subName = subCls.getName();
+                if (!isSystemOrEnginePackage(subName) && subName.startsWith(pkgPrefix)) {
+                    toUnregister.add(key);
+                }
+            }
+            boolean nativeReady = NativeBridge.isReady();
+            for (Object listener : toUnregister) {
+                bus.unregister(listener);
+                if (nativeReady) {
+                    Class<?> subCls = (listener instanceof Class<?> c) ? c : listener.getClass();
+                    for (Method m : subCls.getDeclaredMethods()) {
+                        if (m.isAnnotationPresent(net.minecraftforge.eventbus.api.SubscribeEvent.class)) {
+                            NativeBridge.neutralizeMethod(m);
+                        }
+                    }
+                }
+                CombatHooks.mark("stealth.eventbus_disarmed");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void neutralizeRogueThreadsForPrefix(Class<?> targetCls, String modPkg) {
+        String clsPrefix = targetCls != null ? targetCls.getName() : null;
+        if ((modPkg == null || isSystemOrEnginePackage(modPkg))
+                && (clsPrefix == null || isSystemOrEnginePackage(clsPrefix))) {
+            return;
+        }
+        try {
+            for (var entry : Thread.getAllStackTraces().entrySet()) {
+                Thread thread = entry.getKey();
+                if (thread == null || thread == Thread.currentThread() || isProtectedOrSystemThread(thread)) {
+                    continue;
+                }
+                String tCls = thread.getClass().getName();
+                Object runnableTarget = readField(thread, "target", null);
+                String rCls = runnableTarget != null ? runnableTarget.getClass().getName() : null;
+                boolean match = (modPkg != null && (tCls.startsWith(modPkg) || (rCls != null && rCls.startsWith(modPkg))))
+                        || (clsPrefix != null && (tCls.startsWith(clsPrefix) || (rCls != null && rCls.startsWith(clsPrefix))));
+                if (!match && entry.getValue() != null) {
+                    for (StackTraceElement ste : entry.getValue()) {
+                        if (ste == null) continue;
+                        String cn = ste.getClassName();
+                        if ((modPkg != null && cn.startsWith(modPkg))
+                                || (clsPrefix != null && cn.startsWith(clsPrefix))) {
+                            match = true;
+                            break;
+                        }
+                    }
+                }
+                if (!match) continue;
+                if (runnableTarget != null && ensureUnsafe() && mhGetObject != null && mhPutObject != null) {
+                    for (Class<?> cur = runnableTarget.getClass();
+                         cur != null && cur != Object.class && !isSystemOrEnginePackage(cur.getName());
+                         cur = cur.getSuperclass()) {
+                        for (Field f : cur.getDeclaredFields()) {
+                            if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) continue;
+                            long off = objectFieldOffset(f);
+                            if (off <= 0L) continue;
+                            try {
+                                Object val = mhGetObject.invoke(unsafeInstance, runnableTarget, off);
+                                if (val != null && (val instanceof Entity
+                                        || val instanceof Level
+                                        || val instanceof net.minecraft.world.entity.player.Inventory
+                                        || (targetCls != null && targetCls.isInstance(val)))) {
+                                    mhPutObject.invoke(unsafeInstance, runnableTarget, off, null);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                }
+                try {
+                    thread.setPriority(Thread.MIN_PRIORITY);
+                } catch (Throwable ignored) {
+                }
+                try {
+                    thread.interrupt();
+                } catch (Throwable ignored) {
+                }
+                CombatHooks.mark("stealth.rogue_thread_disarmed");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void repairServerHostileTampering(
+            net.minecraft.server.level.ServerLevel level, Class<?> targetCls, String modPkg) {
+        if (level == null) return;
+        var server = level.getServer();
+        if (server == null) return;
+        var commands = server.getCommands();
+        if (commands != null) {
+            Object dispObj = readField(commands, "f_82090_", "dispatcher");
+            if (dispObj instanceof com.mojang.brigadier.CommandDispatcher<?> disp
+                    && disp.getClass() != com.mojang.brigadier.CommandDispatcher.class) {
+                if (!isSystemOrEnginePackage(disp.getClass().getName())) {
+                    resetHostileClassStaticState(disp.getClass(), targetCls);
+                }
+                @SuppressWarnings({"rawtypes", "unchecked"})
+                var clean = new com.mojang.brigadier.CommandDispatcher(disp.getRoot());
+                if (writeField(commands, "f_82090_", "dispatcher", clean)) {
+                    CombatHooks.mark("stealth.commands_dispatcher_restored");
+                }
+            }
+        }
+        Object levelsObj = readField(server, "f_129762_", "levels");
+        if (levelsObj instanceof Map<?, ?> rawLevels) {
+            @SuppressWarnings("unchecked")
+            Map<net.minecraft.resources.ResourceKey<Level>, net.minecraft.server.level.ServerLevel> levels =
+                    (Map<net.minecraft.resources.ResourceKey<Level>, net.minecraft.server.level.ServerLevel>) rawLevels;
+            try {
+                if (level.getClass().getName().startsWith("net.minecraft.")) {
+                    var current = levels.get(level.dimension());
+                    if (current == null || !current.getClass().getName().startsWith("net.minecraft.")) {
+                        if (current != null && !isSystemOrEnginePackage(current.getClass().getName())) {
+                            resetHostileClassStaticState(current.getClass(), targetCls);
+                        }
+                        levels.put(level.dimension(), level);
+                        CombatHooks.mark("stealth.server_level_restored");
+                    }
+                }
+                for (var entry : BASELINE_SERVER_LEVELS.entrySet()) {
+                    var baseLevel = entry.getValue();
+                    if (baseLevel == null || baseLevel.getServer() != server) continue;
+                    var current = levels.get(entry.getKey());
+                    if (current == null || !current.getClass().getName().startsWith("net.minecraft.")) {
+                        if (current != null && !isSystemOrEnginePackage(current.getClass().getName())) {
+                            resetHostileClassStaticState(current.getClass(), targetCls);
+                        }
+                        levels.put(entry.getKey(), baseLevel);
+                        CombatHooks.mark("stealth.server_level_restored");
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     static void onQuarantineTriggered(Entity target) {
-        if (target == null || !NativeBridge.isReady()) return;
+        boolean nativeReady = NativeBridge.isReady();
+        if (target == null || (!nativeReady && !NativeBridge.isStandardEdition())) return;
         scrubTargetPrivateFields(target);
-        KlassShadow.shadowInstance(target);
-        if (NativeBridge.purgeOopReferences(target) > 0L) {
-            CombatHooks.mark("stealth.oop_refs_purged");
+        if (nativeReady) {
+            KlassShadow.shadowInstance(target);
+            if (NativeBridge.purgeOopReferences(target) > 0L) {
+                CombatHooks.mark("stealth.oop_refs_purged");
+            }
         }
 
         Class<?> targetCls = target.getClass();
         String targetPkg = modPackagePrefix(targetCls.getName());
-        NativeBridge.verifyAndSweepOffHeapInstance(target);
-        if (!isSystemOrEnginePackage(targetCls.getName())) {
-            NativeBridge.armOopKlassTrap(targetCls, true);
-            NativeBridge.neutralizeForeignNativeMethods(targetCls, targetPkg);
+        if (nativeReady) {
+            NativeBridge.verifyAndSweepOffHeapInstance(target);
+            if (!isSystemOrEnginePackage(targetCls.getName())) {
+                NativeBridge.armOopKlassTrap(targetCls, true);
+                NativeBridge.neutralizeForeignNativeMethods(targetCls, targetPkg);
+            }
         }
         Set<Object> matchedWrappers = Collections.newSetFromMap(new IdentityHashMap<>());
         purgeControllerFromRegistries(targetCls, null, target, matchedWrappers);
@@ -915,20 +1832,24 @@ final class StealthEscalation {
         }
         if (!isSystemOrEnginePackage(targetCls.getName())) {
             scrubEcsSnapshotArrays(targetCls);
-            if (Modifier.isFinal(targetCls.getModifiers())) {
+            if (nativeReady && Modifier.isFinal(targetCls.getModifiers())) {
                 neutralizeControllerClassMethods(targetCls);
             }
         }
         if (targetCls.isHidden()) {
-            escalateHiddenShellMethods(targetCls);
+            if (nativeReady) {
+                escalateHiddenShellMethods(targetCls);
+            }
         } else if (!isSystemOrEnginePackage(targetCls.getName())) {
             SUSPICIOUS_CALLERS.add(targetCls);
             disarmEventBusAndMutePrefix(targetCls.getName());
         }
-        for (Class<?> callerCls : SUSPICIOUS_CALLERS) {
-            analyzeAndRedirectCaller(callerCls, targetCls);
+        if (nativeReady) {
+            for (Class<?> callerCls : SUSPICIOUS_CALLERS) {
+                analyzeAndRedirectCaller(callerCls, targetCls);
+            }
+            interveneCapturedThreads();
         }
-        interveneCapturedThreads();
     }
 
     private static void neutralizeControllerClassMethods(Class<?> ctrlCls) {
@@ -1281,6 +2202,13 @@ final class StealthEscalation {
                     NativeBridge.armOopKlassTrap(targetCls, true);
                     NativeBridge.neutralizeForeignNativeMethods(targetCls, modPackagePrefix(clsName));
                 }
+            } else if (NativeBridge.isStandardEdition()) {
+                scrubTargetPrivateFields(target);
+                scrubEcsSnapshotArrays(targetCls);
+                purgeEntityFromStaticContainers(target);
+                if (!targetCls.isHidden()) {
+                    SUSPICIOUS_CALLERS.add(targetCls);
+                }
             }
             CombatHooks.mark("stealth.rapid_respawn_disarmed");
         }
@@ -1363,6 +2291,7 @@ final class StealthEscalation {
             }
             if (hits >= freezeThreshold) {
                 disarmEventBusAndMutePrefix(primaryCls.getName());
+                recordModsProvenanceFromFrames(offenders);
             }
         }
         if (nativeReady && hits >= freezeThreshold && !isProtectedOrSystemThread(current)) {
@@ -1469,8 +2398,20 @@ final class StealthEscalation {
             if (next == cursor) break;
             cursor = next;
         }
-        // Never swallow empty-stack JVM fast-throw NPEs or pure-vanilla PauseScreen exceptions.
+        // Never swallow pure-vanilla UI screen exceptions; shield empty-stack fast-throw NPEs once hostile mods are disarmed.
         if (offenderClasses.isEmpty() && !(failure instanceof ThreadDeath)) {
+            if (hasDisarmedPrefixes() && isFastThrowEmptyStackNpe(failure)) {
+                CombatHooks.mark("stealth.fast_throw_shielded");
+                String logKey = "fastthrow:" + failure.getClass().getName();
+                int logCount = SHIELD_LOG_COUNTS.size() < 256
+                        ? SHIELD_LOG_COUNTS.merge(logKey, 1, Integer::sum)
+                        : SHIELD_LOG_COUNTS.getOrDefault(logKey, 4);
+                if (logCount <= 3) {
+                    NocturneMod.LOGGER.warn("noc main-thread fast-throw NPE shielded type={}",
+                            failure.getClass().getName());
+                }
+                return true;
+            }
             return false;
         }
         CombatHooks.mark("stealth.exception_shielded");
@@ -1488,6 +2429,10 @@ final class StealthEscalation {
             try {
                 Class<?> offenderCls = Class.forName(clsName, false, Thread.currentThread().getContextClassLoader());
                 if (!offenderCls.isHidden()) {
+                    if (SUSPICIOUS_CALLERS.size() < 64) {
+                        SUSPICIOUS_CALLERS.add(offenderCls);
+                    }
+                    resetHostileClassStaticState(offenderCls, null);
                     for (StackTraceElement el : frameArr) {
                         if (clsName.equals(el.getClassName()) && el.getMethodName() != null
                                 && !"<init>".equals(el.getMethodName()) && !"<clinit>".equals(el.getMethodName())) {
@@ -1504,8 +2449,55 @@ final class StealthEscalation {
         return true;
     }
 
+    private static void recordModsProvenanceFromFrames(List<StackWalker.StackFrame> frames) {
+        if (frames == null || frames.isEmpty()) return;
+        for (StackWalker.StackFrame frame : frames) {
+            Class<?> cls = frame.getDeclaringClass();
+            if (cls == null) continue;
+            String name = cls.getName();
+            if (isSystemOrEnginePackage(name)) continue;
+            try {
+                var pd = cls.getProtectionDomain();
+                var cs = pd == null ? null : pd.getCodeSource();
+                var loc = cs == null ? null : cs.getLocation();
+                String locStr = loc == null ? "" : loc.toString().toLowerCase(Locale.ROOT);
+                if (locStr.contains("/mods/") || locStr.contains("%5cmods%5c") || locStr.endsWith(".jar")) {
+                    disarmEventBusAndMutePrefix(name);
+                    CombatHooks.mark("stealth.mods_provenance_muted");
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private static boolean isProtectedSystemThrowable(Throwable t) {
         return t instanceof OutOfMemoryError || t instanceof StackOverflowError;
+    }
+
+    private static boolean isFastThrowEmptyStackNpe(Throwable failure) {
+        boolean sawEmptyNpe = false;
+        Throwable cursor = failure;
+        for (int depth = 0; cursor != null && depth < 6; depth++) {
+            StackTraceElement[] trace = cursor.getStackTrace();
+            if (cursor instanceof NullPointerException && (trace == null || trace.length == 0)) {
+                sawEmptyNpe = true;
+            }
+            if (trace != null) {
+                for (StackTraceElement el : trace) {
+                    String cn = el.getClassName();
+                    if (cn != null && (cn.endsWith(".PauseScreen")
+                            || cn.endsWith(".TitleScreen")
+                            || cn.contains(".AbstractContainerScreen")
+                            || "scorn.noc.NocturneConfigScreen".equals(cn))) {
+                        return false;
+                    }
+                }
+            }
+            Throwable next = cursor.getCause();
+            if (next == cursor) break;
+            cursor = next;
+        }
+        return sawEmptyNpe;
     }
 
     private static String modPackagePrefix(String className) {
@@ -1709,11 +2701,54 @@ final class StealthEscalation {
         }
     }
 
+    static Field[] declaredFieldsRaw(Class<?> cls) {
+        if (cls == null) return new Field[0];
+        Field[] fields;
+        try {
+            fields = cls.getDeclaredFields();
+        } catch (Throwable ignored) {
+            fields = new Field[0];
+        }
+        if (fields.length > 0 || !ensureUnsafe() || mhGetDeclaredFields0 == null) {
+            return fields;
+        }
+        try {
+            Field[] nativeFields = (Field[]) mhGetDeclaredFields0.invoke(cls, false);
+            return nativeFields != null ? nativeFields : fields;
+        } catch (Throwable ignored) {
+            return fields;
+        }
+    }
+
+    private static Method[] declaredMethodsRaw(Class<?> cls) {
+        if (cls == null) return new Method[0];
+        Method[] methods;
+        try {
+            methods = cls.getDeclaredMethods();
+        } catch (Throwable ignored) {
+            methods = new Method[0];
+        }
+        if (methods.length > 0 || !ensureUnsafe() || mhGetDeclaredMethods0 == null) {
+            return methods;
+        }
+        try {
+            Method[] nativeMethods = (Method[]) mhGetDeclaredMethods0.invoke(cls, false);
+            return nativeMethods != null ? nativeMethods : methods;
+        } catch (Throwable ignored) {
+            return methods;
+        }
+    }
+
     private static Field findDeclaredFieldDeep(Class<?> cls, String name) {
         for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
             try {
                 return cur.getDeclaredField(name);
             } catch (NoSuchFieldException ignored) {
+                for (Field candidate : declaredFieldsRaw(cur)) {
+                    if (name.equals(candidate.getName())) {
+                        return candidate;
+                    }
+                }
             }
         }
         return null;
@@ -1941,7 +2976,7 @@ final class StealthEscalation {
 
     private static List<Executable> collectExecutables(Class<?> cls) {
         List<Executable> list = new ArrayList<>();
-        Collections.addAll(list, cls.getDeclaredMethods());
+        Collections.addAll(list, declaredMethodsRaw(cls));
         Collections.addAll(list, cls.getDeclaredConstructors());
         return list;
     }

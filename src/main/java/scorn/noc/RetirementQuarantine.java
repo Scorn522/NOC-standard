@@ -52,6 +52,9 @@ final class RetirementQuarantine {
         }
         return ISOLATED_UUIDS.contains(entity.getUUID()) && ExecutedTargets.isCommitted(entity.getUUID());
     }
+    static boolean isIsolatedUuid(UUID uuid) {
+        return uuid != null && ISOLATED_UUIDS.contains(uuid) && ExecutedTargets.isCommitted(uuid);
+    }
     static void tick(ServerLevel level) {
         if (!level.getServer().isSameThread()) return;
         var entries = LEVELS.get(level);

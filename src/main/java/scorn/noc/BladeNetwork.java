@@ -13,7 +13,7 @@ import net.minecraftforge.network.PacketDistributor;
 import net.minecraftforge.network.simple.SimpleChannel;
 
 final class BladeNetwork {
-    private static final String VERSION = "2";
+    private static final String VERSION = "5";
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
             new ResourceLocation(NocturneMod.ID, "combat"), () -> VERSION, VERSION::equals, VERSION::equals);
 
@@ -75,7 +75,12 @@ final class BladeNetwork {
     }
 
     static void sendRangeUpdate(double range, double coneReach) {
-        CHANNEL.sendToServer(new RangeUpdate(NocConfig.clampRange(range), NocConfig.clampConeReach(coneReach)));
+        sendSettingsUpdate(range, coneReach, NocConfig.zeroHealthEnabled(), NocConfig.eraseEnabled());
+    }
+
+    static void sendSettingsUpdate(double range, double coneReach, boolean zeroHealth, boolean erase) {
+        CHANNEL.sendToServer(new RangeUpdate(NocConfig.clampRange(range), NocConfig.clampConeReach(coneReach),
+                zeroHealth, erase));
     }
 
     static void syncRangeToPlayer(ServerPlayer player) {
@@ -84,7 +89,8 @@ final class BladeNetwork {
         }
         try {
             CHANNEL.send(PacketDistributor.PLAYER.with(() -> player),
-                    new RangeSync(NocConfig.range(), NocConfig.coneReach()));
+                    new RangeSync(NocConfig.range(), NocConfig.coneReach(),
+                            NocConfig.zeroHealthEnabled(), NocConfig.eraseEnabled()));
         } catch (RuntimeException ignored) {
         }
     }
@@ -104,7 +110,8 @@ final class BladeNetwork {
         }
         try {
             CHANNEL.send(PacketDistributor.PLAYER.with(() -> player),
-                    new Removed(level.dimension().location(), id, uuid, label == null ? "" : label));
+                    new Removed(level.dimension().location(), id, uuid, label == null ? "" : label,
+                            "", "", false, java.util.List.of()));
             return true;
         } catch (RuntimeException ignored) {
             return false;
@@ -112,16 +119,30 @@ final class BladeNetwork {
     }
 
     static boolean sync(ServerLevel level, int id, UUID uuid) {
-        return sync(level, id, uuid, "");
+        return sync(level, id, uuid, "", "", "", false, java.util.List.of());
     }
 
     static boolean sync(ServerLevel level, int id, UUID uuid, String label) {
+        return sync(level, id, uuid, label, "", "", false, java.util.List.of());
+    }
+
+    static boolean sync(ServerLevel level, int id, UUID uuid, String label, String typeKey, boolean anomalous) {
+        return sync(level, id, uuid, label, "", typeKey, anomalous, java.util.List.of());
+    }
+
+    static boolean sync(ServerLevel level, int id, UUID uuid, String label, String fallbackLabel,
+                        String typeKey, boolean anomalous, java.util.List<UUID> bossUuids) {
         if (level.players().isEmpty()) {
             return false;
         }
         try {
             CHANNEL.send(PacketDistributor.DIMENSION.with(level::dimension),
-                    new Removed(level.dimension().location(), id, uuid, label == null ? "" : label));
+                    new Removed(level.dimension().location(), id, uuid,
+                            label == null ? "" : label,
+                            fallbackLabel == null ? "" : fallbackLabel,
+                            typeKey == null ? "" : typeKey,
+                            anomalous,
+                            bossUuids == null ? java.util.List.of() : bossUuids));
             return true;
         } catch (RuntimeException ignored) {
             return false;
@@ -140,16 +161,43 @@ final class BladeNetwork {
         }
     }
 
-    record Removed(ResourceLocation dimension, int id, UUID uuid, String label) {
+    record Removed(ResourceLocation dimension, int id, UUID uuid, String label, String fallbackLabel,
+                   String typeKey, boolean anomalous, java.util.List<UUID> bossUuids) {
+        Removed(ResourceLocation dimension, int id, UUID uuid, String label, String typeKey, boolean anomalous) {
+            this(dimension, id, uuid, label, "", typeKey, anomalous, java.util.List.of());
+        }
+
         void encode(FriendlyByteBuf buffer) {
             buffer.writeResourceLocation(dimension);
             buffer.writeVarInt(id);
             buffer.writeUUID(uuid);
             buffer.writeUtf(label == null ? "" : label, 128);
+            buffer.writeUtf(fallbackLabel == null ? "" : fallbackLabel, 128);
+            buffer.writeUtf(typeKey == null ? "" : typeKey, 128);
+            buffer.writeBoolean(anomalous);
+            java.util.List<UUID> ids = bossUuids == null ? java.util.List.of() : bossUuids;
+            int count = Math.min(ids.size(), 16);
+            buffer.writeVarInt(count);
+            for (int i = 0; i < count; i++) {
+                UUID u = ids.get(i);
+                buffer.writeUUID(u != null ? u : uuid);
+            }
         }
 
         static Removed decode(FriendlyByteBuf buffer) {
-            return new Removed(buffer.readResourceLocation(), buffer.readVarInt(), buffer.readUUID(), buffer.readUtf(128));
+            ResourceLocation dim = buffer.readResourceLocation();
+            int id = buffer.readVarInt();
+            UUID uuid = buffer.readUUID();
+            String label = buffer.readUtf(128);
+            String fallbackLabel = buffer.readUtf(128);
+            String typeKey = buffer.readUtf(128);
+            boolean anomalous = buffer.readBoolean();
+            int count = Math.max(0, Math.min(buffer.readVarInt(), 16));
+            java.util.List<UUID> bossUuids = new java.util.ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                bossUuids.add(buffer.readUUID());
+            }
+            return new Removed(dim, id, uuid, label, fallbackLabel, typeKey, anomalous, bossUuids);
         }
     }
 
@@ -173,25 +221,35 @@ final class BladeNetwork {
         }
     }
 
-    record RangeUpdate(double range, double coneReach) {
+    record RangeUpdate(double range, double coneReach, boolean zeroHealth, boolean erase) {
+        RangeUpdate(double range, double coneReach) {
+            this(range, coneReach, NocConfig.zeroHealthEnabled(), NocConfig.eraseEnabled());
+        }
+
         void encode(FriendlyByteBuf buffer) {
             buffer.writeDouble(range);
             buffer.writeDouble(coneReach);
+            buffer.writeBoolean(zeroHealth);
+            buffer.writeBoolean(erase);
         }
 
         static RangeUpdate decode(FriendlyByteBuf buffer) {
-            return new RangeUpdate(buffer.readDouble(), buffer.readDouble());
+            return new RangeUpdate(buffer.readDouble(), buffer.readDouble(),
+                    buffer.readBoolean(), buffer.readBoolean());
         }
     }
 
-    record RangeSync(double range, double coneReach) {
+    record RangeSync(double range, double coneReach, boolean zeroHealth, boolean erase) {
         void encode(FriendlyByteBuf buffer) {
             buffer.writeDouble(range);
             buffer.writeDouble(coneReach);
+            buffer.writeBoolean(zeroHealth);
+            buffer.writeBoolean(erase);
         }
 
         static RangeSync decode(FriendlyByteBuf buffer) {
-            return new RangeSync(buffer.readDouble(), buffer.readDouble());
+            return new RangeSync(buffer.readDouble(), buffer.readDouble(),
+                    buffer.readBoolean(), buffer.readBoolean());
         }
     }
 }

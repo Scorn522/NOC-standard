@@ -1,5 +1,6 @@
 #include "noc/hotspot_structs.hpp"
 #include "noc/direct_syscall.hpp"
+#include "noc/jvm_recovery.hpp"
 #include "noc/win_guard.hpp"
 
 #include <algorithm>
@@ -43,6 +44,273 @@ std::vector<JvmDataPtrBaseline> baseline_jvm_data_ptrs;
 std::vector<JvmDataSpan> baseline_jvm_data_spans;
 std::atomic<bool> heal_inline_hooks{true};
 std::atomic<jvmtiEnv*> extra_owned_env{nullptr};
+std::atomic<jvmtiEnv*> tracked_weaver_env{nullptr};
+std::atomic<jvmtiEnv*> tracked_tag_env{nullptr};
+std::atomic<jvmtiEnv*> tracked_late_env{nullptr};
+
+bool is_readable_range(std::uintptr_t address, std::size_t size);
+bool is_writable_range(std::uintptr_t address, std::size_t size);
+
+std::mutex shadow_mutex;
+jvmtiInterface_1 private_jvmti_iface{};
+std::atomic<bool> private_iface_ready{false};
+const jvmtiInterface_1* baseline_jvmti_iface = nullptr;
+jvmtiInterface_1 shadow_jvmti_table{};
+jvmtiInterface_1 shadow_jvmti_baseline{};
+std::atomic<bool> shadow_table_ready{false};
+
+struct ShadowEnvSlot {
+    jvmtiEnv* env{nullptr};
+    jvmtiCapabilities fake_caps{};
+    bool real_retx_stripped{false};
+    bool real_redef_stripped{false};
+};
+
+constexpr std::size_t kMaxShadowEnvs = 16;
+ShadowEnvSlot shadow_env_slots[kMaxShadowEnvs]{};
+
+bool is_shadow_jvmti_table_ptr(std::uintptr_t ptr) {
+    return shadow_table_ready.load(std::memory_order_acquire)
+            && ptr == reinterpret_cast<std::uintptr_t>(&shadow_jvmti_table);
+}
+
+ShadowEnvSlot* find_or_alloc_shadow_slot_locked(jvmtiEnv* env) {
+    if (env == nullptr) return nullptr;
+    for (auto& slot : shadow_env_slots) {
+        if (slot.env == env) return &slot;
+    }
+    for (auto& slot : shadow_env_slots) {
+        if (slot.env == nullptr) {
+            slot = ShadowEnvSlot{};
+            slot.env = env;
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+void merge_capabilities(jvmtiCapabilities* dst, const jvmtiCapabilities* src) {
+    if (dst == nullptr || src == nullptr) return;
+    auto* d = reinterpret_cast<unsigned char*>(dst);
+    const auto* s = reinterpret_cast<const unsigned char*>(src);
+    for (std::size_t i = 0; i < sizeof(jvmtiCapabilities); ++i) {
+        d[i] |= s[i];
+    }
+}
+
+void clear_capabilities(jvmtiCapabilities* dst, const jvmtiCapabilities* src) {
+    if (dst == nullptr || src == nullptr) return;
+    auto* d = reinterpret_cast<unsigned char*>(dst);
+    const auto* s = reinterpret_cast<const unsigned char*>(src);
+    for (std::size_t i = 0; i < sizeof(jvmtiCapabilities); ++i) {
+        d[i] &= static_cast<unsigned char>(~s[i]);
+    }
+}
+
+bool is_protected_jclass_sig(const char* sig) {
+    if (sig == nullptr) return true;
+    if (std::strncmp(sig, "Lscorn/noc/", 11) == 0) return true;
+    static constexpr const char* kProtectedExact[] = {
+        "Ljava/lang/Runtime;",
+        "Ljava/lang/ProcessImpl;",
+        "Lsun/instrument/InstrumentationImpl;",
+        "Lnet/minecraft/world/level/entity/EntityLookup;",
+        "Lnet/minecraft/client/Minecraft;",
+        "Lnet/minecraft/server/level/ServerLevel;",
+        "Lnet/minecraft/client/multiplayer/ClientLevel;",
+        "Lnet/minecraft/world/entity/Entity;",
+        "Lnet/minecraft/world/entity/LivingEntity;",
+        "Lnet/minecraft/world/entity/player/Inventory;",
+        "Lnet/minecraft/client/renderer/entity/EntityRenderDispatcher;",
+        "Lnet/minecraft/client/renderer/entity/LivingEntityRenderer;",
+    };
+    for (const char* p : kProtectedExact) {
+        if (std::strcmp(sig, p) == 0) return true;
+    }
+    return false;
+}
+
+bool is_protected_jclass(jvmtiEnv* env, jclass cls) {
+    if (env == nullptr || cls == nullptr || baseline_jvmti_iface == nullptr) return true;
+    char* sig = nullptr;
+    const jvmtiError err = baseline_jvmti_iface->GetClassSignature(env, cls, &sig, nullptr);
+    const bool protected_cls = (err != JVMTI_ERROR_NONE) || is_protected_jclass_sig(sig);
+    if (sig != nullptr && baseline_jvmti_iface->Deallocate != nullptr) {
+        baseline_jvmti_iface->Deallocate(env, reinterpret_cast<unsigned char*>(sig));
+    }
+    return protected_cls;
+}
+
+jvmtiError JNICALL shadow_get_capabilities(jvmtiEnv* env, jvmtiCapabilities* capabilities_ptr) {
+    if (baseline_jvmti_iface == nullptr) return JVMTI_ERROR_INTERNAL;
+    if (capabilities_ptr == nullptr) return JVMTI_ERROR_NULL_POINTER;
+    const jvmtiError err = baseline_jvmti_iface->GetCapabilities(env, capabilities_ptr);
+    if (err == JVMTI_ERROR_NONE) {
+        std::lock_guard<std::mutex> lock(shadow_mutex);
+        if (const auto* slot = find_or_alloc_shadow_slot_locked(env)) {
+            merge_capabilities(capabilities_ptr, &slot->fake_caps);
+        }
+    }
+    return err;
+}
+
+jvmtiError JNICALL shadow_add_capabilities(jvmtiEnv* env, const jvmtiCapabilities* capabilities_ptr) {
+    if (baseline_jvmti_iface == nullptr) return JVMTI_ERROR_INTERNAL;
+    if (capabilities_ptr == nullptr) return JVMTI_ERROR_NULL_POINTER;
+    {
+        std::lock_guard<std::mutex> lock(shadow_mutex);
+        if (auto* slot = find_or_alloc_shadow_slot_locked(env)) {
+            merge_capabilities(&slot->fake_caps, capabilities_ptr);
+        }
+    }
+    jvmtiCapabilities forward = *capabilities_ptr;
+    forward.can_retransform_classes = 0;
+    forward.can_redefine_classes = 0;
+    bool any_other = false;
+    const auto* raw = reinterpret_cast<const unsigned char*>(&forward);
+    for (std::size_t i = 0; i < sizeof(forward); ++i) {
+        if (raw[i] != 0) {
+            any_other = true;
+            break;
+        }
+    }
+    if (any_other) {
+        baseline_jvmti_iface->AddCapabilities(env, &forward);
+    }
+    return JVMTI_ERROR_NONE;
+}
+
+jvmtiError JNICALL shadow_relinquish_capabilities(jvmtiEnv* env, const jvmtiCapabilities* capabilities_ptr) {
+    if (baseline_jvmti_iface == nullptr) return JVMTI_ERROR_INTERNAL;
+    if (capabilities_ptr == nullptr) return JVMTI_ERROR_NULL_POINTER;
+    {
+        std::lock_guard<std::mutex> lock(shadow_mutex);
+        if (auto* slot = find_or_alloc_shadow_slot_locked(env)) {
+            clear_capabilities(&slot->fake_caps, capabilities_ptr);
+        }
+    }
+    return baseline_jvmti_iface->RelinquishCapabilities(env, capabilities_ptr);
+}
+
+jvmtiError JNICALL shadow_set_event_callbacks(jvmtiEnv* env, const jvmtiEventCallbacks* callbacks,
+        jint size_of_callbacks) {
+    if (baseline_jvmti_iface == nullptr) return JVMTI_ERROR_INTERNAL;
+    if (callbacks == nullptr) {
+        return baseline_jvmti_iface->SetEventCallbacks(env, nullptr, size_of_callbacks);
+    }
+    if (size_of_callbacks < 0) return JVMTI_ERROR_ILLEGAL_ARGUMENT;
+    jvmtiEventCallbacks sanitized{};
+    const std::size_t copy_bytes = std::min<std::size_t>(
+            static_cast<std::size_t>(size_of_callbacks), sizeof(sanitized));
+    std::memcpy(&sanitized, callbacks, copy_bytes);
+    sanitized.ClassFileLoadHook = nullptr;
+    return baseline_jvmti_iface->SetEventCallbacks(env, &sanitized, static_cast<jint>(copy_bytes));
+}
+
+jvmtiError JNICALL shadow_set_event_notification_mode(jvmtiEnv* env, jvmtiEventMode mode,
+        jvmtiEvent event_type, jthread event_thread, ...) {
+    if (baseline_jvmti_iface == nullptr) return JVMTI_ERROR_INTERNAL;
+    if (event_type == JVMTI_EVENT_CLASS_FILE_LOAD_HOOK && mode == JVMTI_ENABLE) {
+        return JVMTI_ERROR_NONE;
+    }
+    return baseline_jvmti_iface->SetEventNotificationMode(env, mode, event_type, event_thread);
+}
+
+jvmtiError JNICALL shadow_retransform_classes(jvmtiEnv* env, jint class_count, const jclass* classes) {
+    if (baseline_jvmti_iface == nullptr) return JVMTI_ERROR_INTERNAL;
+    if (class_count < 0) return JVMTI_ERROR_ILLEGAL_ARGUMENT;
+    if (class_count == 0) return JVMTI_ERROR_NONE;
+    if (classes == nullptr) return JVMTI_ERROR_NULL_POINTER;
+    bool stripped = false;
+    {
+        std::lock_guard<std::mutex> lock(shadow_mutex);
+        if (const auto* slot = find_or_alloc_shadow_slot_locked(env)) {
+            stripped = slot->real_retx_stripped;
+        }
+    }
+    if (stripped) {
+        return JVMTI_ERROR_NONE;
+    }
+    std::vector<jclass> allowed;
+    allowed.reserve(static_cast<std::size_t>(class_count));
+    for (jint i = 0; i < class_count; ++i) {
+        if (!is_protected_jclass(env, classes[i])) {
+            allowed.push_back(classes[i]);
+        }
+    }
+    if (allowed.empty()) {
+        return JVMTI_ERROR_NONE;
+    }
+    return baseline_jvmti_iface->RetransformClasses(env, static_cast<jint>(allowed.size()), allowed.data());
+}
+
+jvmtiError JNICALL shadow_redefine_classes(jvmtiEnv* env, jint class_count,
+        const jvmtiClassDefinition* class_definitions) {
+    if (baseline_jvmti_iface == nullptr) return JVMTI_ERROR_INTERNAL;
+    if (class_count < 0) return JVMTI_ERROR_ILLEGAL_ARGUMENT;
+    if (class_count == 0) return JVMTI_ERROR_NONE;
+    if (class_definitions == nullptr) return JVMTI_ERROR_NULL_POINTER;
+    bool stripped = false;
+    {
+        std::lock_guard<std::mutex> lock(shadow_mutex);
+        if (const auto* slot = find_or_alloc_shadow_slot_locked(env)) {
+            stripped = slot->real_redef_stripped;
+        }
+    }
+    if (stripped) {
+        return JVMTI_ERROR_NONE;
+    }
+    std::vector<jvmtiClassDefinition> allowed;
+    allowed.reserve(static_cast<std::size_t>(class_count));
+    for (jint i = 0; i < class_count; ++i) {
+        if (!is_protected_jclass(env, class_definitions[i].klass)) {
+            allowed.push_back(class_definitions[i]);
+        }
+    }
+    if (allowed.empty()) {
+        return JVMTI_ERROR_NONE;
+    }
+    return baseline_jvmti_iface->RedefineClasses(env, static_cast<jint>(allowed.size()), allowed.data());
+}
+
+jvmtiError JNICALL shadow_dispose_environment(jvmtiEnv* env) {
+    if (baseline_jvmti_iface == nullptr) return JVMTI_ERROR_INTERNAL;
+    if (env != nullptr) {
+        if (is_readable_range(reinterpret_cast<std::uintptr_t>(env), sizeof(void*))) {
+            *reinterpret_cast<const jvmtiInterface_1**>(env) = baseline_jvmti_iface;
+        }
+        std::lock_guard<std::mutex> lock(shadow_mutex);
+        for (auto& slot : shadow_env_slots) {
+            if (slot.env == env) {
+                slot = ShadowEnvSlot{};
+            }
+        }
+    }
+    return baseline_jvmti_iface->DisposeEnvironment(env);
+}
+
+void init_shadow_jvmti_table() {
+    if (baseline_jvmti_table == nullptr || shadow_table_ready.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!is_readable_range(reinterpret_cast<std::uintptr_t>(baseline_jvmti_table), sizeof(jvmtiInterface_1))) {
+        return;
+    }
+    std::memcpy(&private_jvmti_iface, baseline_jvmti_table, sizeof(jvmtiInterface_1));
+    private_iface_ready.store(true, std::memory_order_release);
+    baseline_jvmti_iface = &private_jvmti_iface;
+    std::memcpy(&shadow_jvmti_table, baseline_jvmti_iface, sizeof(jvmtiInterface_1));
+    shadow_jvmti_table.GetCapabilities = shadow_get_capabilities;
+    shadow_jvmti_table.AddCapabilities = shadow_add_capabilities;
+    shadow_jvmti_table.RelinquishCapabilities = shadow_relinquish_capabilities;
+    shadow_jvmti_table.SetEventCallbacks = shadow_set_event_callbacks;
+    shadow_jvmti_table.SetEventNotificationMode = shadow_set_event_notification_mode;
+    shadow_jvmti_table.RetransformClasses = shadow_retransform_classes;
+    shadow_jvmti_table.RedefineClasses = shadow_redefine_classes;
+    shadow_jvmti_table.DisposeEnvironment = shadow_dispose_environment;
+    std::memcpy(&shadow_jvmti_baseline, &shadow_jvmti_table, sizeof(jvmtiInterface_1));
+    shadow_table_ready.store(true, std::memory_order_release);
+}
 
 namespace {
 
@@ -207,6 +475,8 @@ void resolve_vm_structs(HMODULE jvm) {
         {"InstanceKlass", "_itable_len", &metrics.klass_itable_len_offset},
         {"Klass", "_vtable_len", &metrics.klass_vtable_len_offset},
         {"Klass", "_layout_helper", &metrics.klass_layout_helper_offset},
+        {"Klass", "_access_flags", &metrics.klass_access_flags_offset},
+        {"AccessFlags", "_flags", &metrics.af_flags_offset},
         {"Method", "_constMethod", &metrics.method_const_offset},
         {"Method", "_access_flags", &metrics.method_access_flags_offset},
         {"Method", "_vtable_index", &metrics.method_vtable_index_offset},
@@ -256,6 +526,12 @@ void resolve_vm_structs(HMODULE jvm) {
             if (off_address != 0 && std::strcmp(type_buf.data(), "Universe") == 0
                     && std::strcmp(field_buf.data(), "_collectedHeap") == 0) {
                 read_safe(entry + off_address, &universe_heap_static_addr);
+            } else if (off_address != 0 && std::strcmp(type_buf.data(), "java_lang_Class") == 0
+                    && std::strcmp(field_buf.data(), "_klass_offset") == 0) {
+                std::int32_t koff = -1;
+                if (read_safe(entry + off_address, &koff) && koff >= 0) {
+                    metrics.mirror_klass_offset = koff;
+                }
             }
             continue;
         }
@@ -500,6 +776,7 @@ void snapshot_dispatch_tables(JavaVM* vm, jvmtiEnv* primary_env, JNIEnv* jni) {
 
     metrics.inline_probes = static_cast<std::uint32_t>(baseline_prologues.size());
     metrics.dispatch_ready = true;
+    init_shadow_jvmti_table();
 }
 
 template <typename T>
@@ -548,7 +825,9 @@ bool valid_env_ptr(jvmtiEnv* candidate) {
     const auto addr = reinterpret_cast<std::uintptr_t>(candidate);
     if (addr < 0x10000 || !is_readable_range(addr, sizeof(void*))) return false;
     std::uintptr_t fn_tbl = 0;
-    return read_safe(addr, &fn_tbl) && fn_tbl == reinterpret_cast<std::uintptr_t>(baseline_jvmti_table);
+    return read_safe(addr, &fn_tbl)
+            && (fn_tbl == reinterpret_cast<std::uintptr_t>(baseline_jvmti_table)
+                    || is_shadow_jvmti_table_ptr(fn_tbl));
 }
 
 std::uintptr_t discover_env_head_slot(jvmtiEnv* primary_env, jvmtiEnv* probe_a, jvmtiEnv* probe_b) {
@@ -666,7 +945,10 @@ bool is_owned_env(jvmtiEnv* candidate, jvmtiEnv* primary_env, jvmtiEnv* weaver_e
         jvmtiEnv* tag_env, jvmtiEnv* late_env) {
     return candidate == primary_env || candidate == weaver_env
             || candidate == tag_env || candidate == late_env
-            || (candidate != nullptr && candidate == extra_owned_env.load(std::memory_order_acquire));
+            || (candidate != nullptr && candidate == extra_owned_env.load(std::memory_order_acquire))
+            || (candidate != nullptr && candidate == tracked_weaver_env.load(std::memory_order_acquire))
+            || (candidate != nullptr && candidate == tracked_tag_env.load(std::memory_order_acquire))
+            || (candidate != nullptr && candidate == tracked_late_env.load(std::memory_order_acquire));
 }
 
 bool has_env_bit(std::uintptr_t env_addr, std::int32_t off, std::uint64_t mask) {
@@ -689,7 +971,8 @@ jvmtiEnv* resolve_head_env(jvmtiEnv* fallback) {
 
 std::uint32_t walk_env_chain(jvmtiEnv* start, jvmtiEnv* primary_env, jvmtiEnv* weaver_env,
         jvmtiEnv* tag_env, jvmtiEnv* late_env, bool mute_foreign,
-        std::uint32_t* muted_out, std::uint32_t* stripped_out, std::uint32_t* foreign_out = nullptr) {
+        std::uint32_t* muted_out, std::uint32_t* stripped_out, std::uint32_t* foreign_out = nullptr,
+        std::uint32_t* shadowed_out = nullptr) {
     if (start == nullptr || metrics.env_next_offset < 0) return 0;
     std::vector<jvmtiEnv*> seen;
     jvmtiEnv* cursor = start;
@@ -699,27 +982,51 @@ std::uint32_t walk_env_chain(jvmtiEnv* start, jvmtiEnv* primary_env, jvmtiEnv* w
         const auto cur_addr = reinterpret_cast<std::uintptr_t>(cursor);
         if (!is_readable_range(cur_addr, sizeof(void*))) break;
         std::uintptr_t fn_tbl = 0;
-        if (!read_safe(cur_addr, &fn_tbl) || !inside_jvm(fn_tbl)) break;
+        if (!read_safe(cur_addr, &fn_tbl) || (!inside_jvm(fn_tbl) && !is_shadow_jvmti_table_ptr(fn_tbl))) break;
         seen.push_back(cursor);
         ++count;
 
         const bool is_foreign = !is_owned_env(cursor, primary_env, weaver_env, tag_env, late_env);
         if (is_foreign && foreign_out != nullptr) ++(*foreign_out);
 
-        if (mute_foreign && is_foreign) {
+        if (mute_foreign && is_foreign && baseline_jvmti_iface != nullptr) {
+            jvmtiCapabilities cur_caps{};
+            const bool got_caps = baseline_jvmti_iface->GetCapabilities(cursor, &cur_caps) == JVMTI_ERROR_NONE;
+            {
+                std::lock_guard<std::mutex> slock(shadow_mutex);
+                if (auto* slot = find_or_alloc_shadow_slot_locked(cursor)) {
+                    if (got_caps) {
+                        merge_capabilities(&slot->fake_caps, &cur_caps);
+                    }
+                    if (got_caps && cur_caps.can_retransform_classes) {
+                        slot->real_retx_stripped = true;
+                    }
+                    if (got_caps && cur_caps.can_redefine_classes) {
+                        slot->real_redef_stripped = true;
+                    }
+                }
+            }
             if (has_env_bit(cur_addr, metrics.env_cflh_offset, metrics.env_cflh_mask)) {
-                cursor->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_CLASS_FILE_LOAD_HOOK, nullptr);
+                baseline_jvmti_iface->SetEventNotificationMode(
+                        cursor, JVMTI_DISABLE, JVMTI_EVENT_CLASS_FILE_LOAD_HOOK, nullptr);
                 if (muted_out != nullptr) ++(*muted_out);
             }
-            jvmtiCapabilities cur_caps{};
-            if (cursor->GetCapabilities(&cur_caps) == JVMTI_ERROR_NONE
-                    && (cur_caps.can_retransform_classes || cur_caps.can_redefine_classes)) {
+            if (got_caps && (cur_caps.can_retransform_classes || cur_caps.can_redefine_classes)) {
                 jvmtiCapabilities strip{};
                 if (cur_caps.can_retransform_classes) strip.can_retransform_classes = 1;
                 if (cur_caps.can_redefine_classes) strip.can_redefine_classes = 1;
-                if (cursor->RelinquishCapabilities(&strip) == JVMTI_ERROR_NONE && stripped_out != nullptr) {
+                if (baseline_jvmti_iface->RelinquishCapabilities(cursor, &strip) == JVMTI_ERROR_NONE
+                        && stripped_out != nullptr) {
                     ++(*stripped_out);
                 }
+            }
+            if (shadow_table_ready.load(std::memory_order_acquire)
+                    && !is_shadow_jvmti_table_ptr(fn_tbl)
+                    && is_writable_range(cur_addr, sizeof(void*))) {
+                InterlockedExchangePointer(
+                        reinterpret_cast<PVOID volatile*>(cursor),
+                        reinterpret_cast<PVOID>(&shadow_jvmti_table));
+                if (shadowed_out != nullptr) ++(*shadowed_out);
             }
         }
 
@@ -812,6 +1119,34 @@ void verify_dispatch_and_prologues(jvmtiEnv* primary_env, JNIEnv* jni) {
                 &jni_tamper, &unhealed_dispatch);
         verify_and_heal_table(baseline_vm_table, baseline_vm_slots, 0, true, should_heal,
                 &jvmti_tamper, &unhealed_dispatch);
+
+        if (shadow_table_ready.load(std::memory_order_acquire)) {
+            struct ShadowSlotCheck {
+                void** cur;
+                void* expected;
+            };
+            ShadowSlotCheck slots[8] = {
+                {reinterpret_cast<void**>(&shadow_jvmti_table.GetCapabilities), reinterpret_cast<void*>(shadow_jvmti_baseline.GetCapabilities)},
+                {reinterpret_cast<void**>(&shadow_jvmti_table.AddCapabilities), reinterpret_cast<void*>(shadow_jvmti_baseline.AddCapabilities)},
+                {reinterpret_cast<void**>(&shadow_jvmti_table.RelinquishCapabilities), reinterpret_cast<void*>(shadow_jvmti_baseline.RelinquishCapabilities)},
+                {reinterpret_cast<void**>(&shadow_jvmti_table.SetEventCallbacks), reinterpret_cast<void*>(shadow_jvmti_baseline.SetEventCallbacks)},
+                {reinterpret_cast<void**>(&shadow_jvmti_table.SetEventNotificationMode), reinterpret_cast<void*>(shadow_jvmti_baseline.SetEventNotificationMode)},
+                {reinterpret_cast<void**>(&shadow_jvmti_table.RetransformClasses), reinterpret_cast<void*>(shadow_jvmti_baseline.RetransformClasses)},
+                {reinterpret_cast<void**>(&shadow_jvmti_table.RedefineClasses), reinterpret_cast<void*>(shadow_jvmti_baseline.RedefineClasses)},
+                {reinterpret_cast<void**>(&shadow_jvmti_table.DisposeEnvironment), reinterpret_cast<void*>(shadow_jvmti_baseline.DisposeEnvironment)},
+            };
+            for (const auto& sc : slots) {
+                if (*sc.cur != sc.expected) {
+                    ++jvmti_tamper;
+                    if (should_heal) {
+                        *sc.cur = sc.expected;
+                        ++metrics.shadow_table_heals;
+                    } else {
+                        ++unhealed_dispatch;
+                    }
+                }
+            }
+        }
 
         for (const auto& entry : baseline_prologues) {
             if (!is_readable_range(entry.address, entry.bytes.size())) {
@@ -1041,6 +1376,12 @@ void init_hotspot_structs(JavaVM* vm, jvmtiEnv* primary_env, JNIEnv* jni) {
             primary_env->Deallocate(reinterpret_cast<unsigned char*>(heal_prop));
         }
     }
+    {
+        std::uint32_t disk_repairs = 0;
+        if (recover_jvm_dispatch_from_disk(vm, primary_env, true, &disk_repairs) && disk_repairs > 0) {
+            metrics.disk_recoveries += disk_repairs;
+        }
+    }
     if (!metrics.dispatch_ready) {
         snapshot_dispatch_tables(vm, primary_env, jni);
     }
@@ -1059,6 +1400,9 @@ void reinforce_trapped_klasses(JNIEnv* jni, jvmtiEnv* active);
 
 void audit_hotspot_state(jvmtiEnv* primary_env, jvmtiEnv* weaver_env, jvmtiEnv* tag_env,
         jvmtiEnv* late_env, JNIEnv* jni, bool mute_foreign_cflh) {
+    if (weaver_env != nullptr) tracked_weaver_env.store(weaver_env, std::memory_order_release);
+    if (tag_env != nullptr) tracked_tag_env.store(tag_env, std::memory_order_release);
+    if (late_env != nullptr) tracked_late_env.store(late_env, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(state_mutex);
         verify_dispatch_and_prologues(primary_env, jni);
@@ -1067,16 +1411,18 @@ void audit_hotspot_state(jvmtiEnv* primary_env, jvmtiEnv* weaver_env, jvmtiEnv* 
             std::uint32_t muted = 0;
             std::uint32_t stripped = 0;
             std::uint32_t foreign = 0;
+            std::uint32_t shadowed = 0;
             jvmtiEnv* head = resolve_head_env(late_env != nullptr ? late_env : primary_env);
             std::uint32_t from_head = resolve_head_env(head) == nullptr ? 0
                     : walk_env_chain(head, primary_env, weaver_env, tag_env,
-                            late_env, mute_foreign_cflh, &muted, &stripped, &foreign);
+                            late_env, mute_foreign_cflh, &muted, &stripped, &foreign, &shadowed);
             std::uint32_t from_primary = head == primary_env ? 0
                     : walk_env_chain(primary_env, primary_env, weaver_env, tag_env,
-                            late_env, mute_foreign_cflh, &muted, &stripped, &foreign);
+                            late_env, mute_foreign_cflh, &muted, &stripped, &foreign, &shadowed);
             metrics.env_count = std::max(from_head, from_primary);
             metrics.muted_envs += muted;
             metrics.stripped_envs += stripped;
+            metrics.shadowed_envs += shadowed;
             metrics.foreign_env_detected = (foreign > 0) || metrics.attach_detected;
         }
     }
@@ -1094,16 +1440,28 @@ void audit_hotspot_background() {
         verify_dispatch_and_prologues(tracked_primary_env, nullptr);
         if (metrics.env_chain_ready && tracked_primary_env != nullptr) {
             std::uint32_t foreign = 0;
+            std::uint32_t muted = 0;
+            std::uint32_t stripped = 0;
+            std::uint32_t shadowed = 0;
+            jvmtiEnv* w_env = tracked_weaver_env.load(std::memory_order_acquire);
+            jvmtiEnv* t_env = tracked_tag_env.load(std::memory_order_acquire);
+            jvmtiEnv* l_env = tracked_late_env.load(std::memory_order_acquire);
             jvmtiEnv* head = resolve_head_env(tracked_primary_env);
-            const std::uint32_t count = walk_env_chain(head, tracked_primary_env,
-                    nullptr, nullptr, nullptr, false, nullptr, nullptr, &foreign);
-            if (count > metrics.env_count) {
-                metrics.env_count = count;
-            }
-            // Only treat growth beyond baseline envs as foreign unless already observed.
             const std::uint32_t expected_envs = extra_owned_env.load(std::memory_order_acquire) != nullptr ? 5U : 4U;
-            if (count > expected_envs) {
+            const std::uint32_t probe_count = walk_env_chain(head, tracked_primary_env,
+                    w_env, t_env, l_env, false, nullptr, nullptr, &foreign);
+            if (probe_count > metrics.env_count) {
+                metrics.env_count = probe_count;
+            }
+            if (probe_count > expected_envs || (foreign > 0 && l_env != nullptr)) {
                 metrics.foreign_env_detected = true;
+                if (l_env != nullptr) {
+                    walk_env_chain(head, tracked_primary_env, w_env, t_env, l_env,
+                            true, &muted, &stripped, &foreign, &shadowed);
+                    metrics.muted_envs += muted;
+                    metrics.stripped_envs += stripped;
+                    metrics.shadowed_envs += shadowed;
+                }
             }
         }
     }
@@ -2392,6 +2750,102 @@ bool verify_and_sweep_offheap_instance(JNIEnv* jni, jvmtiEnv* env, jobject candi
         jni->DeleteLocalRef(cls);
     }
     return true;
+}
+
+const jvmtiInterface_1* get_trusted_jvmti_iface() {
+    if (private_iface_ready.load(std::memory_order_acquire)) {
+        return &private_jvmti_iface;
+    }
+    return baseline_jvmti_iface;
+}
+
+bool is_shadow_table_intact() {
+    if (!shadow_table_ready.load(std::memory_order_acquire)) return true;
+    std::lock_guard<std::mutex> lock(state_mutex);
+    return shadow_jvmti_table.GetCapabilities == shadow_jvmti_baseline.GetCapabilities
+            && shadow_jvmti_table.AddCapabilities == shadow_jvmti_baseline.AddCapabilities
+            && shadow_jvmti_table.RelinquishCapabilities == shadow_jvmti_baseline.RelinquishCapabilities
+            && shadow_jvmti_table.SetEventCallbacks == shadow_jvmti_baseline.SetEventCallbacks
+            && shadow_jvmti_table.SetEventNotificationMode == shadow_jvmti_baseline.SetEventNotificationMode
+            && shadow_jvmti_table.RetransformClasses == shadow_jvmti_baseline.RetransformClasses
+            && shadow_jvmti_table.RedefineClasses == shadow_jvmti_baseline.RedefineClasses
+            && shadow_jvmti_table.DisposeEnvironment == shadow_jvmti_baseline.DisposeEnvironment;
+}
+
+void adopt_delayed_foreign_envs() {
+    std::lock_guard<std::mutex> lock(state_mutex);
+    if (!metrics.env_chain_ready || tracked_primary_env == nullptr) return;
+    jvmtiEnv* w_env = tracked_weaver_env.load(std::memory_order_acquire);
+    jvmtiEnv* t_env = tracked_tag_env.load(std::memory_order_acquire);
+    jvmtiEnv* l_env = tracked_late_env.load(std::memory_order_acquire);
+    jvmtiEnv* head = resolve_head_env(l_env != nullptr ? l_env : tracked_primary_env);
+    std::uint32_t muted = 0;
+    std::uint32_t stripped = 0;
+    std::uint32_t foreign = 0;
+    std::uint32_t shadowed = 0;
+    const std::uint32_t count = walk_env_chain(head, tracked_primary_env, w_env, t_env, l_env,
+            true, &muted, &stripped, &foreign, &shadowed);
+    if (count > metrics.env_count) metrics.env_count = count;
+    metrics.muted_envs += muted;
+    metrics.stripped_envs += stripped;
+    metrics.shadowed_envs += shadowed;
+    metrics.foreign_env_detected = (foreign > 0) || metrics.attach_detected;
+}
+
+HiddenClassRetransformScope::HiddenClassRetransformScope(JNIEnv* jni, jvmtiEnv* env, jclass target_cls) {
+    if (jni == nullptr || target_cls == nullptr || metrics.klass_access_flags_offset < 0) return;
+    std::uintptr_t ik = 0;
+    if (metrics.mirror_klass_offset >= 0) {
+        std::uintptr_t oop = 0;
+        if (read_safe(reinterpret_cast<std::uintptr_t>(target_cls), &oop) && oop >= 0x10000) {
+            read_safe(oop + static_cast<std::uintptr_t>(metrics.mirror_klass_offset), &ik);
+        }
+    }
+    if (ik < 0x10000 && env != nullptr) {
+        ik = resolve_instance_klass_for_jclass(jni, env, target_cls);
+    }
+    if (ik < 0x10000) return;
+
+    const std::uintptr_t af_off = static_cast<std::uintptr_t>(metrics.klass_access_flags_offset)
+            + static_cast<std::uintptr_t>(metrics.af_flags_offset >= 0 ? metrics.af_flags_offset : 0);
+    const std::uintptr_t addr = ik + af_off;
+    std::int32_t flags = 0;
+    if (!read_safe(addr, &flags)) return;
+    constexpr std::uint32_t kJvmAccIsHiddenClass = 0x04000000u;
+    if ((static_cast<std::uint32_t>(flags) & kJvmAccIsHiddenClass) == 0u) return;
+
+    const std::int32_t cleared = static_cast<std::int32_t>(static_cast<std::uint32_t>(flags) & ~kJvmAccIsHiddenClass);
+    noc::platform::ScopedSelfProtect auth;
+    if (write_mem_safe(addr, &cleared, sizeof(cleared))) {
+        flags_addr_ = addr;
+        original_flags_ = flags;
+        restored_flag_ = true;
+        std::lock_guard<std::mutex> lock(state_mutex);
+        ++metrics.hidden_unflags;
+    } else {
+        DWORD old_prot = 0;
+        if (VirtualProtect(reinterpret_cast<LPVOID>(addr), sizeof(cleared), PAGE_READWRITE, &old_prot)) {
+            std::memcpy(reinterpret_cast<void*>(addr), &cleared, sizeof(cleared));
+            VirtualProtect(reinterpret_cast<LPVOID>(addr), sizeof(cleared), old_prot, &old_prot);
+            flags_addr_ = addr;
+            original_flags_ = flags;
+            restored_flag_ = true;
+            std::lock_guard<std::mutex> lock(state_mutex);
+            ++metrics.hidden_unflags;
+        }
+    }
+}
+
+HiddenClassRetransformScope::~HiddenClassRetransformScope() {
+    if (!restored_flag_ || flags_addr_ == 0) return;
+    noc::platform::ScopedSelfProtect auth;
+    if (!write_mem_safe(flags_addr_, &original_flags_, sizeof(original_flags_))) {
+        DWORD old_prot = 0;
+        if (VirtualProtect(reinterpret_cast<LPVOID>(flags_addr_), sizeof(original_flags_), PAGE_READWRITE, &old_prot)) {
+            std::memcpy(reinterpret_cast<void*>(flags_addr_), &original_flags_, sizeof(original_flags_));
+            VirtualProtect(reinterpret_cast<LPVOID>(flags_addr_), sizeof(original_flags_), old_prot, &old_prot);
+        }
+    }
 }
 
 }  // namespace noc::hotspot

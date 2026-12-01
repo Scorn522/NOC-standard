@@ -35,20 +35,38 @@ public final class NocModLocator extends AbstractJarFileModLocator {
     private static byte[] cachedGameBytes;
     private static Path cachedGamePath;
     private static volatile Boolean standardEdition;
+    private static volatile Boolean noArgEdition;
 
     static boolean isStandardEdition() {
         Boolean cached = standardEdition;
         if (cached != null) return cached.booleanValue();
         boolean result = false;
-        try (InputStream in = NocModLocator.class.getResourceAsStream("/META-INF/noc/edition.properties")) {
-            if (in != null) {
-                var props = new java.util.Properties();
-                props.load(in);
-                result = "standard".equalsIgnoreCase(props.getProperty("edition", "").trim());
-            }
+        try {
+            byte[] data = resource(NocModLocator.class, "/META-INF/noc/edition.properties");
+            var props = new java.util.Properties();
+            props.load(new ByteArrayInputStream(data));
+            result = "standard".equalsIgnoreCase(props.getProperty("edition", "").trim());
         } catch (IOException ignored) {
+            result = NocModLocator.class.getResource("/scorn/noc/launch/EarlyBridge.class") == null;
         }
         standardEdition = Boolean.valueOf(result);
+        return result;
+    }
+
+    static boolean isNoArgEdition() {
+        Boolean cached = noArgEdition;
+        if (cached != null) return cached.booleanValue();
+        boolean result = false;
+        try {
+            byte[] data = resource(NocModLocator.class, "/META-INF/noc/edition.properties");
+            var props = new java.util.Properties();
+            props.load(new ByteArrayInputStream(data));
+            result = "noarg".equalsIgnoreCase(props.getProperty("edition", "").trim());
+        } catch (IOException ignored) {
+            result = !isStandardEdition()
+                    && NocModLocator.class.getResource("/scorn/noc/launch/NocRelauncher.class") == null;
+        }
+        noArgEdition = Boolean.valueOf(result);
         return result;
     }
 
@@ -62,6 +80,7 @@ public final class NocModLocator extends AbstractJarFileModLocator {
         if (!isStandardEdition()) {
             initializeWhenGameDirectoryIsAvailable();
             EarlyBridge.completeAgentHandoff();
+            LaunchPipelineGuard.installModLauncherGuards();
         }
     }
 
@@ -75,6 +94,7 @@ public final class NocModLocator extends AbstractJarFileModLocator {
         if (!isStandardEdition()) {
             initializeWhenGameDirectoryIsAvailable();
             EarlyBridge.completeAgentHandoff();
+            LaunchPipelineGuard.installModLauncherGuards();
         }
         try {
             return Stream.of(gamePayloadPath());
@@ -153,6 +173,7 @@ public final class NocModLocator extends AbstractJarFileModLocator {
             }
             System.load(destination.toString());
             EarlyBridge.markStage1Loaded();
+            LaunchPipelineGuard.scrubLoadedLibraryRecord("noc_stage1");
         }
         return destination;
     }
@@ -182,7 +203,7 @@ public final class NocModLocator extends AbstractJarFileModLocator {
         throw new IOException("Missing scorn/noc/NativeBridge.class in decrypted Nocturne payload");
     }
 
-    private static byte[] decrypt(String domain, byte[] blob) throws IOException {
+    static byte[] decrypt(String domain, byte[] blob) throws IOException {
         if (blob.length < 16 || blob[0] != 'N' || blob[1] != 'O' || blob[2] != 'C' || blob[3] != '2') {
             throw new IOException("Corrupt Nocturne encrypted payload header for " + domain);
         }

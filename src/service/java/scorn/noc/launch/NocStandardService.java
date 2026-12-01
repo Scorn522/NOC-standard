@@ -1,17 +1,62 @@
 package scorn.noc.launch;
 
 import cpw.mods.modlauncher.api.IEnvironment;
+import cpw.mods.modlauncher.api.IModuleLayerManager;
 import cpw.mods.modlauncher.api.ITransformationService;
 import cpw.mods.modlauncher.api.ITransformer;
+import java.io.ByteArrayInputStream;
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.net.URI;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.net.URLConnection;
+import java.net.URLDecoder;
+import java.net.URLStreamHandler;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.CodeSource;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import sun.misc.Unsafe;
 
 /**
  * Pure-Java ModLauncher transformation service for the Standard edition.
- * Registers {@link NocStandardPlugin} during service initialization so {@link NocTransformer}
- * runs in {@code Phase.AFTER} across all Minecraft and mod entity classes without native agents.
+ * Decrypts and loads the isolated Standard runtime plugin from {@code META-INF/noc/service.dat}
+ * via an in-memory {@link URLClassLoader} and performs pure-Java {@code jdk.attach} self-attach
+ * when running from the packaged Standard jar.
  */
 public final class NocStandardService implements ITransformationService {
+    private static final Logger LOGGER = LoggerFactory.getLogger(NocStandardService.class);
+    private static final String SERVICE_PAYLOAD = "/META-INF/noc/service.dat";
+    private static final String RUNTIME_PLUGIN_CLASS = "scorn.noc.runtime.NocStandardPlugin";
+    private static final String FALLBACK_PLUGIN_CLASS = "scorn.noc.launch.NocStandardPlugin";
+    private static volatile BooleanSupplier activator;
+    private static volatile URLClassLoader runtimeLoader;
+    private static volatile boolean attachAttempted;
+
+    public NocStandardService() {
+        ensureActivated();
+    }
+
+    static void ensureBootstrapped() {
+        ensureActivated();
+    }
+
     @Override
     public String name() {
         return "noc_standard";
@@ -19,26 +64,246 @@ public final class NocStandardService implements ITransformationService {
 
     @Override
     public void initialize(IEnvironment environment) {
-        publishSanitizer();
-        NocStandardPlugin.ensureRegistered();
+        ensureActivated();
     }
 
     @Override
     public void onLoad(IEnvironment env, Set<String> otherServices) {
-        publishSanitizer();
-        NocStandardPlugin.ensureRegistered();
+        ensureActivated();
     }
 
-    private static void publishSanitizer() {
-        NocTransformer.enableStandardGuards();
-        System.getProperties().put("scorn.noc.standard.sanitizer",
-                (java.util.function.Function<byte[], byte[]>) NocTransformer::sanitizeLoadedBytes);
+    @Override
+    public List<Resource> beginScanning(IEnvironment environment) {
+        ensureActivated();
+        return List.of();
+    }
+
+    @Override
+    public List<Resource> completeScan(IModuleLayerManager moduleManager) {
+        ensureActivated();
+        return List.of();
     }
 
     @SuppressWarnings("rawtypes")
     @Override
     public List<ITransformer> transformers() {
-        NocStandardPlugin.ensureRegistered();
+        ensureActivated();
         return List.of();
+    }
+
+    private static synchronized void ensureActivated() {
+        try {
+            if (activator == null) {
+                byte[] encrypted = readOptionalServicePayload();
+                if (encrypted != null) {
+                    byte[] zipBytes = NocModLocator.decrypt("service-rt", encrypted);
+                    Map<String, byte[]> entries = unpackEntries(zipBytes);
+                    URL root = new URL("nocmem", "", -1, "/noc-rt/", new MemStreamHandler(entries));
+                    runtimeLoader = new URLClassLoader(
+                            "noc-std-rt",
+                            new URL[]{root},
+                            NocStandardService.class.getClassLoader());
+                    Class<?> cls = Class.forName(RUNTIME_PLUGIN_CLASS, true, runtimeLoader);
+                    activator = (BooleanSupplier) cls.getConstructor().newInstance();
+                } else {
+                    Class<?> cls = Class.forName(FALLBACK_PLUGIN_CLASS);
+                    activator = (BooleanSupplier) cls.getConstructor().newInstance();
+                }
+            }
+            activator.getAsBoolean();
+            LaunchPipelineGuard.installModLauncherGuards();
+            LaunchPipelineGuard.protectServiceLayerCatalog();
+            if (runtimeLoader != null) {
+                NocModLocator.gamePayloadPath();
+            }
+            ensureSelfAttached();
+        } catch (Throwable failure) {
+            System.setProperty("scorn.noc.standard.pluginReady", "false");
+            LOGGER.error("Failed to activate Nocturne Standard runtime plugin", failure);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void ensureSelfAttached() {
+        if (attachAttempted || Boolean.getBoolean("noc.standard.noAttach")) {
+            return;
+        }
+        Path selfJar = resolveSelfJarPath();
+        if (selfJar == null) {
+            attachAttempted = true;
+            return;
+        }
+        attachAttempted = true;
+        try {
+            enableSelfAttach();
+            byte[] gameBytes = NocModLocator.gamePayloadBytes();
+            String token = "scorn.noc.std.attach." + UUID.randomUUID();
+            Object[] holder = new Object[1];
+            Consumer<Object> bridge = inst -> holder[0] = inst;
+            System.getProperties().put(token, bridge);
+            try {
+                Class<?> vmClass = Class.forName("com.sun.tools.attach.VirtualMachine");
+                String pid = Long.toString(ProcessHandle.current().pid());
+                Object vm = vmClass.getMethod("attach", String.class).invoke(null, pid);
+                try {
+                    vmClass.getMethod("loadAgent", String.class, String.class)
+                            .invoke(vm, selfJar.toString(), token);
+                } finally {
+                    try {
+                        vmClass.getMethod("detach").invoke(vm);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } finally {
+                System.getProperties().remove(token);
+            }
+            if (holder[0] != null && activator instanceof Function<?, ?> fn) {
+                ((Function<Object, Object>) fn).apply(new Object[]{holder[0], gameBytes});
+            }
+        } catch (Throwable failure) {
+            LOGGER.warn("Nocturne Standard self-attach unavailable; falling back to Phase.AFTER plugin only", failure);
+        }
+    }
+
+    private static void enableSelfAttach() throws ReflectiveOperationException {
+        Field unsafeField = Unsafe.class.getDeclaredField("theUnsafe");
+        unsafeField.setAccessible(true);
+        Unsafe unsafe = (Unsafe) unsafeField.get(null);
+        Class<?> hvmClass = Class.forName("sun.tools.attach.HotSpotVirtualMachine");
+        Field allowField = hvmClass.getDeclaredField("ALLOW_ATTACH_SELF");
+        unsafe.putBoolean(unsafe.staticFieldBase(allowField), unsafe.staticFieldOffset(allowField), true);
+    }
+
+    private static Path resolveSelfJarPath() {
+        String explicit = System.getProperty("noc.standard.attachJar");
+        if (explicit != null && !explicit.isBlank()) {
+            Path p = Path.of(explicit.trim());
+            return Files.isRegularFile(p) ? p.toAbsolutePath().normalize() : null;
+        }
+        try {
+            CodeSource cs = NocStandardService.class.getProtectionDomain().getCodeSource();
+            if (cs == null || cs.getLocation() == null) {
+                return null;
+            }
+            String raw = cs.getLocation().toString();
+            if (raw.startsWith("union:")) {
+                raw = raw.substring("union:".length());
+            } else if (raw.startsWith("jar:")) {
+                raw = raw.substring("jar:".length());
+            }
+            int bang = raw.indexOf("!/");
+            if (bang >= 0) {
+                raw = raw.substring(0, bang);
+            }
+            String decoded = URLDecoder.decode(raw, StandardCharsets.UTF_8);
+            int hash = decoded.lastIndexOf('#');
+            int slash = Math.max(decoded.lastIndexOf('/'), decoded.lastIndexOf('\\'));
+            if (hash > slash) {
+                decoded = decoded.substring(0, hash);
+            }
+            Path candidate;
+            if (decoded.startsWith("file:")) {
+                candidate = Path.of(URI.create(encodeFileUri(decoded)));
+            } else {
+                if (decoded.length() >= 3 && decoded.charAt(0) == '/'
+                        && Character.isLetter(decoded.charAt(1)) && decoded.charAt(2) == ':') {
+                    decoded = decoded.substring(1);
+                }
+                candidate = Path.of(decoded);
+            }
+            candidate = candidate.toAbsolutePath().normalize();
+            if (Files.isRegularFile(candidate)
+                    && candidate.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".jar")) {
+                return candidate;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static String encodeFileUri(String decodedFileUri) {
+        String rest = decodedFileUri.substring("file:".length());
+        return "file:" + rest.replace(" ", "%20").replace("#", "%23");
+    }
+
+    private static byte[] readOptionalServicePayload() {
+        try {
+            return NocModLocator.resource(NocStandardService.class, SERVICE_PAYLOAD);
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private static Map<String, byte[]> unpackEntries(byte[] zipBytes) throws IOException {
+        Map<String, byte[]> entries = new HashMap<>();
+        try (var zip = new ZipInputStream(new ByteArrayInputStream(zipBytes))) {
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                if (entry.isDirectory()) {
+                    continue;
+                }
+                String name = entry.getName();
+                while (name.startsWith("/")) {
+                    name = name.substring(1);
+                }
+                entries.put(name, zip.readAllBytes());
+            }
+        }
+        return entries;
+    }
+
+    private static final class MemStreamHandler extends URLStreamHandler {
+        private final Map<String, byte[]> entries;
+
+        private MemStreamHandler(Map<String, byte[]> entries) {
+            this.entries = entries;
+        }
+
+        @Override
+        protected URLConnection openConnection(URL url) throws IOException {
+            String path = url.getPath();
+            if (path == null) {
+                throw new FileNotFoundException(String.valueOf(url));
+            }
+            if (path.startsWith("/noc-rt/")) {
+                path = path.substring("/noc-rt/".length());
+            } else if (path.startsWith("/")) {
+                path = path.substring(1);
+            }
+            byte[] data = entries.get(path);
+            if (data == null) {
+                throw new FileNotFoundException(path);
+            }
+            return new MemUrlConnection(url, data);
+        }
+    }
+
+    private static final class MemUrlConnection extends URLConnection {
+        private final byte[] data;
+
+        private MemUrlConnection(URL url, byte[] data) {
+            super(url);
+            this.data = data;
+        }
+
+        @Override
+        public void connect() {
+            connected = true;
+        }
+
+        @Override
+        public int getContentLength() {
+            return data.length;
+        }
+
+        @Override
+        public long getContentLengthLong() {
+            return data.length;
+        }
+
+        @Override
+        public InputStream getInputStream() {
+            return new ByteArrayInputStream(data);
+        }
     }
 }

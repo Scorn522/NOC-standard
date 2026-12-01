@@ -89,7 +89,7 @@ final class NocRelauncher {
         if ("always".equals(activePolicy)) {
             return "policy-always";
         }
-        if (!"immediate-window".equals(source)) {
+        if (!"immediate-window".equals(source) && !"transformer-discovery".equals(source)) {
             return "entry-" + (source == null || source.isEmpty() ? "unknown" : source);
         }
         if (hasCompetingAgentArgs()) {

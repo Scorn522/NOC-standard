@@ -19,11 +19,15 @@ final class NocturneConfigScreen extends Screen {
     private final Screen parent;
     private double draftRange;
     private double draftConeReach;
+    private boolean draftZeroHealth;
+    private boolean draftErase;
 
     private BoundedSlider rangeSlider;
     private EditBox rangeBox;
     private BoundedSlider coneSlider;
     private EditBox coneBox;
+    private Button zeroHealthButton;
+    private Button eraseButton;
     private boolean syncing;
 
     NocturneConfigScreen(Screen parent) {
@@ -31,6 +35,8 @@ final class NocturneConfigScreen extends Screen {
         this.parent = parent;
         this.draftRange = NocConfig.range();
         this.draftConeReach = NocConfig.coneReach();
+        this.draftZeroHealth = NocConfig.zeroHealthEnabled();
+        this.draftErase = NocConfig.eraseEnabled();
     }
 
     @Override
@@ -41,9 +47,10 @@ final class NocturneConfigScreen extends Screen {
         int boxWidth = 72;
         int sliderWidth = rowWidth - boxWidth - 8;
 
-        int rangeY = Math.max(56, this.height / 2 - 58);
-        int coneY = rangeY + 56;
-        int buttonY = Math.min(this.height - 36, coneY + 64);
+        int rangeY = Math.max(44, this.height / 2 - 78);
+        int coneY = rangeY + 54;
+        int modeY = coneY + 52;
+        int buttonY = Math.min(this.height - 32, modeY + 46);
 
         this.rangeSlider = new BoundedSlider(
                 leftX, rangeY, sliderWidth, 20,
@@ -111,6 +118,19 @@ final class NocturneConfigScreen extends Screen {
         });
         this.addRenderableWidget(this.coneBox);
 
+        int toggleW = (rowWidth - 8) / 2;
+        this.zeroHealthButton = Button.builder(modeLabel("gui.noc.zero_health_toggle", this.draftZeroHealth), btn -> {
+            this.draftZeroHealth = !this.draftZeroHealth;
+            btn.setMessage(modeLabel("gui.noc.zero_health_toggle", this.draftZeroHealth));
+        }).bounds(leftX, modeY, toggleW, 20).build();
+        this.addRenderableWidget(this.zeroHealthButton);
+
+        this.eraseButton = Button.builder(modeLabel("gui.noc.erase_toggle", this.draftErase), btn -> {
+            this.draftErase = !this.draftErase;
+            btn.setMessage(modeLabel("gui.noc.erase_toggle", this.draftErase));
+        }).bounds(leftX + toggleW + 8, modeY, toggleW, 20).build();
+        this.addRenderableWidget(this.eraseButton);
+
         int btnW = (rowWidth - 12) / 3;
         this.addRenderableWidget(Button.builder(Component.translatable("gui.noc.reset"), btn -> resetDefaults())
                 .bounds(leftX, buttonY, btnW, 20).build());
@@ -120,14 +140,26 @@ final class NocturneConfigScreen extends Screen {
                 .bounds(leftX + (btnW + 6) * 2, buttonY, btnW, 20).build());
     }
 
+    private static Component modeLabel(String key, boolean enabled) {
+        return Component.translatable(key, Component.translatable(enabled ? "gui.noc.on" : "gui.noc.off"));
+    }
+
     private void resetDefaults() {
         this.draftRange = NocConfig.DEFAULT_RANGE;
         this.draftConeReach = NocConfig.DEFAULT_CONE_REACH;
+        this.draftZeroHealth = true;
+        this.draftErase = true;
         this.syncing = true;
         this.rangeSlider.setActualValue(this.draftRange);
         this.rangeBox.setValue(formatNumber(this.draftRange));
         this.coneSlider.setActualValue(this.draftConeReach);
         this.coneBox.setValue(formatNumber(this.draftConeReach));
+        if (this.zeroHealthButton != null) {
+            this.zeroHealthButton.setMessage(modeLabel("gui.noc.zero_health_toggle", true));
+        }
+        if (this.eraseButton != null) {
+            this.eraseButton.setMessage(modeLabel("gui.noc.erase_toggle", true));
+        }
         this.syncing = false;
     }
 
@@ -140,11 +172,11 @@ final class NocturneConfigScreen extends Screen {
         var mc = Minecraft.getInstance();
         if (mc.getConnection() != null && !mc.isLocalServer()) {
             // Wait for server RangeSync acknowledgement before updating runtime session or disk config.
-            BladeNetwork.sendRangeUpdate(finalRange, finalCone);
+            BladeNetwork.sendSettingsUpdate(finalRange, finalCone, this.draftZeroHealth, this.draftErase);
         } else {
-            NocConfig.updateAndSave(finalRange, finalCone);
+            NocConfig.updateAndSave(finalRange, finalCone, this.draftZeroHealth, this.draftErase);
             if (mc.getConnection() != null) {
-                BladeNetwork.sendRangeUpdate(finalRange, finalCone);
+                BladeNetwork.sendSettingsUpdate(finalRange, finalCone, this.draftZeroHealth, this.draftErase);
             }
         }
         onClose();
@@ -161,15 +193,17 @@ final class NocturneConfigScreen extends Screen {
         int centerX = this.width / 2;
         int rowWidth = Math.min(320, this.width - 40);
         int leftX = centerX - rowWidth / 2;
-        int rangeY = Math.max(56, this.height / 2 - 58);
-        int coneY = rangeY + 56;
+        int rangeY = Math.max(44, this.height / 2 - 78);
+        int coneY = rangeY + 54;
+        int modeY = coneY + 52;
 
-        graphics.drawCenteredString(this.font, this.title, centerX, Math.max(18, rangeY - 34), 0xFFFFFF);
+        graphics.drawCenteredString(this.font, this.title, centerX, Math.max(14, rangeY - 30), 0xFFFFFF);
         graphics.drawString(this.font, Component.translatable("gui.noc.range"), leftX, rangeY - 14, 0xE0E0E0);
         graphics.drawString(this.font, Component.translatable("gui.noc.range_hint"), leftX, rangeY + 24, 0x9E9E9E);
         graphics.drawString(this.font, Component.translatable("gui.noc.cone"), leftX, coneY - 14, 0xE0E0E0);
         graphics.drawString(this.font, Component.translatable("gui.noc.cone_hint"), leftX, coneY + 24, 0x9E9E9E);
-        graphics.drawCenteredString(this.font, Component.translatable("gui.noc.controls_hint"), centerX, coneY + 42, 0xB8C7E0);
+        graphics.drawString(this.font, Component.translatable("gui.noc.modes_hint"), leftX, modeY + 24, 0xB8E0B8);
+        graphics.drawCenteredString(this.font, Component.translatable("gui.noc.controls_hint"), centerX, modeY + 35, 0xB8C7E0);
 
         super.render(graphics, mouseX, mouseY, partialTick);
     }

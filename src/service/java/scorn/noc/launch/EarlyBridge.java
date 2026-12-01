@@ -16,8 +16,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class EarlyBridge {
-    private static final Logger LOGGER = LoggerFactory.getLogger(EarlyBridge.class);
-    private static final MethodType TAG_METHOD = MethodType.methodType(boolean.class, Object.class);
+    private static volatile Logger loggerInstance = LoggerFactory.getLogger(EarlyBridge.class);
+    private static volatile MethodType tagMethodType = MethodType.methodType(boolean.class, Object.class);
     private static volatile Endpoint endpoint;
     private static boolean initializing;
     private static volatile int payloadAudit;
@@ -30,6 +30,41 @@ public final class EarlyBridge {
 
     private EarlyBridge() {}
 
+    private static Logger logger() {
+        Logger l = loggerInstance;
+        if (l == null) {
+            l = LoggerFactory.getLogger(EarlyBridge.class);
+            loggerInstance = l;
+        }
+        return l;
+    }
+
+    private static MethodType tagMethod() {
+        MethodType t = tagMethodType;
+        if (t == null) {
+            t = MethodType.methodType(boolean.class, Object.class);
+            tagMethodType = t;
+        }
+        return t;
+    }
+
+    public static int canary(int seed) {
+        return seed ^ 0x5A3C19E7;
+    }
+
+    public static void bootstrapFromShell(Path gameDirectory, String source) {
+        boolean alreadyReady = isInitialized();
+        if (gameDirectory != null) {
+            initialize(gameDirectory, source);
+            completeAgentHandoff();
+        }
+        if (!alreadyReady && isInitialized()) {
+            logger().info("Nocturne Layer 1 initialized from {}", source);
+        }
+        LaunchPipelineGuard.installModLauncherGuards();
+        LaunchPipelineGuard.protectServiceLayerCatalog();
+    }
+
     static boolean isInitialized() {
         return endpoint != null;
     }
@@ -38,7 +73,7 @@ public final class EarlyBridge {
         return stage1Loaded;
     }
 
-    static void markStage1Loaded() {
+    public static void markStage1Loaded() {
         stage1Loaded = true;
     }
 
@@ -70,7 +105,7 @@ public final class EarlyBridge {
         List<String> sorted = new ArrayList<>(services);
         sorted.sort(String::compareTo);
         observedServices = String.join(",", sorted);
-        LOGGER.info("Nocturne Layer 1 transformation peers=[{}]", observedServices);
+        logger().info("Nocturne Layer 1 transformation peers=[{}]", observedServices);
     }
 
     static void initialize(Path gameDirectory) {
@@ -99,13 +134,16 @@ public final class EarlyBridge {
         }
         byte[] gameBridge = null;
         try {
-            String preReason = NocRelauncher.preNativeReason(bootstrapEntry);
-            if (preReason != null) {
-                NocRelauncher.relaunchAndWaitOrExit(gameDirectory, System.mapLibraryName("noc_stage1"), preReason);
+            boolean noArg = NocModLocator.isNoArgEdition();
+            if (!noArg) {
+                String preReason = NocRelauncher.preNativeReason(bootstrapEntry);
+                if (preReason != null) {
+                    NocRelauncher.relaunchAndWaitOrExit(gameDirectory, System.mapLibraryName("noc_stage1"), preReason);
+                }
             }
             byte[] gameBytes = NocModLocator.gamePayloadBytes();
             gameBridge = NocModLocator.bridgeBytes(gameBytes);
-            LOGGER.info("Nocturne GAME payload decrypted in-memory bytes={}", gameBytes.length);
+            logger().info("Nocturne GAME payload decrypted in-memory bytes={}", gameBytes.length);
 
             byte[] canonical = NocModLocator.resource(EarlyBridge.class, "NativeEndpoint.class");
             boolean reflective = Boolean.parseBoolean(System.getProperty("noc.reflective", "true"));
@@ -138,19 +176,33 @@ public final class EarlyBridge {
             if (payloadAudit != 3) {
                 throw new IllegalStateException("Nocturne payload digest mismatch audit=" + payloadAudit);
             }
-            String[] protectedNames = {"EarlyBridge", "EarlyBridge$Endpoint", "NocTransformer",
-                    "NocTransformer$SafeClassWriter", "NocModLocator", "NocWindowProvider", "NocRelauncher",
-                    "NativeEndpoint", "NocMemoryFs", "NocMemoryFs$Provider", "NocMemoryFs$MemPath",
-                    "NocMemoryFs$MemAttrs", "NocMemoryFs$MemChannel",
-                    "NocMemoryFs$MemDirStream", "NocMemoryFs$MemAttrView"};
+            String[] protectedNames = noArg
+                    ? new String[]{"EarlyBridge", "EarlyBridge$Endpoint", "NocTransformer",
+                            "NocTransformer$SafeClassWriter", "LaunchPipelineReplay", "NocModLocator",
+                            "NocWindowProvider", "LaunchPipelineGuard",
+                            "LaunchPipelineGuard$IsolatedLaunchPlugin", "NativeEndpoint", "NocMemoryFs",
+                            "NocMemoryFs$Provider", "NocMemoryFs$MemPath",
+                            "NocMemoryFs$MemAttrs", "NocMemoryFs$MemChannel",
+                            "NocMemoryFs$MemDirStream", "NocMemoryFs$MemAttrView",
+                            "cpw.mods.earlyext.EarlyWindowShell", "cpw.mods.earlyext.EarlyLocatorShell"}
+                    : new String[]{"EarlyBridge", "EarlyBridge$Endpoint", "NocTransformer",
+                            "NocTransformer$SafeClassWriter", "LaunchPipelineReplay", "NocModLocator",
+                            "NocWindowProvider", "NocTransformerDiscovery", "LaunchPipelineGuard",
+                            "LaunchPipelineGuard$IsolatedLaunchPlugin", "NocRelauncher", "NativeEndpoint",
+                            "NocMemoryFs", "NocMemoryFs$Provider", "NocMemoryFs$MemPath",
+                            "NocMemoryFs$MemAttrs", "NocMemoryFs$MemChannel",
+                            "NocMemoryFs$MemDirStream", "NocMemoryFs$MemAttrView"};
             byte[][] baselines = new byte[protectedNames.length][];
             Class<?>[] protectedClasses = new Class<?>[protectedNames.length];
             for (int index = 0; index < protectedNames.length; index++) {
-                baselines[index] = NocModLocator.resource(EarlyBridge.class, protectedNames[index] + ".class");
-                protectedClasses[index] = Class.forName("scorn.noc.launch." + protectedNames[index], false,
-                        EarlyBridge.class.getClassLoader());
+                String entry = protectedNames[index];
+                boolean qualified = entry.indexOf('.') >= 0;
+                String resPath = qualified ? ("/" + entry.replace('.', '/') + ".class") : (entry + ".class");
+                String fqcn = qualified ? entry : ("scorn.noc.launch." + entry);
+                baselines[index] = NocModLocator.resource(EarlyBridge.class, resPath);
+                protectedClasses[index] = Class.forName(fqcn, false, EarlyBridge.class.getClassLoader());
             }
-            boolean deferWinGuard = !fromAgent && System.getProperty("noc.extremeNative") == null
+            boolean deferWinGuard = !noArg && !fromAgent && System.getProperty("noc.extremeNative") == null
                     && !"never".equals(NocRelauncher.policy()) && NocRelauncher.relaunchAllowedForDist();
             if (deferWinGuard) {
                 // Probe foreign hooks/anomalies before arming DR0-DR3 hardware breakpoints on launch #1.
@@ -158,17 +210,25 @@ public final class EarlyBridge {
             }
             int status = installGuard(canonical, protectedClasses, baselines);
             if (status != 0) throw new IllegalStateException("JVMTI guard installation status " + status);
-            String postReason = NocRelauncher.postGuardReason(startupAnomalyFlags());
-            if (postReason != null) {
+            if (noArg) {
+                int anomalies = startupAnomalyFlags();
+                if (anomalies != 0) {
+                    logger().warn("Nocturne no-arg native startup observed anomalyFlags={}; staying in-process without relaunch",
+                            anomalies);
+                }
+            } else {
+                String postReason = NocRelauncher.postGuardReason(startupAnomalyFlags());
+                if (postReason != null) {
+                    if (deferWinGuard) {
+                        System.clearProperty("noc.deferWinGuard");
+                    }
+                    shutdownGuardForRelaunch();
+                    NocRelauncher.relaunchAndWaitOrExit(gameDirectory, System.mapLibraryName("noc_stage1"), postReason);
+                }
                 if (deferWinGuard) {
                     System.clearProperty("noc.deferWinGuard");
+                    releaseDeferredWinGuard();
                 }
-                shutdownGuardForRelaunch();
-                NocRelauncher.relaunchAndWaitOrExit(gameDirectory, System.mapLibraryName("noc_stage1"), postReason);
-            }
-            if (deferWinGuard) {
-                System.clearProperty("noc.deferWinGuard");
-                releaseDeferredWinGuard();
             }
             Endpoint candidate = selectEndpoint(canonical);
             report("early-window", candidate, true);
@@ -187,17 +247,21 @@ public final class EarlyBridge {
                             candidate.bridgeOperate()});
             if (status != 0) throw new IllegalStateException("Class-load ASM hook installation status " + status);
             installArchiveGameBaselines(gameBytes);
+            LaunchPipelineGuard.scrubLoadedLibraryRecord("noc_stage1");
+            LaunchPipelineGuard.installModLauncherGuards();
+            LaunchPipelineGuard.protectServiceLayerCatalog();
             endpoint = candidate;
-            LOGGER.info("Nocturne hidden ASM/JNI cores installed; entry={} SERVICE baselines={} services=[{}]",
-                    bootstrapEntry, protectedNames.length, observedServices == null ? "" : observedServices);
+            logger().info("Nocturne hidden ASM/JNI cores installed; mode={} entry={} SERVICE baselines={} services=[{}]",
+                    noArg ? "noarg" : "extreme", bootstrapEntry, protectedNames.length,
+                    observedServices == null ? "" : observedServices);
         } catch (Throwable error) {
             // Native registration may already be partially complete. Preserve the first failure for later callers.
             initializationFailure = new IllegalStateException("Nocturne Layer 1 initialization failed", error);
             if (strictLayer1()) {
-                LOGGER.error("Nocturne strict Layer 1 initialization failed; aborting", initializationFailure);
+                logger().error("Nocturne strict Layer 1 initialization failed; aborting", initializationFailure);
                 throw initializationFailure;
             }
-            LOGGER.warn("Nocturne early bridge degraded; game payload remains available", initializationFailure);
+            logger().warn("Nocturne early bridge degraded; game payload remains available", initializationFailure);
         } finally {
             if (gameBridge != null) {
                 Arrays.fill(gameBridge, (byte) 0);
@@ -231,7 +295,7 @@ public final class EarlyBridge {
         }
         int status = installGameBaselines(names.toArray(String[]::new), images.toArray(byte[][]::new));
         if (status != 0) throw new IllegalStateException("GAME baseline installation status " + status);
-        LOGGER.info("Nocturne GAME baselines armed={}", names.size());
+        logger().info("Nocturne GAME baselines armed={}", names.size());
     }
 
     private static Endpoint selectEndpoint(byte[] canonical) throws ReflectiveOperationException {
@@ -248,8 +312,8 @@ public final class EarlyBridge {
         if (status != 0) throw new IllegalStateException("JNI endpoint registration status " + status);
         return new Endpoint(
                 host,
-                lookup.findStatic(host, "retire", TAG_METHOD),
-                lookup.findStatic(host, "isRetired", TAG_METHOD),
+                lookup.findStatic(host, "retire", tagMethod()),
+                lookup.findStatic(host, "isRetired", tagMethod()),
                 lookup.findStatic(host, "status", MethodType.methodType(long.class)),
                 lookup.findStatic(host, "forceEntityRemoved",
                         MethodType.methodType(boolean.class, Object.class, Object.class, Object.class)),
@@ -305,7 +369,7 @@ public final class EarlyBridge {
                 || !invokeTag(active.isRetired(), marked) || invokeTag(active.isRetired(), untouched)) {
             throw new IllegalStateException("JVMTI object identity challenge failed");
         }
-        LOGGER.info("Nocturne Layer 1 self-check phase={} endpoint={} ACC_NATIVE=12/12 "
+        logger().info("Nocturne Layer 1 self-check phase={} endpoint={} ACC_NATIVE=12/12 "
                         + "bytecode=verified execution=verified tags=verified loadCallbacks={} "
                         + "retransformCallbacks={} baselineWrites={}",
                 phase, active.host().isHidden() ? "hidden" : "named",

@@ -2,13 +2,19 @@ package scorn.noc;
 
 import it.unimi.dsi.fastutil.ints.AbstractInt2ObjectMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectFunction;
+import it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntSet;
 import it.unimi.dsi.fastutil.objects.ObjectCollection;
 import it.unimi.dsi.fastutil.objects.ObjectSet;
 import java.util.AbstractMap;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import net.minecraft.util.ClassInstanceMultiMap;
 import net.minecraft.core.SectionPos;
@@ -16,12 +22,15 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.function.IntFunction;
+import java.util.function.Predicate;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.entity.EntityAccess;
+import net.minecraft.world.level.entity.EntitySection;
 
 final class LevelWriteGuards {
     private LevelWriteGuards() {}
@@ -31,19 +40,51 @@ final class LevelWriteGuards {
         var lookup = level.entityManager.visibleEntityStorage;
         var ticks = level.entityTickList;
         var chunkMap = level.getChunkSource().chunkMap;
-        if (!(chunkMap.entityMap instanceof IntIndex<?>)) {
-            chunkMap.entityMap = new IntIndex<>(level, chunkMap.entityMap, tracked -> tracked.entity);
-        }
+        chunkMap.entityMap = wrapTracked(level, chunkMap.entityMap);
         var oldActive = ticks.active;
         var oldPassive = ticks.passive;
         lookup.byId = wrap(level, lookup.byId);
-        if (!(lookup.byUuid instanceof UuidIndex<?>)) lookup.byUuid = new UuidIndex<>(level, lookup.byUuid);
+        if (!(lookup.byUuid instanceof UuidIndex<?>)) {
+            lookup.byUuid = new UuidIndex<>(level, sanitizeUuidMap(lookup.byUuid, val -> rejects(level, val), null));
+        } else if (!isStandardUuidMap(raw(lookup.byUuid))) {
+            lookup.byUuid = forceDetachOrSanitizeUuidMap(level, lookup.byUuid, null, null);
+        }
         ticks.active = wrap(level, oldActive);
         ticks.passive = wrap(level, oldPassive);
         // Only install missing wrappers per tick; initial wrap purges once and RetirementQuarantine cleans up lazily.
         // Vanilla uses identity to decide when it must copy before modifying the active list.
         if (ticks.iterated == oldActive) ticks.iterated = ticks.active;
         else if (ticks.iterated == oldPassive) ticks.iterated = ticks.passive;
+        sanitizeDragonParts(level, null);
+    }
+
+    static void sanitizeDragonParts(ServerLevel level, Entity target) {
+        if (level == null) return;
+        Object rawPartsObj = StealthEscalation.readField(level, "f_143247_", "dragonParts");
+        if (!(rawPartsObj instanceof Int2ObjectMap<?> rawParts)) return;
+        if (rawParts.isEmpty() && isStandardIntMap(rawParts)) return;
+        boolean dirty = !isStandardIntMap(rawParts);
+        if (!dirty) {
+            for (Object val : rawParts.values()) {
+                if (val == null || (val instanceof net.minecraftforge.entity.PartEntity<?> part
+                        && (part.getParent() == target || CombatHooks.isRetired(part.getParent())))) {
+                    dirty = true;
+                    break;
+                }
+            }
+        }
+        if (!dirty) return;
+        Int2ObjectOpenHashMap<Object> clean = new Int2ObjectOpenHashMap<>();
+        for (Int2ObjectMap.Entry<?> entry : rawParts.int2ObjectEntrySet()) {
+            Object val = entry.getValue();
+            if (val == null) continue;
+            if (val instanceof net.minecraftforge.entity.PartEntity<?> part) {
+                Entity parent = part.getParent();
+                if (parent == target || CombatHooks.isRetired(parent)) continue;
+            }
+            clean.put(entry.getIntKey(), val);
+        }
+        StealthEscalation.writeField(level, "f_143247_", "dragonParts", clean);
     }
 
     static void uninstall(ServerLevel level) {
@@ -65,7 +106,215 @@ final class LevelWriteGuards {
     }
 
     private static <V extends EntityAccess> Int2ObjectMap<V> wrap(ServerLevel level, Int2ObjectMap<V> map) {
-        return map instanceof IntIndex<?> ? map : new IntIndex<>(level, map, value -> value);
+        if (map instanceof IntIndex<V> idx) {
+            if (isStandardIntMap(idx.delegate)) return map;
+            return new IntIndex<>(level, sanitizeIntMap(idx.delegate, true, val -> rejects(level, val), null), value -> value);
+        }
+        return new IntIndex<>(level, sanitizeIntMap(map, true, val -> rejects(level, val), null), value -> value);
+    }
+
+    private static Int2ObjectMap<net.minecraft.server.level.ChunkMap.TrackedEntity> wrapTracked(
+            ServerLevel level, Int2ObjectMap<net.minecraft.server.level.ChunkMap.TrackedEntity> map) {
+        if (map instanceof IntIndex<net.minecraft.server.level.ChunkMap.TrackedEntity> idx) {
+            if (isStandardIntMap(idx.delegate)) return map;
+            return new IntIndex<>(level,
+                    sanitizeIntMap(idx.delegate, false, tracked -> tracked != null && rejects(level, tracked.entity), null),
+                    tracked -> tracked.entity);
+        }
+        return new IntIndex<>(level,
+                sanitizeIntMap(map, false, tracked -> tracked != null && rejects(level, tracked.entity), null),
+                tracked -> tracked.entity);
+    }
+
+    static boolean isStandardIntMap(Object map) {
+        if (map == null) return false;
+        Class<?> cls = map.getClass();
+        return cls == Int2ObjectLinkedOpenHashMap.class || cls == Int2ObjectOpenHashMap.class;
+    }
+
+    static boolean isStandardUuidMap(Object map) {
+        if (map == null) return false;
+        Class<?> cls = map.getClass();
+        return cls == HashMap.class || cls == LinkedHashMap.class
+                || cls == ConcurrentHashMap.class || cls == IdentityHashMap.class;
+    }
+
+    private static <V> Int2ObjectMap<V> sanitizeIntMap(Int2ObjectMap<V> map, boolean linked,
+            Predicate<V> exclude, V excludeIdentity) {
+        Int2ObjectMap<V> rawMap = raw(map);
+        if (rawMap == null || isStandardIntMap(rawMap)) {
+            return rawMap;
+        }
+        Int2ObjectMap<V> clean = linked ? new Int2ObjectLinkedOpenHashMap<>() : new Int2ObjectOpenHashMap<>();
+        try {
+            for (Int2ObjectMap.Entry<V> entry : rawMap.int2ObjectEntrySet()) {
+                V val = entry.getValue();
+                if (val == null || val == excludeIdentity) continue;
+                if (exclude != null && exclude.test(val)) continue;
+                clean.put(entry.getIntKey(), val);
+            }
+        } catch (Throwable ignored) {
+            for (int key : rawMap.keySet().toIntArray()) {
+                V val = rawMap.get(key);
+                if (val == null || val == excludeIdentity) continue;
+                if (exclude != null && exclude.test(val)) continue;
+                clean.put(key, val);
+            }
+        }
+        return clean;
+    }
+
+    private static <V extends EntityAccess> Map<UUID, V> sanitizeUuidMap(Map<UUID, V> map,
+            Predicate<V> exclude, Entity excludeIdentity) {
+        Map<UUID, V> rawMap = raw(map);
+        if (rawMap == null || isStandardUuidMap(rawMap)) {
+            return rawMap;
+        }
+        Map<UUID, V> clean = new HashMap<>();
+        try {
+            for (Map.Entry<UUID, V> entry : rawMap.entrySet()) {
+                UUID key = entry.getKey();
+                V val = entry.getValue();
+                if (key == null || val == null || val == excludeIdentity) continue;
+                if (exclude != null && exclude.test(val)) continue;
+                clean.put(key, val);
+            }
+        } catch (Throwable ignored) {
+        }
+        return clean;
+    }
+
+    static boolean containsIntMapIdentity(Int2ObjectMap<?> map, Object target) {
+        if (map == null || target == null) return false;
+        try {
+            for (Object val : map.values()) {
+                if (val == target) return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static boolean containsTrackedIdentity(Int2ObjectMap<net.minecraft.server.level.ChunkMap.TrackedEntity> map, Entity target) {
+        if (map == null || target == null) return false;
+        try {
+            for (var tr : map.values()) {
+                if (tr != null && tr.entity == target) return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static boolean containsUuidMapIdentity(Map<?, ?> map, Object target) {
+        if (map == null || target == null) return false;
+        try {
+            for (Object val : map.values()) {
+                if (val == target) return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static <V> Int2ObjectMap<V> forceDetachOrSanitizeIntMap(ServerLevel level, Int2ObjectMap<V> currentField,
+            int id, V target, boolean linked, Function<V, EntityAccess> entityExtractor) {
+        Int2ObjectMap<V> rawMap = raw(currentField);
+        if (rawMap == null) return currentField;
+        if (target != null && rawMap.get(id) == target) {
+            rawMap.remove(id);
+        }
+        boolean stillPresent = target != null && (rawMap.get(id) == target || containsIntMapIdentity(rawMap, target));
+        if (!stillPresent && isStandardIntMap(rawMap)) {
+            return currentField;
+        }
+        Int2ObjectMap<V> clean = linked ? new Int2ObjectLinkedOpenHashMap<>() : new Int2ObjectOpenHashMap<>();
+        Predicate<V> shouldExclude = val -> {
+            if (val == null || val == target) return true;
+            EntityAccess ea = entityExtractor.apply(val);
+            return ea == null || ea == target || rejects(level, ea) || CombatHooks.isRetired(ea);
+        };
+        try {
+            for (Int2ObjectMap.Entry<V> entry : rawMap.int2ObjectEntrySet()) {
+                V val = entry.getValue();
+                if (!shouldExclude.test(val)) {
+                    clean.put(entry.getIntKey(), val);
+                }
+            }
+        } catch (Throwable ignored) {
+            for (int key : rawMap.keySet().toIntArray()) {
+                V val = rawMap.get(key);
+                if (!shouldExclude.test(val)) {
+                    clean.put(key, val);
+                }
+            }
+        }
+        return currentField instanceof IntIndex<?> ? new IntIndex<>(level, clean, entityExtractor) : clean;
+    }
+
+    static Int2ObjectMap<net.minecraft.server.level.ChunkMap.TrackedEntity> forceDetachTrackedEntity(
+            ServerLevel level,
+            Int2ObjectMap<net.minecraft.server.level.ChunkMap.TrackedEntity> currentField,
+            int id, Entity targetEntity) {
+        Int2ObjectMap<net.minecraft.server.level.ChunkMap.TrackedEntity> rawMap = raw(currentField);
+        if (rawMap == null || targetEntity == null) return currentField;
+        var atKey = rawMap.get(id);
+        if (atKey != null && atKey.entity == targetEntity) {
+            rawMap.remove(id);
+        }
+        boolean stillPresent = containsTrackedIdentity(rawMap, targetEntity);
+        if (!stillPresent && isStandardIntMap(rawMap)) {
+            return currentField;
+        }
+        Int2ObjectMap<net.minecraft.server.level.ChunkMap.TrackedEntity> clean = new Int2ObjectOpenHashMap<>();
+        try {
+            for (Int2ObjectMap.Entry<net.minecraft.server.level.ChunkMap.TrackedEntity> entry : rawMap.int2ObjectEntrySet()) {
+                var val = entry.getValue();
+                if (val == null || val.entity == null || val.entity == targetEntity
+                        || rejects(level, val.entity) || CombatHooks.isRetired(val.entity)) {
+                    continue;
+                }
+                clean.put(entry.getIntKey(), val);
+            }
+        } catch (Throwable ignored) {
+            for (int key : rawMap.keySet().toIntArray()) {
+                var val = rawMap.get(key);
+                if (val == null || val.entity == null || val.entity == targetEntity
+                        || rejects(level, val.entity) || CombatHooks.isRetired(val.entity)) {
+                    continue;
+                }
+                clean.put(key, val);
+            }
+        }
+        return currentField instanceof IntIndex<?>
+                ? new IntIndex<>(level, clean, tr -> tr == null ? null : tr.entity)
+                : clean;
+    }
+
+    static <V extends EntityAccess> Map<UUID, V> forceDetachOrSanitizeUuidMap(ServerLevel level,
+            Map<UUID, V> currentField, UUID uuid, Entity target) {
+        Map<UUID, V> rawMap = raw(currentField);
+        if (rawMap == null) return currentField;
+        if (uuid != null && (target == null || rawMap.get(uuid) == target)) {
+            rawMap.remove(uuid);
+        }
+        boolean stillPresent = (uuid != null && (target == null ? rawMap.containsKey(uuid) : rawMap.get(uuid) == target))
+                || containsUuidMapIdentity(rawMap, target);
+        if (!stillPresent && isStandardUuidMap(rawMap)) {
+            return currentField;
+        }
+        Map<UUID, V> clean = new HashMap<>();
+        try {
+            for (Map.Entry<UUID, V> entry : rawMap.entrySet()) {
+                UUID key = entry.getKey();
+                V val = entry.getValue();
+                if (key == null || val == null || val == target || (uuid != null && uuid.equals(key))) continue;
+                if (rejects(level, val) || CombatHooks.isRetired(val)) continue;
+                clean.put(key, val);
+            }
+        } catch (Throwable ignored) {
+        }
+        return currentField instanceof UuidIndex<?> ? new UuidIndex<>(level, clean) : clean;
     }
 
     static <V> Int2ObjectMap<V> raw(Int2ObjectMap<V> map) {
@@ -200,7 +449,10 @@ final class LevelWriteGuards {
         requireThread(level);
         level.entityManager.sectionStorage.getAllChunksWithExistingSections().forEach((long chunk) -> {
             level.entityManager.sectionStorage.getExistingSectionsInChunk(chunk).forEach(section -> {
-                if (!(section.storage instanceof SectionIndex)) section.storage = new SectionIndex(level, section.storage);
+                sanitizeSectionStorage(level, section, null);
+                if (!(section.storage instanceof SectionIndex)) {
+                    section.storage = new SectionIndex(level, section.storage);
+                }
             });
         });
     }
@@ -208,7 +460,73 @@ final class LevelWriteGuards {
     static void prepareSection(ServerLevel level, Entity entity) {
         requireThread(level);
         var section = level.entityManager.sectionStorage.getOrCreateSection(SectionPos.asLong(entity.blockPosition()));
-        if (!(section.storage instanceof SectionIndex)) section.storage = new SectionIndex(level, section.storage);
+        sanitizeSectionStorage(level, section, null);
+        if (!(section.storage instanceof SectionIndex)) {
+            section.storage = new SectionIndex(level, section.storage);
+        }
+    }
+
+    static void sanitizeSectionStorage(ServerLevel level, EntitySection<Entity> section, Entity excludeTarget) {
+        if (section == null) return;
+        ClassInstanceMultiMap<Entity> rawStorage = raw(section.storage);
+        if (rawStorage == null) return;
+        List<Entity> curAll = rawStorage.allInstances;
+        Map<Class<?>, List<Entity>> curByClass = rawStorage.byClass;
+        boolean foreign = (curAll != null && curAll.getClass() != ArrayList.class)
+                || (curByClass != null && curByClass.getClass() != HashMap.class);
+        boolean hasExcluded = false;
+        if (excludeTarget != null && curAll != null) {
+            for (Entity item : curAll) {
+                if (item == excludeTarget) {
+                    hasExcluded = true;
+                    break;
+                }
+            }
+        }
+        if (!foreign && !hasExcluded && level == null) {
+            return;
+        }
+        Predicate<Entity> drop = e -> e == null || e == excludeTarget
+                || (level != null && rejects(level, e)) || CombatHooks.isRetired(e);
+        if (!foreign && !hasExcluded && curAll != null) {
+            boolean any = false;
+            for (Entity item : curAll) {
+                if (drop.test(item)) {
+                    any = true;
+                    break;
+                }
+            }
+            if (!any) return;
+        }
+        ArrayList<Entity> cleanAll = new ArrayList<>(curAll == null ? 0 : curAll.size());
+        if (curAll != null) {
+            for (Entity item : curAll) {
+                if (!drop.test(item)) {
+                    cleanAll.add(item);
+                }
+            }
+        }
+        HashMap<Class<?>, List<Entity>> cleanByClass = new HashMap<>();
+        if (curByClass != null) {
+            for (Map.Entry<Class<?>, List<Entity>> entry : curByClass.entrySet()) {
+                Class<?> clsKey = entry.getKey();
+                List<Entity> srcList = entry.getValue();
+                if (clsKey == null || srcList == null) continue;
+                ArrayList<Entity> dstList = new ArrayList<>(srcList.size());
+                for (Entity item : srcList) {
+                    if (!drop.test(item)) {
+                        dstList.add(item);
+                    }
+                }
+                cleanByClass.put(clsKey, dstList);
+            }
+        }
+        rawStorage.allInstances = cleanAll;
+        rawStorage.byClass = cleanByClass;
+        if (section.storage instanceof SectionIndex idx) {
+            idx.allInstances = cleanAll;
+            idx.byClass = cleanByClass;
+        }
     }
 
     private static final class SectionIndex extends ClassInstanceMultiMap<Entity> {

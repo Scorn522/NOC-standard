@@ -2,9 +2,24 @@ package scorn.noc.launch;
 
 import cpw.mods.modlauncher.Launcher;
 import cpw.mods.modlauncher.serviceapi.ILaunchPluginService;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.lang.instrument.ClassFileTransformer;
+import java.lang.instrument.Instrumentation;
 import java.lang.reflect.Field;
+import java.security.ProtectionDomain;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.ClassNode;
 import org.slf4j.Logger;
@@ -12,25 +27,53 @@ import org.slf4j.LoggerFactory;
 import sun.misc.Unsafe;
 
 /**
- * Pure-Java ModLauncher launch plugin for the Standard edition.
- * Runs in {@link Phase#AFTER} after Mixin and ModLauncher transformers, applying {@link NocTransformer}
- * directly without native JVMTI agents or process relaunch.
+ * Pure-Java runtime plugin for the Standard edition.
+ * Registers in ModLauncher {@link Phase#AFTER} and, when self-attach {@link Instrumentation}
+ * is supplied, also enforces class-file and JDK-boundary guards in JVM 1.
  */
-public final class NocStandardPlugin implements ILaunchPluginService {
+public final class NocStandardPlugin implements ILaunchPluginService, BooleanSupplier, Function<Object, Object> {
     private static final Logger LOGGER = LoggerFactory.getLogger(NocStandardPlugin.class);
     private static final EnumSet<Phase> AFTER = EnumSet.of(Phase.AFTER);
     private static final EnumSet<Phase> NONE = EnumSet.noneOf(Phase.class);
+    private static final ThreadLocal<Boolean> IN_TRANSFORM = ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static volatile ILaunchPluginService cachedInstance;
     private static volatile boolean registered;
+    private static volatile boolean loggedReady;
+    private static volatile boolean agentGuardsInstalled;
+
+    @Override
+    public boolean getAsBoolean() {
+        NocTransformer.enableStandardGuards();
+        System.getProperties().put("scorn.noc.standard.sanitizer",
+                (Function<byte[], byte[]>) NocTransformer::sanitizeLoadedBytes);
+        return ensureRegistered(this);
+    }
+
+    @Override
+    public Object apply(Object arg) {
+        if (arg instanceof Object[] args && args.length >= 1 && args[0] instanceof Instrumentation inst) {
+            byte[] gameJarBytes = args.length >= 2 && args[1] instanceof byte[] bytes ? bytes : null;
+            return Boolean.valueOf(installAgentGuards(inst, gameJarBytes));
+        }
+        return Boolean.FALSE;
+    }
+
+    static synchronized boolean ensureRegistered() {
+        ILaunchPluginService instance = cachedInstance;
+        if (instance == null) {
+            instance = new NocStandardPlugin();
+            cachedInstance = instance;
+        }
+        return ensureRegistered(instance);
+    }
 
     @SuppressWarnings("unchecked")
-    static synchronized void ensureRegistered() {
-        if (registered) {
-            return;
-        }
+    private static synchronized boolean ensureRegistered(ILaunchPluginService instance) {
+        cachedInstance = instance;
         try {
             Launcher launcher = Launcher.INSTANCE;
             if (launcher == null) {
-                return;
+                return false;
             }
             Field f = Unsafe.class.getDeclaredField("theUnsafe");
             f.setAccessible(true);
@@ -39,26 +82,206 @@ public final class NocStandardPlugin implements ILaunchPluginService {
             Field lpField = Launcher.class.getDeclaredField("launchPlugins");
             Object lpHandler = unsafe.getObject(launcher, unsafe.objectFieldOffset(lpField));
             if (lpHandler == null) {
-                return;
+                return false;
             }
             Field pluginsField = lpHandler.getClass().getDeclaredField("plugins");
             long pluginsOffset = unsafe.objectFieldOffset(pluginsField);
             Map<String, ILaunchPluginService> plugins =
                     (Map<String, ILaunchPluginService>) unsafe.getObject(lpHandler, pluginsOffset);
             if (plugins == null) {
-                return;
+                return false;
             }
-            if (!plugins.containsKey("noc-standard")) {
-                Map<String, ILaunchPluginService> ordered = new java.util.LinkedHashMap<>(plugins);
-                ordered.put("noc-standard", new NocStandardPlugin());
-                unsafe.putObject(lpHandler, pluginsOffset, ordered);
+            if (plugins.get("noc-standard") != instance) {
+                if (plugins.getClass() == java.util.HashMap.class) {
+                    Map<String, ILaunchPluginService> ordered = new java.util.LinkedHashMap<>(plugins);
+                    ordered.put("noc-standard", instance);
+                    unsafe.putObject(lpHandler, pluginsOffset, ordered);
+                    if (unsafe.getObject(lpHandler, pluginsOffset) != ordered) {
+                        plugins.put("noc-standard", instance);
+                    }
+                } else {
+                    plugins.put("noc-standard", instance);
+                }
             }
-            registered = true;
-            System.setProperty("scorn.noc.standard.pluginReady", "true");
-            LOGGER.info("Nocturne Standard launch plugin registered in Phase.AFTER");
+            Map<?, ?> current = (Map<?, ?>) unsafe.getObject(lpHandler, pluginsOffset);
+            boolean ok = current != null && current.get("noc-standard") == instance;
+            registered = ok;
+            System.setProperty("scorn.noc.standard.pluginReady", ok ? "true" : "false");
+            if (ok && !loggedReady) {
+                loggedReady = true;
+                LOGGER.info("Nocturne Standard launch plugin registered in Phase.AFTER");
+            }
+            return ok;
         } catch (Throwable failure) {
+            registered = false;
             System.setProperty("scorn.noc.standard.pluginReady", "false");
             LOGGER.error("Failed to register Nocturne Standard launch plugin", failure);
+            return false;
+        }
+    }
+
+    private static synchronized boolean installAgentGuards(Instrumentation inst, byte[] gameJarBytes) {
+        if (agentGuardsInstalled) {
+            return true;
+        }
+        NocTransformer.enableStandardGuards();
+        Map<String, byte[]> pristineClasses = unpackPristineGameClasses(gameJarBytes);
+        String postPropKey = "scorn.noc.std.pt." + UUID.randomUUID();
+        Function<Object[], byte[]> postHook = params -> handlePostRetransform(params, pristineClasses);
+        System.getProperties().put(postPropKey, postHook);
+
+        inst.addTransformer(new NocStandardClassFileTransformer(pristineClasses, postPropKey), false);
+        applyInitialJdkGuards(inst, postPropKey);
+        agentGuardsInstalled = true;
+        System.setProperty("scorn.noc.standard.agentReady", "true");
+        LOGGER.info("Nocturne Standard pure-Java instrumentation guards active");
+        return true;
+    }
+
+    private static void applyInitialJdkGuards(Instrumentation inst, String postPropKey) {
+        if (!inst.isRetransformClassesSupported()) {
+            return;
+        }
+        List<Class<?>> targets = new ArrayList<>(3);
+        for (Class<?> loaded : inst.getAllLoadedClasses()) {
+            String name = loaded.getName();
+            if (("java.lang.Runtime".equals(name)
+                    || "java.lang.ProcessImpl".equals(name)
+                    || "sun.instrument.InstrumentationImpl".equals(name))
+                    && inst.isModifiableClass(loaded)) {
+                targets.add(loaded);
+            }
+        }
+        if (targets.isEmpty()) {
+            return;
+        }
+        ClassFileTransformer oneShot = new ClassFileTransformer() {
+            @Override
+            public byte[] transform(Module module, ClassLoader loader, String className,
+                                    Class<?> cls, ProtectionDomain pd, byte[] bytes) {
+                return NocTransformer.guardJdkClass(className, bytes, false, false, postPropKey);
+            }
+        };
+        inst.addTransformer(oneShot, true);
+        try {
+            inst.retransformClasses(targets.toArray(Class<?>[]::new));
+        } catch (Throwable failure) {
+            LOGGER.warn("Unable to retransform one or more JDK guard classes", failure);
+        } finally {
+            inst.removeTransformer(oneShot);
+        }
+    }
+
+    private static byte[] handlePostRetransform(Object[] params, Map<String, byte[]> pristineClasses) {
+        if (params == null || params.length < 3 || Boolean.TRUE.equals(IN_TRANSFORM.get())) {
+            return null;
+        }
+        if (!(params[0] instanceof String className) || !(params[1] instanceof byte[] modified)) {
+            return null;
+        }
+        byte[] incoming = params[2] instanceof byte[] buf ? buf : null;
+        if (className.startsWith("scorn/noc/launch/") || className.startsWith("scorn/noc/runtime/")) {
+            return incoming;
+        }
+        byte[] pristine = pristineClasses.get(className);
+        if (pristine != null) {
+            return pristine;
+        }
+        if (!shouldInspect(className)) {
+            return null;
+        }
+        IN_TRANSFORM.set(Boolean.TRUE);
+        try {
+            return NocTransformer.transform(className, modified, true, incoming);
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            IN_TRANSFORM.set(Boolean.FALSE);
+        }
+    }
+
+    private static Map<String, byte[]> unpackPristineGameClasses(byte[] gameJarBytes) {
+        if (gameJarBytes == null || gameJarBytes.length == 0) {
+            return Collections.emptyMap();
+        }
+        Map<String, byte[]> map = new HashMap<>();
+        try (var zip = new ZipInputStream(new ByteArrayInputStream(gameJarBytes))) {
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                if (entry.isDirectory()) {
+                    continue;
+                }
+                String name = entry.getName();
+                if ("META-INF/noc/kernel/CombatKernel.bin".equals(name)) {
+                    map.put("scorn/noc/CombatKernel", zip.readAllBytes());
+                    continue;
+                }
+                if (!name.startsWith("scorn/noc/") || !name.endsWith(".class")) {
+                    continue;
+                }
+                String internalName = name.substring(0, name.length() - ".class".length());
+                byte[] bytes = zip.readAllBytes();
+                if ("scorn/noc/CoreIntegrity".equals(internalName)) {
+                    byte[] transformed = NocTransformer.transform(internalName, bytes, false, null);
+                    if (transformed != null) {
+                        bytes = transformed;
+                    }
+                }
+                map.put(internalName, bytes);
+            }
+        } catch (IOException error) {
+            LOGGER.warn("Unable to index pristine Nocturne game classes", error);
+        }
+        return map.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(map);
+    }
+
+    private static final class NocStandardClassFileTransformer implements ClassFileTransformer {
+        private final Map<String, byte[]> pristineClasses;
+        private final String postPropKey;
+
+        private NocStandardClassFileTransformer(Map<String, byte[]> pristineClasses, String postPropKey) {
+            this.pristineClasses = pristineClasses;
+            this.postPropKey = postPropKey;
+        }
+
+        @Override
+        public byte[] transform(Module module, ClassLoader loader, String className,
+                                Class<?> classBeingRedefined, ProtectionDomain protectionDomain,
+                                byte[] classfileBuffer) {
+            if (className == null || classfileBuffer == null || Boolean.TRUE.equals(IN_TRANSFORM.get())) {
+                return null;
+            }
+            if ("java/lang/ProcessImpl".equals(className)
+                    || "java/lang/Runtime".equals(className)
+                    || "sun/instrument/InstrumentationImpl".equals(className)) {
+                return NocTransformer.guardJdkClass(className, classfileBuffer, false, false, postPropKey);
+            }
+            if (className.startsWith("scorn/noc/launch/") || className.startsWith("scorn/noc/runtime/")) {
+                return null;
+            }
+            byte[] pristine = pristineClasses.get(className);
+            if (pristine != null) {
+                return Arrays.equals(classfileBuffer, pristine) ? null : pristine;
+            }
+            if (!shouldInspect(className)) {
+                return null;
+            }
+            if (classBeingRedefined == null && (className.startsWith("net/minecraft/")
+                    || className.startsWith("com/mojang/")
+                    || className.startsWith("net/minecraftforge/"))) {
+                return null;
+            }
+            IN_TRANSFORM.set(Boolean.TRUE);
+            try {
+                if (classBeingRedefined != null) {
+                    return NocTransformer.transform(className, classfileBuffer, true, null);
+                }
+                return NocTransformer.guardEarlyClass(className, classfileBuffer);
+            } catch (Throwable ignored) {
+                return null;
+            } finally {
+                IN_TRANSFORM.set(Boolean.FALSE);
+            }
         }
     }
 
@@ -72,9 +295,12 @@ public final class NocStandardPlugin implements ILaunchPluginService {
         if (isEmpty || classType == null) {
             return NONE;
         }
-        String internalName = classType.getInternalName();
+        return shouldInspect(classType.getInternalName()) ? AFTER : NONE;
+    }
+
+    static boolean shouldInspect(String internalName) {
         if (internalName == null || internalName.isEmpty()) {
-            return NONE;
+            return false;
         }
         if (internalName.startsWith("java/")
                 || internalName.startsWith("javax/")
@@ -89,13 +315,13 @@ public final class NocStandardPlugin implements ILaunchPluginService {
                 || internalName.startsWith("com/google/")
                 || internalName.startsWith("io/netty/")
                 || internalName.startsWith("org/lwjgl/")
+                || internalName.startsWith("org/joml/")
+                || internalName.startsWith("oshi/")
                 || internalName.startsWith("it/unimi/")) {
-            return NONE;
+            return false;
         }
-        if (internalName.startsWith("scorn/noc/") && !"scorn/noc/CoreIntegrity".equals(internalName)) {
-            return NONE;
-        }
-        return AFTER;
+        return (!internalName.startsWith("scorn/noc/") && !internalName.startsWith("scorn/noc/runtime/"))
+                || "scorn/noc/CoreIntegrity".equals(internalName);
     }
 
     @Override

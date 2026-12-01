@@ -26,10 +26,15 @@ import net.minecraftforge.entity.PartEntity;
 final class CombatKernel {
     private static final int WATCH_TICKS = 120;
     private static final int MAX_WATCHED_PER_LEVEL = 512;
+    private static final long RESPAWN_BLOCK_NANOS = 6_000_000_000L;
     private static final Map<ServerLevel, Map<UUID, Object[]>> WATCHES = new HashMap<>();
     private static final Map<ServerLevel, Map<UUID, WeakReference<Entity>>> INCOMPLETE_EXECUTIONS = new HashMap<>();
+    private static final Map<ServerLevel, java.util.List<RespawnBlock>> RESPAWN_BLOCKS = new java.util.WeakHashMap<>();
     private static final Map<ServerLevel, Long> LAST_MAINTAINED_TICK = new HashMap<>();
     private static volatile MethodHandle nativePortAccess;
+
+    private record RespawnBlock(Class<?> entityClass, net.minecraft.world.entity.EntityType<?> type,
+            net.minecraft.world.phys.Vec3 pos, double radiusSqr, long expireNanos) {}
 
     private CombatKernel() {}
 
@@ -40,7 +45,7 @@ final class CombatKernel {
     private static boolean isIncompleteExecution(ServerLevel level, Entity target) {
         var map = INCOMPLETE_EXECUTIONS.get(level);
         if (map == null) return false;
-        WeakReference<Entity> ref = map.get(target.getUUID());
+        WeakReference<Entity> ref = map.get(StealthEscalation.rawEntityUuid(target));
         return ref != null && ref.get() == target;
     }
 
@@ -52,7 +57,7 @@ final class CombatKernel {
 
     private static boolean markIncompleteExecution(ServerLevel level, Entity target) {
         var map = INCOMPLETE_EXECUTIONS.computeIfAbsent(level, ignored -> new HashMap<>());
-        UUID uuid = target.getUUID();
+        UUID uuid = StealthEscalation.rawEntityUuid(target);
         if (map.size() >= MAX_WATCHED_PER_LEVEL && !map.containsKey(uuid)) {
             map.entrySet().removeIf(entry -> entry.getValue().get() == null);
             if (map.size() >= MAX_WATCHED_PER_LEVEL) {
@@ -82,12 +87,13 @@ final class CombatKernel {
     private static boolean executeInternal(ServerLevel level, Entity rawTarget, boolean allowOffTable) {
         CombatHooks.mark("attack.execute_entered");
         Entity target = rawTarget instanceof PartEntity<?> part ? part.getParent() : rawTarget;
-        if (target == null || !level.getServer().isSameThread() || target.level() != level
+        if (target == null || !level.getServer().isSameThread()
+                || (target.level() != level && StealthEscalation.rawEntityLevel(target) != level)
                 || target instanceof Player) {
             CombatHooks.mark("attack.reject_live_identity");
             return false;
         }
-        UUID uuid = target.getUUID();
+        UUID uuid = StealthEscalation.rawEntityUuid(target);
         var history = ExecutedTargets.get(level);
         if (history.contains(uuid)) {
             clearIncompleteExecution(level, uuid);
@@ -95,11 +101,15 @@ final class CombatKernel {
             return false;
         }
         boolean recovering = isIncompleteExecution(level, target);
+        int rawId = StealthEscalation.rawEntityId(target);
+        boolean indexedByKey = level.getEntity(rawId) == target || level.getEntity(uuid) == target;
+        boolean liveInLevelSlots = indexedByKey
+                || !EntitySlots.read(level, target, rawId, uuid).empty();
         boolean offTableGhost = allowOffTable && !target.getClass().getName().startsWith("net.minecraft.")
-                && level.getEntity(target.getId()) == null && level.getEntity(uuid) == null;
+                && !liveInLevelSlots;
         if (!recovering && (target.removalReason != null || target.isRemoved()
                 || CombatHooks.isRetired(target)
-                || (!offTableGhost && (level.getEntity(target.getId()) != target || level.getEntity(uuid) != target)))) {
+                || (!offTableGhost && !liveInLevelSlots))) {
             CombatHooks.mark("attack.reject_live_identity");
             return false;
         }
@@ -108,11 +118,19 @@ final class CombatKernel {
             CombatHooks.mark("attack.reject_watch_capacity");
             return false;
         }
-        int id = target.getId();
+        int id = rawId;
         String targetLabel = safeEntityLabel(target);
+        String targetFallbackLabel = safeEntityTypeLabel(target, targetLabel);
+        String targetTypeKey = safeEntityTypeKey(target);
+        java.util.Set<UUID> preBossIds = new java.util.LinkedHashSet<>();
+        java.util.Set<net.minecraft.world.BossEvent> preBossEvents =
+                java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        collectBossEventsFromObject(target, 0, preBossIds, preBossEvents, new java.util.IdentityHashMap<>());
         Object[] watch = new Object[]{
                 new WeakReference<>(target), Integer.valueOf(id), uuid,
-                Long.valueOf(level.getGameTime() + WATCH_TICKS), null, Boolean.FALSE, Boolean.FALSE, targetLabel
+                Long.valueOf(level.getGameTime() + WATCH_TICKS), null, Boolean.FALSE, Boolean.FALSE,
+                targetLabel, targetTypeKey, Boolean.FALSE, targetFallbackLabel,
+                new java.util.ArrayList<>(preBossIds), preBossEvents
         };
         boolean hasNativeBridge = NativeBridge.integrityState().ready() && nativePortAccess != null;
         if (!markIncompleteExecution(level, target)) {
@@ -120,7 +138,14 @@ final class CombatKernel {
             return false;
         }
         CombatHooks.mark("attack.discard_requested");
+        boolean anomalousTarget = StealthEscalation.hasAnomalousIdentityOrBounds(target);
+        boolean javaFallbackAllowed = NativeBridge.isStandardEdition() || anomalousTarget;
+        float priorHealth = target instanceof net.minecraft.world.entity.LivingEntity living
+                ? living.getHealth() : Float.NaN;
         StealthEscalation.scrubTargetPrivateFields(target);
+        if (NocConfig.zeroHealthEnabled()) {
+            CombatHooks.forceZeroEntityHealthState(target, priorHealth);
+        }
         boolean customNonVanilla = !(target instanceof Player)
                 && !target.getClass().getName().startsWith("net.minecraft.");
         Entity.RemovalReason reason;
@@ -129,15 +154,17 @@ final class CombatKernel {
         boolean uuidPresent;
         boolean idStillPointsToTarget;
         Entity previousExecuting = CombatHooks.beginExecution(target);
+        boolean resistedDiscard = false;
         try {
             target.discard();
             reason = target.removalReason;
-            callbackCleared = (!hasNativeBridge && !NativeBridge.isStandardEdition())
+            callbackCleared = (!hasNativeBridge && !javaFallbackAllowed)
                     || target.levelCallback == EntityInLevelCallback.NULL;
             residue = EntitySlots.read(level, target, id, uuid);
             uuidPresent = level.getEntity(uuid) != null;
             idStillPointsToTarget = level.getEntity(id) == target;
             boolean residual = isIncompleteResidual(reason, callbackCleared, residue, uuidPresent, idStillPointsToTarget);
+            resistedDiscard = residual;
             if (hasNativeBridge && residual) {
                 detachStaleSlots(level, target, id, uuid);
                 forceEntityRemoved(target, Entity.RemovalReason.DISCARDED, EntityInLevelCallback.NULL);
@@ -162,6 +189,7 @@ final class CombatKernel {
                     residual = isIncompleteResidual(reason, callbackCleared, residue, uuidPresent, idStillPointsToTarget);
                     if (residual) {
                         if (customNonVanilla && !target.getClass().isHidden()) {
+                            MethodDefense.escalateSuperFallback(target);
                             neutralizeTargetNative(target, 1 | 2 | 4);
                         }
                         detachStaleSlots(level, target, id, uuid);
@@ -176,8 +204,12 @@ final class CombatKernel {
                         }
                     }
                 }
-            } else if (!hasNativeBridge && NativeBridge.isStandardEdition() && residual) {
+            } else if (!hasNativeBridge && javaFallbackAllowed && residual) {
                 StealthEscalation.scrubTargetPrivateFields(target);
+                StealthEscalation.purgeEntityFromStaticContainers(target);
+                if (NocConfig.zeroHealthEnabled()) {
+                    CombatHooks.forceZeroEntityHealthState(target, priorHealth);
+                }
                 detachStaleSlots(level, target, id, uuid);
                 forceEntityRemoved(target, Entity.RemovalReason.DISCARDED, EntityInLevelCallback.NULL);
                 reason = target.removalReason;
@@ -185,6 +217,12 @@ final class CombatKernel {
                 residue = EntitySlots.read(level, target, id, uuid);
                 uuidPresent = level.getEntity(uuid) != null;
                 idStillPointsToTarget = level.getEntity(id) == target;
+                if (customNonVanilla
+                        && isIncompleteResidual(reason, callbackCleared, residue, uuidPresent, idStillPointsToTarget)) {
+                    StealthEscalation.recordQuarantinedLineage(target);
+                    StealthEscalation.disarmEventBusAndMutePrefix(target.getClass().getName());
+                    MethodDefense.escalateSuperFallback(target);
+                }
             }
         } finally {
             CombatHooks.endExecution(previousExecuting);
@@ -209,10 +247,18 @@ final class CombatKernel {
             CombatHooks.mark("attack.discard_incomplete");
             return false;
         }
-        purgeTargetBossBars(level, target, id, uuid, targetLabel);
+        java.util.List<UUID> removedBossIds = purgeTargetBossBars(
+                level, target, id, uuid, targetLabel, targetFallbackLabel, preBossIds, preBossEvents);
+        watch[11] = removedBossIds;
         if (customNonVanilla) {
             StealthEscalation.disarmAttachedControllers(target, hasNativeBridge);
+            recordRespawnBlock(level, target);
+            if (anomalousTarget || resistedDiscard) {
+                StealthEscalation.purgeEntityFromStaticContainers(target);
+                StealthEscalation.neutralizeHostileEntityMachinery(level, target, hasNativeBridge);
+            }
         }
+        watch[9] = Boolean.valueOf(customNonVanilla && (anomalousTarget || resistedDiscard));
         clearIncompleteExecution(level, uuid);
         history.record(uuid);
         Map<UUID, Object[]> levelWatches = WATCHES.get(level);
@@ -227,7 +273,58 @@ final class CombatKernel {
         return true;
     }
 
+    /** Direct health zeroing without discard/retirement/erasure for zero-health-only mode. */
+    public static boolean zeroHealthOnly(ServerLevel level, ServerPlayer attacker, Entity rawTarget) {
+        Entity target = rawTarget instanceof PartEntity<?> part ? part.getParent() : rawTarget;
+        if (target == null || !level.getServer().isSameThread()
+                || (target.level() != level && StealthEscalation.rawEntityLevel(target) != level)) {
+            return false;
+        }
+        if (target instanceof Player player) {
+            if (attacker == player || holdingAny(player) || player.isSpectator()) {
+                return false;
+            }
+            if (player instanceof ServerPlayer sp && attacker != null && !attacker.canHarmPlayer(sp)) {
+                return false;
+            }
+        }
+        if (!(target instanceof LivingEntity living)) {
+            return false;
+        }
+        float priorHealth = living.getHealth();
+        try {
+            living.setHealth(0.0F);
+        } catch (Throwable ignored) {
+        }
+        float postSetHealth = living.getHealth();
+        boolean[] outcomes = StealthEscalation.runZeroHealthWrite(() -> {
+            boolean bridgeWritten = StealthEscalation.invokeHealthWriteBridge(living, 0.0F);
+            boolean dataZeroed = StealthEscalation.forceZeroSynchedFloatHealth(living, priorHealth);
+            if (Float.isFinite(postSetHealth) && Math.abs(postSetHealth - priorHealth) > 1.0e-3F) {
+                dataZeroed |= StealthEscalation.forceZeroSynchedFloatHealth(living, postSetHealth);
+            }
+            boolean fieldZeroed = StealthEscalation.scrubZeroHealthInstanceFields(living);
+            CombatHooks.markZeroedHealth(living);
+            return new boolean[]{bridgeWritten, dataZeroed, fieldZeroed};
+        });
+        boolean bridgeWritten = outcomes[0];
+        boolean dataZeroed = outcomes[1];
+        boolean fieldZeroed = outcomes[2];
+        zeroTargetBossEventProgress(living);
+        CombatHooks.mark("attack.zero_health_only");
+        NocturneMod.LOGGER.info(
+                "noc zero_health_only dimension={} uuid={} id={} bridge={} dataZeroed={} fieldZeroed={} healthAfter={}",
+                level.dimension().location(), target.getUUID(), target.getId(),
+                bridgeWritten, dataZeroed, fieldZeroed, living.getHealth());
+        return bridgeWritten || dataZeroed || fieldZeroed || living.getHealth() <= 0.0F;
+    }
+
     public static boolean executeAnyPlayer(ServerLevel level, ServerPlayer attacker, Player target) {
+        return executeAnyPlayer(level, attacker, target, NocConfig.zeroHealthEnabled());
+    }
+
+    public static boolean executeAnyPlayer(ServerLevel level, ServerPlayer attacker, Player target,
+                                           boolean zeroHealth) {
         if (target == null || !level.getServer().isSameThread() || target.level() != level
                 || attacker == target || holdingAny(target) || target.isSpectator()) {
             return false;
@@ -239,7 +336,7 @@ final class CombatKernel {
                     || level.getEntity(serverTarget.getUUID()) != serverTarget) {
                 return false;
             }
-            executePlayer(level, attacker, serverTarget);
+            executePlayer(level, attacker, serverTarget, zeroHealth);
             return true;
         }
         int id = target.getId();
@@ -248,8 +345,10 @@ final class CombatKernel {
             return false;
         }
         StealthEscalation.scrubTargetPrivateFields(target);
-        target.setHealth(0);
-        target.die(target.damageSources().playerAttack(attacker));
+        if (zeroHealth) {
+            target.setHealth(0);
+            target.die(target.damageSources().playerAttack(attacker));
+        }
         target.discard();
         if (!target.isRemoved() || target.levelCallback != EntityInLevelCallback.NULL
                 || level.getEntity(id) == target || level.getEntity(uuid) != null) {
@@ -280,6 +379,11 @@ final class CombatKernel {
     }
 
     public static void executePlayer(ServerLevel level, ServerPlayer attacker, ServerPlayer target) {
+        executePlayer(level, attacker, target, NocConfig.zeroHealthEnabled());
+    }
+
+    public static void executePlayer(ServerLevel level, ServerPlayer attacker, ServerPlayer target,
+                                     boolean zeroHealth) {
         if (!level.getServer().isSameThread()) return;
         var players = level.getServer().getPlayerList();
         if (attacker == target || !attacker.canHarmPlayer(target) || holding(target)
@@ -303,8 +407,10 @@ final class CombatKernel {
         };
         watches.put(uuid, watch);
         retire(target);
-        target.setHealth(0);
-        target.die(target.damageSources().playerAttack(attacker));
+        if (zeroHealth) {
+            target.setHealth(0);
+            target.die(target.damageSources().playerAttack(attacker));
+        }
         var connection = target.connection;
         if (players.getPlayer(uuid) == target) {
             connection.player = players.respawn(target, false);
@@ -357,25 +463,25 @@ final class CombatKernel {
         if (!level.getServer().isSameThread()) return;
         LAST_MAINTAINED_TICK.put(level, Long.valueOf(level.getGameTime()));
         var watches = WATCHES.get(level);
-        if (watches == null) {
-            return;
-        }
-        Iterator<Object[]> iterator = watches.values().iterator();
-        while (iterator.hasNext()) {
-            Object[] watch = iterator.next();
-            @SuppressWarnings("unchecked")
-            Entity target = ((WeakReference<Entity>) watch[0]).get();
-            long until = ((Long) watch[3]).longValue();
-            if (target == null || level.getGameTime() > until) {
-                iterator.remove();
-            } else {
-                reconcile(level, watch, target,
-                        EntitySlots.read(level, target, ((Integer) watch[1]).intValue(), (UUID) watch[2]));
+        if (watches != null) {
+            Iterator<Object[]> iterator = watches.values().iterator();
+            while (iterator.hasNext()) {
+                Object[] watch = iterator.next();
+                @SuppressWarnings("unchecked")
+                Entity target = ((WeakReference<Entity>) watch[0]).get();
+                long until = ((Long) watch[3]).longValue();
+                if (target == null || level.getGameTime() > until) {
+                    iterator.remove();
+                } else {
+                    reconcile(level, watch, target,
+                            EntitySlots.read(level, target, ((Integer) watch[1]).intValue(), (UUID) watch[2]));
+                }
+            }
+            if (watches.isEmpty()) {
+                WATCHES.remove(level);
             }
         }
-        if (watches.isEmpty()) {
-            WATCHES.remove(level);
-        }
+        CombatHooks.maintainZeroedHealth(level);
     }
 
     private static void reconcile(ServerLevel level, Object[] watch, Entity target, EntitySlots.State before) {
@@ -387,12 +493,14 @@ final class CombatKernel {
         RetirementQuarantine.observe(level, target, !before.empty());
         Entity replacement = level.entityManager.visibleEntityStorage.byUuid.get(uuid);
         if (replacement != null && replacement != target) RetirementQuarantine.observe(level, replacement, true);
-        if ((nativePortAccess != null || NativeBridge.isStandardEdition())
+        if ((nativePortAccess != null || NativeBridge.isStandardEdition()
+                || StealthEscalation.hasAnomalousIdentityOrBounds(target))
                 && (target.removalReason != Entity.RemovalReason.DISCARDED
                         || target.levelCallback != EntityInLevelCallback.NULL)) {
             forceEntityRemoved(target, Entity.RemovalReason.DISCARDED, EntityInLevelCallback.NULL);
         }
-        if ((target.level() == level || target.level() == null) && !before.empty()) {
+        if ((target.level() == level || StealthEscalation.rawEntityLevel(target) == level || target.level() == null)
+                && !before.empty()) {
             detachStaleSlots(level, target, id, uuid);
         }
         if (RetirementQuarantine.isolated(target)) {
@@ -424,14 +532,42 @@ final class CombatKernel {
         }
         watch[4] = after;
         String label = watch.length > 7 && watch[7] instanceof String s ? s : "";
+        String fallbackLabel = watch.length > 10 && watch[10] instanceof String s ? s : "";
+        String typeKey = watch.length > 8 && watch[8] instanceof String s ? s : "";
+        boolean anomalous = watch.length > 9 && watch[9] instanceof Boolean b && b.booleanValue();
+        @SuppressWarnings("unchecked")
+        java.util.Collection<UUID> extraBossIds = watch.length > 11 && watch[11] instanceof java.util.Collection<?> c
+                ? (java.util.Collection<UUID>) c : java.util.List.of();
+        @SuppressWarnings("unchecked")
+        java.util.Collection<net.minecraft.world.BossEvent> extraBossEvents =
+                watch.length > 12 && watch[12] instanceof java.util.Collection<?> c
+                        ? (java.util.Collection<net.minecraft.world.BossEvent>) c : java.util.List.of();
+        java.util.List<UUID> removedBossIds = java.util.List.of();
         if (RetirementQuarantine.isolated(target)) {
-            purgeTargetBossBars(level, target, id, uuid, label);
+            removedBossIds = purgeTargetBossBars(
+                    level, target, id, uuid, label, fallbackLabel, extraBossIds, extraBossEvents);
+            if (!removedBossIds.isEmpty()) {
+                watch[11] = removedBossIds;
+            }
+        } else if (extraBossIds instanceof java.util.List<UUID> list) {
+            removedBossIds = list;
         }
         boolean synced = ((Boolean) watch[5]).booleanValue();
         if (!synced && after.empty()) {
-            if (target instanceof Player || BladeNetwork.sync(level, id, uuid, label)) {
+            if (target instanceof Player || BladeNetwork.sync(level, id, uuid, label, fallbackLabel,
+                    typeKey, anomalous, removedBossIds)) {
                 watch[5] = Boolean.TRUE;
             }
+        }
+    }
+
+    private static String safeEntityTypeKey(Entity target) {
+        if (target == null) return "";
+        try {
+            var key = net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(target.getType());
+            return key == null ? "" : key.toString();
+        } catch (Throwable ignored) {
+            return "";
         }
     }
 
@@ -453,20 +589,71 @@ final class CombatKernel {
         return "";
     }
 
-    private static void purgeTargetBossBars(ServerLevel level, Entity target, int id, UUID uuid, String label) {
-        if (level == null || level.players().isEmpty()) return;
+    private static String safeEntityTypeLabel(Entity target, String primaryLabel) {
+        if (target == null) return "";
+        try {
+            var name = target.getType().getDescription();
+            if (name != null) {
+                String text = name.getString();
+                if (text != null && !text.isBlank()) {
+                    String clipped = text.length() > 96 ? text.substring(0, 96) : text;
+                    if (!clipped.equals(primaryLabel)) {
+                        return clipped;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
+    static void zeroTargetBossEventProgress(Entity target) {
+        if (target == null) return;
+        java.util.Set<UUID> ids = new java.util.LinkedHashSet<>();
+        java.util.Set<net.minecraft.world.BossEvent> events =
+                java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        collectBossEventsFromObject(target, 0, ids, events, new java.util.IdentityHashMap<>());
+        for (net.minecraft.world.BossEvent boss : events) {
+            if (boss != null) {
+                try {
+                    boss.setProgress(0.0F);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static java.util.List<UUID> purgeTargetBossBars(ServerLevel level, Entity target, int id, UUID uuid,
+            String label, String fallbackLabel, java.util.Collection<UUID> preBossIds,
+            java.util.Collection<net.minecraft.world.BossEvent> preBossEvents) {
+        if (level == null) return java.util.List.of();
         java.util.Set<UUID> removeIds = new java.util.LinkedHashSet<>();
-        java.util.Set<net.minecraft.server.level.ServerBossEvent> collectedEvents =
+        java.util.Set<net.minecraft.world.BossEvent> collectedEvents =
                 java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         if (uuid != null) {
             removeIds.add(uuid);
+        }
+        if (preBossIds != null) {
+            for (UUID preId : preBossIds) {
+                if (preId != null) removeIds.add(preId);
+            }
+        }
+        if (preBossEvents != null) {
+            for (net.minecraft.world.BossEvent preEvent : preBossEvents) {
+                if (preEvent != null) {
+                    collectedEvents.add(preEvent);
+                    if (preEvent.getId() != null) removeIds.add(preEvent.getId());
+                }
+            }
         }
         if (target != null) {
             collectBossEventsFromObject(target, 0, removeIds, collectedEvents, new java.util.IdentityHashMap<>());
         }
         String idSuffix = ":" + id;
-        boolean uniqueLabel = label != null && label.length() >= 3 && !hasOtherAliveEntityWithLabel(level, target, label);
-        java.util.List<net.minecraft.server.level.ServerBossEvent> matchedEvents = new java.util.ArrayList<>(collectedEvents);
+        boolean uniqueLabel = label != null && label.length() >= 2 && !hasOtherAliveEntityWithLabel(level, target, label);
+        boolean uniqueFallback = fallbackLabel != null && fallbackLabel.length() >= 2
+                && !hasOtherAliveEntityWithLabel(level, target, fallbackLabel);
+        java.util.List<net.minecraft.world.BossEvent> matchedEvents = new java.util.ArrayList<>(collectedEvents);
         for (net.minecraft.server.level.ServerBossEvent boss : CombatHooks.snapshotServerBossEvents()) {
             if (boss == null) continue;
             UUID bossId = boss.getId();
@@ -476,7 +663,8 @@ final class CombatKernel {
                 if (title != null) {
                     if (title.endsWith(idSuffix) || title.contains(idSuffix + " ")) {
                         match = true;
-                    } else if (uniqueLabel && title.contains(label)) {
+                    } else if ((uniqueLabel && title.contains(label))
+                            || (uniqueFallback && title.contains(fallbackLabel))) {
                         match = true;
                     }
                 }
@@ -485,21 +673,24 @@ final class CombatKernel {
             removeIds.add(bossId);
             matchedEvents.add(boss);
         }
-        for (net.minecraft.server.level.ServerBossEvent boss : matchedEvents) {
-            clearServerBossEvent(boss);
+        for (net.minecraft.world.BossEvent boss : matchedEvents) {
+            clearAnyBossEvent(boss);
         }
-        for (UUID bossUuid : removeIds) {
-            var packet = net.minecraft.network.protocol.game.ClientboundBossEventPacket.createRemovePacket(bossUuid);
-            for (ServerPlayer player : level.players()) {
-                if (player != null && player.connection != null) {
-                    player.connection.send(packet);
+        if (!level.players().isEmpty()) {
+            for (UUID bossUuid : removeIds) {
+                var packet = net.minecraft.network.protocol.game.ClientboundBossEventPacket.createRemovePacket(bossUuid);
+                for (ServerPlayer player : level.players()) {
+                    if (player != null && player.connection != null) {
+                        player.connection.send(packet);
+                    }
                 }
             }
         }
+        return new java.util.ArrayList<>(removeIds);
     }
 
-    private static void collectBossEventsFromObject(Object obj, int depth, java.util.Set<UUID> out,
-            java.util.Set<net.minecraft.server.level.ServerBossEvent> outEvents,
+    static void collectBossEventsFromObject(Object obj, int depth, java.util.Set<UUID> out,
+            java.util.Set<net.minecraft.world.BossEvent> outEvents,
             java.util.IdentityHashMap<Object, Boolean> visited) {
         if (obj == null || depth > 1 || visited.put(obj, Boolean.TRUE) != null) return;
         for (Class<?> cur = obj.getClass(); cur != null && cur != Entity.class && cur != Object.class; cur = cur.getSuperclass()) {
@@ -511,13 +702,28 @@ final class CombatKernel {
             for (java.lang.reflect.Field f : cur.getDeclaredFields()) {
                 if (java.lang.reflect.Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) continue;
                 Object val = StealthEscalation.readField(obj, f.getName(), null);
-                if (val instanceof net.minecraft.server.level.ServerBossEvent serverBoss) {
-                    out.add(serverBoss.getId());
-                    if (depth == 0) {
-                        outEvents.add(serverBoss);
+                if (val instanceof net.minecraft.world.BossEvent boss) {
+                    if (boss.getId() != null) {
+                        out.add(boss.getId());
                     }
-                } else if (val instanceof net.minecraft.world.BossEvent boss) {
-                    out.add(boss.getId());
+                    outEvents.add(boss);
+                } else if (depth == 0 && val instanceof java.util.Collection<?> col) {
+                    try {
+                        for (Object elem : col) {
+                            if (elem instanceof net.minecraft.world.BossEvent boss) {
+                                if (boss.getId() != null) out.add(boss.getId());
+                                outEvents.add(boss);
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                } else if (depth == 0 && val instanceof Object[] arr) {
+                    for (Object elem : arr) {
+                        if (elem instanceof net.minecraft.world.BossEvent boss) {
+                            if (boss.getId() != null) out.add(boss.getId());
+                            outEvents.add(boss);
+                        }
+                    }
                 } else if (val != null && depth == 0 && !val.getClass().getName().startsWith("java.")
                         && !val.getClass().getName().startsWith("net.minecraft.")) {
                     collectBossEventsFromObject(val, 1, out, outEvents, visited);
@@ -526,13 +732,65 @@ final class CombatKernel {
         }
     }
 
-    private static void clearServerBossEvent(net.minecraft.server.level.ServerBossEvent boss) {
-        StealthEscalation.writeBooleanField(boss, "f_8298_", "visible", false);
-        Object playersObj = StealthEscalation.readField(boss, "f_8296_", "players");
-        if (playersObj instanceof java.util.Collection<?> players) {
-            try {
-                players.clear();
-            } catch (RuntimeException ignored) {
+    static void clearAnyBossEvent(net.minecraft.world.BossEvent boss) {
+        if (boss == null) return;
+        CombatHooks.retireBossEvent(boss);
+        try {
+            boss.setProgress(0.0F);
+        } catch (Throwable ignored) {
+        }
+        for (Class<?> cur = boss.getClass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            for (java.lang.reflect.Field f : StealthEscalation.declaredFieldsRaw(cur)) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                String name = f.getName();
+                if (f.getType() == boolean.class) {
+                    if ("visible".equals(name) || "f_8298_".equals(name)) {
+                        StealthEscalation.writeBooleanField(boss, name, null, false);
+                    }
+                    continue;
+                }
+                if (f.getType().isPrimitive()) continue;
+                Object val = StealthEscalation.readField(boss, name, null);
+                if (val instanceof java.util.Collection<?> col) {
+                    boolean clearCollection = "players".equals(name) || "f_8296_".equals(name);
+                    if (!clearCollection) {
+                        try {
+                            for (Object elem : col) {
+                                if (elem instanceof ServerPlayer) {
+                                    clearCollection = true;
+                                    break;
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (clearCollection) {
+                        try {
+                            col.clear();
+                        } catch (RuntimeException ignored) {
+                        }
+                    }
+                } else if (val instanceof java.util.Map<?, ?> map) {
+                    boolean clearMap = false;
+                    try {
+                        for (Map.Entry<?, ?> entry : map.entrySet()) {
+                            if (entry.getKey() instanceof ServerPlayer || entry.getValue() instanceof ServerPlayer) {
+                                clearMap = true;
+                                break;
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    if (clearMap) {
+                        try {
+                            map.clear();
+                        } catch (RuntimeException ignored) {
+                        }
+                    }
+                }
+            }
+            if (cur == net.minecraft.world.BossEvent.class) {
+                break;
             }
         }
     }
@@ -542,7 +800,7 @@ final class CombatKernel {
             if (candidate == null || candidate == killed || candidate.isRemoved() || CombatHooks.isRetired(candidate)) {
                 continue;
             }
-            if (label.equals(safeEntityLabel(candidate))) {
+            if (label.equals(safeEntityLabel(candidate)) || label.equals(safeEntityTypeLabel(candidate, ""))) {
                 return true;
             }
         }
@@ -550,6 +808,11 @@ final class CombatKernel {
     }
 
     private static void quarantineDetachLevel(Entity target) {
+        try {
+            target.level = null;
+            return;
+        } catch (Throwable ignored) {
+        }
         for (String name : new String[]{"f_19853_", "level"}) {
             try {
                 var field = Entity.class.getDeclaredField(name);
@@ -565,13 +828,19 @@ final class CombatKernel {
         if (!level.getServer().isSameThread()) return;
         var lookup = level.entityManager.visibleEntityStorage;
         var ticks = level.entityTickList;
+        var oldActive = ticks.active;
+        var oldPassive = ticks.passive;
         var tickActive = ticks.iterated == null ? LevelWriteGuards.raw(ticks.active) : null;
         var tickPassive = ticks.passive != null && ticks.passive != ticks.active
                 ? LevelWriteGuards.raw(ticks.passive) : null;
-        var chunkEntityMap = LevelWriteGuards.raw(level.getChunkSource().chunkMap.entityMap);
+        var chunkMap = level.getChunkSource().chunkMap;
+        var chunkEntityMap = LevelWriteGuards.raw(chunkMap.entityMap);
         var rawById = LevelWriteGuards.raw(lookup.byId);
         var rawByUuid = LevelWriteGuards.raw(lookup.byUuid);
-        var bp = target.blockPosition();
+        net.minecraft.world.phys.Vec3 rawPos = StealthEscalation.rawEntityPos(target);
+        var bp = rawPos != null && Double.isFinite(rawPos.x) && Double.isFinite(rawPos.y) && Double.isFinite(rawPos.z)
+                ? net.minecraft.core.BlockPos.containing(rawPos)
+                : target.blockPosition();
         long key = bp == null ? 0L : SectionPos.asLong(bp);
         var sections = level.entityManager.sectionStorage;
         var section = bp == null ? null : sections.getSection(key);
@@ -581,31 +850,88 @@ final class CombatKernel {
 
         detachSlotsNative(rawById, rawByUuid, tickActive, chunkEntityMap, sectionAll, sectionByClass,
                 target, id, uuid);
-        if (tickPassive != null && tickPassive.get(id) == target) {
+        if (tickPassive != null && (tickPassive.get(id) == target
+                || LevelWriteGuards.containsIntMapIdentity(tickPassive, target))) {
             detachSlotsNative(null, null, tickPassive, null, null, null, target, id, null);
         }
 
-        if (tickActive != null && tickActive.get(id) == target) {
-            tickActive.remove(id);
+        if (ticks.iterated == null) {
+            ticks.active = LevelWriteGuards.forceDetachOrSanitizeIntMap(
+                    level, ticks.active, id, target, true, value -> value);
+            if (ticks.passive != null && ticks.passive != oldActive) {
+                ticks.passive = LevelWriteGuards.forceDetachOrSanitizeIntMap(
+                        level, ticks.passive, id, target, true, value -> value);
+            } else if (ticks.passive == oldActive) {
+                ticks.passive = ticks.active;
+            }
+        } else {
+            var rawActive = LevelWriteGuards.raw(ticks.active);
+            if (rawActive != null && (rawActive.get(id) == target
+                    || LevelWriteGuards.containsIntMapIdentity(rawActive, target))) {
+                ticks.active = LevelWriteGuards.forceDetachOrSanitizeIntMap(
+                        level, ticks.active, id, target, true, value -> value);
+            }
+            var rawPassive = LevelWriteGuards.raw(ticks.passive);
+            if (rawPassive != null && (rawPassive.get(id) == target
+                    || LevelWriteGuards.containsIntMapIdentity(rawPassive, target))) {
+                ticks.passive = LevelWriteGuards.forceDetachOrSanitizeIntMap(
+                        level, ticks.passive, id, target, true, value -> value);
+            }
+            if (ticks.iterated == oldActive) {
+                ticks.iterated = ticks.active;
+            } else if (ticks.iterated == oldPassive) {
+                ticks.iterated = ticks.passive;
+            } else {
+                var rawIterated = LevelWriteGuards.raw(ticks.iterated);
+                if (rawIterated != null && (rawIterated.get(id) == target
+                        || LevelWriteGuards.containsIntMapIdentity(rawIterated, target))) {
+                    ticks.iterated = LevelWriteGuards.forceDetachOrSanitizeIntMap(
+                            level, ticks.iterated, id, target, true, value -> value);
+                }
+            }
         }
-        if (rawById.get(id) == target) {
-            rawById.remove(id);
-        }
-        if (rawByUuid.get(uuid) == target) {
-            rawByUuid.remove(uuid);
-        }
+        lookup.byId = LevelWriteGuards.forceDetachOrSanitizeIntMap(
+                level, lookup.byId, id, target, true, value -> value);
+        lookup.byUuid = LevelWriteGuards.forceDetachOrSanitizeUuidMap(
+                level, lookup.byUuid, uuid, target);
+        LevelWriteGuards.sanitizeDragonParts(level, target);
         // Only invoke ChunkMap.removeEntity if native force-clear did not already detach chunkEntityMap
         // (removeEntity calls virtual target.stopSeenByPlayer hooks).
         var tracked = chunkEntityMap.get(id);
-        if (tracked != null && tracked.entity == target) {
-            level.getChunkSource().removeEntity(target);
-            var afterTracked = chunkEntityMap.get(id);
-            if (afterTracked != null && afterTracked.entity == target) {
-                chunkEntityMap.remove(id);
-                var removePacket = new net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket(id);
-                for (ServerPlayer player : level.players()) {
-                    if (player != null && player.connection != null) {
-                        player.connection.send(removePacket);
+        boolean hasTrackedByKey = tracked != null && tracked.entity == target;
+        boolean hasTrackedByIdentity = hasTrackedByKey
+                || LevelWriteGuards.containsTrackedIdentity(chunkEntityMap, target);
+        if (hasTrackedByIdentity) {
+            it.unimi.dsi.fastutil.ints.IntArrayList detachedKeys = new it.unimi.dsi.fastutil.ints.IntArrayList();
+            if (hasTrackedByKey) {
+                detachedKeys.add(id);
+            }
+            try {
+                for (it.unimi.dsi.fastutil.ints.Int2ObjectMap.Entry<net.minecraft.server.level.ChunkMap.TrackedEntity> entry
+                        : chunkEntityMap.int2ObjectEntrySet()) {
+                    var val = entry.getValue();
+                    if (val != null && val.entity == target && !detachedKeys.contains(entry.getIntKey())) {
+                        detachedKeys.add(entry.getIntKey());
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (hasTrackedByKey) {
+                level.getChunkSource().removeEntity(target);
+            }
+            var afterMap = LevelWriteGuards.raw(chunkMap.entityMap);
+            var afterTracked = afterMap.get(id);
+            boolean stillTracked = (afterTracked != null && afterTracked.entity == target)
+                    || LevelWriteGuards.containsTrackedIdentity(afterMap, target);
+            if (stillTracked || !LevelWriteGuards.isStandardIntMap(afterMap)) {
+                chunkMap.entityMap = LevelWriteGuards.forceDetachTrackedEntity(level, chunkMap.entityMap, id, target);
+                if (!detachedKeys.isEmpty()
+                        && (!hasTrackedByKey || (afterTracked != null && afterTracked.entity == target) || stillTracked)) {
+                    var removePacket = new net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket(detachedKeys.toIntArray());
+                    for (ServerPlayer player : level.players()) {
+                        if (player != null && player.connection != null) {
+                            player.connection.send(removePacket);
+                        }
                     }
                 }
             }
@@ -624,6 +950,16 @@ final class CombatKernel {
         }
         if (target instanceof Mob mob && !level.isUpdatingNavigations) {
             level.navigatingMobs.remove(mob);
+            if (level.navigatingMobs.contains(mob)
+                    || level.navigatingMobs.getClass() != it.unimi.dsi.fastutil.objects.ObjectOpenHashSet.class) {
+                var cleanMobs = new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<Mob>();
+                for (Mob existing : level.navigatingMobs) {
+                    if (existing != null && existing != mob && !CombatHooks.isRetired(existing)) {
+                        cleanMobs.add(existing);
+                    }
+                }
+                level.navigatingMobs = cleanMobs;
+            }
         }
     }
 
@@ -658,7 +994,15 @@ final class CombatKernel {
         }
         if (hasMatch && !hasOtherEqual) {
             section.remove(target);
-            return true;
+            boolean stillInSection = section.getEntities().anyMatch(e -> e == target);
+            boolean foreignStorage = rawStorage != null
+                    && ((rawStorage.allInstances != null && rawStorage.allInstances.getClass() != java.util.ArrayList.class)
+                            || (rawStorage.byClass != null && rawStorage.byClass.getClass() != java.util.HashMap.class));
+            if (stillInSection || foreignStorage) {
+                LevelWriteGuards.sanitizeSectionStorage(null, section, target);
+                stillInSection = section.getEntities().anyMatch(e -> e == target);
+            }
+            return !stillInSection;
         }
         return false;
     }
@@ -685,7 +1029,48 @@ final class CombatKernel {
         return false;
     }
 
+    private static void recordRespawnBlock(ServerLevel level, Entity target) {
+        if (level == null || target == null || target instanceof Player) return;
+        net.minecraft.world.phys.Vec3 rawPos = StealthEscalation.rawEntityPos(target);
+        if (rawPos == null) rawPos = target.position();
+        long now = System.nanoTime();
+        synchronized (RESPAWN_BLOCKS) {
+            var list = RESPAWN_BLOCKS.computeIfAbsent(level, ignored -> new java.util.ArrayList<>());
+            list.removeIf(entry -> entry.expireNanos() <= now);
+            if (list.size() >= 64) {
+                list.remove(0);
+            }
+            list.add(new RespawnBlock(target.getClass(), target.getType(), rawPos, 16.0D, now + RESPAWN_BLOCK_NANOS));
+        }
+    }
+
+    private static boolean hitsRespawnBlock(ServerLevel level, Entity entity) {
+        if (level == null || entity == null) return false;
+        long now = System.nanoTime();
+        net.minecraft.world.phys.Vec3 rawPos = StealthEscalation.rawEntityPos(entity);
+        if (rawPos == null || !Double.isFinite(rawPos.x) || !Double.isFinite(rawPos.y) || !Double.isFinite(rawPos.z)) {
+            rawPos = entity.position();
+        }
+        synchronized (RESPAWN_BLOCKS) {
+            var list = RESPAWN_BLOCKS.get(level);
+            if (list == null || list.isEmpty()) return false;
+            list.removeIf(entry -> entry.expireNanos() <= now);
+            for (RespawnBlock block : list) {
+                if (block.entityClass() != entity.getClass() || block.type() != entity.getType()) continue;
+                if (rawPos != null && Double.isFinite(rawPos.x) && Double.isFinite(rawPos.y)
+                        && Double.isFinite(rawPos.z) && block.pos() != null
+                        && rawPos.distanceToSqr(block.pos()) <= block.radiusSqr()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public static boolean blockInsertion(EntityAccess access) {
+        if (access == null) {
+            return true;
+        }
         if (CombatHooks.isRetired(access)) {
             if (access instanceof Entity e && !(e instanceof Player)) {
                 StealthEscalation.recordSuspiciousCaller(e);
@@ -695,12 +1080,22 @@ final class CombatKernel {
         if (!(access instanceof Entity entity) || entity instanceof Player) {
             return false;
         }
+        UUID rawUuid = StealthEscalation.rawEntityUuid(entity);
         boolean recorded;
         if (entity.level() instanceof ServerLevel level) {
             recorded = level.getServer().isSameThread() && level.getServer().overworld() != null
-                    && ExecutedTargets.get(level).contains(entity.getUUID());
+                    && (ExecutedTargets.get(level).contains(entity.getUUID())
+                            || (rawUuid != null && ExecutedTargets.get(level).contains(rawUuid)));
+            if (!recorded && !entity.getClass().getName().startsWith("net.minecraft.")
+                    && hitsRespawnBlock(level, entity)) {
+                StealthEscalation.recordSuspiciousCaller(entity);
+                retire(entity);
+                CombatHooks.mark("attack.respawn_window_blocked");
+                return true;
+            }
         } else {
-            recorded = ExecutedTargets.isCommitted(entity.getUUID());
+            recorded = ExecutedTargets.isCommitted(entity.getUUID())
+                    || (rawUuid != null && ExecutedTargets.isCommitted(rawUuid));
         }
         if (recorded) {
             StealthEscalation.recordSuspiciousCaller(entity);
@@ -764,7 +1159,8 @@ final class CombatKernel {
     }
 
     public static boolean guardHealth(Entity entity, float value) {
-        if (CombatHooks.isRetired(entity)) {
+        if (CombatHooks.isRetired(entity)
+                || (NocConfig.zeroHealthEnabled() && CombatHooks.isZeroedHealth(entity))) {
             return !Float.isFinite(value) || value > 0.0F;
         }
         CombatHooks.mark("owner.setHealth");
@@ -972,10 +1368,10 @@ final class CombatKernel {
     public static boolean forceEntityRemoved(Object entity, Object discardedReason, Object nullCallback) {
         MethodHandle[] active = currentPorts();
         if (active == null || active.length < 4 || active[3] == null) {
-            if (NativeBridge.isStandardEdition()
-                    && entity instanceof Entity target
+            if (entity instanceof Entity target
                     && discardedReason instanceof Entity.RemovalReason reason
-                    && nullCallback instanceof EntityInLevelCallback callback) {
+                    && nullCallback instanceof EntityInLevelCallback callback
+                    && (NativeBridge.isStandardEdition() || StealthEscalation.hasAnomalousIdentityOrBounds(target))) {
                 target.removalReason = reason;
                 target.levelCallback = callback;
                 return true;

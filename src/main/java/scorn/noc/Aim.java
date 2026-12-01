@@ -68,24 +68,65 @@ final class Aim {
         if (nearest != null) {
             return nearest;
         }
-        return selectConeCandidate(player, start, look, rawLevelEntities(player.level()), safeCone);
+        Iterable<Entity> rawPool = rawLevelEntities(player.level());
+        nearest = selectConeCandidate(player, start, look, rawPool, safeCone);
+        if (nearest != null) {
+            return nearest;
+        }
+        return selectAnomalousCandidate(player, start, rawPool, safeReach);
     }
 
-    /** Reads raw underlying storage maps (byId, byUuid, EntityTickList active/passive) directly via Unsafe/raw refs. */
-    private static Iterable<Entity> rawLevelEntities(net.minecraft.world.level.Level level) {
+    /** Reads raw underlying storage maps (byId, byUuid, EntityTickList active/passive, EntitySection, ChunkMap) via Unsafe/raw refs. */
+    static Iterable<Entity> rawLevelEntities(net.minecraft.world.level.Level level) {
         if (level == null) return List.of();
         List<Entity> out = new ArrayList<>();
-        Set<Entity> seen = new HashSet<>();
+        Set<Entity> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         Object entityStorage = level instanceof ServerLevel sl ? sl.entityManager
                 : StealthEscalation.readField(level, "f_171631_", "entityStorage");
         Object lookup = level instanceof ServerLevel sl ? sl.entityManager.visibleEntityStorage
-                : (entityStorage == null ? null : StealthEscalation.readField(entityStorage, "f_157530_", "visibleEntityStorage"));
+                : (entityStorage == null ? null : StealthEscalation.readField(entityStorage, "f_157637_", "entityStorage"));
         if (lookup != null) {
             collectMapEntities(StealthEscalation.readField(lookup, "f_156807_", "byId"), seen, out);
             collectMapEntities(StealthEscalation.readField(lookup, "f_156808_", "byUuid"), seen, out);
-            if (level instanceof ServerLevel sl) {
+            if (level instanceof ServerLevel sl && sl.entityManager != null && sl.entityManager.visibleEntityStorage != null) {
                 collectMapEntities(LevelWriteGuards.raw(sl.entityManager.visibleEntityStorage.byId), seen, out);
                 collectMapEntities(LevelWriteGuards.raw(sl.entityManager.visibleEntityStorage.byUuid), seen, out);
+            }
+        }
+        Object sectionStorage = level instanceof ServerLevel sl && sl.entityManager != null
+                ? sl.entityManager.sectionStorage
+                : (entityStorage == null ? null : StealthEscalation.readField(entityStorage, "f_157638_", "sectionStorage"));
+        Object sectionsObj = sectionStorage == null ? null
+                : StealthEscalation.readField(sectionStorage, "f_156852_", "sections");
+        if (sectionsObj instanceof it.unimi.dsi.fastutil.longs.Long2ObjectMap<?> sectionsMap) {
+            try {
+                for (Object secObj : sectionsMap.values()) {
+                    if (!(secObj instanceof net.minecraft.world.level.entity.EntitySection<?> sec)) continue;
+                    Object rawStore = LevelWriteGuards.unwrapAny(
+                            StealthEscalation.readField(sec, "f_156827_", "storage"));
+                    Object all = rawStore == null ? null : StealthEscalation.readField(rawStore, "f_13529_", "allInstances");
+                    if (all instanceof java.util.Collection<?> col) {
+                        for (Object o : col) {
+                            if (o instanceof Entity e && seen.add(e)) out.add(e);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (level instanceof ServerLevel sl) {
+            try {
+                Object chunkMap = sl.getChunkSource().chunkMap;
+                Object entityMapObj = LevelWriteGuards.unwrapAny(
+                        StealthEscalation.readField(chunkMap, "f_140150_", "entityMap"));
+                if (entityMapObj instanceof it.unimi.dsi.fastutil.ints.Int2ObjectMap<?> trackedMap) {
+                    for (Object tracked : trackedMap.values()) {
+                        if (tracked == null) continue;
+                        Object ent = StealthEscalation.readField(tracked, "f_140472_", "entity");
+                        if (ent instanceof Entity e && seen.add(e)) out.add(e);
+                    }
+                }
+            } catch (Throwable ignored) {
             }
         }
         Object tickList = level instanceof ServerLevel sl ? sl.entityTickList
@@ -93,7 +134,7 @@ final class Aim {
         if (tickList != null) {
             collectMapEntities(StealthEscalation.readField(tickList, "f_156903_", "active"), seen, out);
             collectMapEntities(StealthEscalation.readField(tickList, "f_156904_", "passive"), seen, out);
-            if (level instanceof ServerLevel sl) {
+            if (level instanceof ServerLevel sl && sl.entityTickList != null) {
                 collectMapEntities(LevelWriteGuards.raw(sl.entityTickList.active), seen, out);
                 collectMapEntities(LevelWriteGuards.raw(sl.entityTickList.passive), seen, out);
             }
@@ -125,6 +166,11 @@ final class Aim {
         if (actor == null || !eligible(actor, candidate)) {
             return false;
         }
+        if (!(candidate instanceof Player)
+                && !candidate.getClass().getName().startsWith("net.minecraft.")
+                && StealthEscalation.hasAnomalousIdentityOrBounds(candidate)) {
+            return true;
+        }
         double maxReach = NocConfig.clampQueryRange(reach) + 2.0;
         Vec3 start = actor.getEyePosition();
         Vec3 look = actor.getLookAngle();
@@ -147,7 +193,7 @@ final class Aim {
         Vec3 origin = actor.getEyePosition();
         double limitSqr = safeRadius * safeRadius;
         AABB bounds = new AABB(origin, origin).inflate(safeRadius + 2.0);
-        Set<Entity> seen = new HashSet<>();
+        Set<Entity> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         List<Entity> candidates = new ArrayList<>();
         for (Entity raw : actor.serverLevel().getEntities(actor, bounds, candidate -> eligible(actor, candidate))) {
             Entity target = unwrap(raw);
@@ -160,7 +206,10 @@ final class Aim {
             if (target == null || target == actor || !seen.add(target) || !eligible(actor, target)) {
                 continue;
             }
-            if (anchorDistanceSqr(origin, target) <= limitSqr) {
+            boolean anomalousCustom = !(target instanceof Player)
+                    && !target.getClass().getName().startsWith("net.minecraft.")
+                    && StealthEscalation.hasAnomalousIdentityOrBounds(target);
+            if (anomalousCustom || anchorDistanceSqr(origin, target) <= limitSqr) {
                 candidates.add(target);
             }
         }
@@ -181,7 +230,7 @@ final class Aim {
         double limitSqr = safeRadius * safeRadius;
         AABB bounds = new AABB(origin, origin).inflate(safeRadius + 2.0);
         List<Entity> candidates = new ArrayList<>();
-        Set<Entity> seen = new HashSet<>();
+        Set<Entity> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         for (Entity entity : actor.serverLevel().getEntities(actor, bounds,
                 e -> (e instanceof ItemEntity || e instanceof ExperienceOrb) && !e.isRemoved() && e.removalReason == null)) {
             if (seen.add(entity) && anchorDistanceSqr(origin, entity) <= limitSqr) {
@@ -209,7 +258,7 @@ final class Aim {
         }
         Entity nearest = null;
         double bestDistance = coneReach * coneReach;
-        Set<Entity> seen = new HashSet<>();
+        Set<Entity> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         for (Entity raw : pool) {
             Entity candidate = unwrap(raw);
             if (candidate == null || !seen.add(candidate) || !eligible(player, candidate)) {
@@ -230,9 +279,39 @@ final class Aim {
         return nearest;
     }
 
+    private static Entity selectAnomalousCandidate(Player player, Vec3 start, Iterable<Entity> pool, double reach) {
+        if (pool == null) return null;
+        Entity nearest = null;
+        double bestDistance = Double.MAX_VALUE;
+        for (Entity raw : pool) {
+            Entity candidate = unwrap(raw);
+            if (candidate == null || !eligible(player, candidate) || candidate instanceof Player) continue;
+            if (candidate.getClass().getName().startsWith("net.minecraft.")) continue;
+            if (!StealthEscalation.hasAnomalousIdentityOrBounds(candidate)) continue;
+            Vec3 anchor = anchorPoint(candidate);
+            double dist = anchor == null ? bestDistance : anchor.distanceToSqr(start);
+            if (nearest == null || dist < bestDistance) {
+                nearest = candidate;
+                bestDistance = dist;
+            }
+        }
+        return nearest;
+    }
+
     private static Vec3 anchorPoint(Entity target) {
-        AABB box = target.getBoundingBox();
-        return box.getSize() > 1.0E-4 ? box.getCenter() : target.position().add(0.0, target.getBbHeight() * 0.5, 0.0);
+        AABB box = StealthEscalation.rawEntityBb(target);
+        if (box == null || !Double.isFinite(box.minX) || !Double.isFinite(box.minY) || !Double.isFinite(box.minZ)
+                || !Double.isFinite(box.maxX) || !Double.isFinite(box.maxY) || !Double.isFinite(box.maxZ)) {
+            box = target.getBoundingBox();
+        }
+        if (box != null && Double.isFinite(box.minX) && Double.isFinite(box.maxX) && box.getSize() > 1.0E-4) {
+            return box.getCenter();
+        }
+        Vec3 pos = StealthEscalation.rawEntityPos(target);
+        if (pos == null || !Double.isFinite(pos.x) || !Double.isFinite(pos.y) || !Double.isFinite(pos.z)) {
+            pos = target.position();
+        }
+        return pos.add(0.0, target.getBbHeight() * 0.5, 0.0);
     }
 
     private static double anchorDistanceSqr(Vec3 origin, Entity target) {
