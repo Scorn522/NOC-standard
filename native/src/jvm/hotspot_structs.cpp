@@ -2324,6 +2324,8 @@ namespace {
 struct PinnedVtableSlot {
     std::uintptr_t slot_addr{0};
     std::uintptr_t expected_method{0};
+    std::uintptr_t expected_const{0};
+    std::uintptr_t expected_holder{0};
 };
 
 struct PinnedVtable {
@@ -2332,6 +2334,52 @@ struct PinnedVtable {
 };
 
 std::vector<PinnedVtable> pinned_vtables;
+
+std::uintptr_t read_method_const_ptr(std::uintptr_t method_ptr) {
+    if (method_ptr < 0x10000 || metrics.method_const_offset < 0) return 0;
+    std::uintptr_t cm = 0;
+    return read_safe(method_ptr + static_cast<std::uintptr_t>(metrics.method_const_offset), &cm)
+            && cm >= 0x10000 ? cm : 0;
+}
+
+std::uintptr_t read_const_holder_ptr(std::uintptr_t const_method_ptr) {
+    if (const_method_ptr < 0x10000 || metrics.const_constants_offset < 0
+            || metrics.cp_pool_holder_offset < 0) {
+        return 0;
+    }
+    std::uintptr_t cp = 0;
+    if (!read_safe(const_method_ptr + static_cast<std::uintptr_t>(metrics.const_constants_offset), &cp)
+            || cp < 0x10000) {
+        return 0;
+    }
+    std::uintptr_t holder = 0;
+    return read_safe(cp + static_cast<std::uintptr_t>(metrics.cp_pool_holder_offset), &holder)
+            && holder >= 0x10000 ? holder : 0;
+}
+
+bool is_pinned_method_live(const PinnedVtableSlot& slot) {
+    if (!is_readable_range(slot.expected_method, 64)) return false;
+    if (metrics.method_access_flags_offset >= 0) {
+        const std::int64_t af_off = metrics.method_access_flags_offset
+                + (metrics.af_flags_offset > 0 ? metrics.af_flags_offset : 0);
+        std::uint32_t flags = 0;
+        if (!read_safe(slot.expected_method + static_cast<std::uintptr_t>(af_off), &flags)
+                || (flags & 0x00070000U) != 0) {
+            return false;
+        }
+    }
+    if (metrics.method_const_offset >= 0 && slot.expected_const >= 0x10000) {
+        if (read_method_const_ptr(slot.expected_method) != slot.expected_const) {
+            return false;
+        }
+        if (metrics.const_constants_offset >= 0 && metrics.cp_pool_holder_offset >= 0
+                && slot.expected_holder >= 0x10000
+                && read_const_holder_ptr(slot.expected_const) != slot.expected_holder) {
+            return false;
+        }
+    }
+    return true;
+}
 
 }  // namespace
 
@@ -2357,7 +2405,9 @@ int pin_klass_vtable(JNIEnv* jni, jvmtiEnv* env, jclass cls) {
         std::uintptr_t method_ptr = 0;
         if (read_safe(slot_addr, &method_ptr) && method_ptr >= 0x10000
                 && is_readable_range(method_ptr, 64)) {
-            slots.push_back({slot_addr, method_ptr});
+            const std::uintptr_t expected_const = read_method_const_ptr(method_ptr);
+            const std::uintptr_t expected_holder = read_const_holder_ptr(expected_const);
+            slots.push_back({slot_addr, method_ptr, expected_const, expected_holder});
         }
     }
     if (slots.empty()) return 0;
@@ -2381,7 +2431,7 @@ int verify_and_heal_pinned_vtables() {
         for (const auto& slot : pv.slots) {
             std::uintptr_t cur = 0;
             if (!read_safe(slot.slot_addr, &cur) || cur == slot.expected_method) continue;
-            if (!is_readable_range(slot.expected_method, 64)
+            if (!is_pinned_method_live(slot)
                     || !is_writable_range(slot.slot_addr, sizeof(void*))) {
                 continue;
             }

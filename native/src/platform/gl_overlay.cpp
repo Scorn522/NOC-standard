@@ -440,10 +440,7 @@ void install_if_loaded_locked() {
     snapshot_swap_prologue_locked("opengl32.dll", "wglGetCurrentContext");
     snapshot_swap_prologue_locked("opengl32.dll", "wglGetProcAddress");
     snapshot_swap_prologue_locked("opengl32.dll", "glDrawElements");
-    snapshot_swap_prologue_locked("opengl32.dll", "glDrawElementsInstanced");
-    snapshot_swap_prologue_locked("opengl32.dll", "glMultiDrawElements");
     snapshot_swap_prologue_locked("opengl32.dll", "glDrawArrays");
-    snapshot_swap_prologue_locked("opengl32.dll", "glDrawArraysInstanced");
     snapshot_swap_prologue_locked("opengl32.dll", "glDrawBuffer");
     snapshot_swap_prologue_locked("opengl32.dll", "glFlush");
     snapshot_swap_prologue_locked("opengl32.dll", "glClear");

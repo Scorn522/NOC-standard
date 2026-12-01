@@ -861,11 +861,17 @@ jvmtiError repair_loaded_game_hooks(JNIEnv* jni) {
     if (!targets.empty()) {
         check_and_recover_cflh_heartbeat(jni);
     }
+    auto refresh_vtable_pins = [&]() {
+        for (jclass cls : targets) {
+            hotspot::pin_klass_vtable(jni, runtime, cls);
+        }
+    };
     jvmtiError err = JVMTI_ERROR_NONE;
     for (int attempt = 0; attempt < 3; ++attempt) {
         ensure_repair_callbacks();
         err = runtime->RetransformClasses(static_cast<jint>(targets.size()), targets.data());
         if (err == JVMTI_ERROR_NONE) {
+            refresh_vtable_pins();
             return JVMTI_ERROR_NONE;
         }
         Sleep(1);
@@ -874,6 +880,7 @@ jvmtiError repair_loaded_game_hooks(JNIEnv* jni) {
         ensure_repair_callbacks();
         const jvmtiError late_err = late->RetransformClasses(static_cast<jint>(targets.size()), targets.data());
         if (late_err == JVMTI_ERROR_NONE) {
+            refresh_vtable_pins();
             return JVMTI_ERROR_NONE;
         }
     }
@@ -1502,8 +1509,8 @@ jint JNICALL install_game_hooks(JNIEnv* jni, jclass, jobjectArray targets, jbyte
                         }
                     }
                 }
-                if (!jdk_targets.empty()) {
-                    runtime->RetransformClasses(static_cast<jint>(jdk_targets.size()), jdk_targets.data());
+                for (jclass cls : jdk_targets) {
+                    runtime->RetransformClasses(1, &cls);
                     clear_jni_exception(jni);
                 }
                 if (instrumentation_cls != nullptr) {

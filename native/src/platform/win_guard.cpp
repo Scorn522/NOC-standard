@@ -31,6 +31,7 @@ WinGuardMetrics metrics{};
 std::vector<AddrRange> code_extents;
 std::vector<AddrRange> jvm_ro_ranges;
 std::vector<NtdllStubBaseline> ntdll_baselines;
+std::vector<NtdllStubBaseline> win32_thread_baselines;
 
 PVOID veh_handle = nullptr;
 HANDLE watchdog_thread = nullptr;
@@ -1102,7 +1103,8 @@ void arm_all_process_threads() {
     }
 }
 
-void snapshot_export_stubs(HMODULE mod, const char* const* names, std::size_t count) {
+void snapshot_export_stubs(std::vector<NtdllStubBaseline>& out, HMODULE mod,
+        const char* const* names, std::size_t count) {
     if (mod == nullptr || names == nullptr) return;
     for (std::size_t i = 0; i < count; ++i) {
         const auto addr = reinterpret_cast<std::uintptr_t>(GetProcAddress(mod, names[i]));
@@ -1110,13 +1112,14 @@ void snapshot_export_stubs(HMODULE mod, const char* const* names, std::size_t co
             NtdllStubBaseline stub{};
             stub.address = addr;
             std::memcpy(stub.bytes.data(), reinterpret_cast<const void*>(addr), stub.bytes.size());
-            ntdll_baselines.push_back(stub);
+            out.push_back(stub);
         }
     }
 }
 
 void snapshot_ntdll_stubs(HMODULE ntdll) {
     ntdll_baselines.clear();
+    win32_thread_baselines.clear();
     if (ntdll == nullptr) return;
     static constexpr const char* kNtdllStubNames[] = {
         "NtProtectVirtualMemory",
@@ -1130,7 +1133,8 @@ void snapshot_ntdll_stubs(HMODULE ntdll) {
         "NtQueueApcThread",
         "NtTerminateThread"
     };
-    snapshot_export_stubs(ntdll, kNtdllStubNames, sizeof(kNtdllStubNames) / sizeof(kNtdllStubNames[0]));
+    snapshot_export_stubs(ntdll_baselines, ntdll, kNtdllStubNames,
+            sizeof(kNtdllStubNames) / sizeof(kNtdllStubNames[0]));
 
     static constexpr const char* kWin32ThreadStubs[] = {
         "SuspendThread",
@@ -1140,19 +1144,18 @@ void snapshot_ntdll_stubs(HMODULE ntdll) {
     HMODULE kernelbase = GetModuleHandleA("kernelbase.dll");
     HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
     if (kernelbase != nullptr) {
-        snapshot_export_stubs(kernelbase, kWin32ThreadStubs,
+        snapshot_export_stubs(win32_thread_baselines, kernelbase, kWin32ThreadStubs,
                 sizeof(kWin32ThreadStubs) / sizeof(kWin32ThreadStubs[0]));
     } else if (kernel32 != nullptr) {
-        snapshot_export_stubs(kernel32, kWin32ThreadStubs,
+        snapshot_export_stubs(win32_thread_baselines, kernel32, kWin32ThreadStubs,
                 sizeof(kWin32ThreadStubs) / sizeof(kWin32ThreadStubs[0]));
     }
 }
 
-void verify_ntdll_stubs_locked() {
-    if (ntdll_baselines.empty()) return;
+std::uint32_t verify_stub_list_locked(const std::vector<NtdllStubBaseline>& baselines, bool count_ntdll_heals) {
     std::uint32_t tampered = 0;
     const bool heal = heal_ntdll_stubs.load(std::memory_order_acquire);
-    for (const auto& stub : ntdll_baselines) {
+    for (const auto& stub : baselines) {
         if (!is_readable_ptr(stub.address, stub.bytes.size())) {
             ++tampered;
             continue;
@@ -1176,13 +1179,26 @@ void verify_ntdll_stubs_locked() {
                     ULONG restore_dummy = 0;
                     direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz,
                             old_protect, &restore_dummy);
-                    ++metrics.ntdll_healed_count;
+                    if (count_ntdll_heals) {
+                        ++metrics.ntdll_healed_count;
+                    }
                 }
             }
         }
     }
+    return tampered;
+}
+
+void verify_ntdll_stubs_locked() {
+    if (ntdll_baselines.empty()) return;
+    const std::uint32_t tampered = verify_stub_list_locked(ntdll_baselines, true);
     metrics.ntdll_tamper_count += tampered;
     metrics.ntdll_intact = (tampered == 0);
+}
+
+void verify_win32_thread_stubs_locked() {
+    if (win32_thread_baselines.empty()) return;
+    verify_stub_list_locked(win32_thread_baselines, false);
 }
 
 using JvmStopThreadFn = void(JNICALL*)(JNIEnv* env, jobject thread, jobject throwable);
@@ -1455,6 +1471,7 @@ void audit_locked() {
         if (!match) ++metrics.text_tamper_count;
     }
     verify_ntdll_stubs_locked();
+    verify_win32_thread_stubs_locked();
     verify_java_iat_guards_locked();
 }
 
