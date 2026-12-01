@@ -105,12 +105,22 @@ final class NativeBridge {
         } catch (RuntimeException | LinkageError unavailable) {
             NocturneMod.LOGGER.warn("Nocturne native startup degraded; ready=false kernelReady={}", kernelReady, unavailable);
         } finally {
+            concealServiceDiscoveryTraces();
             var snapshot = CoreIntegrity.snapshot();
             if (snapshot.asm() == CoreIntegrity.Status.FAILED || snapshot.nativeStatus() == CoreIntegrity.Status.FAILED) {
                 NocturneMod.LOGGER.warn("Nocturne Layer 1 self-check phase=game {}", snapshot.summary());
             } else {
                 NocturneMod.LOGGER.info("Nocturne Layer 1 self-check phase=game {}", snapshot.summary());
             }
+        }
+    }
+
+    private static void concealServiceDiscoveryTraces() {
+        try {
+            Class<?> guardCls = Class.forName("scorn.noc.launch.LaunchPipelineGuard", false,
+                    NativeBridge.class.getClassLoader());
+            guardCls.getMethod("concealServiceDiscoveryTraces").invoke(null);
+        } catch (Throwable ignored) {
         }
     }
 
