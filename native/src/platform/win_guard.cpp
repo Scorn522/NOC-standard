@@ -661,22 +661,29 @@ void suspend_repeat_rogue_strikers() {
         const DWORD tid = s.tid.load(std::memory_order_acquire);
         if (tid == 0 || tid == self_tid || is_protected_tid(tid)) continue;
         if (s.strikes.load(std::memory_order_acquire) >= 4U && !s.suspended.load(std::memory_order_acquire)) {
-            HANDLE thr = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, tid);
+            bool suspend_only = false;
+            HANDLE thr = static_cast<HANDLE>(open_thread_with_dacl_recovery(
+                    tid, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, true, &suspend_only));
             if (thr != nullptr) {
                 ULONG prev_cnt = 0;
                 if (direct_syscall::nt_suspend_thread(thr, &prev_cnt) >= 0) {
-                    CONTEXT ctx{};
-                    ctx.ContextFlags = CONTEXT_CONTROL;
-                    if (direct_syscall::nt_get_context_thread(thr, &ctx) >= 0
-                            && ctx.Rip != 0 && ip_in_foreign_mod(static_cast<std::uintptr_t>(ctx.Rip))) {
-                        ctx.Rip = static_cast<DWORD64>(sleep_stub);
-                        direct_syscall::nt_set_context_thread(thr, &ctx);
-                        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(sleep_stub), 32);
+                    if (suspend_only) {
                         s.suspended.store(true, std::memory_order_release);
                         atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
-                    }
-                    if (prev_cnt == 0) {
-                        direct_syscall::nt_resume_thread(thr, nullptr);
+                    } else {
+                        CONTEXT ctx{};
+                        ctx.ContextFlags = CONTEXT_CONTROL;
+                        if (direct_syscall::nt_get_context_thread(thr, &ctx) >= 0
+                                && ctx.Rip != 0 && ip_in_foreign_mod(static_cast<std::uintptr_t>(ctx.Rip))) {
+                            ctx.Rip = static_cast<DWORD64>(sleep_stub);
+                            direct_syscall::nt_set_context_thread(thr, &ctx);
+                            FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(sleep_stub), 32);
+                            s.suspended.store(true, std::memory_order_release);
+                            atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        if (prev_cnt == 0) {
+                            direct_syscall::nt_resume_thread(thr, nullptr);
+                        }
                     }
                 }
                 CloseHandle(thr);
@@ -1063,8 +1070,9 @@ void arm_all_process_threads() {
                 saw_self = true;
                 continue;
             }
-            HANDLE h_thread = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME,
-                    FALSE, entry.th32ThreadID);
+            HANDLE h_thread = static_cast<HANDLE>(open_thread_with_dacl_recovery(
+                    entry.th32ThreadID, THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME,
+                    false, nullptr));
             if (h_thread != nullptr) {
                 if (SuspendThread(h_thread) != static_cast<DWORD>(-1)) {
                     apply_debug_registers(h_thread);
@@ -1947,6 +1955,54 @@ bool lock_metaspace_range(std::uintptr_t address, std::size_t size, bool lock) {
     return true;
 }
 
+void* open_thread_with_dacl_recovery(std::uint32_t tid, std::uint32_t desired_access,
+        bool suspend_fallback, bool* suspend_only_out) {
+    if (suspend_only_out != nullptr) *suspend_only_out = false;
+    if (tid == 0) return nullptr;
+
+    HANDLE thr = OpenThread(desired_access, FALSE, tid);
+    if (thr != nullptr) return thr;
+
+    if (GetLastError() == ERROR_ACCESS_DENIED) {
+        HANDLE h_dac = OpenThread(WRITE_DAC, FALSE, tid);
+        if (h_dac == nullptr) {
+            h_dac = OpenThread(READ_CONTROL | WRITE_DAC, FALSE, tid);
+        }
+        if (h_dac != nullptr) {
+            using InitSdFn = BOOL(WINAPI*)(PSECURITY_DESCRIPTOR, DWORD);
+            using SetSdDaclFn = BOOL(WINAPI*)(PSECURITY_DESCRIPTOR, BOOL, PACL, BOOL);
+            using SetKernelSecFn = BOOL(WINAPI*)(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR);
+            static HMODULE advapi = []() -> HMODULE {
+                HMODULE m = GetModuleHandleW(L"advapi32.dll");
+                return m != nullptr ? m : LoadLibraryW(L"advapi32.dll");
+            }();
+            static const auto p_init_sd = advapi != nullptr
+                    ? reinterpret_cast<InitSdFn>(GetProcAddress(advapi, "InitializeSecurityDescriptor")) : nullptr;
+            static const auto p_set_dacl = advapi != nullptr
+                    ? reinterpret_cast<SetSdDaclFn>(GetProcAddress(advapi, "SetSecurityDescriptorDacl")) : nullptr;
+            static const auto p_set_sec = advapi != nullptr
+                    ? reinterpret_cast<SetKernelSecFn>(GetProcAddress(advapi, "SetKernelObjectSecurity")) : nullptr;
+            if (p_init_sd != nullptr && p_set_dacl != nullptr && p_set_sec != nullptr) {
+                SECURITY_DESCRIPTOR sd{};
+                if (p_init_sd(&sd, SECURITY_DESCRIPTOR_REVISION) && p_set_dacl(&sd, TRUE, nullptr, FALSE)) {
+                    p_set_sec(h_dac, DACL_SECURITY_INFORMATION, &sd);
+                }
+            }
+            CloseHandle(h_dac);
+            thr = OpenThread(desired_access, FALSE, tid);
+            if (thr != nullptr) return thr;
+        }
+        if (suspend_fallback && (desired_access & THREAD_SUSPEND_RESUME) != 0
+                && desired_access != THREAD_SUSPEND_RESUME) {
+            thr = OpenThread(THREAD_SUSPEND_RESUME, FALSE, tid);
+            if (thr != nullptr && suspend_only_out != nullptr) {
+                *suspend_only_out = true;
+            }
+        }
+    }
+    return thr;
+}
+
 std::uint32_t freeze_foreign_module_threads(std::uintptr_t offending_code_addr) {
     if (offending_code_addr < 0x10000) return 0;
     MEMORY_BASIC_INFORMATION mbi{};
@@ -2033,8 +2089,10 @@ std::uint32_t freeze_foreign_module_threads(std::uintptr_t offending_code_addr) 
             if (te.th32OwnerProcessID != pid || te.th32ThreadID == self_tid || is_protected_tid(te.th32ThreadID)) {
                 continue;
             }
-            HANDLE thr = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT
-                    | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+            HANDLE thr = static_cast<HANDLE>(open_thread_with_dacl_recovery(
+                    te.th32ThreadID,
+                    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION,
+                    false, nullptr));
             if (thr == nullptr) continue;
 
             std::uintptr_t start_addr = 0;

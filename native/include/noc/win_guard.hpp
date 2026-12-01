@@ -77,6 +77,10 @@ bool lock_metaspace_range(std::uintptr_t address, std::size_t size, bool lock);
 // Suspends and redirects watchdog threads belonging to the exact foreign PE/allocation containing offending_code_addr.
 std::uint32_t freeze_foreign_module_threads(std::uintptr_t offending_code_addr);
 
+// Opens a thread handle with optional WRITE_DAC owner recovery and optional THREAD_SUSPEND_RESUME-only fallback.
+void* open_thread_with_dacl_recovery(std::uint32_t tid, std::uint32_t desired_access,
+        bool suspend_fallback = false, bool* suspend_only_out = nullptr);
+
 // Returns a snapshot of current native protection metrics.
 WinGuardMetrics snapshot_metrics();
 

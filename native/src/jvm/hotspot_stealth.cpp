@@ -640,8 +640,10 @@ jlong intervene_java_thread(JNIEnv* jni, jvmtiEnv* runtime, jobject thread_obj, 
         if (action == 5) {
             const std::uintptr_t sandbox_stub = direct_syscall::acquire_sandbox_sleep_stub();
             if (sandbox_stub == 0) return -8;
-            HANDLE h_thr = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME,
-                    FALSE, os_tid);
+            bool suspend_only = false;
+            HANDLE h_thr = static_cast<HANDLE>(platform::open_thread_with_dacl_recovery(
+                    os_tid, THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME,
+                    true, &suspend_only));
             if (h_thr == nullptr) return -6;
             bool hijacked = false;
             for (int attempt = 0; attempt < 5; ++attempt) {
@@ -650,6 +652,10 @@ jlong intervene_java_thread(JNIEnv* jni, jvmtiEnv* runtime, jobject thread_obj, 
                 if (s_st < 0) {
                     CloseHandle(h_thr);
                     return -7;
+                }
+                if (suspend_only) {
+                    hijacked = true;
+                    break;
                 }
                 const std::int32_t st_after = read_state();
                 if (st_after == 4 || st_after == 10) {

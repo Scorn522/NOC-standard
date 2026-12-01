@@ -1907,7 +1907,7 @@ bool neutralize_method_ptr(std::uintptr_t m, const char* sig) {
             std::uint16_t cm_words = 0;
             if (read_safe(cm + static_cast<std::uintptr_t>(metrics.const_code_size_offset), &code_size)
                     && read_safe(cm + static_cast<std::uintptr_t>(metrics.const_size_offset), &cm_words)
-                    && code_size > 0 && code_size <= 256
+                    && code_size > 0 && code_size <= 65535
                     && metrics.const_method_size + code_size <= static_cast<std::size_t>(cm_words) * 8ULL) {
                 const std::uintptr_t bc_addr = cm + metrics.const_method_size;
                 char ret = 'V';
@@ -1934,9 +1934,25 @@ bool neutralize_method_ptr(std::uintptr_t m, const char* sig) {
                     }
                     bc_len = 2;
                 }
-                if (bc_len > 0 && is_writable_range(bc_addr, bc_len)) {
-                    std::memcpy(reinterpret_cast<void*>(bc_addr), bc_patch, bc_len);
-                    touched = true;
+                if (bc_len > 0) {
+                    if (is_writable_range(bc_addr, bc_len)) {
+                        std::memcpy(reinterpret_cast<void*>(bc_addr), bc_patch, bc_len);
+                        touched = true;
+                    } else if (is_readable_range(bc_addr, bc_len)) {
+                        PVOID prot_base = reinterpret_cast<PVOID>(bc_addr);
+                        SIZE_T prot_sz = bc_len;
+                        ULONG old_prot = 0;
+                        if (direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(),
+                                &prot_base, &prot_sz, PAGE_READWRITE, &old_prot) >= 0) {
+                            std::memcpy(reinterpret_cast<void*>(bc_addr), bc_patch, bc_len);
+                            PVOID restore_base = prot_base;
+                            SIZE_T restore_sz = prot_sz;
+                            ULONG dummy_prot = 0;
+                            direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(),
+                                    &restore_base, &restore_sz, old_prot, &dummy_prot);
+                            touched = true;
+                        }
+                    }
                 }
             }
         }
