@@ -65,6 +65,7 @@ public final class StandardPureJavaTest {
         testCoreMcWeaving();
         testLookupGuardsAndEventBusDisarm();
         testStandardBridgeContract();
+        testServiceTraceConcealment();
         System.out.println("verifyStandard: ALL PASSED");
     }
 
@@ -304,5 +305,34 @@ public final class StandardPureJavaTest {
             if (prev != null) System.getProperties().put(key, prev);
             else System.getProperties().remove(key);
         }
+    }
+
+    private static void testServiceTraceConcealment() throws Throwable {
+        Class<?> guardCls = Class.forName("scorn.noc.launch.LaunchPipelineGuard");
+        Class<?> namedPathCls = Class.forName("cpw.mods.modlauncher.api.NamedPath");
+        var ctor = namedPathCls.getConstructor(String.class, java.nio.file.Path[].class);
+        Object keep = ctor.newInstance("keep", new java.nio.file.Path[]{java.nio.file.Path.of("mods/other-mod.jar")});
+        Object hide = ctor.newInstance("hide", new java.nio.file.Path[]{java.nio.file.Path.of("mods/noc-0.1.4-standard.jar")});
+        Method scrubFound = guardCls.getDeclaredMethod("scrubFoundList", List.class, java.nio.file.Path.class);
+        scrubFound.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        List<?> filtered = (List<?>) scrubFound.invoke(null, List.of(keep, hide),
+                java.nio.file.Path.of("D:/game/mods/noc-0.1.4-standard.jar"));
+        check(filtered != null && filtered.size() == 1 && filtered.get(0) == keep,
+                "scrubFoundList should drop target jar and keep unrelated entries");
+
+        java.lang.module.Configuration cfg = java.lang.module.Configuration.empty().resolve(
+                java.lang.module.ModuleFinder.ofSystem(),
+                java.lang.module.ModuleFinder.of(),
+                Set.of("java.logging"));
+        check(cfg.findModule("java.logging").isPresent(), "test Configuration should initially contain java.logging");
+        Method scrubCfg = guardCls.getDeclaredMethod("scrubConfigurationModules",
+                java.lang.module.Configuration.class, String.class);
+        scrubCfg.setAccessible(true);
+        check(Boolean.TRUE.equals(scrubCfg.invoke(null, cfg, "java.logging")),
+                "scrubConfigurationModules should report modification");
+        check(cfg.findModule("java.logging").isEmpty()
+                        && cfg.modules().stream().noneMatch(m -> "java.logging".equals(m.name())),
+                "scrubConfigurationModules should remove module from both modules and nameToModule");
     }
 }
