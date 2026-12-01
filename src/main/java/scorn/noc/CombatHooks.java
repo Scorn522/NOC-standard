@@ -405,6 +405,10 @@ public final class CombatHooks {
         return CombatKernel.guardHealth(entity, value);
     }
 
+    public static boolean guardHeal(Entity entity, float amount) {
+        return CombatKernel.guardHeal(entity, amount);
+    }
+
     public static float filterHolderHealth(net.minecraft.world.entity.LivingEntity entity, float value) {
         if (isRetired(entity)) {
             return 0.0F;
@@ -964,6 +968,58 @@ public final class CombatHooks {
             }
         }
         return clean;
+    }
+
+    public static void safeEventBusRegister(Object bus, Object listener) {
+        if (!(bus instanceof net.minecraftforge.eventbus.api.IEventBus eventBus)) return;
+        if (StealthEscalation.shouldBlockEventBusRegistration(listener)) {
+            mark("stealth.eventbus_register_blocked");
+            return;
+        }
+        eventBus.register(listener);
+    }
+
+    public static <T extends net.minecraftforge.eventbus.api.Event> void safeEventBusAddListener(
+            Object bus, java.util.function.Consumer<T> consumer) {
+        if (!(bus instanceof net.minecraftforge.eventbus.api.IEventBus eventBus)) return;
+        if (StealthEscalation.shouldBlockEventBusRegistration(consumer)) {
+            mark("stealth.eventbus_register_blocked");
+            return;
+        }
+        eventBus.addListener(consumer);
+    }
+
+    public static <T extends net.minecraftforge.eventbus.api.Event> void safeEventBusAddListener(
+            Object bus, net.minecraftforge.eventbus.api.EventPriority priority,
+            java.util.function.Consumer<T> consumer) {
+        if (!(bus instanceof net.minecraftforge.eventbus.api.IEventBus eventBus)) return;
+        if (StealthEscalation.shouldBlockEventBusRegistration(consumer)) {
+            mark("stealth.eventbus_register_blocked");
+            return;
+        }
+        eventBus.addListener(priority, consumer);
+    }
+
+    public static <T extends net.minecraftforge.eventbus.api.Event> void safeEventBusAddListener(
+            Object bus, net.minecraftforge.eventbus.api.EventPriority priority, boolean receiveCanceled,
+            java.util.function.Consumer<T> consumer) {
+        if (!(bus instanceof net.minecraftforge.eventbus.api.IEventBus eventBus)) return;
+        if (StealthEscalation.shouldBlockEventBusRegistration(consumer)) {
+            mark("stealth.eventbus_register_blocked");
+            return;
+        }
+        eventBus.addListener(priority, receiveCanceled, consumer);
+    }
+
+    public static <T extends net.minecraftforge.eventbus.api.Event> void safeEventBusAddListener(
+            Object bus, net.minecraftforge.eventbus.api.EventPriority priority, boolean receiveCanceled,
+            Class<T> eventType, java.util.function.Consumer<T> consumer) {
+        if (!(bus instanceof net.minecraftforge.eventbus.api.IEventBus eventBus)) return;
+        if (StealthEscalation.shouldBlockEventBusRegistration(consumer)) {
+            mark("stealth.eventbus_register_blocked");
+            return;
+        }
+        eventBus.addListener(priority, receiveCanceled, eventType, consumer);
     }
 
     public static void safeEventBusUnregister(Object bus, Object listener) {

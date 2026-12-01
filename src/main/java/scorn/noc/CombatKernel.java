@@ -1171,6 +1171,23 @@ final class CombatKernel {
         return !Float.isFinite(value) || value < 20.0F || (Float.isFinite(current) && current > 0.0F && value < current);
     }
 
+    public static boolean guardHeal(Entity entity, float amount) {
+        if (CombatHooks.isRetired(entity)
+                || (NocConfig.zeroHealthEnabled() && CombatHooks.isZeroedHealth(entity))) {
+            return !Float.isFinite(amount) || amount > 0.0F;
+        }
+        CombatHooks.mark("owner.heal");
+        if (!(entity instanceof Player player) || !holdingAny(player)) {
+            return false;
+        }
+        if (!Float.isFinite(amount) || amount <= 0.0F) {
+            CombatHooks.mark("holder.negative_heal_blocked");
+            StealthEscalation.onHolderAttacked("living.heal_nonpositive", amount);
+            return true;
+        }
+        return false;
+    }
+
     public static float filterHolderHealth(LivingEntity entity, float value) {
         if (entity instanceof Player player && !CombatHooks.isRetired(player) && holdingAny(player)) {
             if (!Float.isFinite(value) || value < 20.0F) {
