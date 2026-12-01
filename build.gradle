@@ -163,7 +163,7 @@ def gameJar = tasks.named('jar', Jar) {
     destinationDirectory = layout.buildDirectory.dir('intermediates/noc-game')
     archiveFileName = 'noc-game.jar'
     manifest.attributes('MixinConfigs': 'noc.mixins.json')
-    exclude 'scorn/noc/BladeRegression*.class', 'scorn/testfixture/**', 'data/noc/structures/regression.nbt'
+    exclude 'scorn/noc/BladeRegression*.class', 'scorn/noc/StandardPureJavaTest*.class', 'scorn/testfixture/**', 'data/noc/structures/regression.nbt'
     finalizedBy 'reobfJar'
 }
 
@@ -316,6 +316,22 @@ tasks.register('serviceJar', Jar) {
         from(encryptedStage1Payload) { rename { 'stage1.dat' } }
         from(encryptedShellPayload) { rename { 'shell.dat' } }
     }
+}
+
+tasks.register('verifyStandard', JavaExec) {
+    dependsOn 'compileRegressionJava', 'compileServiceJava', 'generateEditionProperties'
+    classpath = files(
+            sourceSets.regression.output,
+            sourceSets.main.output,
+            sourceSets.service.output,
+            editionDir,
+            sourceSets.regression.runtimeClasspath,
+            configurations.serviceCompileClasspath
+    )
+    mainClass = 'scorn.noc.StandardPureJavaTest'
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
+    jvmArgs '--add-opens', 'java.base/java.lang=ALL-UNNAMED',
+            '--add-opens', 'java.base/java.lang.invoke=ALL-UNNAMED'
 }
 
 tasks.named('assemble') { dependsOn 'serviceJar' }
