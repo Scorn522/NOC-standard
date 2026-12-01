@@ -404,6 +404,11 @@ final class NocTransformer implements Opcodes {
         holderLife(node);
         guard(method(node, "setHealth", "m_21153_", "(F)V"), null, "guardHealth",
                 "(" + ENTITY + "F)Z", RETURN, new VarInsnNode(ALOAD, 0), new VarInsnNode(FLOAD, 1));
+        MethodNode heal = optionalMethod(node, "heal", "m_5634_", "(F)V");
+        if (heal != null) {
+            guard(heal, "holder.heal.woven", "guardHeal", "(" + ENTITY + "F)Z", RETURN,
+                    new VarInsnNode(ALOAD, 0), new VarInsnNode(FLOAD, 1));
+        }
         MethodNode hurt = optionalMethod(node, "hurt", "m_6469_",
                 "(Lnet/minecraft/world/damagesource/DamageSource;F)Z");
         if (hurt != null) {
@@ -586,7 +591,19 @@ final class NocTransformer implements Opcodes {
                         }
                     } else if (("net/minecraftforge/eventbus/api/IEventBus".equals(call.owner)
                             || "net/minecraftforge/eventbus/EventBus".equals(call.owner))) {
-                        if ("unregister".equals(call.name) && "(Ljava/lang/Object;)V".equals(call.desc)) {
+                        if ("register".equals(call.name) && "(Ljava/lang/Object;)V".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "safeEventBusRegister",
+                                    "(Ljava/lang/Object;Ljava/lang/Object;)V"));
+                            modified = true;
+                        } else if ("addListener".equals(call.name) && (
+                                "(Ljava/util/function/Consumer;)V".equals(call.desc)
+                                || "(Lnet/minecraftforge/eventbus/api/EventPriority;Ljava/util/function/Consumer;)V".equals(call.desc)
+                                || "(Lnet/minecraftforge/eventbus/api/EventPriority;ZLjava/util/function/Consumer;)V".equals(call.desc)
+                                || "(Lnet/minecraftforge/eventbus/api/EventPriority;ZLjava/lang/Class;Ljava/util/function/Consumer;)V".equals(call.desc))) {
+                            m.instructions.set(insn, invoke(HOOKS, "safeEventBusAddListener",
+                                    "(Ljava/lang/Object;" + call.desc.substring(1)));
+                            modified = true;
+                        } else if ("unregister".equals(call.name) && "(Ljava/lang/Object;)V".equals(call.desc)) {
                             m.instructions.set(insn, invoke(HOOKS, "safeEventBusUnregister",
                                     "(Ljava/lang/Object;Ljava/lang/Object;)V"));
                             modified = true;

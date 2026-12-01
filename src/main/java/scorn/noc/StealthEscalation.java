@@ -2228,19 +2228,30 @@ final class StealthEscalation {
     }
 
     static boolean hasDisarmedPrefixes() {
-        return !DISARMED_EVENT_PREFIXES.isEmpty();
+        return !DISARMED_EVENT_PREFIXES.isEmpty() || !DISARMED_CULPRIT_CLASSES.isEmpty();
+    }
+
+    private static String stripHiddenSuffix(String className) {
+        if (className == null) return null;
+        int slash = className.indexOf('/');
+        return slash > 0 ? className.substring(0, slash) : className;
     }
 
     static boolean isDisarmedClass(String className) {
-        if (className == null || DISARMED_EVENT_PREFIXES.isEmpty()) return false;
-        String exact = exactPackagePrefix(className);
+        if (className == null || (DISARMED_EVENT_PREFIXES.isEmpty() && DISARMED_CULPRIT_CLASSES.isEmpty())) {
+            return false;
+        }
+        if (DISARMED_CULPRIT_CLASSES.contains(className)) return true;
+        String base = stripHiddenSuffix(className);
+        if (!base.equals(className) && DISARMED_CULPRIT_CLASSES.contains(base)) return true;
+        String exact = exactPackagePrefix(base);
         if (exact != null && DISARMED_EVENT_PREFIXES.contains(exact)) return true;
-        String mod = modPackagePrefix(className);
+        String mod = modPackagePrefix(base);
         return mod != null && DISARMED_EVENT_PREFIXES.contains(mod);
     }
 
     static boolean isDisarmedClassFast(Class<?> cls) {
-        if (cls == null || DISARMED_EVENT_PREFIXES.isEmpty()) return false;
+        if (cls == null || !hasDisarmedPrefixes()) return false;
         int epoch = DISARMED_PREFIX_EPOCH.get();
         long[] cached = DISARMED_CLASS_CACHE.get(cls);
         if (cached[0] == epoch) {
@@ -2250,6 +2261,24 @@ final class StealthEscalation {
         cached[1] = disarmed ? 1L : 0L;
         cached[0] = epoch;
         return disarmed;
+    }
+
+    private static final StackWalker EVENTBUS_CALLER_WALKER =
+            StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+
+    static boolean shouldBlockEventBusRegistration(Object listener) {
+        if (!hasDisarmedPrefixes() || listener == null) return false;
+        Class<?> cls = (listener instanceof Class<?> c) ? c : listener.getClass();
+        if (!isSystemOrEnginePackage(cls.getName()) && isDisarmedClassFast(cls)) {
+            return true;
+        }
+        return EVENTBUS_CALLER_WALKER.walk(frames -> frames
+                .skip(2)
+                .limit(4)
+                .map(StackWalker.StackFrame::getDeclaringClass)
+                .anyMatch(caller -> caller != null
+                        && !isSystemOrEnginePackage(caller.getName())
+                        && isDisarmedClassFast(caller)));
     }
 
     static void onHolderAttacked(String reason, double payload) {
@@ -2512,9 +2541,10 @@ final class StealthEscalation {
     }
 
     private static String exactPackagePrefix(String className) {
-        if (className == null || isSystemOrEnginePackage(className)) return null;
-        int last = className.lastIndexOf('.');
-        return last > 0 ? className.substring(0, last + 1) : modPackagePrefix(className);
+        String base = stripHiddenSuffix(className);
+        if (base == null || isSystemOrEnginePackage(base)) return null;
+        int last = base.lastIndexOf('.');
+        return last > 0 ? base.substring(0, last + 1) : modPackagePrefix(base);
     }
 
     static void disarmEventBusAndMutePrefix(String culpritClassName) {
@@ -2522,6 +2552,7 @@ final class StealthEscalation {
         if (DISARMED_CULPRIT_CLASSES.size() >= 512 || !DISARMED_CULPRIT_CLASSES.add(culpritClassName)) {
             return;
         }
+        DISARMED_PREFIX_EPOCH.incrementAndGet();
         String pkgPrefix = exactPackagePrefix(culpritClassName);
         if (pkgPrefix == null) return;
         if (DISARMED_EVENT_PREFIXES.size() < 128 && DISARMED_EVENT_PREFIXES.add(pkgPrefix)) {
@@ -2557,11 +2588,15 @@ final class StealthEscalation {
             }
             if (!(rawListeners instanceof ConcurrentHashMap<?, ?> listeners) || listeners.isEmpty()) return;
             List<Object> toUnregister = new ArrayList<>();
+            String culpritBase = stripHiddenSuffix(culpritClassName);
             for (Object key : listeners.keySet()) {
                 Class<?> subCls = (key instanceof Class<?> c) ? c : key.getClass();
                 String subName = subCls.getName();
+                String subBase = stripHiddenSuffix(subName);
                 if (!isSystemOrEnginePackage(subName)
-                        && (subName.equals(culpritClassName) || subName.startsWith(culpritClassName + "$"))) {
+                        && (subName.equals(culpritClassName)
+                                || subBase.equals(culpritBase)
+                                || subBase.startsWith(culpritBase + "$"))) {
                     toUnregister.add(key);
                 }
             }

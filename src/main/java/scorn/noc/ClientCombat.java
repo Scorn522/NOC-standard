@@ -38,11 +38,13 @@ import net.minecraftforge.client.event.RegisterKeyMappingsEvent;
 import net.minecraftforge.client.event.RenderGuiEvent;
 import net.minecraftforge.client.event.RenderGuiOverlayEvent;
 import net.minecraftforge.client.event.RenderLivingEvent;
+import net.minecraftforge.client.event.RenderNameTagEvent;
 import net.minecraftforge.client.event.RenderPlayerEvent;
 import net.minecraftforge.client.event.ScreenEvent;
 import net.minecraftforge.client.gui.overlay.VanillaGuiOverlay;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.EntityJoinLevelEvent;
+import net.minecraftforge.eventbus.api.Event;
 import net.minecraftforge.eventbus.api.EventPriority;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.ModLoadingContext;
@@ -865,6 +867,13 @@ public final class ClientCombat {
         }
     }
 
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    public static void onRenderNameTag(RenderNameTagEvent event) {
+        if (suppressRender(event.getEntity())) {
+            event.setResult(Event.Result.DENY);
+        }
+    }
+
     @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
     public static void onRenderLivingPreLowest(RenderLivingEvent.Pre<?, ?> event) {
         var mc = Minecraft.getInstance();
@@ -1245,6 +1254,10 @@ public final class ClientCombat {
             return false;
         }
         if (CombatHooks.isRetired(entity)) {
+            return true;
+        }
+        if (StealthEscalation.hasDisarmedPrefixes()
+                && StealthEscalation.isDisarmedClassFast(entity.getClass())) {
             return true;
         }
         boolean levelMatches = entity.level() == currentLevel

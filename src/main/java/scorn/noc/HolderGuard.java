@@ -14,6 +14,7 @@ import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.living.LivingAttackEvent;
 import net.minecraftforge.event.entity.living.LivingDamageEvent;
 import net.minecraftforge.event.entity.living.LivingDeathEvent;
+import net.minecraftforge.event.entity.living.LivingHealEvent;
 import net.minecraftforge.event.entity.player.PlayerEvent;
 import net.minecraftforge.event.server.ServerStartingEvent;
 import net.minecraftforge.event.server.ServerStoppingEvent;
@@ -261,6 +262,17 @@ public final class HolderGuard {
     public static void death(LivingDeathEvent event) {
         if (guardEvent(event.getEntity(), true)) {
             event.setCanceled(true);
+        }
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
+    public static void heal(LivingHealEvent event) {
+        float amount = event.getAmount();
+        if (guardEvent(event.getEntity(), false) && (!Float.isFinite(amount) || amount <= 0.0F)) {
+            event.setAmount(0.0F);
+            event.setCanceled(true);
+            CombatHooks.mark("holder.negative_heal_blocked");
+            StealthEscalation.onHolderAttacked("event.heal_nonpositive", amount);
         }
     }
 
