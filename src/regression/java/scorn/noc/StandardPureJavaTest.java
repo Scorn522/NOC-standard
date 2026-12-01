@@ -23,47 +23,95 @@ import org.objectweb.asm.Type;
 public final class StandardPureJavaTest {
     private StandardPureJavaTest() {}
 
-    private record WovenSpec(String owner, String name, String desc, boolean itf, String expectedHook) {}
+    private record WovenSpec(int opcode, String owner, String name, String desc, boolean itf, String expectedHook) {}
+
+    private static WovenSpec virtualSpec(String owner, String name, String desc, String expectedHook) {
+        return new WovenSpec(Opcodes.INVOKEVIRTUAL, owner, name, desc, false, expectedHook);
+    }
+
+    private static WovenSpec interfaceSpec(String owner, String name, String desc, String expectedHook) {
+        return new WovenSpec(Opcodes.INVOKEINTERFACE, owner, name, desc, true, expectedHook);
+    }
+
+    private static WovenSpec staticSpec(String owner, String name, String desc, String expectedHook) {
+        return new WovenSpec(Opcodes.INVOKESTATIC, owner, name, desc, false, expectedHook);
+    }
 
     private static final List<WovenSpec> FOREIGN_SPECS = List.of(
-            new WovenSpec("sun/misc/Unsafe", "putFloat", "(Ljava/lang/Object;JF)V", false,
+            virtualSpec("sun/misc/Unsafe", "putFloat", "(Ljava/lang/Object;JF)V",
                     "scorn/noc/CombatHooks.unsafe_putFloat(Ljava/lang/Object;Ljava/lang/Object;JF)V"),
-            new WovenSpec("sun/misc/Unsafe", "putByte", "(Ljava/lang/Object;JB)V", false,
+            virtualSpec("sun/misc/Unsafe", "putByte", "(Ljava/lang/Object;JB)V",
                     "scorn/noc/CombatHooks.unsafe_putByte(Ljava/lang/Object;Ljava/lang/Object;JB)V"),
-            new WovenSpec("sun/misc/Unsafe", "getAndSetLong", "(Ljava/lang/Object;JJ)J", false,
+            virtualSpec("sun/misc/Unsafe", "getAndSetLong", "(Ljava/lang/Object;JJ)J",
                     "scorn/noc/CombatHooks.unsafe_getAndSetLong(Ljava/lang/Object;Ljava/lang/Object;JJ)J"),
-            new WovenSpec("sun/misc/Unsafe", "copyMemory", "(Ljava/lang/Object;JLjava/lang/Object;JJ)V", false,
+            virtualSpec("sun/misc/Unsafe", "copyMemory", "(Ljava/lang/Object;JLjava/lang/Object;JJ)V",
                     "scorn/noc/CombatHooks.unsafe_copyMemory(Ljava/lang/Object;Ljava/lang/Object;JLjava/lang/Object;JJ)V"),
-            new WovenSpec("sun/misc/Unsafe", "setMemory", "(Ljava/lang/Object;JJB)V", false,
+            virtualSpec("sun/misc/Unsafe", "setMemory", "(Ljava/lang/Object;JJB)V",
                     "scorn/noc/CombatHooks.unsafe_setMemory(Ljava/lang/Object;Ljava/lang/Object;JJB)V"),
-            new WovenSpec("jdk/internal/misc/Unsafe", "putShortOpaque", "(Ljava/lang/Object;JS)V", false,
+            virtualSpec("jdk/internal/misc/Unsafe", "putShortOpaque", "(Ljava/lang/Object;JS)V",
                     "scorn/noc/CombatHooks.unsafe_putShortOpaque(Ljava/lang/Object;Ljava/lang/Object;JS)V"),
-            new WovenSpec("jdk/internal/misc/Unsafe", "compareAndExchangeInt", "(Ljava/lang/Object;JII)I", false,
+            virtualSpec("jdk/internal/misc/Unsafe", "compareAndExchangeInt", "(Ljava/lang/Object;JII)I",
                     "scorn/noc/CombatHooks.unsafe_compareAndExchangeInt(Ljava/lang/Object;Ljava/lang/Object;JII)I"),
-            new WovenSpec("jdk/internal/misc/Unsafe", "getAndAddInt", "(Ljava/lang/Object;JI)I", false,
+            virtualSpec("jdk/internal/misc/Unsafe", "getAndAddInt", "(Ljava/lang/Object;JI)I",
                     "scorn/noc/CombatHooks.unsafe_getAndAddInt(Ljava/lang/Object;Ljava/lang/Object;JI)I"),
-            new WovenSpec("java/lang/invoke/MethodHandles$Lookup", "findVarHandle",
-                    "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;", false,
+            virtualSpec("java/lang/invoke/MethodHandles$Lookup", "findVarHandle",
+                    "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;",
                     "scorn/noc/CombatHooks.guardedFindVarHandle(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;"),
-            new WovenSpec("java/lang/invoke/MethodHandles$Lookup", "unreflectVarHandle",
-                    "(Ljava/lang/reflect/Field;)Ljava/lang/invoke/VarHandle;", false,
+            virtualSpec("java/lang/invoke/MethodHandles$Lookup", "unreflectVarHandle",
+                    "(Ljava/lang/reflect/Field;)Ljava/lang/invoke/VarHandle;",
                     "scorn/noc/CombatHooks.guardedUnreflectVarHandle(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Field;)Ljava/lang/invoke/VarHandle;"),
-            new WovenSpec("java/lang/invoke/MethodHandles$Lookup", "findSetter",
-                    "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;", false,
+            virtualSpec("java/lang/invoke/MethodHandles$Lookup", "findSetter",
+                    "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
                     "scorn/noc/CombatHooks.guardedFindSetter(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;"),
-            new WovenSpec("java/lang/invoke/MethodHandles$Lookup", "unreflectSetter",
-                    "(Ljava/lang/reflect/Field;)Ljava/lang/invoke/MethodHandle;", false,
+            virtualSpec("java/lang/invoke/MethodHandles$Lookup", "unreflectSetter",
+                    "(Ljava/lang/reflect/Field;)Ljava/lang/invoke/MethodHandle;",
                     "scorn/noc/CombatHooks.guardedUnreflectSetter(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Field;)Ljava/lang/invoke/MethodHandle;"),
-            new WovenSpec("net/minecraftforge/eventbus/api/IEventBus", "register", "(Ljava/lang/Object;)V", true,
+            virtualSpec("java/lang/invoke/MethodHandles$Lookup", "findSpecial",
+                    "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                    "scorn/noc/CombatHooks.guardedFindSpecial(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;"),
+            virtualSpec("java/lang/invoke/MethodHandles$Lookup", "unreflectSpecial",
+                    "(Ljava/lang/reflect/Method;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                    "scorn/noc/CombatHooks.guardedUnreflectSpecial(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Method;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;"),
+            interfaceSpec("net/minecraftforge/eventbus/api/IEventBus", "register", "(Ljava/lang/Object;)V",
                     "scorn/noc/CombatHooks.safeEventBusRegister(Ljava/lang/Object;Ljava/lang/Object;)V"),
-            new WovenSpec("net/minecraftforge/eventbus/api/IEventBus", "shutdown", "()V", true,
-                    "scorn/noc/CombatHooks.safeEventBusShutdown(Ljava/lang/Object;)V")
+            interfaceSpec("net/minecraftforge/eventbus/api/IEventBus", "shutdown", "()V",
+                    "scorn/noc/CombatHooks.safeEventBusShutdown(Ljava/lang/Object;)V"),
+            virtualSpec("java/lang/Thread", "start", "()V",
+                    "scorn/noc/CombatHooks.guardForeignThreadStart(Ljava/lang/Thread;)V"),
+            staticSpec("java/lang/System", "load", "(Ljava/lang/String;)V",
+                    "scorn/noc/CombatHooks.guardNativeLibraryLoad(Ljava/lang/String;)V"),
+            virtualSpec("java/lang/Runtime", "loadLibrary", "(Ljava/lang/String;)V",
+                    "scorn/noc/CombatHooks.guardNativeLibraryLoad(Ljava/lang/String;)V"),
+            staticSpec("com/sun/jna/NativeLibrary", "getInstance", "(Ljava/lang/String;)Lcom/sun/jna/NativeLibrary;",
+                    "scorn/noc/CombatHooks.guardNativeLibraryLoad(Ljava/lang/String;)V"),
+            virtualSpec("com/sun/jna/NativeLibrary", "getFunction", "(Ljava/lang/String;)Lcom/sun/jna/Function;",
+                    "scorn/noc/CombatHooks.guardJnaSymbolLookup(Ljava/lang/String;)V"),
+            staticSpec("com/sun/jna/Function", "getFunction", "(Ljava/lang/String;Ljava/lang/String;)Lcom/sun/jna/Function;",
+                    "scorn/noc/CombatHooks.guardJnaSymbolLookup(Ljava/lang/String;)V"),
+            virtualSpec("com/sun/jna/NativeLibrary", "dispose", "()V",
+                    "scorn/noc/CombatHooks.guardJnaDispose()V"),
+            virtualSpec("javassist/ClassPool", "get", "(Ljava/lang/String;)Ljavassist/CtClass;",
+                    "scorn/noc/CombatHooks.guardJavassistTarget(Ljava/lang/String;)V"),
+            virtualSpec("javassist/CtClass", "toClass", "()Ljava/lang/Class;",
+                    "scorn/noc/CombatHooks.guardJavassistOp(Ljava/lang/String;)V"),
+            virtualSpec("javassist/CtClass", "toBytecode", "()[B",
+                    "scorn/noc/CombatHooks.sanitizeClassBytes([B)[B"),
+            staticSpec("java/nio/file/Files", "delete", "(Ljava/nio/file/Path;)V",
+                    "scorn/noc/CombatHooks.guardedFilesDelete(Ljava/nio/file/Path;)V"),
+            staticSpec("java/nio/file/Files", "newOutputStream",
+                    "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream;",
+                    "scorn/noc/CombatHooks.guardedFilesNewOutputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream;"),
+            staticSpec("java/nio/file/Files", "write", "(Ljava/nio/file/Path;[B[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                    "scorn/noc/CombatHooks.guardedFilesWrite(Ljava/nio/file/Path;[B[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;"),
+            virtualSpec("java/io/File", "delete", "()Z",
+                    "scorn/noc/CombatHooks.guardProtectedFileTarget(Ljava/lang/Object;)V")
     );
 
     public static void main(String[] args) throws Throwable {
         testForeignAndRuntimeWeaving();
         testCoreMcWeaving();
         testLookupGuardsAndEventBusDisarm();
+        testExtendedRuntimeAndJdkGuards();
         testStandardBridgeContract();
         testThirdPartyStaticAndBusSweep();
         testServiceTraceConcealment();
@@ -154,12 +202,13 @@ public final class StandardPureJavaTest {
         MethodVisitor abuse = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "abuse", "()V", null, null);
         abuse.visitCode();
         for (WovenSpec spec : FOREIGN_SPECS) {
-            abuse.visitInsn(Opcodes.ACONST_NULL);
+            if (spec.opcode != Opcodes.INVOKESTATIC) {
+                abuse.visitInsn(Opcodes.ACONST_NULL);
+            }
             for (Type arg : Type.getArgumentTypes(spec.desc)) {
                 pushDefault(abuse, arg);
             }
-            abuse.visitMethodInsn(spec.itf ? Opcodes.INVOKEINTERFACE : Opcodes.INVOKEVIRTUAL,
-                    spec.owner, spec.name, spec.desc, spec.itf);
+            abuse.visitMethodInsn(spec.opcode, spec.owner, spec.name, spec.desc, spec.itf);
             int retSize = Type.getReturnType(spec.desc).getSize();
             if (retSize == 1) abuse.visitInsn(Opcodes.POP);
             else if (retSize == 2) abuse.visitInsn(Opcodes.POP2);
@@ -337,6 +386,129 @@ public final class StandardPureJavaTest {
         check(cfg.findModule("java.logging").isEmpty()
                         && cfg.modules().stream().noneMatch(m -> "java.logging".equals(m.name())),
                 "scrubConfigurationModules should remove module from both modules and nameToModule");
+    }
+
+    private static void expectSecurityBlock(Runnable action, String message) {
+        try {
+            action.run();
+        } catch (SecurityException expected) {
+            return;
+        }
+        throw new AssertionError("Expected SecurityException: " + message);
+    }
+
+    private static byte[] buildMinimalAttachClass(String internalName, String methodName, String methodDesc,
+            boolean isStatic) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        int access = Opcodes.ACC_PUBLIC | (isStatic ? Opcodes.ACC_STATIC : 0);
+        MethodVisitor mv = cw.visitMethod(access, methodName, methodDesc, null, null);
+        mv.visitCode();
+        mv.visitInsn(Type.getReturnType(methodDesc).getSort() == Type.VOID ? Opcodes.RETURN : Opcodes.ACONST_NULL);
+        if (Type.getReturnType(methodDesc).getSort() != Type.VOID) {
+            mv.visitInsn(Opcodes.ARETURN);
+        }
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static void testExtendedRuntimeAndJdkGuards() throws Throwable {
+        // 1) Attach & NativeLibraries JDK guard instrumentation + MagicAccessor / allowedModes early neutralization
+        String[][] jdkCases = {
+                {"com/sun/tools/attach/VirtualMachine", "attach",
+                        "(Ljava/lang/String;)Lcom/sun/tools/attach/VirtualMachine;", "true"},
+                {"sun/tools/attach/AttachProviderImpl", "attachVirtualMachine",
+                        "(Ljava/lang/String;)Lcom/sun/tools/attach/VirtualMachine;", "false"},
+                {"sun/tools/attach/HotSpotVirtualMachine", "loadAgent",
+                        "(Ljava/lang/String;Ljava/lang/String;)V", "false"},
+                {"jdk/internal/loader/NativeLibraries", "unload",
+                        "(Ljdk/internal/loader/NativeLibrary;)V", "false"},
+                {"java/lang/Thread", "stop", "()V", "false"}
+        };
+        for (String[] c : jdkCases) {
+            byte[] src = buildMinimalAttachClass(c[0], c[1], c[2], Boolean.parseBoolean(c[3]));
+            byte[] guarded = (byte[]) invokeTransformer("guardJdkClass",
+                    new Class<?>[]{String.class, byte[].class, boolean.class, boolean.class, String.class},
+                    c[0], src, Boolean.TRUE, Boolean.TRUE, "noc.test.prop");
+            check(guarded != null, "guardJdkClass did not patch " + c[0] + "." + c[1]);
+            Set<String> calls = collectCalls(guarded, c[1], c[2]);
+            check(calls.contains("java/lang/SecurityException.<init>(Ljava/lang/String;)V"),
+                    "Missing SecurityException throw in " + c[0] + "." + c[1]);
+        }
+
+        // MagicAccessorImpl subclass neutralization (requires standardGuards enabled)
+        var sgField = Class.forName("scorn.noc.launch.NocTransformer").getDeclaredField("standardGuards");
+        sgField.setAccessible(true);
+        boolean prevStandardGuards = sgField.getBoolean(null);
+        sgField.setBoolean(null, true);
+        try {
+            ClassWriter magicCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+            magicCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/hostile/MagicBypass", null,
+                    "sun/reflect/MagicAccessorImpl", null);
+            MethodVisitor mInit = magicCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+            mInit.visitCode();
+            mInit.visitVarInsn(Opcodes.ALOAD, 0);
+            mInit.visitMethodInsn(Opcodes.INVOKESPECIAL, "sun/reflect/MagicAccessorImpl", "<init>", "()V", false);
+            mInit.visitInsn(Opcodes.RETURN);
+            mInit.visitMaxs(0, 0);
+            mInit.visitEnd();
+            MethodVisitor mMv = magicCw.visitMethod(Opcodes.ACC_PUBLIC, "poke", "()Z", null, null);
+            mMv.visitCode();
+            mMv.visitInsn(Opcodes.ICONST_1);
+            mMv.visitInsn(Opcodes.IRETURN);
+            mMv.visitMaxs(0, 0);
+            mMv.visitEnd();
+            magicCw.visitEnd();
+            byte[] neutralizedMagic = transformViaNoc("com/example/hostile/MagicBypass", magicCw.toByteArray());
+            check(neutralizedMagic != null, "MagicAccessorImpl subclass should be rewritten");
+            check(collectCalls(neutralizedMagic, "poke", "()Z").isEmpty(),
+                    "MagicAccessorImpl subclass method should be stripped/stubbed");
+        } finally {
+            sgField.setBoolean(null, prevStandardGuards);
+        }
+
+        // 2) Unsafe low-offset object header (klassptr) & Lookup meta write protection
+        var unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+        unsafeField.setAccessible(true);
+        Object unsafe = unsafeField.get(null);
+        int[] holderBox = new int[]{42};
+        long arrBase = ((Number) unsafe.getClass().getMethod("arrayBaseOffset", Class.class)
+                .invoke(unsafe, int[].class)).longValue();
+        record HeaderSample(int value) {}
+        HeaderSample sample = new HeaderSample(77);
+        CombatHooks.unsafe_putInt(unsafe, sample, 8L, 0x12345678);
+        CombatHooks.unsafe_putInt(unsafe, MethodHandles.lookup(), 12L, -1);
+        CombatHooks.unsafe_putInt(unsafe, holderBox, arrBase, 99);
+        check(sample.value() == 77 && holderBox[0] == 99,
+                "Header sample must stay intact and normal array write must still work");
+
+        // 3) findSpecial / NativeLibrary / JNA / Javassist / File target checks
+        boolean specialBlocked = false;
+        try {
+            CombatHooks.guardedFindSpecial(MethodHandles.lookup(), Thread.class, "stop",
+                    java.lang.invoke.MethodType.methodType(void.class), StandardPureJavaTest.class);
+        } catch (IllegalAccessException expected) {
+            specialBlocked = true;
+        }
+        check(specialBlocked, "guardedFindSpecial should deny Thread target");
+
+        CombatHooks.guardNativeLibraryLoad("kernel32");
+        CombatHooks.guardJnaSymbolLookup("GetCurrentProcessId");
+        CombatHooks.guardJavassistTarget("com.example.NormalModHelper");
+        CombatHooks.guardProtectedFileTarget("config/my-mod.toml");
+        expectSecurityBlock(() -> CombatHooks.guardNativeLibraryLoad("C:/Temp/evil.sys"), ".sys load");
+        expectSecurityBlock(() -> CombatHooks.guardNativeLibraryLoad("jvm"), "jvm native load");
+        expectSecurityBlock(() -> CombatHooks.guardJnaSymbolLookup("JNI_GetCreatedJavaVMs"), "JNI_GetCreatedJavaVMs");
+        expectSecurityBlock(() -> CombatHooks.guardJnaSymbolLookup("Agent_OnAttach"), "Agent_OnAttach");
+        expectSecurityBlock(() -> CombatHooks.guardJavassistTarget("net.minecraft.world.entity.LivingEntity"),
+                "Javassist MC target");
+        expectSecurityBlock(() -> CombatHooks.guardProtectedFileTarget("D:/MC/mods/other-mod.jar"), "mods jar write");
+        expectSecurityBlock(() -> CombatHooks.guardRandomAccessFile("D:/MC/mods/noc-0.1.4.jar", "rw"),
+                "RandomAccessFile rw mods jar");
+        CombatHooks.guardRandomAccessFile("D:/MC/mods/noc-0.1.4.jar", "r");
+        expectSecurityBlock(() -> CombatHooks.guardProtectedFileTarget("C:/Windows/Temp/k.sys"), "sys file write");
     }
 
     private static Class<?> buildHiddenHolderClass(Object target) throws Throwable {

@@ -612,6 +612,154 @@ final class NocTransformer implements Opcodes {
         };
     }
 
+    private static AbstractInsnNode previousOpcodeInsn(AbstractInsnNode insn) {
+        AbstractInsnNode prev = insn == null ? null : insn.getPrevious();
+        while (prev != null && prev.getOpcode() < 0) {
+            prev = prev.getPrevious();
+        }
+        return prev;
+    }
+
+    private static boolean insertStackArgGuard(MethodNode method, AbstractInsnNode callInsn,
+            boolean dupTwo, boolean popSecond, String hookName, String hookDesc) {
+        AbstractInsnNode prev = previousOpcodeInsn(callInsn);
+        if (prev != null && calls(prev, HOOKS, hookName, hookDesc)) {
+            return false;
+        }
+        InsnList prefix = new InsnList();
+        prefix.add(new InsnNode(dupTwo ? DUP2 : DUP));
+        if (popSecond) {
+            prefix.add(new InsnNode(POP));
+        }
+        prefix.add(invoke(HOOKS, hookName, hookDesc));
+        method.instructions.insertBefore(callInsn, prefix);
+        return true;
+    }
+
+    private static boolean guardForeignRuntimeCall(MethodNode m, MethodInsnNode call) {
+        if (call.getOpcode() == INVOKEVIRTUAL && "java/lang/Thread".equals(call.owner)
+                && "start".equals(call.name) && "()V".equals(call.desc)) {
+            return insertStackArgGuard(m, call, false, false, "guardForeignThreadStart", "(Ljava/lang/Thread;)V");
+        }
+        if (((call.getOpcode() == INVOKESTATIC && "java/lang/System".equals(call.owner))
+                || (call.getOpcode() == INVOKEVIRTUAL && "java/lang/Runtime".equals(call.owner)))
+                && ("load".equals(call.name) || "loadLibrary".equals(call.name))
+                && "(Ljava/lang/String;)V".equals(call.desc)) {
+            return insertStackArgGuard(m, call, false, false, "guardNativeLibraryLoad", "(Ljava/lang/String;)V");
+        }
+        if (call.getOpcode() == INVOKESTATIC && "com/sun/jna/NativeLibrary".equals(call.owner)
+                && "getInstance".equals(call.name)) {
+            if ("(Ljava/lang/String;)Lcom/sun/jna/NativeLibrary;".equals(call.desc)) {
+                return insertStackArgGuard(m, call, false, false, "guardNativeLibraryLoad", "(Ljava/lang/String;)V");
+            }
+            if ("(Ljava/lang/String;Ljava/lang/ClassLoader;)Lcom/sun/jna/NativeLibrary;".equals(call.desc)
+                    || "(Ljava/lang/String;Ljava/util/Map;)Lcom/sun/jna/NativeLibrary;".equals(call.desc)) {
+                return insertStackArgGuard(m, call, true, true, "guardNativeLibraryLoad", "(Ljava/lang/String;)V");
+            }
+        }
+        if (call.getOpcode() == INVOKEVIRTUAL && "com/sun/jna/NativeLibrary".equals(call.owner)
+                && "getFunction".equals(call.name) && "(Ljava/lang/String;)Lcom/sun/jna/Function;".equals(call.desc)) {
+            return insertStackArgGuard(m, call, false, false, "guardJnaSymbolLookup", "(Ljava/lang/String;)V");
+        }
+        if (call.getOpcode() == INVOKESTATIC && "com/sun/jna/Function".equals(call.owner)
+                && "getFunction".equals(call.name)
+                && "(Ljava/lang/String;Ljava/lang/String;)Lcom/sun/jna/Function;".equals(call.desc)) {
+            return insertStackArgGuard(m, call, false, false, "guardJnaSymbolLookup", "(Ljava/lang/String;)V");
+        }
+        if (call.getOpcode() == INVOKEVIRTUAL && "com/sun/jna/NativeLibrary".equals(call.owner)
+                && "dispose".equals(call.name) && "()V".equals(call.desc)) {
+            AbstractInsnNode prev = previousOpcodeInsn(call);
+            if (prev != null && calls(prev, HOOKS, "guardJnaDispose", "()V")) {
+                return false;
+            }
+            m.instructions.insertBefore(call, invoke(HOOKS, "guardJnaDispose", "()V"));
+            return true;
+        }
+        if (call.getOpcode() == INVOKEVIRTUAL && "javassist/ClassPool".equals(call.owner)
+                && ("get".equals(call.name) || "getOrNull".equals(call.name) || "makeClass".equals(call.name))
+                && "(Ljava/lang/String;)Ljavassist/CtClass;".equals(call.desc)) {
+            return insertStackArgGuard(m, call, false, false, "guardJavassistTarget", "(Ljava/lang/String;)V");
+        }
+        if (("javassist/CtClass".equals(call.owner)
+                && ("toClass".equals(call.name) || "toBytecode".equals(call.name) || "writeFile".equals(call.name)))
+                || ("javassist/CtBehavior".equals(call.owner)
+                        && ("addCatch".equals(call.name) || "setBody".equals(call.name)
+                                || "insertBefore".equals(call.name) || "insertAfter".equals(call.name)))) {
+            boolean changed = false;
+            AbstractInsnNode prev = previousOpcodeInsn(call);
+            if (prev == null || !calls(prev, HOOKS, "guardJavassistOp", "(Ljava/lang/String;)V")) {
+                InsnList pre = new InsnList();
+                pre.add(new LdcInsnNode(call.owner + "." + call.name));
+                pre.add(invoke(HOOKS, "guardJavassistOp", "(Ljava/lang/String;)V"));
+                m.instructions.insertBefore(call, pre);
+                changed = true;
+            }
+            if ("javassist/CtClass".equals(call.owner) && "toBytecode".equals(call.name) && "()[B".equals(call.desc)) {
+                AbstractInsnNode next = call.getNext();
+                while (next != null && next.getOpcode() < 0) {
+                    next = next.getNext();
+                }
+                if (next == null || !calls(next, HOOKS, "sanitizeClassBytes", "([B)[B")) {
+                    m.instructions.insert(call, invoke(HOOKS, "sanitizeClassBytes", "([B)[B"));
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+        if (call.getOpcode() == INVOKESTATIC && "java/nio/file/Files".equals(call.owner)) {
+            if ("delete".equals(call.name) && "(Ljava/nio/file/Path;)V".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedFilesDelete", call.desc));
+                return true;
+            }
+            if ("deleteIfExists".equals(call.name) && "(Ljava/nio/file/Path;)Z".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedFilesDeleteIfExists", call.desc));
+                return true;
+            }
+            if ("newOutputStream".equals(call.name)
+                    && "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream;".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedFilesNewOutputStream", call.desc));
+                return true;
+            }
+            if ("newByteChannel".equals(call.name)
+                    && "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/SeekableByteChannel;".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedFilesNewByteChannel", call.desc));
+                return true;
+            }
+            if ("write".equals(call.name)
+                    && "(Ljava/nio/file/Path;[B[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedFilesWrite", call.desc));
+                return true;
+            }
+            if ("move".equals(call.name)
+                    && "(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedFilesMove", call.desc));
+                return true;
+            }
+        }
+        if (call.getOpcode() == INVOKEVIRTUAL && "java/io/File".equals(call.owner)
+                && (("delete".equals(call.name) && "()Z".equals(call.desc))
+                        || ("deleteOnExit".equals(call.name) && "()V".equals(call.desc)))) {
+            return insertStackArgGuard(m, call, false, false, "guardProtectedFileTarget", "(Ljava/lang/Object;)V");
+        }
+        if (call.getOpcode() == INVOKESPECIAL && "java/io/FileOutputStream".equals(call.owner)
+                && "<init>".equals(call.name)) {
+            if ("(Ljava/io/File;)V".equals(call.desc) || "(Ljava/lang/String;)V".equals(call.desc)) {
+                return insertStackArgGuard(m, call, false, false, "guardProtectedFileTarget", "(Ljava/lang/Object;)V");
+            }
+            if ("(Ljava/io/File;Z)V".equals(call.desc) || "(Ljava/lang/String;Z)V".equals(call.desc)) {
+                return insertStackArgGuard(m, call, true, true, "guardProtectedFileTarget", "(Ljava/lang/Object;)V");
+            }
+        }
+        if (call.getOpcode() == INVOKESPECIAL && "java/io/RandomAccessFile".equals(call.owner)
+                && "<init>".equals(call.name)
+                && ("(Ljava/io/File;Ljava/lang/String;)V".equals(call.desc)
+                        || "(Ljava/lang/String;Ljava/lang/String;)V".equals(call.desc))) {
+            return insertStackArgGuard(m, call, true, false,
+                    "guardRandomAccessFile", "(Ljava/lang/Object;Ljava/lang/String;)V");
+        }
+        return false;
+    }
+
     private static boolean guardForeignUnsafeCalls(ClassNode node) {
         if (node == null || isTrustedUnsafeCaller(node.name)) return false;
         boolean modified = false;
@@ -648,6 +796,16 @@ final class NocTransformer implements Opcodes {
                             m.instructions.set(insn, invoke(HOOKS, "guardedUnreflectSetter",
                                     "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Field;)Ljava/lang/invoke/MethodHandle;"));
                             modified = true;
+                        } else if ("findSpecial".equals(call.name)
+                                && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "guardedFindSpecial",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;"));
+                            modified = true;
+                        } else if ("unreflectSpecial".equals(call.name)
+                                && "(Ljava/lang/reflect/Method;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "guardedUnreflectSpecial",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Method;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;"));
+                            modified = true;
                         }
                     } else if (("net/minecraftforge/eventbus/api/IEventBus".equals(call.owner)
                             || "net/minecraftforge/eventbus/EventBus".equals(call.owner))) {
@@ -672,6 +830,8 @@ final class NocTransformer implements Opcodes {
                                     "(Ljava/lang/Object;)V"));
                             modified = true;
                         }
+                    } else {
+                        modified |= guardForeignRuntimeCall(m, call);
                     }
                 }
             }
@@ -1663,7 +1823,9 @@ final class NocTransformer implements Opcodes {
             if (insn instanceof LdcInsnNode ldc && ldc.cst instanceof String s
                     && ("Agent-Class".equals(s) || "Can-Retransform-Classes".equals(s)
                             || "Can-Redefine-Classes".equals(s) || s.contains("InstrumentationImpl")
-                            || s.contains("TransformerManager") || "getAllLoadedClasses0".equals(s))) {
+                            || s.contains("TransformerManager") || "getAllLoadedClasses0".equals(s)
+                            || "loadAgent0".equals(s) || "ALLOW_ATTACH_SELF".equals(s)
+                            || "JNI_GetCreatedJavaVMs".equals(s) || "Agent_OnAttach".equals(s))) {
                 return true;
             }
         }
@@ -1671,7 +1833,9 @@ final class NocTransformer implements Opcodes {
     }
 
     private static boolean isTamperMethod(ClassNode owner, MethodNode m) {
-        if ("cpw/mods/modlauncher/LaunchPluginHandler".equals(owner.superName)) {
+        if ("cpw/mods/modlauncher/LaunchPluginHandler".equals(owner.superName)
+                || "sun/reflect/MagicAccessorImpl".equals(owner.superName)
+                || "jdk/internal/reflect/MagicAccessorImpl".equals(owner.superName)) {
             return true;
         }
         boolean hasInternalUnsafe = false;
@@ -1684,6 +1848,7 @@ final class NocTransformer implements Opcodes {
         boolean hasServiceLookup = false;
         boolean hasLaunchPlugins = false;
         boolean hasPlugins = false;
+        boolean hasAllowedModes = false;
         boolean usesLowLevelHandle = false;
         for (AbstractInsnNode insn : m.instructions) {
             if (insn instanceof LdcInsnNode ldc && ldc.cst instanceof org.objectweb.asm.Type t
@@ -1712,17 +1877,21 @@ final class NocTransformer implements Opcodes {
                     hasLaunchPlugins = true;
                 } else if ("plugins".equals(s)) {
                     hasPlugins = true;
+                } else if ("allowedModes".equals(s)) {
+                    hasAllowedModes = true;
                 }
             } else if (insn instanceof MethodInsnNode call && ("java/lang/invoke/MethodHandle".equals(call.owner)
                     || "java/lang/invoke/VarHandle".equals(call.owner)
                     || "java/lang/invoke/MethodHandles$Lookup".equals(call.owner)
-                    || "sun/misc/Unsafe".equals(call.owner))) {
+                    || "sun/misc/Unsafe".equals(call.owner)
+                    || "jdk/internal/misc/Unsafe".equals(call.owner))) {
                 usesLowLevelHandle = true;
             }
         }
         return (hasInternalUnsafe && !hasModuleConfig && !hasCompletedLayers)
                 || (hasTransformationServicesHandler && hasServiceLookup)
-                || (hasLaunchPlugins && hasPlugins);
+                || (hasLaunchPlugins && hasPlugins)
+                || (hasAllowedModes && usesLowLevelHandle);
     }
 
     private static java.util.Set<String> collectInstrumentationFields(ClassNode node) {
@@ -1800,7 +1969,11 @@ final class NocTransformer implements Opcodes {
                             || "Can-Redefine-Classes".equals(s)
                             || s.contains("InstrumentationImpl")
                             || s.contains("TransformerManager")
-                            || "getAllLoadedClasses0".equals(s)) {
+                            || "getAllLoadedClasses0".equals(s)
+                            || "loadAgent0".equals(s)
+                            || "ALLOW_ATTACH_SELF".equals(s)
+                            || "JNI_GetCreatedJavaVMs".equals(s)
+                            || "Agent_OnAttach".equals(s)) {
                         controllerClass = true;
                         break;
                     }
@@ -3126,6 +3299,12 @@ final class NocTransformer implements Opcodes {
                     changed |= returnVoidMethod(method(node, "loadClassAndCallAgentmain", null,
                             "(Ljava/lang/String;Ljava/lang/String;)V"));
                     changed |= blockAgentMethod(method(node, "loadAgent", null, "(Ljava/lang/String;)V"));
+                    MethodNode startAgent = optionalMethod(node, "loadClassAndStartAgent", "loadClassAndStartAgent",
+                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
+                    if (startAgent != null) {
+                        changed |= guardCallerStack(startAgent, false, false,
+                                "Blocked unauthorized dynamic agent attach");
+                    }
                 }
                 if (postTransformPropKey != null && !postTransformPropKey.isEmpty()) {
                     changed |= protectRemoveTransformer(method(node, "removeTransformer", null,
@@ -3135,6 +3314,36 @@ final class NocTransformer implements Opcodes {
                     changed |= hookInstrumentationTransform(method(node, "transform", null,
                             "(Ljava/lang/Module;Ljava/lang/ClassLoader;Ljava/lang/String;Ljava/lang/Class;Ljava/security/ProtectionDomain;[BZ)[B"),
                             postTransformPropKey);
+                }
+            }
+            case "com/sun/tools/attach/VirtualMachine",
+                 "sun/tools/attach/AttachProviderImpl",
+                 "sun/tools/attach/HotSpotAttachProvider",
+                 "sun/tools/attach/HotSpotVirtualMachine" -> {
+                if (blockAttach) {
+                    for (MethodNode m : node.methods) {
+                        if ((m.access & (ACC_ABSTRACT | ACC_NATIVE)) != 0 || m.instructions.size() == 0) {
+                            continue;
+                        }
+                        if ("attach".equals(m.name)
+                                || "attachVirtualMachine".equals(m.name)
+                                || "loadAgent".equals(m.name)
+                                || "loadAgentLibrary".equals(m.name)
+                                || "loadAgentPath".equals(m.name)) {
+                            changed |= guardCallerStack(m, false, false,
+                                    "Blocked unauthorized dynamic VM attach");
+                        }
+                    }
+                }
+            }
+            case "jdk/internal/loader/NativeLibraries" -> {
+                if (guardExit || blockAttach || postTransformPropKey != null) {
+                    MethodNode unload = optionalMethod(node, "unload", "unload",
+                            "(Ljdk/internal/loader/NativeLibrary;)V");
+                    if (unload != null) {
+                        changed |= guardCallerStack(unload, false, false,
+                                "Blocked unauthorized native library unload");
+                    }
                 }
             }
             default -> {
@@ -3439,6 +3648,10 @@ final class NocTransformer implements Opcodes {
                 new JumpInsnNode(IFNE, loopNext),
                 new VarInsnNode(ALOAD, clsVar),
                 new LdcInsnNode("sun."),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false),
+                new JumpInsnNode(IFNE, loopNext),
+                new VarInsnNode(ALOAD, clsVar),
+                new LdcInsnNode("com.sun.tools.attach."),
                 new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false),
                 new JumpInsnNode(IFNE, loopNext),
                 new VarInsnNode(ALOAD, clsVar),
