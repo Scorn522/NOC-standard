@@ -15,7 +15,9 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.zip.ZipEntry;
@@ -40,6 +42,9 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
     private static volatile boolean registered;
     private static volatile boolean loggedReady;
     private static volatile boolean agentGuardsInstalled;
+    private static final Set<String> NEUTRALIZED_STANDARD_KEYS = ConcurrentHashMap.newKeySet();
+    private static final StackWalker RT_BRIDGE_WALKER =
+            StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
 
     @Override
     public boolean getAsBoolean() {
@@ -132,10 +137,132 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
 
         inst.addTransformer(new NocStandardClassFileTransformer(pristineClasses, postPropKey), false);
         applyInitialJdkGuards(inst, postPropKey);
+        Function<Object[], Integer> rtOps = args -> handleStandardRuntimeOp(inst, args);
+        System.getProperties().put("scorn.noc.standard.rtBridge", rtOps);
         agentGuardsInstalled = true;
         System.setProperty("scorn.noc.standard.agentReady", "true");
         LOGGER.info("Nocturne Standard pure-Java instrumentation guards active");
         return true;
+    }
+
+    private static boolean callerInNocturne() {
+        return RT_BRIDGE_WALKER.walk(frames -> frames
+                .limit(12)
+                .map(StackWalker.StackFrame::getDeclaringClass)
+                .anyMatch(cls -> cls != null && cls.getName().startsWith("scorn.noc.")));
+    }
+
+    private static boolean isProtectedRuntimeTarget(String className) {
+        return className == null || className.isEmpty()
+                || className.startsWith("java.") || className.startsWith("javax.")
+                || className.startsWith("jdk.") || className.startsWith("sun.")
+                || className.startsWith("com.sun.")
+                || className.startsWith("net.minecraft.") || className.startsWith("net.minecraftforge.")
+                || className.startsWith("com.mojang.") || className.startsWith("scorn.noc.")
+                || className.startsWith("cpw.mods.") || className.startsWith("org.objectweb.asm.")
+                || className.startsWith("org.spongepowered.") || className.startsWith("org.slf4j.")
+                || className.startsWith("org.apache.") || className.startsWith("com.google.")
+                || className.startsWith("io.netty.") || className.startsWith("org.lwjgl.");
+    }
+
+    private static int handleStandardRuntimeOp(Instrumentation inst, Object[] args) {
+        if (inst == null || args == null || args.length < 2 || !(args[0] instanceof Integer op)
+                || !callerInNocturne() || !inst.isRetransformClassesSupported()) {
+            return 0;
+        }
+        if (op == 1 && args[1] instanceof Class<?> targetCls) {
+            if (targetCls.isHidden() || targetCls.isInterface() || targetCls.isArray()
+                    || targetCls.isPrimitive() || isProtectedRuntimeTarget(targetCls.getName())
+                    || !inst.isModifiableClass(targetCls)) {
+                return 0;
+            }
+            String methodName = args.length > 2 && args[2] instanceof String s ? s : null;
+            String methodDesc = args.length > 3 && args[3] instanceof String s ? s : null;
+            String key = targetCls.getName() + "#" + (methodName == null ? "*" : methodName + ":" + methodDesc);
+            if (NEUTRALIZED_STANDARD_KEYS.contains(key)) {
+                return 0;
+            }
+            int[] count = {0};
+            ClassFileTransformer oneShot = new ClassFileTransformer() {
+                @Override
+                public byte[] transform(Module module, ClassLoader loader, String className,
+                                        Class<?> cls, ProtectionDomain pd, byte[] bytes) {
+                    if (cls != targetCls || bytes == null || Boolean.TRUE.equals(IN_TRANSFORM.get())) {
+                        return null;
+                    }
+                    IN_TRANSFORM.set(Boolean.TRUE);
+                    try {
+                        byte[] out = NocTransformer.neutralizeLoadedClass(bytes, methodName, methodDesc);
+                        if (out != null) {
+                            count[0] = methodName == null ? 1 : 1;
+                            return out;
+                        }
+                        return null;
+                    } catch (Throwable ignored) {
+                        return null;
+                    } finally {
+                        IN_TRANSFORM.set(Boolean.FALSE);
+                    }
+                }
+            };
+            inst.addTransformer(oneShot, true);
+            try {
+                inst.retransformClasses(targetCls);
+                if (NEUTRALIZED_STANDARD_KEYS.size() < 2048) {
+                    NEUTRALIZED_STANDARD_KEYS.add(key);
+                }
+                return count[0];
+            } catch (Throwable ignored) {
+                return 0;
+            } finally {
+                inst.removeTransformer(oneShot);
+            }
+        }
+        if (op == 2 && args[1] instanceof Class<?>[] candidates) {
+            List<Class<?>> targets = new ArrayList<>();
+            for (Class<?> c : candidates) {
+                if (c != null && !c.isHidden() && !c.isPrimitive() && !c.isArray()
+                        && inst.isModifiableClass(c)
+                        && !c.getName().startsWith("scorn.noc.")) {
+                    targets.add(c);
+                }
+            }
+            if (targets.isEmpty()) {
+                return 0;
+            }
+            int[] healed = {0};
+            ClassFileTransformer oneShot = new ClassFileTransformer() {
+                @Override
+                public byte[] transform(Module module, ClassLoader loader, String className,
+                                        Class<?> cls, ProtectionDomain pd, byte[] bytes) {
+                    if (cls == null || bytes == null || Boolean.TRUE.equals(IN_TRANSFORM.get())) {
+                        return null;
+                    }
+                    IN_TRANSFORM.set(Boolean.TRUE);
+                    try {
+                        byte[] out = NocTransformer.transform(className, bytes, true, null);
+                        if (out != null) {
+                            healed[0]++;
+                        }
+                        return out;
+                    } catch (Throwable ignored) {
+                        return null;
+                    } finally {
+                        IN_TRANSFORM.set(Boolean.FALSE);
+                    }
+                }
+            };
+            inst.addTransformer(oneShot, true);
+            try {
+                inst.retransformClasses(targets.toArray(Class<?>[]::new));
+                return healed[0];
+            } catch (Throwable ignored) {
+                return 0;
+            } finally {
+                inst.removeTransformer(oneShot);
+            }
+        }
+        return 0;
     }
 
     private static void applyInitialJdkGuards(Instrumentation inst, String postPropKey) {
