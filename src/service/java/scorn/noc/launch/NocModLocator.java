@@ -38,36 +38,11 @@ public final class NocModLocator extends AbstractJarFileModLocator {
     private static volatile Boolean noArgEdition;
 
     static boolean isStandardEdition() {
-        Boolean cached = standardEdition;
-        if (cached != null) return cached.booleanValue();
-        boolean result = false;
-        try {
-            byte[] data = resource(NocModLocator.class, "/META-INF/noc/edition.properties");
-            var props = new java.util.Properties();
-            props.load(new ByteArrayInputStream(data));
-            result = "standard".equalsIgnoreCase(props.getProperty("edition", "").trim());
-        } catch (IOException ignored) {
-            result = NocModLocator.class.getResource("/scorn/noc/launch/EarlyBridge.class") == null;
-        }
-        standardEdition = Boolean.valueOf(result);
-        return result;
+        return false;
     }
 
     static boolean isNoArgEdition() {
-        Boolean cached = noArgEdition;
-        if (cached != null) return cached.booleanValue();
-        boolean result = false;
-        try {
-            byte[] data = resource(NocModLocator.class, "/META-INF/noc/edition.properties");
-            var props = new java.util.Properties();
-            props.load(new ByteArrayInputStream(data));
-            result = "noarg".equalsIgnoreCase(props.getProperty("edition", "").trim());
-        } catch (IOException ignored) {
-            result = !isStandardEdition()
-                    && NocModLocator.class.getResource("/scorn/noc/launch/NocRelauncher.class") == null;
-        }
-        noArgEdition = Boolean.valueOf(result);
-        return result;
+        return true;
     }
 
     @Override

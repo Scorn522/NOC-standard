@@ -134,13 +134,6 @@ public final class EarlyBridge {
         }
         byte[] gameBridge = null;
         try {
-            boolean noArg = NocModLocator.isNoArgEdition();
-            if (!noArg) {
-                String preReason = NocRelauncher.preNativeReason(bootstrapEntry);
-                if (preReason != null) {
-                    NocRelauncher.relaunchAndWaitOrExit(gameDirectory, System.mapLibraryName("noc_stage1"), preReason);
-                }
-            }
             byte[] gameBytes = NocModLocator.gamePayloadBytes();
             gameBridge = NocModLocator.bridgeBytes(gameBytes);
             logger().info("Nocturne GAME payload decrypted in-memory bytes={}", gameBytes.length);
@@ -176,22 +169,14 @@ public final class EarlyBridge {
             if (payloadAudit != 3) {
                 throw new IllegalStateException("Nocturne payload digest mismatch audit=" + payloadAudit);
             }
-            String[] protectedNames = noArg
-                    ? new String[]{"EarlyBridge", "EarlyBridge$Endpoint", "NocTransformer",
-                            "NocTransformer$SafeClassWriter", "LaunchPipelineReplay", "NocModLocator",
-                            "NocWindowProvider", "LaunchPipelineGuard",
-                            "LaunchPipelineGuard$IsolatedLaunchPlugin", "NativeEndpoint", "NocMemoryFs",
-                            "NocMemoryFs$Provider", "NocMemoryFs$MemPath",
-                            "NocMemoryFs$MemAttrs", "NocMemoryFs$MemChannel",
-                            "NocMemoryFs$MemDirStream", "NocMemoryFs$MemAttrView",
-                            "cpw.mods.earlyext.EarlyWindowShell", "cpw.mods.earlyext.EarlyLocatorShell"}
-                    : new String[]{"EarlyBridge", "EarlyBridge$Endpoint", "NocTransformer",
-                            "NocTransformer$SafeClassWriter", "LaunchPipelineReplay", "NocModLocator",
-                            "NocWindowProvider", "NocTransformerDiscovery", "LaunchPipelineGuard",
-                            "LaunchPipelineGuard$IsolatedLaunchPlugin", "NocRelauncher", "NativeEndpoint",
-                            "NocMemoryFs", "NocMemoryFs$Provider", "NocMemoryFs$MemPath",
-                            "NocMemoryFs$MemAttrs", "NocMemoryFs$MemChannel",
-                            "NocMemoryFs$MemDirStream", "NocMemoryFs$MemAttrView"};
+            String[] protectedNames = new String[]{"EarlyBridge", "EarlyBridge$Endpoint", "NocTransformer",
+                    "NocTransformer$SafeClassWriter", "LaunchPipelineReplay", "NocModLocator",
+                    "NocWindowProvider", "LaunchPipelineGuard",
+                    "LaunchPipelineGuard$IsolatedLaunchPlugin", "NativeEndpoint", "NocMemoryFs",
+                    "NocMemoryFs$Provider", "NocMemoryFs$MemPath",
+                    "NocMemoryFs$MemAttrs", "NocMemoryFs$MemChannel",
+                    "NocMemoryFs$MemDirStream", "NocMemoryFs$MemAttrView",
+                    "cpw.mods.earlyext.EarlyWindowShell", "cpw.mods.earlyext.EarlyLocatorShell"};
             byte[][] baselines = new byte[protectedNames.length][];
             Class<?>[] protectedClasses = new Class<?>[protectedNames.length];
             for (int index = 0; index < protectedNames.length; index++) {
@@ -202,33 +187,12 @@ public final class EarlyBridge {
                 baselines[index] = NocModLocator.resource(EarlyBridge.class, resPath);
                 protectedClasses[index] = Class.forName(fqcn, false, EarlyBridge.class.getClassLoader());
             }
-            boolean deferWinGuard = !noArg && !fromAgent && System.getProperty("noc.extremeNative") == null
-                    && !"never".equals(NocRelauncher.policy()) && NocRelauncher.relaunchAllowedForDist();
-            if (deferWinGuard) {
-                // Probe foreign hooks/anomalies before arming DR0-DR3 hardware breakpoints on launch #1.
-                System.setProperty("noc.deferWinGuard", "true");
-            }
             int status = installGuard(canonical, protectedClasses, baselines);
             if (status != 0) throw new IllegalStateException("JVMTI guard installation status " + status);
-            if (noArg) {
-                int anomalies = startupAnomalyFlags();
-                if (anomalies != 0) {
-                    logger().warn("Nocturne no-arg native startup observed anomalyFlags={}; staying in-process without relaunch",
-                            anomalies);
-                }
-            } else {
-                String postReason = NocRelauncher.postGuardReason(startupAnomalyFlags());
-                if (postReason != null) {
-                    if (deferWinGuard) {
-                        System.clearProperty("noc.deferWinGuard");
-                    }
-                    shutdownGuardForRelaunch();
-                    NocRelauncher.relaunchAndWaitOrExit(gameDirectory, System.mapLibraryName("noc_stage1"), postReason);
-                }
-                if (deferWinGuard) {
-                    System.clearProperty("noc.deferWinGuard");
-                    releaseDeferredWinGuard();
-                }
+            int anomalies = startupAnomalyFlags();
+            if (anomalies != 0) {
+                logger().warn("Nocturne no-arg native startup observed anomalyFlags={}; staying in-process without relaunch",
+                        anomalies);
             }
             Endpoint candidate = selectEndpoint(canonical);
             report("early-window", candidate, true);
@@ -252,7 +216,7 @@ public final class EarlyBridge {
             LaunchPipelineGuard.protectServiceLayerCatalog();
             endpoint = candidate;
             logger().info("Nocturne hidden ASM/JNI cores installed; mode={} entry={} SERVICE baselines={} services=[{}]",
-                    noArg ? "noarg" : "extreme", bootstrapEntry, protectedNames.length,
+                    "noarg", bootstrapEntry, protectedNames.length,
                     observedServices == null ? "" : observedServices);
         } catch (Throwable error) {
             // Native registration may already be partially complete. Preserve the first failure for later callers.

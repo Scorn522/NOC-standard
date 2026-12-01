@@ -73,12 +73,10 @@ dependencies {
 
 tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
 
-def nocEdition = providers.gradleProperty('nocEdition').getOrElse('extreme').trim().toLowerCase(Locale.ROOT)
-if (!(nocEdition in ['extreme', 'standard', 'noarg'])) {
-    throw new GradleException("Invalid -PnocEdition='${nocEdition}' (expected 'extreme', 'noarg', or 'standard').")
+def nocEdition = providers.gradleProperty('nocEdition').getOrElse('noarg').trim().toLowerCase(Locale.ROOT)
+if (nocEdition != 'noarg') {
+    throw new GradleException("Invalid -PnocEdition='${nocEdition}' on the noarg branch (expected 'noarg').")
 }
-def isStandardEdition = nocEdition == 'standard'
-def isNoArgEdition = nocEdition == 'noarg'
 def editionDir = layout.buildDirectory.dir('generated/edition')
 def editionPropertiesFile = editionDir.map { it.file('META-INF/noc/edition.properties') }
 def nativeCompiler = providers.gradleProperty('nativeCompiler')
@@ -158,13 +156,10 @@ tasks.register('generateEditionProperties') {
 }
 
 def gameJar = tasks.named('jar', Jar) {
-    dependsOn 'generateEditionProperties'
+    dependsOn 'generateEditionProperties', 'generatePortState'
     inputs.property('nocEdition', nocEdition)
     from(editionDir)
-    if (!isStandardEdition) {
-        dependsOn 'generatePortState'
-        from(layout.buildDirectory.dir('generated/port-state'))
-    }
+    from(layout.buildDirectory.dir('generated/port-state'))
     destinationDirectory = layout.buildDirectory.dir('intermediates/noc-game')
     archiveFileName = 'noc-game.jar'
     manifest.attributes('MixinConfigs': 'noc.mixins.json')
@@ -189,14 +184,11 @@ def encryptPayload = { byte[] plain, String domain ->
 }
 
 def encryptedGamePayload = layout.buildDirectory.file('intermediates/noc-game/payload.dat')
-def encryptedServiceRtPayload = layout.buildDirectory.file('intermediates/noc-service/service.dat')
 def encryptedShellPayload = layout.buildDirectory.file('intermediates/noc-service/shell.dat')
 def encryptedNativePayload = layout.buildDirectory.file('intermediates/native/native.dat')
 def encryptedStage1Payload = layout.buildDirectory.file('intermediates/native/stage1.dat')
 def noArgModuleDir = layout.buildDirectory.dir('generated/noarg-module')
 def noArgModuleInfo = noArgModuleDir.map { it.file('module-info.class') }
-def standardModuleDir = layout.buildDirectory.dir('generated/standard-module')
-def standardModuleInfo = standardModuleDir.map { it.file('module-info.class') }
 
 tasks.register('generateNoArgModuleInfo', JavaExec) {
     dependsOn 'compileServiceJava'
@@ -207,17 +199,6 @@ tasks.register('generateNoArgModuleInfo', JavaExec) {
     inputs.property('version', project.version.toString())
     outputs.file(noArgModuleInfo)
     args noArgModuleInfo.get().asFile.absolutePath, project.version.toString(), 'noarg'
-}
-
-tasks.register('generateStandardModuleInfo', JavaExec) {
-    dependsOn 'compileServiceJava'
-    classpath = sourceSets.service.runtimeClasspath
-    mainClass = 'scorn.noc.launch.GenerateNoArgModuleInfo'
-    javaLauncher = javaToolchains.launcherFor(java.toolchain)
-    inputs.files(sourceSets.service.output.classesDirs)
-    inputs.property('version', project.version.toString())
-    outputs.file(standardModuleInfo)
-    args standardModuleInfo.get().asFile.absolutePath, project.version.toString(), 'standard'
 }
 
 tasks.register('packageShellPayload') {
@@ -233,53 +214,6 @@ tasks.register('packageShellPayload') {
         def outFile = encryptedShellPayload.get().asFile
         outFile.parentFile.mkdirs()
         outFile.bytes = encryptPayload(loaderClass.bytes, 'early-shell')
-    }
-}
-
-tasks.register('generateStandardServiceRtSources') {
-    def transformerSrc = file('src/service/java/scorn/noc/launch/NocTransformer.java')
-    def pluginSrc = file('src/service/java/scorn/noc/launch/NocStandardPlugin.java')
-    def replaySrc = file('src/service/java/scorn/noc/launch/LaunchPipelineReplay.java')
-    inputs.files(transformerSrc, pluginSrc, replaySrc)
-    def outRoot = layout.buildDirectory.dir('generated/service-rt/java')
-    outputs.dir(outRoot)
-    doLast {
-        def pkgDir = new File(outRoot.get().asFile, 'scorn/noc/runtime')
-        pkgDir.mkdirs()
-        [transformerSrc, pluginSrc, replaySrc].each { File srcFile ->
-            def relocated = srcFile.getText('UTF-8').replaceFirst(
-                    '(?m)^package\\s+scorn\\.noc\\.launch;',
-                    'package scorn.noc.runtime;')
-            new File(pkgDir, srcFile.name).setText(relocated, 'UTF-8')
-        }
-    }
-}
-
-tasks.named('compileServiceRtJava') {
-    dependsOn 'generateStandardServiceRtSources'
-}
-
-tasks.register('packageServiceRtPayload') {
-    dependsOn 'compileServiceRtJava'
-    def classesDirs = sourceSets.serviceRt.output.classesDirs
-    inputs.files(classesDirs)
-    outputs.file(encryptedServiceRtPayload)
-    doLast {
-        def baos = new ByteArrayOutputStream()
-        new ZipOutputStream(baos).withCloseable { zipOut ->
-            classesDirs.files.each { File rootDir ->
-                if (!rootDir.exists()) return
-                fileTree(rootDir) { include '**/*.class' }.files.sort().each { File clsFile ->
-                    def rel = rootDir.toPath().relativize(clsFile.toPath()).toString().replace('\\', '/')
-                    zipOut.putNextEntry(new ZipEntry(rel))
-                    clsFile.withInputStream { it.transferTo(zipOut) }
-                    zipOut.closeEntry()
-                }
-            }
-        }
-        def outFile = encryptedServiceRtPayload.get().asFile
-        outFile.parentFile.mkdirs()
-        outFile.bytes = encryptPayload(baos.toByteArray(), 'service-rt')
     }
 }
 
@@ -336,106 +270,51 @@ tasks.register('generateIntegrityHeader') {
 def integrityProperties = layout.buildDirectory.file('intermediates/native/integrity.properties')
 tasks.register('packageGamePayload') {
     inputs.property('nocEdition', nocEdition)
-    if (isStandardEdition) {
-        dependsOn 'packagePlainGame', 'generateEditionProperties'
-        inputs.files(packagedGameJar, editionPropertiesFile)
-        outputs.files(encryptedGamePayload, integrityProperties)
-    } else {
-        dependsOn 'packagePlainGame', 'buildNativeBridge', 'buildNativeStage1', 'generateEditionProperties'
-        inputs.files(packagedGameJar, bridgeOutput, stage1Output, editionPropertiesFile)
-        outputs.files(encryptedGamePayload, encryptedNativePayload, encryptedStage1Payload, integrityProperties)
-    }
+    dependsOn 'packagePlainGame', 'buildNativeBridge', 'buildNativeStage1', 'generateEditionProperties'
+    inputs.files(packagedGameJar, bridgeOutput, stage1Output, editionPropertiesFile)
+    outputs.files(encryptedGamePayload, encryptedNativePayload, encryptedStage1Payload, integrityProperties)
     doLast {
         def outputFile = packagedGameJar.get().asFile
         def properties = integrityProperties.get().asFile
         properties.parentFile.mkdirs()
         def digest = { byte[] bytes -> java.util.HexFormat.of().formatHex(MessageDigest.getInstance('SHA-256').digest(bytes)) }
-        if (isStandardEdition) {
-            properties.setText('edition=standard\ngame=' + digest(outputFile.bytes) + '\n', 'UTF-8')
-        } else {
-            properties.setText("edition=${nocEdition}\ngame=" + digest(outputFile.bytes)
-                    + '\nnative=' + digest(bridgeOutput.get().asFile.bytes)
-                    + '\nstage1=' + digest(stage1Output.get().asFile.bytes) + '\n', 'UTF-8')
-        }
+        properties.setText("edition=${nocEdition}\ngame=" + digest(outputFile.bytes)
+                + '\nnative=' + digest(bridgeOutput.get().asFile.bytes)
+                + '\nstage1=' + digest(stage1Output.get().asFile.bytes) + '\n', 'UTF-8')
         def encGameFile = encryptedGamePayload.get().asFile
         encGameFile.parentFile.mkdirs()
         encGameFile.bytes = encryptPayload(outputFile.bytes, 'game-jar')
 
-        if (!isStandardEdition) {
-            def encNativeFile = encryptedNativePayload.get().asFile
-            encNativeFile.parentFile.mkdirs()
-            encNativeFile.bytes = encryptPayload(bridgeOutput.get().asFile.bytes, 'native-bridge')
+        def encNativeFile = encryptedNativePayload.get().asFile
+        encNativeFile.parentFile.mkdirs()
+        encNativeFile.bytes = encryptPayload(bridgeOutput.get().asFile.bytes, 'native-bridge')
 
-            def encStage1File = encryptedStage1Payload.get().asFile
-            encStage1File.parentFile.mkdirs()
-            encStage1File.bytes = encryptPayload(stage1Output.get().asFile.bytes, 'stage1-bridge')
-        }
+        def encStage1File = encryptedStage1Payload.get().asFile
+        encStage1File.parentFile.mkdirs()
+        encStage1File.bytes = encryptPayload(stage1Output.get().asFile.bytes, 'stage1-bridge')
     }
 }
 
 tasks.register('serviceJar', Jar) {
     archiveBaseName = 'noc'
-    archiveClassifier = isStandardEdition ? 'standard' : (isNoArgEdition ? 'noarg' : '')
+    archiveClassifier = 'noarg'
     inputs.property('nocEdition', nocEdition)
-    dependsOn(isStandardEdition
-            ? ['packageGamePayload', 'packageServiceRtPayload', 'generateEditionProperties', 'generateStandardModuleInfo']
-            : (isNoArgEdition
-                    ? ['buildNativeBridge', 'buildNativeStage1', 'packageGamePayload',
-                       'generateEditionProperties', 'generateNoArgModuleInfo', 'packageShellPayload']
-                    : ['buildNativeBridge', 'buildNativeStage1', 'packageGamePayload', 'generateEditionProperties']))
+    dependsOn 'buildNativeBridge', 'buildNativeStage1', 'packageGamePayload',
+            'generateEditionProperties', 'generateNoArgModuleInfo', 'packageShellPayload'
     from(sourceSets.service.output) {
         exclude 'scorn/noc/launch/GeneratePortState*.class',
                 'scorn/noc/launch/GenerateNoArgModuleInfo*.class',
-                'cpw/mods/earlyext/HiddenStage1Loader*.class'
-        if (isStandardEdition) {
-            exclude 'scorn/noc/launch/EarlyBridge*.class',
-                    'scorn/noc/launch/NativeEndpoint*.class',
-                    'scorn/noc/launch/NocRelauncher*.class',
-                    'scorn/noc/launch/NocWindowProvider*.class',
-                    'scorn/noc/launch/NocTransformerDiscovery*.class',
-                    'scorn/noc/launch/NocStandardPlugin*.class',
-                    'scorn/noc/launch/NocTransformer*.class',
-                    'cpw/mods/earlyext/**',
-                    'META-INF/services/**'
-        } else if (isNoArgEdition) {
-            exclude 'scorn/noc/launch/NocStandard*.class',
-                    'scorn/noc/launch/NocRelauncher*.class',
-                    'scorn/noc/launch/NocTransformerDiscovery*.class',
-                    'META-INF/services/**'
-        } else {
-            exclude 'scorn/noc/launch/NocStandard*.class',
-                    'cpw/mods/earlyext/**'
-        }
+                'cpw/mods/earlyext/HiddenStage1Loader*.class',
+                'META-INF/services/**'
     }
-    if (isStandardEdition) {
-        from(standardModuleDir)
-    }
-    if (isNoArgEdition) {
-        from(noArgModuleDir)
-    }
+    from(noArgModuleDir)
     into('META-INF/noc') {
         from(encryptedGamePayload) { rename { 'payload.dat' } }
         from(integrityProperties)
         from(editionPropertiesFile)
-        if (isStandardEdition) {
-            from(encryptedServiceRtPayload) { rename { 'service.dat' } }
-        } else {
-            from(encryptedNativePayload) { rename { 'native.dat' } }
-            from(encryptedStage1Payload) { rename { 'stage1.dat' } }
-            if (isNoArgEdition) {
-                from(encryptedShellPayload) { rename { 'shell.dat' } }
-            }
-        }
-    }
-    if (!isNoArgEdition && !isStandardEdition) {
-        manifest.attributes('Automatic-Module-Name': 'scorn.noc.layerone')
-    }
-    if (isStandardEdition) {
-        manifest.attributes(
-                'Agent-Class': 'scorn.noc.launch.NocStandardAgent',
-                'Can-Redefine-Classes': 'true',
-                'Can-Retransform-Classes': 'true'
-        )
+        from(encryptedNativePayload) { rename { 'native.dat' } }
+        from(encryptedStage1Payload) { rename { 'stage1.dat' } }
+        from(encryptedShellPayload) { rename { 'shell.dat' } }
     }
 }
 
