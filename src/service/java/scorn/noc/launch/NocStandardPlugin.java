@@ -315,9 +315,13 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
         };
         inst.addTransformer(oneShot, true);
         try {
-            inst.retransformClasses(targets.toArray(Class<?>[]::new));
-        } catch (Throwable failure) {
-            LOGGER.warn("Unable to retransform one or more JDK guard classes", failure);
+            for (Class<?> target : targets) {
+                try {
+                    inst.retransformClasses(target);
+                } catch (Throwable failure) {
+                    LOGGER.warn("Unable to retransform JDK guard class {}", target.getName(), failure);
+                }
+            }
         } finally {
             inst.removeTransformer(oneShot);
         }

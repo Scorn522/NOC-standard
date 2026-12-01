@@ -230,6 +230,7 @@ final class NocTransformer implements Opcodes {
             default -> {
                 changed = guardDirectScreenAccess(node);
                 changed |= guardDynamicInstrumentation(node);
+                changed |= guardAlwaysBlockedTamper(node);
                 changed |= guardForeignUnsafeCalls(node);
                 changed |= guardForeignInventoryMutations(node);
                 if ("net/minecraft/client/gui/screens/DeathScreen".equals(name)
@@ -735,11 +736,40 @@ final class NocTransformer implements Opcodes {
                 m.instructions.set(call, invoke(HOOKS, "guardedFilesMove", call.desc));
                 return true;
             }
+            if ("copy".equals(call.name)
+                    && "(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedFilesCopy", call.desc));
+                return true;
+            }
+            if ("writeString".equals(call.name)
+                    && ("(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;".equals(call.desc)
+                            || "(Ljava/nio/file/Path;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;".equals(call.desc))) {
+                m.instructions.set(call, invoke(HOOKS, "guardedFilesWriteString", call.desc));
+                return true;
+            }
         }
-        if (call.getOpcode() == INVOKEVIRTUAL && "java/io/File".equals(call.owner)
-                && (("delete".equals(call.name) && "()Z".equals(call.desc))
-                        || ("deleteOnExit".equals(call.name) && "()V".equals(call.desc)))) {
-            return insertStackArgGuard(m, call, false, false, "guardProtectedFileTarget", "(Ljava/lang/Object;)V");
+        if (call.getOpcode() == INVOKESTATIC && "java/nio/channels/FileChannel".equals(call.owner)
+                && "open".equals(call.name)
+                && ("(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;".equals(call.desc)
+                        || "(Ljava/nio/file/Path;Ljava/util/Set;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/channels/FileChannel;".equals(call.desc))) {
+            m.instructions.set(call, invoke(HOOKS, "guardedFileChannelOpen", call.desc));
+            return true;
+        }
+        if (call.getOpcode() == INVOKESTATIC && "java/nio/file/FileSystems".equals(call.owner)
+                && "newFileSystem".equals(call.name)
+                && "(Ljava/net/URI;Ljava/util/Map;)Ljava/nio/file/FileSystem;".equals(call.desc)) {
+            m.instructions.set(call, invoke(HOOKS, "guardedNewFileSystem", call.desc));
+            return true;
+        }
+        if (call.getOpcode() == INVOKEVIRTUAL && "java/io/File".equals(call.owner)) {
+            if (("delete".equals(call.name) && "()Z".equals(call.desc))
+                    || ("deleteOnExit".equals(call.name) && "()V".equals(call.desc))) {
+                return insertStackArgGuard(m, call, false, false, "guardProtectedFileTarget", "(Ljava/lang/Object;)V");
+            }
+            if ("renameTo".equals(call.name) && "(Ljava/io/File;)Z".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedFileRenameTo", "(Ljava/io/File;Ljava/io/File;)Z"));
+                return true;
+            }
         }
         if (call.getOpcode() == INVOKESPECIAL && "java/io/FileOutputStream".equals(call.owner)
                 && "<init>".equals(call.name)) {
@@ -781,6 +811,11 @@ final class NocTransformer implements Opcodes {
                             m.instructions.set(insn, invoke(HOOKS, "guardedFindVarHandle",
                                     "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;"));
                             modified = true;
+                        } else if ("findStaticVarHandle".equals(call.name)
+                                && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "guardedFindStaticVarHandle",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;"));
+                            modified = true;
                         } else if ("unreflectVarHandle".equals(call.name)
                                 && "(Ljava/lang/reflect/Field;)Ljava/lang/invoke/VarHandle;".equals(call.desc)) {
                             m.instructions.set(insn, invoke(HOOKS, "guardedUnreflectVarHandle",
@@ -789,6 +824,11 @@ final class NocTransformer implements Opcodes {
                         } else if ("findSetter".equals(call.name)
                                 && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;".equals(call.desc)) {
                             m.instructions.set(insn, invoke(HOOKS, "guardedFindSetter",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;"));
+                            modified = true;
+                        } else if ("findStaticSetter".equals(call.name)
+                                && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "guardedFindStaticSetter",
                                     "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;"));
                             modified = true;
                         } else if ("unreflectSetter".equals(call.name)
@@ -1832,10 +1872,52 @@ final class NocTransformer implements Opcodes {
         return false;
     }
 
+    private static boolean isAlwaysBlockedTamperMethod(ClassNode owner, MethodNode m) {
+        if (owner == null || m == null) return false;
+        if ("sun/reflect/MagicAccessorImpl".equals(owner.superName)
+                || "jdk/internal/reflect/MagicAccessorImpl".equals(owner.superName)) {
+            return true;
+        }
+        boolean hasAllowedModes = false;
+        boolean usesLowLevelHandle = false;
+        for (AbstractInsnNode insn : m.instructions) {
+            if (insn instanceof LdcInsnNode ldc && ldc.cst instanceof String s && "allowedModes".equals(s)) {
+                hasAllowedModes = true;
+            } else if (insn instanceof MethodInsnNode call && ("java/lang/invoke/MethodHandle".equals(call.owner)
+                    || "java/lang/invoke/VarHandle".equals(call.owner)
+                    || "java/lang/invoke/MethodHandles$Lookup".equals(call.owner)
+                    || "sun/misc/Unsafe".equals(call.owner)
+                    || "jdk/internal/misc/Unsafe".equals(call.owner))) {
+                usesLowLevelHandle = true;
+            }
+            if (hasAllowedModes && usesLowLevelHandle) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean guardAlwaysBlockedTamper(ClassNode node) {
+        if (node == null || isTrustedUnsafeCaller(node.name)) return false;
+        boolean modified = false;
+        for (MethodNode m : node.methods) {
+            if ("<init>".equals(m.name) || "<clinit>".equals(m.name)
+                    || (m.access & (ACC_ABSTRACT | ACC_NATIVE)) != 0 || m.instructions.size() < 2) {
+                continue;
+            }
+            if (isAlwaysBlockedTamperMethod(node, m)) {
+                modified |= stubMethodDefaultReturn(m);
+            }
+        }
+        if (modified) {
+            LOGGER.info("Nocturne always-tamper guard stubbed targeted methods in class={}", node.name);
+        }
+        return modified;
+    }
+
     private static boolean isTamperMethod(ClassNode owner, MethodNode m) {
         if ("cpw/mods/modlauncher/LaunchPluginHandler".equals(owner.superName)
-                || "sun/reflect/MagicAccessorImpl".equals(owner.superName)
-                || "jdk/internal/reflect/MagicAccessorImpl".equals(owner.superName)) {
+                || isAlwaysBlockedTamperMethod(owner, m)) {
             return true;
         }
         boolean hasInternalUnsafe = false;
@@ -1848,8 +1930,6 @@ final class NocTransformer implements Opcodes {
         boolean hasServiceLookup = false;
         boolean hasLaunchPlugins = false;
         boolean hasPlugins = false;
-        boolean hasAllowedModes = false;
-        boolean usesLowLevelHandle = false;
         for (AbstractInsnNode insn : m.instructions) {
             if (insn instanceof LdcInsnNode ldc && ldc.cst instanceof org.objectweb.asm.Type t
                     && "java/lang/module/Configuration".equals(t.getInternalName())) {
@@ -1877,21 +1957,12 @@ final class NocTransformer implements Opcodes {
                     hasLaunchPlugins = true;
                 } else if ("plugins".equals(s)) {
                     hasPlugins = true;
-                } else if ("allowedModes".equals(s)) {
-                    hasAllowedModes = true;
                 }
-            } else if (insn instanceof MethodInsnNode call && ("java/lang/invoke/MethodHandle".equals(call.owner)
-                    || "java/lang/invoke/VarHandle".equals(call.owner)
-                    || "java/lang/invoke/MethodHandles$Lookup".equals(call.owner)
-                    || "sun/misc/Unsafe".equals(call.owner)
-                    || "jdk/internal/misc/Unsafe".equals(call.owner))) {
-                usesLowLevelHandle = true;
             }
         }
         return (hasInternalUnsafe && !hasModuleConfig && !hasCompletedLayers)
                 || (hasTransformationServicesHandler && hasServiceLookup)
-                || (hasLaunchPlugins && hasPlugins)
-                || (hasAllowedModes && usesLowLevelHandle);
+                || (hasLaunchPlugins && hasPlugins);
     }
 
     private static java.util.Set<String> collectInstrumentationFields(ClassNode node) {

@@ -807,6 +807,63 @@ public final class CombatHooks {
                 || name.startsWith("jdk.internal.misc.");
     }
 
+    private static void reportGuardTriggerIfCombat(String reason, boolean alwaysEscalate) {
+        if (alwaysEscalate || HolderArmor.hasAnyTracked()) {
+            StealthEscalation.onHolderAttacked(reason, 0.0D);
+        }
+    }
+
+    private static boolean isProtectedThread(Thread thread) {
+        if (thread == null) return false;
+        if (HolderArmor.hasAnyTracked()) return true;
+        String name = thread.getName();
+        return name != null && (name.startsWith("Nocturne") || name.startsWith("noc-")
+                || "main".equals(name) || "Render thread".equals(name) || "Server thread".equals(name));
+    }
+
+    private static boolean isProtectedMetaObject(Object target) {
+        if (target instanceof java.lang.invoke.MethodHandles.Lookup
+                || target instanceof java.lang.instrument.Instrumentation) {
+            return true;
+        }
+        if (target instanceof java.lang.reflect.Member member) {
+            Class<?> decl = member.getDeclaringClass();
+            if (decl == null) return false;
+            String declName = decl.getName();
+            return isProtectedSystemMetaClass(declName)
+                    || isProtectedLookupClass(decl)
+                    || "java.lang.Runtime".equals(declName)
+                    || "java.lang.Thread".equals(declName)
+                    || "java.lang.ProcessImpl".equals(declName);
+        }
+        if (target instanceof Thread thread) {
+            return isProtectedThread(thread);
+        }
+        if (target instanceof Module module) {
+            String mName = module.getName();
+            return mName != null && (mName.startsWith("java.") || mName.startsWith("jdk.")
+                    || mName.startsWith("cpw.mods.") || mName.startsWith("fml.")
+                    || mName.startsWith("scorn.noc."));
+        }
+        if (target instanceof ClassLoader cl) {
+            return cl == CombatHooks.class.getClassLoader()
+                    || cl == ClassLoader.getSystemClassLoader()
+                    || cl == ClassLoader.getPlatformClassLoader()
+                    || cl.getClass().getName().startsWith("cpw.mods.modlauncher.");
+        }
+        return target instanceof Class<?> cls && isProtectedSystemMetaClass(cls.getName());
+    }
+
+    private static boolean isSelfTargetObject(Object target) {
+        if (target instanceof Class<?> cls) {
+            return cls.getName().startsWith("scorn.noc.");
+        }
+        if (target instanceof java.lang.reflect.Member member && member.getDeclaringClass() != null) {
+            return member.getDeclaringClass().getName().startsWith("scorn.noc.");
+        }
+        return target.getClass().getName().startsWith("scorn.noc.");
+    }
+
     private static boolean blockUnsafeWrite(Object target, long offset) {
         if (StealthEscalation.isCallerDisarmed()) {
             mark("holder.disarmed_unsafe_write_blocked");
@@ -817,23 +874,17 @@ public final class CombatHooks {
         }
         if (offset >= 0L && offset < 12L && !target.getClass().isArray()) {
             mark("holder.unsafe_header_write_blocked");
-            StealthEscalation.onHolderAttacked("unsafe.klassptr", 0.0D);
+            reportGuardTriggerIfCombat("unsafe.klassptr", isSelfTargetObject(target));
             return true;
         }
-        if (target instanceof java.lang.invoke.MethodHandles.Lookup
-                || target instanceof java.lang.instrument.Instrumentation
-                || target instanceof Thread
-                || target instanceof Module
-                || target instanceof ClassLoader
-                || target instanceof java.lang.reflect.AccessibleObject
-                || (target instanceof Class<?> cls && isProtectedSystemMetaClass(cls.getName()))) {
+        if (isProtectedMetaObject(target)) {
             mark("holder.unsafe_meta_write_blocked");
-            StealthEscalation.onHolderAttacked("unsafe.meta", 0.0D);
+            reportGuardTriggerIfCombat("unsafe.meta", isSelfTargetObject(target));
             return true;
         }
         if (HolderArmor.hasAnyTracked() && HolderArmor.isProtectedWriteTarget(target)) {
             mark("holder.unsafe_write_blocked");
-            StealthEscalation.onHolderAttacked("unsafe.write", 0.0D);
+            reportGuardTriggerIfCombat("unsafe.write", true);
             return true;
         }
         return false;
@@ -1110,7 +1161,23 @@ public final class CombatHooks {
                 || name.startsWith("net.minecraftforge.eventbus.");
     }
 
+    private static boolean isProtectedInternalLookupClass(Class<?> recv) {
+        if (recv == null) return false;
+        String cls = recv.getName();
+        return isProtectedSystemMetaClass(cls)
+                || cls.startsWith("cpw.mods.modlauncher.")
+                || "net.minecraftforge.fml.loading.ModDirTransformerDiscoverer".equals(cls)
+                || "java.lang.module.Configuration".equals(cls);
+    }
+
+    private static boolean isProtectedStaticLookupTarget(Class<?> recv, String fieldName) {
+        return isProtectedInternalLookupClass(recv) || shouldBlockVarHandleField(recv, fieldName);
+    }
+
     private static boolean shouldBlockVarHandleField(Class<?> recv, String fieldName) {
+        if (isProtectedInternalLookupClass(recv)) {
+            return true;
+        }
         if (!isProtectedLookupClass(recv)) return false;
         String cls = recv.getName();
         if (cls.startsWith("scorn.noc.")
@@ -1168,10 +1235,21 @@ public final class CombatHooks {
             throws NoSuchFieldException, IllegalAccessException {
         if (shouldBlockVarHandleField(recv, name)) {
             mark("holder.varhandle_blocked");
-            StealthEscalation.onHolderAttacked("varhandle.find", 0.0D);
+            reportGuardTriggerIfCombat("varhandle.find", recv != null && recv.getName().startsWith("scorn.noc."));
             throw new IllegalAccessException("Nocturne VarHandle access denied");
         }
         return lk.findVarHandle(recv, name, type);
+    }
+
+    public static java.lang.invoke.VarHandle guardedFindStaticVarHandle(
+            java.lang.invoke.MethodHandles.Lookup lk, Class<?> recv, String name, Class<?> type)
+            throws NoSuchFieldException, IllegalAccessException {
+        if (StealthEscalation.isCallerDisarmed() || isProtectedStaticLookupTarget(recv, name)) {
+            mark("holder.static_varhandle_blocked");
+            reportGuardTriggerIfCombat("varhandle.findStatic", recv != null && recv.getName().startsWith("scorn.noc."));
+            throw new IllegalAccessException("Nocturne static VarHandle access denied");
+        }
+        return lk.findStaticVarHandle(recv, name, type);
     }
 
     public static java.lang.invoke.VarHandle guardedUnreflectVarHandle(
@@ -1179,7 +1257,8 @@ public final class CombatHooks {
             throws IllegalAccessException {
         if (f != null && shouldBlockVarHandleField(f.getDeclaringClass(), f.getName())) {
             mark("holder.varhandle_blocked");
-            StealthEscalation.onHolderAttacked("varhandle.unreflect", 0.0D);
+            reportGuardTriggerIfCombat("varhandle.unreflect",
+                    f.getDeclaringClass().getName().startsWith("scorn.noc."));
             throw new IllegalAccessException("Nocturne VarHandle access denied");
         }
         return lk.unreflectVarHandle(f);
@@ -1193,6 +1272,17 @@ public final class CombatHooks {
             throw new IllegalAccessException("Nocturne MethodHandle setter access denied");
         }
         return wrapGuardedSetterHandle(recv, lk.findSetter(recv, name, type));
+    }
+
+    public static java.lang.invoke.MethodHandle guardedFindStaticSetter(
+            java.lang.invoke.MethodHandles.Lookup lk, Class<?> recv, String name, Class<?> type)
+            throws NoSuchFieldException, IllegalAccessException {
+        if (StealthEscalation.isCallerDisarmed() || isProtectedStaticLookupTarget(recv, name)) {
+            mark("holder.static_setter_handle_blocked");
+            reportGuardTriggerIfCombat("mh.findStaticSetter", recv != null && recv.getName().startsWith("scorn.noc."));
+            throw new IllegalAccessException("Nocturne static MethodHandle setter access denied");
+        }
+        return lk.findStaticSetter(recv, name, type);
     }
 
     public static java.lang.invoke.MethodHandle guardedUnreflectSetter(
@@ -1350,7 +1440,7 @@ public final class CombatHooks {
             throws NoSuchMethodException, IllegalAccessException {
         if (StealthEscalation.isCallerDisarmed() || isProtectedSpecialTarget(refc, name)) {
             mark("holder.find_special_blocked");
-            StealthEscalation.onHolderAttacked("mh.findSpecial", 0.0D);
+            reportGuardTriggerIfCombat("mh.findSpecial", refc != null && refc.getName().startsWith("scorn.noc."));
             throw new IllegalAccessException("Nocturne findSpecial access denied");
         }
         return lk.findSpecial(refc, name, type, specialCaller);
@@ -1363,7 +1453,7 @@ public final class CombatHooks {
         String name = m == null ? null : m.getName();
         if (StealthEscalation.isCallerDisarmed() || isProtectedSpecialTarget(recv, name)) {
             mark("holder.unreflect_special_blocked");
-            StealthEscalation.onHolderAttacked("mh.unreflectSpecial", 0.0D);
+            reportGuardTriggerIfCombat("mh.unreflectSpecial", recv != null && recv.getName().startsWith("scorn.noc."));
             throw new IllegalAccessException("Nocturne unreflectSpecial access denied");
         }
         return lk.unreflectSpecial(m, specialCaller);
@@ -1383,11 +1473,17 @@ public final class CombatHooks {
         }
         if (lib == null) return;
         String norm = lib.replace('\\', '/').toLowerCase(java.util.Locale.ROOT).trim();
+        int slash = norm.lastIndexOf('/');
+        String base = slash >= 0 ? norm.substring(slash + 1) : norm;
         if (norm.endsWith(".sys")
-                || "jvm".equals(norm) || norm.endsWith("/jvm.dll") || norm.endsWith("/libjvm.so")
-                || norm.contains("instrument") || norm.contains("attach.dll") || norm.contains("libattach.so")) {
+                || "jvm".equals(base) || "jvm.dll".equals(base)
+                || "libjvm.so".equals(base) || "libjvm.dylib".equals(base)
+                || "instrument".equals(base) || "instrument.dll".equals(base)
+                || "libinstrument.so".equals(base) || "libinstrument.dylib".equals(base)
+                || "attach".equals(base) || "attach.dll".equals(base)
+                || "libattach.so".equals(base) || "libattach.dylib".equals(base)) {
             mark("stealth.native_load_blocked");
-            StealthEscalation.onHolderAttacked("native.load", 0.0D);
+            reportGuardTriggerIfCombat("native.load", false);
             throw new SecurityException("Blocked unauthorized native library load: " + lib);
         }
     }
@@ -1405,7 +1501,7 @@ public final class CombatHooks {
                 || "JVM_FindClassFromBootLoader".equals(sym)
                 || "JVM_SuspendThread".equals(sym)) {
             mark("stealth.jna_symbol_blocked");
-            StealthEscalation.onHolderAttacked("jna.symbol", 0.0D);
+            reportGuardTriggerIfCombat("jna.symbol", false);
             throw new SecurityException("Blocked unauthorized native symbol lookup: " + sym);
         }
     }
@@ -1429,7 +1525,7 @@ public final class CombatHooks {
                 || dot.startsWith("java.") || dot.startsWith("jdk.")
                 || dot.startsWith("sun.") || dot.startsWith("com.sun.tools.attach.")) {
             mark("stealth.javassist_target_blocked");
-            StealthEscalation.onHolderAttacked("javassist.target", 0.0D);
+            reportGuardTriggerIfCombat("javassist.target", dot.startsWith("scorn.noc."));
             throw new SecurityException("Blocked unauthorized Javassist target: " + target);
         }
     }
@@ -1448,22 +1544,36 @@ public final class CombatHooks {
         return null;
     }
 
+    private static String normalizeDiskPath(String rawPath) {
+        if (rawPath == null) return null;
+        String candidate = rawPath;
+        try {
+            candidate = java.nio.file.Path.of(rawPath).normalize().toString();
+        } catch (Throwable ignored) {}
+        return candidate.replace('\\', '/').toLowerCase(java.util.Locale.ROOT);
+    }
+
+    private static boolean isProtectedModPath(String norm) {
+        if (norm == null) return false;
+        return (norm.contains("/mods/") || norm.startsWith("mods/"))
+                && (norm.endsWith(".jar") || norm.endsWith(".jar.disabled") || norm.contains("mods.toml"));
+    }
+
     private static void enforceProtectedDiskWrite(String rawPath) {
         if (StealthEscalation.isCallerDisarmed()) {
             mark("stealth.disarmed_disk_write_blocked");
             throw new SecurityException("Blocked disarmed disk mutation");
         }
         if (rawPath == null) return;
-        String norm = rawPath.replace('\\', '/').toLowerCase(java.util.Locale.ROOT);
+        String norm = normalizeDiskPath(rawPath);
         if (norm.endsWith(".sys")) {
             mark("stealth.driver_write_blocked");
-            StealthEscalation.onHolderAttacked("disk.sys", 0.0D);
+            reportGuardTriggerIfCombat("disk.sys", false);
             throw new SecurityException("Blocked unauthorized driver write: " + rawPath);
         }
-        if ((norm.contains("/mods/") || norm.startsWith("mods/"))
-                && (norm.endsWith(".jar") || norm.contains("mods.toml"))) {
+        if (isProtectedModPath(norm)) {
             mark("stealth.mod_jar_write_blocked");
-            StealthEscalation.onHolderAttacked("disk.modjar", 0.0D);
+            reportGuardTriggerIfCombat("disk.modjar", false);
             throw new SecurityException("Blocked unauthorized mod archive mutation: " + rawPath);
         }
     }
@@ -1478,8 +1588,29 @@ public final class CombatHooks {
         }
     }
 
+    public static boolean guardedFileRenameTo(java.io.File src, java.io.File dst) {
+        enforceProtectedDiskWrite(extractPathString(src));
+        enforceProtectedDiskWrite(extractPathString(dst));
+        return src.renameTo(dst);
+    }
+
     private static boolean hasWriteOpenOption(java.nio.file.OpenOption[] options) {
         if (options == null || options.length == 0) return false;
+        for (java.nio.file.OpenOption opt : options) {
+            if (opt == java.nio.file.StandardOpenOption.WRITE
+                    || opt == java.nio.file.StandardOpenOption.APPEND
+                    || opt == java.nio.file.StandardOpenOption.CREATE
+                    || opt == java.nio.file.StandardOpenOption.CREATE_NEW
+                    || opt == java.nio.file.StandardOpenOption.TRUNCATE_EXISTING
+                    || opt == java.nio.file.StandardOpenOption.DELETE_ON_CLOSE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasWriteOpenOption(java.util.Set<? extends java.nio.file.OpenOption> options) {
+        if (options == null || options.isEmpty()) return false;
         for (java.nio.file.OpenOption opt : options) {
             if (opt == java.nio.file.StandardOpenOption.WRITE
                     || opt == java.nio.file.StandardOpenOption.APPEND
@@ -1523,11 +1654,86 @@ public final class CombatHooks {
         return java.nio.file.Files.write(path, bytes, options);
     }
 
+    public static java.nio.file.Path guardedFilesWriteString(
+            java.nio.file.Path path, CharSequence csq, java.nio.file.OpenOption... options) throws java.io.IOException {
+        enforceProtectedDiskWrite(extractPathString(path));
+        return java.nio.file.Files.writeString(path, csq, options);
+    }
+
+    public static java.nio.file.Path guardedFilesWriteString(
+            java.nio.file.Path path, CharSequence csq, java.nio.charset.Charset cs,
+            java.nio.file.OpenOption... options) throws java.io.IOException {
+        enforceProtectedDiskWrite(extractPathString(path));
+        return java.nio.file.Files.writeString(path, csq, cs, options);
+    }
+
+    public static java.nio.file.Path guardedFilesCopy(
+            java.nio.file.Path source, java.nio.file.Path target, java.nio.file.CopyOption... options)
+            throws java.io.IOException {
+        enforceProtectedDiskWrite(extractPathString(target));
+        return java.nio.file.Files.copy(source, target, options);
+    }
+
     public static java.nio.file.Path guardedFilesMove(
             java.nio.file.Path source, java.nio.file.Path target, java.nio.file.CopyOption... options)
             throws java.io.IOException {
         enforceProtectedDiskWrite(extractPathString(source));
         enforceProtectedDiskWrite(extractPathString(target));
         return java.nio.file.Files.move(source, target, options);
+    }
+
+    public static java.nio.channels.FileChannel guardedFileChannelOpen(
+            java.nio.file.Path path, java.nio.file.OpenOption... options) throws java.io.IOException {
+        if (hasWriteOpenOption(options)) {
+            enforceProtectedDiskWrite(extractPathString(path));
+        }
+        return java.nio.channels.FileChannel.open(path, options);
+    }
+
+    public static java.nio.channels.FileChannel guardedFileChannelOpen(
+            java.nio.file.Path path, java.util.Set<? extends java.nio.file.OpenOption> options,
+            java.nio.file.attribute.FileAttribute<?>... attrs) throws java.io.IOException {
+        if (hasWriteOpenOption(options)) {
+            enforceProtectedDiskWrite(extractPathString(path));
+        }
+        return java.nio.channels.FileChannel.open(path, options, attrs);
+    }
+
+    private static String extractUriFilePath(java.net.URI uri) {
+        if (uri == null) return null;
+        String raw = uri.toString();
+        if (raw.startsWith("jar:")) {
+            raw = raw.substring(4);
+            int bang = raw.indexOf("!/");
+            if (bang >= 0) raw = raw.substring(0, bang);
+        }
+        if (raw.startsWith("file:")) {
+            try {
+                String path = java.net.URI.create(raw).getPath();
+                if (path != null) return path;
+            } catch (Throwable ignored) {}
+        }
+        return raw;
+    }
+
+    public static java.nio.file.FileSystem guardedNewFileSystem(
+            java.net.URI uri, java.util.Map<String, ?> env) throws java.io.IOException {
+        if (StealthEscalation.isCallerDisarmed()) {
+            mark("stealth.disarmed_zipfs_blocked");
+            throw new SecurityException("Blocked disarmed FileSystems.newFileSystem");
+        }
+        if (uri != null) {
+            boolean create = env != null && "true".equalsIgnoreCase(String.valueOf(env.get("create")));
+            String rawPath = extractUriFilePath(uri);
+            String norm = normalizeDiskPath(rawPath);
+            if (create) {
+                enforceProtectedDiskWrite(rawPath);
+            } else if (env != null && !env.isEmpty() && isProtectedModPath(norm)) {
+                mark("stealth.mod_jar_write_blocked");
+                reportGuardTriggerIfCombat("disk.zipfs", false);
+                throw new SecurityException("Blocked unauthorized mod archive FileSystem mount: " + rawPath);
+            }
+        }
+        return java.nio.file.FileSystems.newFileSystem(uri, env);
     }
 }
