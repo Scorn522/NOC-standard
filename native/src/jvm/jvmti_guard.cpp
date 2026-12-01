@@ -238,7 +238,12 @@ bool is_jdk_guard_target(const char* name) {
     return name != nullptr && (std::strcmp(name, "java/lang/Runtime") == 0
             || std::strcmp(name, "java/lang/Thread") == 0
             || std::strcmp(name, "java/lang/ProcessImpl") == 0
-            || std::strcmp(name, "sun/instrument/InstrumentationImpl") == 0);
+            || std::strcmp(name, "sun/instrument/InstrumentationImpl") == 0
+            || std::strcmp(name, "com/sun/tools/attach/VirtualMachine") == 0
+            || std::strcmp(name, "sun/tools/attach/AttachProviderImpl") == 0
+            || std::strcmp(name, "sun/tools/attach/HotSpotAttachProvider") == 0
+            || std::strcmp(name, "sun/tools/attach/HotSpotVirtualMachine") == 0
+            || std::strcmp(name, "jdk/internal/loader/NativeLibraries") == 0);
 }
 
 bool is_readable_memory(const void* ptr, size_t bytes) {
@@ -467,7 +472,8 @@ void JNICALL class_file_load(jvmtiEnv* env, JNIEnv* jni, jclass redefining, jobj
         cflh_heartbeat_ticks.fetch_add(1, std::memory_order_release);
         return;
     }
-    if (!is_in_class_hook() && env == runtime && loader == nullptr && name != nullptr
+    if (!is_in_class_hook() && env == runtime && name != nullptr
+            && (loader == nullptr || std::strstr(name, "tools/attach/") != nullptr)
             && jdk_guard_method != nullptr && transform_host != nullptr
             && length > 0 && bytes != nullptr && output_length != nullptr && output != nullptr && *output == nullptr
             && !jni->ExceptionCheck() && is_jdk_guard_target(name)) {
@@ -1029,22 +1035,30 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
     if (!game_audited.exchange(true)) {
         jvmtiError error = repair_loaded_game_hooks(jni);
         if (error != JVMTI_ERROR_NONE) guard_error.store(error);
+        {
+            std::lock_guard<std::mutex> lock(protected_game_mutex);
+            for (jclass cls : protected_game_classes) {
+                hotspot::pin_klass_vtable(jni, runtime, cls);
+            }
+        }
+        hotspot::pin_klass_vtable(jni, runtime, host);
         const auto gl = platform::snapshot_gl_metrics();
+        const auto hs_after_pin = hotspot::snapshot_metrics();
         std::fprintf(stdout,
                 "Nocturne late guard SERVICE=%zu baselineWrites=%u repairStatus=%d hiddenJNI=3/3"
                 " vmStructs=%u/%u dispatch=%s inline=%u(healed=%u) envs=%u muted=%u stripped=%u attach=%u portHeals=%u"
                 " diskRec=%u shadowHeals=%u hiddenUnflags=%u"
-                " klassRestores=%u klassSwaps=%u vtable=%u bpHits=%u glHooks=%u(heals=%u)"
+                " klassRestores=%u klassSwaps=%u vtable=%u vtHeals=%u bpHits=%u glHooks=%u(heals=%u)"
                 " text=%s ntdll=%s directSyscall=%u tacticalHits=%llu drHits=%llu blocked=%llu armedThreads=%u watchdog=%s\n",
                 service_baselines.size(), service_replacements.load(), guard_error.load(),
-                hs_check.resolved_fields, hs_check.vm_struct_count,
-                hs_check.dispatch_intact ? "intact" : "tampered",
-                hs_check.inline_probes, hs_check.inline_healed_count,
-                hs_check.env_count, hs_check.muted_envs, hs_check.stripped_envs,
-                hs_check.attach_detected ? 1U : 0U, port_field_heals.load(),
-                hs_check.disk_recoveries, hs_check.shadow_table_heals, hs_check.hidden_unflags,
-                hs_check.klass_restores, hs_check.klass_swaps,
-                hs_check.vtable_redirects, hs_check.bp_hits,
+                hs_after_pin.resolved_fields, hs_after_pin.vm_struct_count,
+                hs_after_pin.dispatch_intact ? "intact" : "tampered",
+                hs_after_pin.inline_probes, hs_after_pin.inline_healed_count,
+                hs_after_pin.env_count, hs_after_pin.muted_envs, hs_after_pin.stripped_envs,
+                hs_after_pin.attach_detected ? 1U : 0U, port_field_heals.load(),
+                hs_after_pin.disk_recoveries, hs_after_pin.shadow_table_heals, hs_after_pin.hidden_unflags,
+                hs_after_pin.klass_restores, hs_after_pin.klass_swaps,
+                hs_after_pin.vtable_redirects, hs_after_pin.vtable_heals, hs_after_pin.bp_hits,
                 gl.module_hooks, gl.iat_heals,
                 wg_check.text_intact ? "intact" : "tampered",
                 wg_check.ntdll_intact ? "intact" : "tampered",

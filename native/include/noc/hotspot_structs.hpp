@@ -78,6 +78,7 @@ struct HotSpotMetrics {
     std::uint32_t klass_restores{0};
     std::uint32_t klass_swaps{0};
     std::uint32_t vtable_redirects{0};
+    std::uint32_t vtable_heals{0};
     std::uint32_t method_entry_redirects{0};
     std::uint32_t bp_hits{0};
     std::uintptr_t jvm_base{0};
@@ -163,6 +164,12 @@ int pin_compiled_method(JNIEnv* jni, jmethodID mid);
 // When restore_cleared_code is false (background watchdog), tracks natural JVM tier upgrades and heals
 // live nmethod prologue/_from_compiled_entry tampers without resurrecting swept/uncommon-trap zombies.
 int verify_and_heal_pinned_methods(bool restore_cleared_code = false);
+
+// Snapshots protected class InstanceKlass vtable slots (Method* pointers, immune to JIT tiering).
+int pin_klass_vtable(JNIEnv* jni, jvmtiEnv* env, jclass cls);
+
+// Verifies all pinned InstanceKlass vtables and restores tampered Method* slots; returns heal count.
+int verify_and_heal_pinned_vtables();
 
 // Resolves the live heap address (oop + VM field offset) for a jfieldID on a live Java object.
 std::uintptr_t resolve_oop_field_addr(JNIEnv* jni, jobject obj, jfieldID fid);

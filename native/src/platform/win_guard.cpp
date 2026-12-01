@@ -1102,25 +1102,49 @@ void arm_all_process_threads() {
     }
 }
 
-void snapshot_ntdll_stubs(HMODULE ntdll) {
-    ntdll_baselines.clear();
-    if (ntdll == nullptr) return;
-    static constexpr const char* kStubNames[] = {
-        "NtProtectVirtualMemory",
-        "NtWriteVirtualMemory",
-        "NtSetContextThread",
-        "NtGetContextThread",
-        "NtQueueApcThread",
-        "NtTerminateThread"
-    };
-    for (const char* name : kStubNames) {
-        const auto addr = reinterpret_cast<std::uintptr_t>(GetProcAddress(ntdll, name));
+void snapshot_export_stubs(HMODULE mod, const char* const* names, std::size_t count) {
+    if (mod == nullptr || names == nullptr) return;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto addr = reinterpret_cast<std::uintptr_t>(GetProcAddress(mod, names[i]));
         if (is_readable_ptr(addr, 16)) {
             NtdllStubBaseline stub{};
             stub.address = addr;
             std::memcpy(stub.bytes.data(), reinterpret_cast<const void*>(addr), stub.bytes.size());
             ntdll_baselines.push_back(stub);
         }
+    }
+}
+
+void snapshot_ntdll_stubs(HMODULE ntdll) {
+    ntdll_baselines.clear();
+    if (ntdll == nullptr) return;
+    static constexpr const char* kNtdllStubNames[] = {
+        "NtProtectVirtualMemory",
+        "NtWriteVirtualMemory",
+        "NtSetContextThread",
+        "NtGetContextThread",
+        "NtSuspendThread",
+        "NtResumeThread",
+        "NtOpenThread",
+        "NtQueryInformationThread",
+        "NtQueueApcThread",
+        "NtTerminateThread"
+    };
+    snapshot_export_stubs(ntdll, kNtdllStubNames, sizeof(kNtdllStubNames) / sizeof(kNtdllStubNames[0]));
+
+    static constexpr const char* kWin32ThreadStubs[] = {
+        "SuspendThread",
+        "SetThreadContext",
+        "GetThreadContext"
+    };
+    HMODULE kernelbase = GetModuleHandleA("kernelbase.dll");
+    HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
+    if (kernelbase != nullptr) {
+        snapshot_export_stubs(kernelbase, kWin32ThreadStubs,
+                sizeof(kWin32ThreadStubs) / sizeof(kWin32ThreadStubs[0]));
+    } else if (kernel32 != nullptr) {
+        snapshot_export_stubs(kernel32, kWin32ThreadStubs,
+                sizeof(kWin32ThreadStubs) / sizeof(kWin32ThreadStubs[0]));
     }
 }
 

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstring>
 #include <mutex>
+#include <utility>
 #include <vector>
 #include <windows.h>
 
@@ -1432,6 +1433,7 @@ void audit_hotspot_state(jvmtiEnv* primary_env, jvmtiEnv* weaver_env, jvmtiEnv* 
             reinforce_trapped_klasses(jni, active);
         }
     }
+    verify_and_heal_pinned_vtables();
 }
 
 void audit_hotspot_background() {
@@ -1466,14 +1468,17 @@ void audit_hotspot_background() {
         }
     }
     verify_and_heal_pinned_methods(false);
+    verify_and_heal_pinned_vtables();
 }
 
 std::atomic<std::uint64_t> atomic_klass_restores{0};
+std::atomic<std::uint64_t> atomic_vtable_heals{0};
 
 HotSpotMetrics snapshot_metrics() {
     std::lock_guard<std::mutex> lock(state_mutex);
     HotSpotMetrics copy = metrics;
     copy.klass_restores += static_cast<std::uint32_t>(atomic_klass_restores.load(std::memory_order_relaxed));
+    copy.vtable_heals += static_cast<std::uint32_t>(atomic_vtable_heals.load(std::memory_order_relaxed));
     return copy;
 }
 
@@ -2310,6 +2315,83 @@ int verify_and_heal_pinned_methods(bool restore_cleared_code) {
     }
     if (healed > 0) {
         pinned_nmethod_heals.fetch_add(static_cast<std::uint32_t>(healed), std::memory_order_relaxed);
+    }
+    return healed;
+}
+
+namespace {
+
+struct PinnedVtableSlot {
+    std::uintptr_t slot_addr{0};
+    std::uintptr_t expected_method{0};
+};
+
+struct PinnedVtable {
+    std::uintptr_t ik{0};
+    std::vector<PinnedVtableSlot> slots;
+};
+
+std::vector<PinnedVtable> pinned_vtables;
+
+}  // namespace
+
+int pin_klass_vtable(JNIEnv* jni, jvmtiEnv* env, jclass cls) {
+    if (jni == nullptr || env == nullptr || cls == nullptr) return 0;
+    if (metrics.instance_klass_size == 0 || metrics.klass_vtable_len_offset < 0) return 0;
+    const std::uintptr_t ik = resolve_instance_klass_for_jclass(jni, env, cls);
+    if (ik == 0) return 0;
+    std::int32_t vtable_len = 0;
+    if (!read_safe(ik + static_cast<std::uintptr_t>(metrics.klass_vtable_len_offset), &vtable_len)
+            || vtable_len <= 0 || vtable_len > 4096) {
+        return 0;
+    }
+    const std::uintptr_t vtable_base = ik + static_cast<std::uintptr_t>(metrics.instance_klass_size);
+    if (!is_readable_range(vtable_base, static_cast<std::size_t>(vtable_len) * sizeof(void*))) {
+        return 0;
+    }
+
+    std::vector<PinnedVtableSlot> slots;
+    slots.reserve(static_cast<std::size_t>(vtable_len));
+    for (std::int32_t i = 0; i < vtable_len; ++i) {
+        const std::uintptr_t slot_addr = vtable_base + static_cast<std::uintptr_t>(i) * sizeof(void*);
+        std::uintptr_t method_ptr = 0;
+        if (read_safe(slot_addr, &method_ptr) && method_ptr >= 0x10000
+                && is_readable_range(method_ptr, 64)) {
+            slots.push_back({slot_addr, method_ptr});
+        }
+    }
+    if (slots.empty()) return 0;
+
+    std::lock_guard<std::mutex> lock(pin_mutex);
+    for (auto& existing : pinned_vtables) {
+        if (existing.ik == ik) {
+            existing.slots = std::move(slots);
+            return static_cast<int>(existing.slots.size());
+        }
+    }
+    pinned_vtables.push_back({ik, std::move(slots)});
+    return static_cast<int>(pinned_vtables.back().slots.size());
+}
+
+int verify_and_heal_pinned_vtables() {
+    std::lock_guard<std::mutex> lock(pin_mutex);
+    int healed = 0;
+    for (const auto& pv : pinned_vtables) {
+        if (!is_readable_range(pv.ik, 64)) continue;
+        for (const auto& slot : pv.slots) {
+            std::uintptr_t cur = 0;
+            if (!read_safe(slot.slot_addr, &cur) || cur == slot.expected_method) continue;
+            if (!is_readable_range(slot.expected_method, 64)
+                    || !is_writable_range(slot.slot_addr, sizeof(void*))) {
+                continue;
+            }
+            InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(slot.slot_addr),
+                    reinterpret_cast<PVOID>(slot.expected_method));
+            ++healed;
+        }
+    }
+    if (healed > 0) {
+        atomic_vtable_heals.fetch_add(static_cast<std::uint64_t>(healed), std::memory_order_relaxed);
     }
     return healed;
 }
