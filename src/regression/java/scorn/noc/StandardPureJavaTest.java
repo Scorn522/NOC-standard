@@ -57,12 +57,18 @@ public final class StandardPureJavaTest {
             virtualSpec("java/lang/invoke/MethodHandles$Lookup", "findVarHandle",
                     "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;",
                     "scorn/noc/CombatHooks.guardedFindVarHandle(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;"),
+            virtualSpec("java/lang/invoke/MethodHandles$Lookup", "findStaticVarHandle",
+                    "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;",
+                    "scorn/noc/CombatHooks.guardedFindStaticVarHandle(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;"),
             virtualSpec("java/lang/invoke/MethodHandles$Lookup", "unreflectVarHandle",
                     "(Ljava/lang/reflect/Field;)Ljava/lang/invoke/VarHandle;",
                     "scorn/noc/CombatHooks.guardedUnreflectVarHandle(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Field;)Ljava/lang/invoke/VarHandle;"),
             virtualSpec("java/lang/invoke/MethodHandles$Lookup", "findSetter",
                     "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
                     "scorn/noc/CombatHooks.guardedFindSetter(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;"),
+            virtualSpec("java/lang/invoke/MethodHandles$Lookup", "findStaticSetter",
+                    "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                    "scorn/noc/CombatHooks.guardedFindStaticSetter(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;"),
             virtualSpec("java/lang/invoke/MethodHandles$Lookup", "unreflectSetter",
                     "(Ljava/lang/reflect/Field;)Ljava/lang/invoke/MethodHandle;",
                     "scorn/noc/CombatHooks.guardedUnreflectSetter(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Field;)Ljava/lang/invoke/MethodHandle;"),
@@ -103,8 +109,22 @@ public final class StandardPureJavaTest {
                     "scorn/noc/CombatHooks.guardedFilesNewOutputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream;"),
             staticSpec("java/nio/file/Files", "write", "(Ljava/nio/file/Path;[B[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
                     "scorn/noc/CombatHooks.guardedFilesWrite(Ljava/nio/file/Path;[B[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;"),
+            staticSpec("java/nio/file/Files", "copy",
+                    "(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;",
+                    "scorn/noc/CombatHooks.guardedFilesCopy(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;"),
+            staticSpec("java/nio/file/Files", "writeString",
+                    "(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                    "scorn/noc/CombatHooks.guardedFilesWriteString(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;"),
+            staticSpec("java/nio/channels/FileChannel", "open",
+                    "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;",
+                    "scorn/noc/CombatHooks.guardedFileChannelOpen(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;"),
+            staticSpec("java/nio/file/FileSystems", "newFileSystem",
+                    "(Ljava/net/URI;Ljava/util/Map;)Ljava/nio/file/FileSystem;",
+                    "scorn/noc/CombatHooks.guardedNewFileSystem(Ljava/net/URI;Ljava/util/Map;)Ljava/nio/file/FileSystem;"),
             virtualSpec("java/io/File", "delete", "()Z",
-                    "scorn/noc/CombatHooks.guardProtectedFileTarget(Ljava/lang/Object;)V")
+                    "scorn/noc/CombatHooks.guardProtectedFileTarget(Ljava/lang/Object;)V"),
+            virtualSpec("java/io/File", "renameTo", "(Ljava/io/File;)Z",
+                    "scorn/noc/CombatHooks.guardedFileRenameTo(Ljava/io/File;Ljava/io/File;)Z")
     );
 
     public static void main(String[] args) throws Throwable {
@@ -438,11 +458,11 @@ public final class StandardPureJavaTest {
                     "Missing SecurityException throw in " + c[0] + "." + c[1]);
         }
 
-        // MagicAccessorImpl subclass neutralization (requires standardGuards enabled)
+        // MagicAccessorImpl subclass neutralization works even when standardGuards == false
         var sgField = Class.forName("scorn.noc.launch.NocTransformer").getDeclaredField("standardGuards");
         sgField.setAccessible(true);
         boolean prevStandardGuards = sgField.getBoolean(null);
-        sgField.setBoolean(null, true);
+        sgField.setBoolean(null, false);
         try {
             ClassWriter magicCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
             magicCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/hostile/MagicBypass", null,
@@ -462,14 +482,14 @@ public final class StandardPureJavaTest {
             mMv.visitEnd();
             magicCw.visitEnd();
             byte[] neutralizedMagic = transformViaNoc("com/example/hostile/MagicBypass", magicCw.toByteArray());
-            check(neutralizedMagic != null, "MagicAccessorImpl subclass should be rewritten");
+            check(neutralizedMagic != null, "MagicAccessorImpl subclass should be rewritten when standardGuards=false");
             check(collectCalls(neutralizedMagic, "poke", "()Z").isEmpty(),
                     "MagicAccessorImpl subclass method should be stripped/stubbed");
         } finally {
             sgField.setBoolean(null, prevStandardGuards);
         }
 
-        // 2) Unsafe low-offset object header (klassptr) & Lookup meta write protection
+        // 2) Unsafe low-offset object header (klassptr) & scoped Member/Lookup meta write protection
         var unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
         unsafeField.setAccessible(true);
         Object unsafe = unsafeField.get(null);
@@ -484,7 +504,21 @@ public final class StandardPureJavaTest {
         check(sample.value() == 77 && holderBox[0] == 99,
                 "Header sample must stay intact and normal array write must still work");
 
-        // 3) findSpecial / NativeLibrary / JNA / Javassist / File target checks
+        Method blockUnsafeMethod = CombatHooks.class.getDeclaredMethod("blockUnsafeWrite", Object.class, long.class);
+        blockUnsafeMethod.setAccessible(true);
+        ClassWriter plainCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        plainCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/thirdparty/PlainBean", null, "java/lang/Object", null);
+        plainCw.visitField(Opcodes.ACC_PRIVATE, "secret", "I", null, 0).visitEnd();
+        plainCw.visitEnd();
+        Class<?> plainBeanCls = defineBytes("com.example.thirdparty.PlainBean", plainCw.toByteArray());
+        java.lang.reflect.Field benignField = plainBeanCls.getDeclaredField("secret");
+        java.lang.reflect.Field protectedField = CombatHooks.class.getDeclaredField("UNSAFE_DISPATCH");
+        check(Boolean.FALSE.equals(blockUnsafeMethod.invoke(null, benignField, 12L)),
+                "Benign non-protected Member must not be blocked at offset >= 12");
+        check(Boolean.TRUE.equals(blockUnsafeMethod.invoke(null, protectedField, 12L)),
+                "Protected CombatHooks Member must be blocked");
+
+        // 3) findSpecial / findStaticVarHandle / NativeLibrary / JNA / Javassist / File target checks
         boolean specialBlocked = false;
         try {
             CombatHooks.guardedFindSpecial(MethodHandles.lookup(), Thread.class, "stop",
@@ -494,10 +528,26 @@ public final class StandardPureJavaTest {
         }
         check(specialBlocked, "guardedFindSpecial should deny Thread target");
 
+        for (Class<?> protectedStaticCls : new Class<?>[]{
+                Class.forName("jdk.internal.loader.NativeLibraries"),
+                java.lang.module.Configuration.class}) {
+            boolean blockedStaticVh = false;
+            try {
+                CombatHooks.guardedFindStaticVarHandle(MethodHandles.lookup(), protectedStaticCls,
+                        "modules", Set.class);
+            } catch (IllegalAccessException expected) {
+                blockedStaticVh = true;
+            }
+            check(blockedStaticVh, "guardedFindStaticVarHandle did not block " + protectedStaticCls.getName());
+        }
+
         CombatHooks.guardNativeLibraryLoad("kernel32");
+        CombatHooks.guardNativeLibraryLoad("music_instrument.dll");
         CombatHooks.guardJnaSymbolLookup("GetCurrentProcessId");
         CombatHooks.guardJavassistTarget("com.example.NormalModHelper");
         CombatHooks.guardProtectedFileTarget("config/my-mod.toml");
+        expectSecurityBlock(() -> CombatHooks.guardNativeLibraryLoad("instrument.dll"), "instrument.dll load");
+        expectSecurityBlock(() -> CombatHooks.guardNativeLibraryLoad("C:/jdk/bin/instrument.dll"), "bin/instrument.dll load");
         expectSecurityBlock(() -> CombatHooks.guardNativeLibraryLoad("C:/Temp/evil.sys"), ".sys load");
         expectSecurityBlock(() -> CombatHooks.guardNativeLibraryLoad("jvm"), "jvm native load");
         expectSecurityBlock(() -> CombatHooks.guardJnaSymbolLookup("JNI_GetCreatedJavaVMs"), "JNI_GetCreatedJavaVMs");
@@ -505,10 +555,24 @@ public final class StandardPureJavaTest {
         expectSecurityBlock(() -> CombatHooks.guardJavassistTarget("net.minecraft.world.entity.LivingEntity"),
                 "Javassist MC target");
         expectSecurityBlock(() -> CombatHooks.guardProtectedFileTarget("D:/MC/mods/other-mod.jar"), "mods jar write");
+        expectSecurityBlock(() -> CombatHooks.guardProtectedFileTarget("D:/MC/config/../mods/other.jar"),
+                "normalized mods jar traversal write");
+        expectSecurityBlock(() -> CombatHooks.guardedFileRenameTo(
+                new java.io.File("D:/MC/mods/a.jar"), new java.io.File("D:/MC/mods/a.jar.disabled")),
+                "mods jar renameTo disabled");
         expectSecurityBlock(() -> CombatHooks.guardRandomAccessFile("D:/MC/mods/noc-0.1.4.jar", "rw"),
                 "RandomAccessFile rw mods jar");
         CombatHooks.guardRandomAccessFile("D:/MC/mods/noc-0.1.4.jar", "r");
         expectSecurityBlock(() -> CombatHooks.guardProtectedFileTarget("C:/Windows/Temp/k.sys"), "sys file write");
+        expectSecurityBlock(() -> {
+            try {
+                CombatHooks.guardedNewFileSystem(
+                        java.net.URI.create("jar:file:/D:/MC/mods/other.jar!/"),
+                        java.util.Map.of("create", "true"));
+            } catch (java.io.IOException e) {
+                throw new RuntimeException(e);
+            }
+        }, "zipfs newFileSystem create on mods jar");
     }
 
     private static Class<?> buildHiddenHolderClass(Object target) throws Throwable {
