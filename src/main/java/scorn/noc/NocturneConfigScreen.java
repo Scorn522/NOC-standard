@@ -40,7 +40,7 @@ final class NocturneConfigScreen extends Screen {
     }
 
     @Override
-    protected void init() {
+    public void init() {
         int centerX = this.width / 2;
         int rowWidth = Math.min(320, this.width - 40);
         int leftX = centerX - rowWidth / 2;
@@ -277,12 +277,12 @@ final class NocturneConfigScreen extends Screen {
         }
 
         @Override
-        protected void updateMessage() {
+        public void updateMessage() {
             this.setMessage(this.labelFactory.apply(snappedValue()));
         }
 
         @Override
-        protected void applyValue() {
+        public void applyValue() {
             this.onChanged.accept(snappedValue());
             this.updateMessage();
         }
