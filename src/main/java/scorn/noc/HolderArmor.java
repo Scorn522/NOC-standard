@@ -1248,10 +1248,14 @@ final class HolderArmor {
     }
 
     static boolean guardGameMode(Entity entity, GameType mode) {
-        if (mode != GameType.SPECTATOR || !isGuardedHolder(entity)) return false;
-        boolean fromCommand = CALLER_WALKER.walk(s -> s.anyMatch(f -> f.getClassName().endsWith(".GameModeCommand")));
+        if ((mode != GameType.SPECTATOR && mode != GameType.ADVENTURE) || !isGuardedHolder(entity)) return false;
+        boolean fromCommand = CALLER_WALKER.walk(s -> s.anyMatch(f ->
+                f.getClassName().endsWith(".GameModeCommand")
+                        || "net.minecraft.server.players.PlayerList".equals(f.getClassName())));
         if (fromCommand) return false;
-        CombatHooks.mark("holder.gamemode_spectator_blocked");
+        CombatHooks.mark(mode == GameType.SPECTATOR
+                ? "holder.gamemode_spectator_blocked"
+                : "holder.gamemode_adventure_blocked");
         StealthEscalation.onHolderAttacked("player.setGameMode", 0.0D);
         return true;
     }

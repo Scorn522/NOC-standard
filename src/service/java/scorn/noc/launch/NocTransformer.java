@@ -120,6 +120,7 @@ final class NocTransformer implements Opcodes {
             "net/minecraft/network/protocol/game/ClientboundPlayerCombatKillPacket",
             "net/minecraft/server/MinecraftServer",
             "net/minecraft/client/MouseHandler",
+            "net/minecraft/client/KeyMapping",
             "net/minecraft/client/renderer/GameRenderer",
             "net/minecraft/client/player/LocalPlayer",
             "net/minecraft/client/multiplayer/MultiPlayerGameMode"};
@@ -222,6 +223,7 @@ final class NocTransformer implements Opcodes {
             case "net/minecraft/network/protocol/game/ClientboundPlayerCombatKillPacket" -> clientCombatKillPacket(node);
             case "net/minecraft/server/MinecraftServer" -> minecraftServer(node);
             case "net/minecraft/client/MouseHandler" -> mouseHandler(node);
+            case "net/minecraft/client/KeyMapping" -> keyMapping(node);
             case "net/minecraft/client/renderer/GameRenderer" -> gameRenderer(node);
             case "net/minecraft/client/player/LocalPlayer" -> localPlayer(node);
             case "net/minecraft/client/multiplayer/MultiPlayerGameMode" -> multiPlayerGameMode(node);
@@ -354,6 +356,18 @@ final class NocTransformer implements Opcodes {
         MethodNode setPosRaw = optionalMethod(node, "setPosRaw", "m_20343_", "(DDD)V");
         if (setPosRaw != null) {
             guard(setPosRaw, null, "guardFinitePosition", "(" + ENTITY + "DDD)Z", RETURN,
+                    new VarInsnNode(ALOAD, 0), new VarInsnNode(DLOAD, 1),
+                    new VarInsnNode(DLOAD, 3), new VarInsnNode(DLOAD, 5));
+        }
+        MethodNode absMoveTo = optionalMethod(node, "absMoveTo", "m_19890_", "(DDDFF)V");
+        if (absMoveTo != null) {
+            guard(absMoveTo, null, "guardFinitePosition", "(" + ENTITY + "DDD)Z", RETURN,
+                    new VarInsnNode(ALOAD, 0), new VarInsnNode(DLOAD, 1),
+                    new VarInsnNode(DLOAD, 3), new VarInsnNode(DLOAD, 5));
+        }
+        MethodNode moveTo = optionalMethod(node, "moveTo", "m_7678_", "(DDDFF)V");
+        if (moveTo != null) {
+            guard(moveTo, null, "guardFinitePosition", "(" + ENTITY + "DDD)Z", RETURN,
                     new VarInsnNode(ALOAD, 0), new VarInsnNode(DLOAD, 1),
                     new VarInsnNode(DLOAD, 3), new VarInsnNode(DLOAD, 5));
         }
@@ -541,21 +555,26 @@ final class NocTransformer implements Opcodes {
     private static String matchUnsafeWrapperDesc(String methodName, String desc) {
         if (desc == null || !desc.startsWith("(Ljava/lang/Object;J")) return null;
         return switch (methodName) {
-            case "putObject", "putObjectVolatile", "putOrderedObject",
-                 "putReference", "putReferenceVolatile", "putReferenceRelease" ->
-                    "(Ljava/lang/Object;Ljava/lang/Object;JLjava/lang/Object;)V".equals(
-                            "(Ljava/lang/Object;" + desc.substring(1))
+            case "putObject", "putObjectVolatile", "putOrderedObject", "putObjectOpaque",
+                 "putReference", "putReferenceVolatile", "putReferenceRelease", "putReferenceOpaque" ->
+                    "(Ljava/lang/Object;JLjava/lang/Object;)V".equals(desc)
                             ? "(Ljava/lang/Object;Ljava/lang/Object;JLjava/lang/Object;)V" : null;
-            case "putFloat", "putFloatVolatile" ->
+            case "putFloat", "putFloatVolatile", "putFloatOpaque" ->
                     "(Ljava/lang/Object;JF)V".equals(desc) ? "(Ljava/lang/Object;Ljava/lang/Object;JF)V" : null;
-            case "putInt", "putIntVolatile", "putOrderedInt", "putIntRelease" ->
+            case "putInt", "putIntVolatile", "putOrderedInt", "putIntRelease", "putIntOpaque" ->
                     "(Ljava/lang/Object;JI)V".equals(desc) ? "(Ljava/lang/Object;Ljava/lang/Object;JI)V" : null;
-            case "putBoolean", "putBooleanVolatile" ->
+            case "putBoolean", "putBooleanVolatile", "putBooleanOpaque" ->
                     "(Ljava/lang/Object;JZ)V".equals(desc) ? "(Ljava/lang/Object;Ljava/lang/Object;JZ)V" : null;
-            case "putDouble", "putDoubleVolatile" ->
+            case "putDouble", "putDoubleVolatile", "putDoubleOpaque" ->
                     "(Ljava/lang/Object;JD)V".equals(desc) ? "(Ljava/lang/Object;Ljava/lang/Object;JD)V" : null;
-            case "putLong", "putLongVolatile", "putOrderedLong", "putLongRelease" ->
+            case "putLong", "putLongVolatile", "putOrderedLong", "putLongRelease", "putLongOpaque" ->
                     "(Ljava/lang/Object;JJ)V".equals(desc) ? "(Ljava/lang/Object;Ljava/lang/Object;JJ)V" : null;
+            case "putByte", "putByteVolatile", "putByteOpaque" ->
+                    "(Ljava/lang/Object;JB)V".equals(desc) ? "(Ljava/lang/Object;Ljava/lang/Object;JB)V" : null;
+            case "putShort", "putShortVolatile", "putShortOpaque" ->
+                    "(Ljava/lang/Object;JS)V".equals(desc) ? "(Ljava/lang/Object;Ljava/lang/Object;JS)V" : null;
+            case "putChar", "putCharVolatile", "putCharOpaque" ->
+                    "(Ljava/lang/Object;JC)V".equals(desc) ? "(Ljava/lang/Object;Ljava/lang/Object;JC)V" : null;
             case "compareAndSwapObject", "compareAndSetReference" ->
                     "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z".equals(desc)
                             ? "(Ljava/lang/Object;Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z" : null;
@@ -565,12 +584,30 @@ final class NocTransformer implements Opcodes {
             case "compareAndSwapLong", "compareAndSetLong" ->
                     "(Ljava/lang/Object;JJJ)Z".equals(desc)
                             ? "(Ljava/lang/Object;Ljava/lang/Object;JJJ)Z" : null;
+            case "compareAndExchangeObject", "compareAndExchangeReference" ->
+                    "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;".equals(desc)
+                            ? "(Ljava/lang/Object;Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" : null;
+            case "compareAndExchangeInt" ->
+                    "(Ljava/lang/Object;JII)I".equals(desc)
+                            ? "(Ljava/lang/Object;Ljava/lang/Object;JII)I" : null;
+            case "compareAndExchangeLong" ->
+                    "(Ljava/lang/Object;JJJ)J".equals(desc)
+                            ? "(Ljava/lang/Object;Ljava/lang/Object;JJJ)J" : null;
             case "getAndSetObject", "getAndSetReference" ->
                     "(Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;".equals(desc)
                             ? "(Ljava/lang/Object;Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;" : null;
-            case "getAndSetInt" ->
+            case "getAndSetInt", "getAndAddInt" ->
                     "(Ljava/lang/Object;JI)I".equals(desc)
                             ? "(Ljava/lang/Object;Ljava/lang/Object;JI)I" : null;
+            case "getAndSetLong", "getAndAddLong" ->
+                    "(Ljava/lang/Object;JJ)J".equals(desc)
+                            ? "(Ljava/lang/Object;Ljava/lang/Object;JJ)J" : null;
+            case "copyMemory" ->
+                    "(Ljava/lang/Object;JLjava/lang/Object;JJ)V".equals(desc)
+                            ? "(Ljava/lang/Object;Ljava/lang/Object;JLjava/lang/Object;JJ)V" : null;
+            case "setMemory" ->
+                    "(Ljava/lang/Object;JJB)V".equals(desc)
+                            ? "(Ljava/lang/Object;Ljava/lang/Object;JJB)V" : null;
             default -> null;
         };
     }
@@ -587,6 +624,29 @@ final class NocTransformer implements Opcodes {
                         String mappedDesc = matchUnsafeWrapperDesc(call.name, call.desc);
                         if (mappedDesc != null) {
                             m.instructions.set(insn, invoke(HOOKS, "unsafe_" + call.name, mappedDesc));
+                            modified = true;
+                        }
+                    } else if (call.getOpcode() == INVOKEVIRTUAL
+                            && "java/lang/invoke/MethodHandles$Lookup".equals(call.owner)) {
+                        if ("findVarHandle".equals(call.name)
+                                && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "guardedFindVarHandle",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;"));
+                            modified = true;
+                        } else if ("unreflectVarHandle".equals(call.name)
+                                && "(Ljava/lang/reflect/Field;)Ljava/lang/invoke/VarHandle;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "guardedUnreflectVarHandle",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Field;)Ljava/lang/invoke/VarHandle;"));
+                            modified = true;
+                        } else if ("findSetter".equals(call.name)
+                                && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "guardedFindSetter",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;"));
+                            modified = true;
+                        } else if ("unreflectSetter".equals(call.name)
+                                && "(Ljava/lang/reflect/Field;)Ljava/lang/invoke/MethodHandle;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "guardedUnreflectSetter",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Field;)Ljava/lang/invoke/MethodHandle;"));
                             modified = true;
                         }
                     } else if (("net/minecraftforge/eventbus/api/IEventBus".equals(call.owner)
@@ -874,6 +934,13 @@ final class NocTransformer implements Opcodes {
         MethodNode releaseMouse = optionalMethod(node, "releaseMouse", "m_91602_", "()V");
         if (releaseMouse != null) {
             guard(releaseMouse, "holder.mouse_release.woven", "guardMouseRelease", "()Z", RETURN);
+        }
+    }
+
+    private static void keyMapping(ClassNode node) {
+        MethodNode releaseAll = optionalMethod(node, "releaseAll", "m_90831_", "()V");
+        if (releaseAll != null) {
+            guard(releaseAll, "holder.key_release.woven", "guardKeyReleaseAll", "()Z", RETURN);
         }
     }
 
@@ -1966,17 +2033,65 @@ final class NocTransformer implements Opcodes {
         return true;
     }
 
+    private static boolean isPreservedIdentityMethod(String name) {
+        return "<init>".equals(name) || "<clinit>".equals(name)
+                || "equals".equals(name) || "hashCode".equals(name)
+                || "toString".equals(name) || "clone".equals(name) || "finalize".equals(name)
+                || "getId".equals(name) || "m_19879_".equals(name)
+                || "getUUID".equals(name) || "m_20148_".equals(name)
+                || "getStringUUID".equals(name) || "m_20149_".equals(name)
+                || "level".equals(name) || "m_9236_".equals(name)
+                || "getType".equals(name) || "m_6095_".equals(name)
+                || "getRemovalReason".equals(name) || "m_146911_".equals(name)
+                || "position".equals(name) || "m_20182_".equals(name)
+                || "getBoundingBox".equals(name) || "m_20191_".equals(name)
+                || "getEntityData".equals(name) || "m_20088_".equals(name)
+                || "getName".equals(name) || "m_7755_".equals(name)
+                || "getDisplayName".equals(name) || "m_5446_".equals(name);
+    }
+
+    private static boolean stubDeadQueryTrue(MethodNode m) {
+        if (m == null || !"()Z".equals(m.desc) || (m.access & (ACC_ABSTRACT | ACC_NATIVE)) != 0) {
+            return false;
+        }
+        m.instructions.clear();
+        m.tryCatchBlocks = new ArrayList<>();
+        m.localVariables = null;
+        m.visibleLocalVariableAnnotations = null;
+        m.invisibleLocalVariableAnnotations = null;
+        m.instructions.add(new InsnNode(ICONST_1));
+        m.instructions.add(new InsnNode(IRETURN));
+        return true;
+    }
+
     public static byte[] neutralizeLoadedClass(byte[] source) {
+        return neutralizeLoadedClass(source, null, null);
+    }
+
+    public static byte[] neutralizeLoadedClass(byte[] source, String targetMethodName, String targetMethodDesc) {
         if (source == null || source.length < 16) return null;
         ClassNode node = new ClassNode();
         new ClassReader(source).accept(node, 0);
         boolean modified = false;
         for (MethodNode m : node.methods) {
-            if ("<init>".equals(m.name) || "<clinit>".equals(m.name)
-                    || (m.access & (ACC_ABSTRACT | ACC_NATIVE)) != 0 || m.instructions.size() < 2) {
+            if ((m.access & (ACC_ABSTRACT | ACC_NATIVE)) != 0 || m.instructions.size() < 2) {
                 continue;
             }
-            modified |= stubMethodDefaultReturn(m);
+            if (targetMethodName != null) {
+                if (!targetMethodName.equals(m.name)
+                        || (targetMethodDesc != null && !targetMethodDesc.equals(m.desc))) {
+                    continue;
+                }
+                if ("<init>".equals(m.name) || "<clinit>".equals(m.name)) continue;
+            } else if (isPreservedIdentityMethod(m.name)) {
+                continue;
+            }
+            if ("isRemoved".equals(m.name) || "m_213877_".equals(m.name)
+                    || "isDeadOrDying".equals(m.name) || "m_21224_".equals(m.name)) {
+                modified |= stubDeadQueryTrue(m);
+            } else {
+                modified |= stubMethodDefaultReturn(m);
+            }
         }
         if (!modified) return null;
         ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
