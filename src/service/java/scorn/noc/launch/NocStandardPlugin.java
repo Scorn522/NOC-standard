@@ -280,17 +280,26 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
         return 0;
     }
 
+    private static boolean isProtectedJdkInternalName(String internalName) {
+        return "java/lang/Runtime".equals(internalName)
+                || "java/lang/Thread".equals(internalName)
+                || "java/lang/ProcessImpl".equals(internalName)
+                || "sun/instrument/InstrumentationImpl".equals(internalName)
+                || "com/sun/tools/attach/VirtualMachine".equals(internalName)
+                || "sun/tools/attach/AttachProviderImpl".equals(internalName)
+                || "sun/tools/attach/HotSpotAttachProvider".equals(internalName)
+                || "sun/tools/attach/HotSpotVirtualMachine".equals(internalName)
+                || "jdk/internal/loader/NativeLibraries".equals(internalName);
+    }
+
     private static void applyInitialJdkGuards(Instrumentation inst, String postPropKey) {
         if (!inst.isRetransformClassesSupported()) {
             return;
         }
-        List<Class<?>> targets = new ArrayList<>(3);
+        List<Class<?>> targets = new ArrayList<>(8);
         for (Class<?> loaded : inst.getAllLoadedClasses()) {
             String name = loaded.getName();
-            if (("java.lang.Runtime".equals(name)
-                    || "java.lang.ProcessImpl".equals(name)
-                    || "sun.instrument.InstrumentationImpl".equals(name))
-                    && inst.isModifiableClass(loaded)) {
+            if (isProtectedJdkInternalName(name.replace('.', '/')) && inst.isModifiableClass(loaded)) {
                 targets.add(loaded);
             }
         }
@@ -301,7 +310,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             @Override
             public byte[] transform(Module module, ClassLoader loader, String className,
                                     Class<?> cls, ProtectionDomain pd, byte[] bytes) {
-                return NocTransformer.guardJdkClass(className, bytes, false, false, postPropKey);
+                return NocTransformer.guardJdkClass(className, bytes, true, true, postPropKey);
             }
         };
         inst.addTransformer(oneShot, true);
@@ -393,10 +402,8 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             if (className == null || classfileBuffer == null || Boolean.TRUE.equals(IN_TRANSFORM.get())) {
                 return null;
             }
-            if ("java/lang/ProcessImpl".equals(className)
-                    || "java/lang/Runtime".equals(className)
-                    || "sun/instrument/InstrumentationImpl".equals(className)) {
-                return NocTransformer.guardJdkClass(className, classfileBuffer, false, false, postPropKey);
+            if (isProtectedJdkInternalName(className)) {
+                return NocTransformer.guardJdkClass(className, classfileBuffer, true, true, postPropKey);
             }
             if (className.startsWith("scorn/noc/launch/") || className.startsWith("scorn/noc/runtime/")) {
                 return null;

@@ -2445,19 +2445,28 @@ final class StealthEscalation {
     private static final StackWalker EVENTBUS_CALLER_WALKER =
             StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
 
+    private static boolean hasDisarmedCallerOnStack(int skipFrames, int limit) {
+        if (!hasDisarmedPrefixes()) return false;
+        return EVENTBUS_CALLER_WALKER.walk(frames -> frames
+                .skip(skipFrames)
+                .limit(limit)
+                .map(StackWalker.StackFrame::getDeclaringClass)
+                .anyMatch(caller -> caller != null
+                        && !isSystemOrEnginePackage(caller.getName())
+                        && isDisarmedClassFast(caller)));
+    }
+
+    static boolean isCallerDisarmed() {
+        return hasDisarmedCallerOnStack(2, 6);
+    }
+
     static boolean shouldBlockEventBusRegistration(Object listener) {
         if (!hasDisarmedPrefixes() || listener == null) return false;
         Class<?> cls = (listener instanceof Class<?> c) ? c : listener.getClass();
         if (!isSystemOrEnginePackage(cls.getName()) && isDisarmedClassFast(cls)) {
             return true;
         }
-        return EVENTBUS_CALLER_WALKER.walk(frames -> frames
-                .skip(2)
-                .limit(4)
-                .map(StackWalker.StackFrame::getDeclaringClass)
-                .anyMatch(caller -> caller != null
-                        && !isSystemOrEnginePackage(caller.getName())
-                        && isDisarmedClassFast(caller)));
+        return hasDisarmedCallerOnStack(3, 4);
     }
 
     static void onHolderAttacked(String reason, double payload) {

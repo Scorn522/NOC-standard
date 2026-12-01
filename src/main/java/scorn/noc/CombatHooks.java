@@ -796,11 +796,42 @@ public final class CombatHooks {
     private static final ConcurrentHashMap<String, java.lang.invoke.MethodHandle> UNSAFE_DISPATCH =
             new ConcurrentHashMap<>();
 
-    private static boolean blockUnsafeWrite(Object target) {
-        if (target == null || !HolderArmor.hasAnyTracked()) {
+    private static boolean isProtectedSystemMetaClass(String name) {
+        return name.startsWith("scorn.noc.")
+                || name.startsWith("java.lang.invoke.")
+                || name.startsWith("java.lang.instrument.")
+                || name.startsWith("sun.instrument.")
+                || name.startsWith("sun.tools.attach.")
+                || name.startsWith("com.sun.tools.attach.")
+                || name.startsWith("jdk.internal.loader.")
+                || name.startsWith("jdk.internal.misc.");
+    }
+
+    private static boolean blockUnsafeWrite(Object target, long offset) {
+        if (StealthEscalation.isCallerDisarmed()) {
+            mark("holder.disarmed_unsafe_write_blocked");
+            return true;
+        }
+        if (target == null) {
             return false;
         }
-        if (HolderArmor.isProtectedWriteTarget(target)) {
+        if (offset >= 0L && offset < 12L && !target.getClass().isArray()) {
+            mark("holder.unsafe_header_write_blocked");
+            StealthEscalation.onHolderAttacked("unsafe.klassptr", 0.0D);
+            return true;
+        }
+        if (target instanceof java.lang.invoke.MethodHandles.Lookup
+                || target instanceof java.lang.instrument.Instrumentation
+                || target instanceof Thread
+                || target instanceof Module
+                || target instanceof ClassLoader
+                || target instanceof java.lang.reflect.AccessibleObject
+                || (target instanceof Class<?> cls && isProtectedSystemMetaClass(cls.getName()))) {
+            mark("holder.unsafe_meta_write_blocked");
+            StealthEscalation.onHolderAttacked("unsafe.meta", 0.0D);
+            return true;
+        }
+        if (HolderArmor.hasAnyTracked() && HolderArmor.isProtectedWriteTarget(target)) {
             mark("holder.unsafe_write_blocked");
             StealthEscalation.onHolderAttacked("unsafe.write", 0.0D);
             return true;
@@ -828,55 +859,55 @@ public final class CombatHooks {
     }
 
     private static void unsafePutObj(Object u, String m, Object o, long off, Object v) throws Throwable {
-        if (u == null || blockUnsafeWrite(o)) return;
+        if (u == null || blockUnsafeWrite(o, off)) return;
         resolveUnsafeVirtual(u, m, java.lang.invoke.MethodType.methodType(void.class,
                 Object.class, long.class, Object.class)).invokeExact(u, o, off, v);
     }
 
     private static void unsafePutF(Object u, String m, Object o, long off, float v) throws Throwable {
-        if (u == null || blockUnsafeWrite(o)) return;
+        if (u == null || blockUnsafeWrite(o, off)) return;
         resolveUnsafeVirtual(u, m, java.lang.invoke.MethodType.methodType(void.class,
                 Object.class, long.class, float.class)).invokeExact(u, o, off, v);
     }
 
     private static void unsafePutI(Object u, String m, Object o, long off, int v) throws Throwable {
-        if (u == null || blockUnsafeWrite(o)) return;
+        if (u == null || blockUnsafeWrite(o, off)) return;
         resolveUnsafeVirtual(u, m, java.lang.invoke.MethodType.methodType(void.class,
                 Object.class, long.class, int.class)).invokeExact(u, o, off, v);
     }
 
     private static void unsafePutZ(Object u, String m, Object o, long off, boolean v) throws Throwable {
-        if (u == null || blockUnsafeWrite(o)) return;
+        if (u == null || blockUnsafeWrite(o, off)) return;
         resolveUnsafeVirtual(u, m, java.lang.invoke.MethodType.methodType(void.class,
                 Object.class, long.class, boolean.class)).invokeExact(u, o, off, v);
     }
 
     private static void unsafePutD(Object u, String m, Object o, long off, double v) throws Throwable {
-        if (u == null || blockUnsafeWrite(o)) return;
+        if (u == null || blockUnsafeWrite(o, off)) return;
         resolveUnsafeVirtual(u, m, java.lang.invoke.MethodType.methodType(void.class,
                 Object.class, long.class, double.class)).invokeExact(u, o, off, v);
     }
 
     private static void unsafePutJ(Object u, String m, Object o, long off, long v) throws Throwable {
-        if (u == null || blockUnsafeWrite(o)) return;
+        if (u == null || blockUnsafeWrite(o, off)) return;
         resolveUnsafeVirtual(u, m, java.lang.invoke.MethodType.methodType(void.class,
                 Object.class, long.class, long.class)).invokeExact(u, o, off, v);
     }
 
     private static void unsafePutB(Object u, String m, Object o, long off, byte v) throws Throwable {
-        if (u == null || blockUnsafeWrite(o)) return;
+        if (u == null || blockUnsafeWrite(o, off)) return;
         resolveUnsafeVirtual(u, m, java.lang.invoke.MethodType.methodType(void.class,
                 Object.class, long.class, byte.class)).invokeExact(u, o, off, v);
     }
 
     private static void unsafePutS(Object u, String m, Object o, long off, short v) throws Throwable {
-        if (u == null || blockUnsafeWrite(o)) return;
+        if (u == null || blockUnsafeWrite(o, off)) return;
         resolveUnsafeVirtual(u, m, java.lang.invoke.MethodType.methodType(void.class,
                 Object.class, long.class, short.class)).invokeExact(u, o, off, v);
     }
 
     private static void unsafePutC(Object u, String m, Object o, long off, char v) throws Throwable {
-        if (u == null || blockUnsafeWrite(o)) return;
+        if (u == null || blockUnsafeWrite(o, off)) return;
         resolveUnsafeVirtual(u, m, java.lang.invoke.MethodType.methodType(void.class,
                 Object.class, long.class, char.class)).invokeExact(u, o, off, v);
     }
@@ -925,58 +956,58 @@ public final class CombatHooks {
     }
 
     public static boolean unsafe_compareAndSwapObject(Object u, Object o, long off, Object e, Object v) throws Throwable {
-        if (u == null || blockUnsafeWrite(o)) return false;
+        if (u == null || blockUnsafeWrite(o, off)) return false;
         return (boolean) resolveUnsafeVirtual(u, "compareAndSwapObject", java.lang.invoke.MethodType.methodType(
                 boolean.class, Object.class, long.class, Object.class, Object.class)).invokeExact(u, o, off, e, v);
     }
 
     public static boolean unsafe_compareAndSetReference(Object u, Object o, long off, Object e, Object v) throws Throwable {
-        if (u == null || blockUnsafeWrite(o)) return false;
+        if (u == null || blockUnsafeWrite(o, off)) return false;
         return (boolean) resolveUnsafeVirtual(u, "compareAndSetReference", java.lang.invoke.MethodType.methodType(
                 boolean.class, Object.class, long.class, Object.class, Object.class)).invokeExact(u, o, off, e, v);
     }
 
     public static boolean unsafe_compareAndSwapInt(Object u, Object o, long off, int e, int v) throws Throwable {
-        if (u == null || blockUnsafeWrite(o)) return false;
+        if (u == null || blockUnsafeWrite(o, off)) return false;
         return (boolean) resolveUnsafeVirtual(u, "compareAndSwapInt", java.lang.invoke.MethodType.methodType(
                 boolean.class, Object.class, long.class, int.class, int.class)).invokeExact(u, o, off, e, v);
     }
 
     public static boolean unsafe_compareAndSetInt(Object u, Object o, long off, int e, int v) throws Throwable {
-        if (u == null || blockUnsafeWrite(o)) return false;
+        if (u == null || blockUnsafeWrite(o, off)) return false;
         return (boolean) resolveUnsafeVirtual(u, "compareAndSetInt", java.lang.invoke.MethodType.methodType(
                 boolean.class, Object.class, long.class, int.class, int.class)).invokeExact(u, o, off, e, v);
     }
 
     public static boolean unsafe_compareAndSwapLong(Object u, Object o, long off, long e, long v) throws Throwable {
-        if (u == null || blockUnsafeWrite(o)) return false;
+        if (u == null || blockUnsafeWrite(o, off)) return false;
         return (boolean) resolveUnsafeVirtual(u, "compareAndSwapLong", java.lang.invoke.MethodType.methodType(
                 boolean.class, Object.class, long.class, long.class, long.class)).invokeExact(u, o, off, e, v);
     }
 
     public static boolean unsafe_compareAndSetLong(Object u, Object o, long off, long e, long v) throws Throwable {
-        if (u == null || blockUnsafeWrite(o)) return false;
+        if (u == null || blockUnsafeWrite(o, off)) return false;
         return (boolean) resolveUnsafeVirtual(u, "compareAndSetLong", java.lang.invoke.MethodType.methodType(
                 boolean.class, Object.class, long.class, long.class, long.class)).invokeExact(u, o, off, e, v);
     }
 
     public static Object unsafe_compareAndExchangeObject(Object u, Object o, long off, Object e, Object v) throws Throwable {
         if (u == null) return null;
-        if (blockUnsafeWrite(o)) return unsafeGetCurrentObj(u, o, off);
+        if (blockUnsafeWrite(o, off)) return unsafeGetCurrentObj(u, o, off);
         return resolveUnsafeVirtual(u, "compareAndExchangeObject", java.lang.invoke.MethodType.methodType(
                 Object.class, Object.class, long.class, Object.class, Object.class)).invokeExact(u, o, off, e, v);
     }
 
     public static Object unsafe_compareAndExchangeReference(Object u, Object o, long off, Object e, Object v) throws Throwable {
         if (u == null) return null;
-        if (blockUnsafeWrite(o)) return unsafeGetCurrentObj(u, o, off);
+        if (blockUnsafeWrite(o, off)) return unsafeGetCurrentObj(u, o, off);
         return resolveUnsafeVirtual(u, "compareAndExchangeReference", java.lang.invoke.MethodType.methodType(
                 Object.class, Object.class, long.class, Object.class, Object.class)).invokeExact(u, o, off, e, v);
     }
 
     public static int unsafe_compareAndExchangeInt(Object u, Object o, long off, int e, int v) throws Throwable {
         if (u == null) return 0;
-        if (blockUnsafeWrite(o)) {
+        if (blockUnsafeWrite(o, off)) {
             return (int) resolveUnsafeVirtual(u, "getInt", java.lang.invoke.MethodType.methodType(
                     int.class, Object.class, long.class)).invokeExact(u, o, off);
         }
@@ -986,7 +1017,7 @@ public final class CombatHooks {
 
     public static long unsafe_compareAndExchangeLong(Object u, Object o, long off, long e, long v) throws Throwable {
         if (u == null) return 0L;
-        if (blockUnsafeWrite(o)) {
+        if (blockUnsafeWrite(o, off)) {
             return (long) resolveUnsafeVirtual(u, "getLong", java.lang.invoke.MethodType.methodType(
                     long.class, Object.class, long.class)).invokeExact(u, o, off);
         }
@@ -996,21 +1027,21 @@ public final class CombatHooks {
 
     public static Object unsafe_getAndSetObject(Object u, Object o, long off, Object v) throws Throwable {
         if (u == null) return null;
-        if (blockUnsafeWrite(o)) return unsafeGetCurrentObj(u, o, off);
+        if (blockUnsafeWrite(o, off)) return unsafeGetCurrentObj(u, o, off);
         return resolveUnsafeVirtual(u, "getAndSetObject", java.lang.invoke.MethodType.methodType(
                 Object.class, Object.class, long.class, Object.class)).invokeExact(u, o, off, v);
     }
 
     public static Object unsafe_getAndSetReference(Object u, Object o, long off, Object v) throws Throwable {
         if (u == null) return null;
-        if (blockUnsafeWrite(o)) return unsafeGetCurrentObj(u, o, off);
+        if (blockUnsafeWrite(o, off)) return unsafeGetCurrentObj(u, o, off);
         return resolveUnsafeVirtual(u, "getAndSetReference", java.lang.invoke.MethodType.methodType(
                 Object.class, Object.class, long.class, Object.class)).invokeExact(u, o, off, v);
     }
 
     public static int unsafe_getAndSetInt(Object u, Object o, long off, int v) throws Throwable {
         if (u == null) return 0;
-        if (blockUnsafeWrite(o)) {
+        if (blockUnsafeWrite(o, off)) {
             return (int) resolveUnsafeVirtual(u, "getInt", java.lang.invoke.MethodType.methodType(
                     int.class, Object.class, long.class)).invokeExact(u, o, off);
         }
@@ -1020,7 +1051,7 @@ public final class CombatHooks {
 
     public static int unsafe_getAndAddInt(Object u, Object o, long off, int delta) throws Throwable {
         if (u == null) return 0;
-        if (blockUnsafeWrite(o)) {
+        if (blockUnsafeWrite(o, off)) {
             return (int) resolveUnsafeVirtual(u, "getInt", java.lang.invoke.MethodType.methodType(
                     int.class, Object.class, long.class)).invokeExact(u, o, off);
         }
@@ -1030,7 +1061,7 @@ public final class CombatHooks {
 
     public static long unsafe_getAndSetLong(Object u, Object o, long off, long v) throws Throwable {
         if (u == null) return 0L;
-        if (blockUnsafeWrite(o)) {
+        if (blockUnsafeWrite(o, off)) {
             return (long) resolveUnsafeVirtual(u, "getLong", java.lang.invoke.MethodType.methodType(
                     long.class, Object.class, long.class)).invokeExact(u, o, off);
         }
@@ -1040,7 +1071,7 @@ public final class CombatHooks {
 
     public static long unsafe_getAndAddLong(Object u, Object o, long off, long delta) throws Throwable {
         if (u == null) return 0L;
-        if (blockUnsafeWrite(o)) {
+        if (blockUnsafeWrite(o, off)) {
             return (long) resolveUnsafeVirtual(u, "getLong", java.lang.invoke.MethodType.methodType(
                     long.class, Object.class, long.class)).invokeExact(u, o, off);
         }
@@ -1049,14 +1080,14 @@ public final class CombatHooks {
     }
 
     public static void unsafe_copyMemory(Object u, Object srcBase, long srcOff, Object destBase, long destOff, long bytes) throws Throwable {
-        if (u == null || blockUnsafeWrite(destBase)) return;
+        if (u == null || blockUnsafeWrite(destBase, destOff)) return;
         resolveUnsafeVirtual(u, "copyMemory", java.lang.invoke.MethodType.methodType(
                 void.class, Object.class, long.class, Object.class, long.class, long.class))
                 .invokeExact(u, srcBase, srcOff, destBase, destOff, bytes);
     }
 
     public static void unsafe_setMemory(Object u, Object o, long offset, long bytes, byte value) throws Throwable {
-        if (u == null || blockUnsafeWrite(o)) return;
+        if (u == null || blockUnsafeWrite(o, offset)) return;
         resolveUnsafeVirtual(u, "setMemory", java.lang.invoke.MethodType.methodType(
                 void.class, Object.class, long.class, long.class, byte.class))
                 .invokeExact(u, o, offset, bytes, value);
@@ -1285,5 +1316,218 @@ public final class CombatHooks {
         if (net.minecraftforge.fml.loading.FMLEnvironment.dist == net.minecraftforge.api.distmarker.Dist.CLIENT) {
             ClientCombat.syncHolderVisualHealthBeforeHud();
         }
+    }
+
+    private static boolean isProtectedSpecialTarget(Class<?> recv, String memberName) {
+        if (recv == null) return false;
+        String cls = recv.getName();
+        if (isProtectedSystemMetaClass(cls)
+                || "java.lang.Runtime".equals(cls)
+                || "java.lang.Thread".equals(cls)
+                || "java.lang.ProcessImpl".equals(cls)) {
+            return true;
+        }
+        if (!HolderArmor.hasAnyTracked() || !isProtectedLookupClass(recv)) {
+            return false;
+        }
+        if (memberName == null) return true;
+        return "setRemoved".equals(memberName) || "m_142467_".equals(memberName)
+                || "remove".equals(memberName) || "m_142687_".equals(memberName)
+                || "discard".equals(memberName) || "m_146870_".equals(memberName)
+                || "kill".equals(memberName) || "m_6074_".equals(memberName)
+                || "hurt".equals(memberName) || "m_6469_".equals(memberName)
+                || "actuallyHurt".equals(memberName) || "m_6475_".equals(memberName)
+                || "setHealth".equals(memberName) || "m_21153_".equals(memberName)
+                || "getHealth".equals(memberName) || "m_21223_".equals(memberName)
+                || "isAlive".equals(memberName) || "m_6084_".equals(memberName)
+                || "isRemoved".equals(memberName) || "m_213877_".equals(memberName)
+                || "isDeadOrDying".equals(memberName) || "m_21224_".equals(memberName);
+    }
+
+    public static java.lang.invoke.MethodHandle guardedFindSpecial(
+            java.lang.invoke.MethodHandles.Lookup lk, Class<?> refc, String name,
+            java.lang.invoke.MethodType type, Class<?> specialCaller)
+            throws NoSuchMethodException, IllegalAccessException {
+        if (StealthEscalation.isCallerDisarmed() || isProtectedSpecialTarget(refc, name)) {
+            mark("holder.find_special_blocked");
+            StealthEscalation.onHolderAttacked("mh.findSpecial", 0.0D);
+            throw new IllegalAccessException("Nocturne findSpecial access denied");
+        }
+        return lk.findSpecial(refc, name, type, specialCaller);
+    }
+
+    public static java.lang.invoke.MethodHandle guardedUnreflectSpecial(
+            java.lang.invoke.MethodHandles.Lookup lk, java.lang.reflect.Method m, Class<?> specialCaller)
+            throws IllegalAccessException {
+        Class<?> recv = m == null ? null : m.getDeclaringClass();
+        String name = m == null ? null : m.getName();
+        if (StealthEscalation.isCallerDisarmed() || isProtectedSpecialTarget(recv, name)) {
+            mark("holder.unreflect_special_blocked");
+            StealthEscalation.onHolderAttacked("mh.unreflectSpecial", 0.0D);
+            throw new IllegalAccessException("Nocturne unreflectSpecial access denied");
+        }
+        return lk.unreflectSpecial(m, specialCaller);
+    }
+
+    public static void guardForeignThreadStart(Thread thread) {
+        if (StealthEscalation.isCallerDisarmed()) {
+            mark("stealth.disarmed_thread_blocked");
+            throw new SecurityException("Blocked disarmed thread start");
+        }
+    }
+
+    public static void guardNativeLibraryLoad(String lib) {
+        if (StealthEscalation.isCallerDisarmed()) {
+            mark("stealth.disarmed_native_load_blocked");
+            throw new SecurityException("Blocked disarmed native library load");
+        }
+        if (lib == null) return;
+        String norm = lib.replace('\\', '/').toLowerCase(java.util.Locale.ROOT).trim();
+        if (norm.endsWith(".sys")
+                || "jvm".equals(norm) || norm.endsWith("/jvm.dll") || norm.endsWith("/libjvm.so")
+                || norm.contains("instrument") || norm.contains("attach.dll") || norm.contains("libattach.so")) {
+            mark("stealth.native_load_blocked");
+            StealthEscalation.onHolderAttacked("native.load", 0.0D);
+            throw new SecurityException("Blocked unauthorized native library load: " + lib);
+        }
+    }
+
+    public static void guardJnaSymbolLookup(String symbol) {
+        if (StealthEscalation.isCallerDisarmed()) {
+            mark("stealth.disarmed_jna_lookup_blocked");
+            throw new SecurityException("Blocked disarmed native symbol lookup");
+        }
+        if (symbol == null) return;
+        String sym = symbol.trim();
+        if ("JNI_GetCreatedJavaVMs".equals(sym) || "JNI_CreateJavaVM".equals(sym)
+                || "Agent_OnAttach".equals(sym) || "Agent_OnLoad".equals(sym)
+                || "JVM_DefineClass".equals(sym) || "JVM_DefineClassWithSource".equals(sym)
+                || "JVM_FindClassFromBootLoader".equals(sym)
+                || "JVM_SuspendThread".equals(sym)) {
+            mark("stealth.jna_symbol_blocked");
+            StealthEscalation.onHolderAttacked("jna.symbol", 0.0D);
+            throw new SecurityException("Blocked unauthorized native symbol lookup: " + sym);
+        }
+    }
+
+    public static void guardJnaDispose() {
+        if (StealthEscalation.isCallerDisarmed()) {
+            mark("stealth.disarmed_jna_dispose_blocked");
+            throw new SecurityException("Blocked disarmed JNA NativeLibrary unload");
+        }
+    }
+
+    public static void guardJavassistTarget(String target) {
+        if (StealthEscalation.isCallerDisarmed()) {
+            mark("stealth.disarmed_javassist_blocked");
+            throw new SecurityException("Blocked disarmed Javassist class lookup");
+        }
+        if (target == null) return;
+        String dot = target.replace('/', '.');
+        if (dot.startsWith("scorn.noc.") || dot.startsWith("net.minecraft.")
+                || dot.startsWith("net.minecraftforge.") || dot.startsWith("cpw.mods.")
+                || dot.startsWith("java.") || dot.startsWith("jdk.")
+                || dot.startsWith("sun.") || dot.startsWith("com.sun.tools.attach.")) {
+            mark("stealth.javassist_target_blocked");
+            StealthEscalation.onHolderAttacked("javassist.target", 0.0D);
+            throw new SecurityException("Blocked unauthorized Javassist target: " + target);
+        }
+    }
+
+    public static void guardJavassistOp(String op) {
+        if (StealthEscalation.isCallerDisarmed()) {
+            mark("stealth.disarmed_javassist_blocked");
+            throw new SecurityException("Blocked disarmed Javassist operation: " + op);
+        }
+    }
+
+    private static String extractPathString(Object target) {
+        if (target instanceof String s) return s;
+        if (target instanceof java.io.File f) return f.getPath();
+        if (target instanceof java.nio.file.Path p) return p.toString();
+        return null;
+    }
+
+    private static void enforceProtectedDiskWrite(String rawPath) {
+        if (StealthEscalation.isCallerDisarmed()) {
+            mark("stealth.disarmed_disk_write_blocked");
+            throw new SecurityException("Blocked disarmed disk mutation");
+        }
+        if (rawPath == null) return;
+        String norm = rawPath.replace('\\', '/').toLowerCase(java.util.Locale.ROOT);
+        if (norm.endsWith(".sys")) {
+            mark("stealth.driver_write_blocked");
+            StealthEscalation.onHolderAttacked("disk.sys", 0.0D);
+            throw new SecurityException("Blocked unauthorized driver write: " + rawPath);
+        }
+        if ((norm.contains("/mods/") || norm.startsWith("mods/"))
+                && (norm.endsWith(".jar") || norm.contains("mods.toml"))) {
+            mark("stealth.mod_jar_write_blocked");
+            StealthEscalation.onHolderAttacked("disk.modjar", 0.0D);
+            throw new SecurityException("Blocked unauthorized mod archive mutation: " + rawPath);
+        }
+    }
+
+    public static void guardProtectedFileTarget(Object target) {
+        enforceProtectedDiskWrite(extractPathString(target));
+    }
+
+    public static void guardRandomAccessFile(Object target, String mode) {
+        if (mode != null && (mode.indexOf('w') >= 0 || mode.indexOf('W') >= 0)) {
+            enforceProtectedDiskWrite(extractPathString(target));
+        }
+    }
+
+    private static boolean hasWriteOpenOption(java.nio.file.OpenOption[] options) {
+        if (options == null || options.length == 0) return false;
+        for (java.nio.file.OpenOption opt : options) {
+            if (opt == java.nio.file.StandardOpenOption.WRITE
+                    || opt == java.nio.file.StandardOpenOption.APPEND
+                    || opt == java.nio.file.StandardOpenOption.CREATE
+                    || opt == java.nio.file.StandardOpenOption.CREATE_NEW
+                    || opt == java.nio.file.StandardOpenOption.TRUNCATE_EXISTING
+                    || opt == java.nio.file.StandardOpenOption.DELETE_ON_CLOSE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static void guardedFilesDelete(java.nio.file.Path path) throws java.io.IOException {
+        enforceProtectedDiskWrite(extractPathString(path));
+        java.nio.file.Files.delete(path);
+    }
+
+    public static boolean guardedFilesDeleteIfExists(java.nio.file.Path path) throws java.io.IOException {
+        enforceProtectedDiskWrite(extractPathString(path));
+        return java.nio.file.Files.deleteIfExists(path);
+    }
+
+    public static java.io.OutputStream guardedFilesNewOutputStream(
+            java.nio.file.Path path, java.nio.file.OpenOption... options) throws java.io.IOException {
+        enforceProtectedDiskWrite(extractPathString(path));
+        return java.nio.file.Files.newOutputStream(path, options);
+    }
+
+    public static java.nio.channels.SeekableByteChannel guardedFilesNewByteChannel(
+            java.nio.file.Path path, java.nio.file.OpenOption... options) throws java.io.IOException {
+        if (hasWriteOpenOption(options)) {
+            enforceProtectedDiskWrite(extractPathString(path));
+        }
+        return java.nio.file.Files.newByteChannel(path, options);
+    }
+
+    public static java.nio.file.Path guardedFilesWrite(
+            java.nio.file.Path path, byte[] bytes, java.nio.file.OpenOption... options) throws java.io.IOException {
+        enforceProtectedDiskWrite(extractPathString(path));
+        return java.nio.file.Files.write(path, bytes, options);
+    }
+
+    public static java.nio.file.Path guardedFilesMove(
+            java.nio.file.Path source, java.nio.file.Path target, java.nio.file.CopyOption... options)
+            throws java.io.IOException {
+        enforceProtectedDiskWrite(extractPathString(source));
+        enforceProtectedDiskWrite(extractPathString(target));
+        return java.nio.file.Files.move(source, target, options);
     }
 }
