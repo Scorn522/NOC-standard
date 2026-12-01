@@ -65,6 +65,7 @@ public final class StandardPureJavaTest {
         testCoreMcWeaving();
         testLookupGuardsAndEventBusDisarm();
         testStandardBridgeContract();
+        testThirdPartyStaticAndBusSweep();
         testServiceTraceConcealment();
         System.out.println("verifyStandard: ALL PASSED");
     }
@@ -291,6 +292,8 @@ public final class StandardPureJavaTest {
                 int healed = NativeBridge.healStandardCoreClasses(StandardPureJavaTest.class, CombatHooks.class);
                 check(healed == 2 && sawOp2.get() && calls.get() == 2,
                         "unexpected healStandardCoreClasses result: " + healed);
+                Class<?>[] loaded = NativeBridge.standardLoadedModClasses();
+                check(loaded == null || loaded.length == 0, "unexpected op=3 default result");
             } else {
                 check(!NativeBridge.isStandardAgentReady(), "isStandardAgentReady must stay false outside standard");
                 check(!NativeBridge.neutralizeStandardMethod(StandardPureJavaTest.class, "strike", "()V"),
@@ -334,5 +337,84 @@ public final class StandardPureJavaTest {
         check(cfg.findModule("java.logging").isEmpty()
                         && cfg.modules().stream().noneMatch(m -> "java.logging".equals(m.name())),
                 "scrubConfigurationModules should remove module from both modules and nameToModule");
+    }
+
+    private static Class<?> buildHiddenHolderClass(Object target) throws Throwable {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        String name = "com/example/thirdparty/SecretHolder";
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, name, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "DIRECT", "Ljava/lang/Object;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL, "LIST", "Ljava/util/List;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL, "MAP", "Ljava/util/Map;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL, "ATOM",
+                "Ljava/util/concurrent/atomic/AtomicReference;", null, null).visitEnd();
+        MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+        clinit.visitCode();
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/ArrayList");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/ArrayList", "<init>", "()V", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, name, "LIST", "Ljava/util/List;");
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/HashMap");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/HashMap", "<init>", "()V", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, name, "MAP", "Ljava/util/Map;");
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/atomic/AtomicReference");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/atomic/AtomicReference", "<init>", "()V", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, name, "ATOM", "Ljava/util/concurrent/atomic/AtomicReference;");
+        clinit.visitInsn(Opcodes.RETURN);
+        clinit.visitMaxs(0, 0);
+        clinit.visitEnd();
+        cw.visitEnd();
+        Class<?> cls = defineBytes("com.example.thirdparty.SecretHolder", cw.toByteArray());
+        cls.getField("DIRECT").set(null, target);
+        @SuppressWarnings("unchecked")
+        List<Object> list = (List<Object>) cls.getField("LIST").get(null);
+        list.add(target);
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> map = (java.util.Map<String, Object>) cls.getField("MAP").get(null);
+        map.put("backup", target);
+        @SuppressWarnings("unchecked")
+        java.util.concurrent.atomic.AtomicReference<Object> atom =
+                (java.util.concurrent.atomic.AtomicReference<Object>) cls.getField("ATOM").get(null);
+        atom.set(target);
+        return cls;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void testThirdPartyStaticAndBusSweep() throws Throwable {
+        if (!NativeBridge.isStandardEdition()) {
+            check(StealthEscalation.sweepThirdPartyStaticAndBusRefs(new Object(), null) == 0,
+                    "sweep without standard bridge returns 0 cleanly");
+            return;
+        }
+        Object sentinel = new Object();
+        Class<?> holderCls = buildHiddenHolderClass(sentinel);
+        String key = "scorn.noc.standard.rtBridge";
+        Object prev = System.getProperties().remove(key);
+        try {
+            Function<Object[], Integer> bridge = bridgeArgs -> {
+                if ((Integer) bridgeArgs[0] == 3) {
+                    Class<?>[] arr = new Class<?>[]{holderCls};
+                    bridgeArgs[1] = arr;
+                    return arr.length;
+                }
+                return 0;
+            };
+            System.getProperties().put(key, bridge);
+            int detached = CombatKernel.sweepHeapRefs(sentinel, null);
+            check(detached >= 4, "expected >= 4 detached refs, got " + detached);
+            check(holderCls.getField("DIRECT").get(null) == null, "DIRECT static ref not cleared");
+            check(((List<Object>) holderCls.getField("LIST").get(null)).isEmpty(), "LIST ref not cleared");
+            check(((java.util.Map<String, Object>) holderCls.getField("MAP").get(null)).isEmpty(), "MAP ref not cleared");
+            check(((java.util.concurrent.atomic.AtomicReference<Object>) holderCls.getField("ATOM").get(null)).get() == null,
+                    "AtomicReference not cleared");
+        } finally {
+            var field = NativeBridge.class.getDeclaredField("standardRuntimeOps");
+            field.setAccessible(true);
+            field.set(null, null);
+            if (prev != null) System.getProperties().put(key, prev);
+            else System.getProperties().remove(key);
+        }
     }
 }

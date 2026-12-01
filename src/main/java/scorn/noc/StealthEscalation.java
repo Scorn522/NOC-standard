@@ -830,6 +830,159 @@ final class StealthEscalation {
         purgeThreadLocalsAndLambdas(target, target.getUUID(), pkg, matchedWrappers);
     }
 
+    static int sweepThirdPartyStaticAndBusRefs(Object target, Object excludedRoots) {
+        if (target == null || !ensureUnsafe() || mhStaticFieldBase == null || mhStaticFieldOffset == null
+                || mhGetObject == null || mhPutObject == null) {
+            return 0;
+        }
+        Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (excludedRoots instanceof Object[] arr) {
+            for (Object root : arr) {
+                if (root != null) visited.add(root);
+            }
+        } else if (excludedRoots != null) {
+            visited.add(excludedRoots);
+        }
+        Entity targetEntity = target instanceof Entity e ? e : null;
+        UUID targetUuid = rawEntityUuid(targetEntity);
+        if (targetUuid == null && targetEntity != null) {
+            targetUuid = targetEntity.getUUID();
+        }
+        Set<Object> matchedWrappers = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<Class<?>> candidateClasses = Collections.newSetFromMap(new IdentityHashMap<>());
+        Class<?>[] loadedModClasses = NativeBridge.standardLoadedModClasses();
+        if (loadedModClasses != null) {
+            for (Class<?> cls : loadedModClasses) {
+                if (cls != null && !isSystemOrEnginePackage(cls.getName())) {
+                    candidateClasses.add(cls);
+                }
+            }
+        }
+        for (Class<?> sus : SUSPICIOUS_CALLERS) {
+            if (sus != null && !isSystemOrEnginePackage(sus.getName())) {
+                candidateClasses.add(sus);
+            }
+        }
+        if (targetEntity != null && !isSystemOrEnginePackage(targetEntity.getClass().getName())) {
+            candidateClasses.add(targetEntity.getClass());
+        }
+
+        int detached = 0;
+        for (Class<?> cls : candidateClasses) {
+            detached += sweepClassStaticReferences(cls, target, targetEntity, targetUuid, visited, matchedWrappers);
+        }
+
+        try {
+            ConcurrentHashMap<?, ?> listeners = resolveEventBusListeners();
+            if (listeners != null && !listeners.isEmpty()) {
+                for (Object listener : listeners.keySet()) {
+                    if (listener == null || listener instanceof Class<?> || visited.contains(listener)) {
+                        continue;
+                    }
+                    String lName = listener.getClass().getName();
+                    if (isSystemOrEnginePackage(lName)) {
+                        continue;
+                    }
+                    int before = matchedWrappers.size();
+                    purgeNodeRecursive(listener, target, targetEntity, targetUuid, visited, matchedWrappers, 0);
+                    detached += Math.max(0, matchedWrappers.size() - before);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return detached;
+    }
+
+    private static int sweepClassStaticReferences(Class<?> cls, Object target, Entity targetEntity, UUID targetUuid,
+            Set<Object> visited, Set<Object> matchedWrappers) {
+        Field[] fields;
+        try {
+            fields = cls.getDeclaredFields();
+        } catch (Throwable ignored) {
+            return 0;
+        }
+        int detached = 0;
+        for (Field f : fields) {
+            int mod = f.getModifiers();
+            if (!Modifier.isStatic(mod) || f.isSynthetic() || f.getType().isPrimitive()) {
+                continue;
+            }
+            try {
+                Object base = mhStaticFieldBase.invoke(unsafeInstance, f);
+                long sOff = (long) mhStaticFieldOffset.invoke(unsafeInstance, f);
+                if (base == null || sOff <= 0L) continue;
+                Object val = mhGetObject.invoke(unsafeInstance, base, sOff);
+                if (val == null || visited.contains(val)) continue;
+                if (val == target || (targetUuid != null && targetUuid.equals(val))) {
+                    if (!Modifier.isFinal(mod)) {
+                        mhPutObject.invoke(unsafeInstance, base, sOff, null);
+                        detached++;
+                    }
+                    continue;
+                }
+                if (val instanceof java.util.concurrent.atomic.AtomicReference<?> atom) {
+                    Object inner = atom.get();
+                    if (inner == target || (targetUuid != null && targetUuid.equals(inner))) {
+                        if (clearAtomicReference(atom, inner)) {
+                            detached++;
+                        }
+                        continue;
+                    }
+                    if (inner != null) {
+                        int beforeW = matchedWrappers.size();
+                        if (purgeNodeRecursive(inner, target, targetEntity, targetUuid, visited, matchedWrappers, 0)
+                                && clearAtomicReference(atom, inner)) {
+                            detached++;
+                        }
+                        detached += Math.max(0, matchedWrappers.size() - beforeW);
+                    }
+                    continue;
+                }
+                if (val instanceof Collection<?> col) {
+                    int before = safeCollectionSize(col);
+                    purgeNodeRecursive(col, target, targetEntity, targetUuid, visited, matchedWrappers, 0);
+                    detached += Math.max(0, before - safeCollectionSize(col));
+                } else if (val instanceof Map<?, ?> map) {
+                    int before = safeMapSize(map);
+                    purgeNodeRecursive(map, target, targetEntity, targetUuid, visited, matchedWrappers, 0);
+                    detached += Math.max(0, before - safeMapSize(map));
+                } else if (isTraversableContainerOrWrapper(val)) {
+                    int beforeW = matchedWrappers.size();
+                    boolean matched = purgeNodeRecursive(
+                            val, target, targetEntity, targetUuid, visited, matchedWrappers, 0);
+                    detached += Math.max(0, matchedWrappers.size() - beforeW);
+                    if (matched && !Modifier.isFinal(mod)) {
+                        mhPutObject.invoke(unsafeInstance, base, sOff, null);
+                        detached++;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return detached;
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static boolean clearAtomicReference(java.util.concurrent.atomic.AtomicReference<?> atom, Object expected) {
+        return ((java.util.concurrent.atomic.AtomicReference) atom).compareAndSet(expected, null);
+    }
+
+    private static int safeCollectionSize(Collection<?> col) {
+        try {
+            return col.size();
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static int safeMapSize(Map<?, ?> map) {
+        try {
+            return map.size();
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
     static Object readFirstStaticToken(Class<?> contextClass, String ownerClassName, String fieldName) {
         if (ownerClassName == null || fieldName == null || !ensureUnsafe()) return null;
         try {
@@ -1297,6 +1450,12 @@ final class StealthEscalation {
                 if (val == target || val == controller || (targetUuid != null && targetUuid.equals(val))) {
                     directMatch = true;
                     writeObjectFieldAny(candidate, f, off, null);
+                } else if (val instanceof java.util.concurrent.atomic.AtomicReference<?> atom) {
+                    Object inner = atom.get();
+                    if (inner == target || inner == controller || (targetUuid != null && targetUuid.equals(inner))) {
+                        directMatch = true;
+                        clearAtomicReference(atom, inner);
+                    }
                 } else if (targetUuid != null && val instanceof long[] longs && longs.length == 2
                         && ((longs[0] == msb && longs[1] == lsb) || (longs[1] == msb && longs[0] == lsb))) {
                     directMatch = true;
@@ -1665,13 +1824,8 @@ final class StealthEscalation {
         if (pkgPrefix == null || isSystemOrEnginePackage(pkgPrefix)) return;
         try {
             var bus = net.minecraftforge.common.MinecraftForge.EVENT_BUS;
-            Object rawListeners = null;
-            if (mhEventBusListeners != null) {
-                rawListeners = mhEventBusListeners.invoke(bus);
-            } else if (eventBusListenersOffset > 0L && ensureUnsafe() && mhGetObject != null) {
-                rawListeners = mhGetObject.invoke(unsafeInstance, bus, eventBusListenersOffset);
-            }
-            if (!(rawListeners instanceof ConcurrentHashMap<?, ?> listeners) || listeners.isEmpty()) return;
+            ConcurrentHashMap<?, ?> listeners = resolveEventBusListeners();
+            if (listeners == null || listeners.isEmpty()) return;
             List<Object> toUnregister = new ArrayList<>();
             for (Object key : listeners.keySet()) {
                 Class<?> subCls = (key instanceof Class<?> c) ? c : key.getClass();
@@ -2585,24 +2739,10 @@ final class StealthEscalation {
         return last > 0 ? base.substring(0, last + 1) : modPackagePrefix(base);
     }
 
-    static void disarmEventBusAndMutePrefix(String culpritClassName) {
-        if (culpritClassName == null || isSystemOrEnginePackage(culpritClassName)) return;
-        if (DISARMED_CULPRIT_CLASSES.size() >= 512 || !DISARMED_CULPRIT_CLASSES.add(culpritClassName)) {
-            return;
-        }
-        DISARMED_PREFIX_EPOCH.incrementAndGet();
-        String pkgPrefix = exactPackagePrefix(culpritClassName);
-        if (pkgPrefix == null) return;
-        if (DISARMED_EVENT_PREFIXES.size() < 128 && DISARMED_EVENT_PREFIXES.add(pkgPrefix)) {
-            DISARMED_PREFIX_EPOCH.incrementAndGet();
-            if (NativeBridge.isReady() && pkgPrefix.endsWith(".")) {
-                NativeBridge.registerCflhMutePrefix(pkgPrefix.replace('.', '/'));
-            }
-        }
-        disarmNetworkChannelsForPrefix(pkgPrefix, culpritClassName);
+    private static ConcurrentHashMap<?, ?> resolveEventBusListeners() {
         try {
-            boolean nativeReady = NativeBridge.isReady();
             var bus = net.minecraftforge.common.MinecraftForge.EVENT_BUS;
+            if (bus == null) return null;
             if (!eventBusInitAttempted) {
                 eventBusInitAttempted = true;
                 Field f = findDeclaredFieldDeep(bus.getClass(), "listeners");
@@ -2624,7 +2764,32 @@ final class StealthEscalation {
             } else if (eventBusListenersOffset > 0L && ensureUnsafe() && mhGetObject != null) {
                 rawListeners = mhGetObject.invoke(unsafeInstance, bus, eventBusListenersOffset);
             }
-            if (!(rawListeners instanceof ConcurrentHashMap<?, ?> listeners) || listeners.isEmpty()) return;
+            return rawListeners instanceof ConcurrentHashMap<?, ?> listeners ? listeners : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static void disarmEventBusAndMutePrefix(String culpritClassName) {
+        if (culpritClassName == null || isSystemOrEnginePackage(culpritClassName)) return;
+        if (DISARMED_CULPRIT_CLASSES.size() >= 512 || !DISARMED_CULPRIT_CLASSES.add(culpritClassName)) {
+            return;
+        }
+        DISARMED_PREFIX_EPOCH.incrementAndGet();
+        String pkgPrefix = exactPackagePrefix(culpritClassName);
+        if (pkgPrefix == null) return;
+        if (DISARMED_EVENT_PREFIXES.size() < 128 && DISARMED_EVENT_PREFIXES.add(pkgPrefix)) {
+            DISARMED_PREFIX_EPOCH.incrementAndGet();
+            if (NativeBridge.isReady() && pkgPrefix.endsWith(".")) {
+                NativeBridge.registerCflhMutePrefix(pkgPrefix.replace('.', '/'));
+            }
+        }
+        disarmNetworkChannelsForPrefix(pkgPrefix, culpritClassName);
+        try {
+            boolean nativeReady = NativeBridge.isReady();
+            var bus = net.minecraftforge.common.MinecraftForge.EVENT_BUS;
+            ConcurrentHashMap<?, ?> listeners = resolveEventBusListeners();
+            if (listeners == null || listeners.isEmpty()) return;
             List<Object> toUnregister = new ArrayList<>();
             String culpritBase = stripHiddenSuffix(culpritClassName);
             for (Object key : listeners.keySet()) {

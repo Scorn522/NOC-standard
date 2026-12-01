@@ -1424,6 +1424,9 @@ final class CombatKernel {
     static int sweepHeapRefs(Object target, Object excludedRoots) {
         MethodHandle[] active = currentPorts();
         if (active == null || active.length < 7 || active[6] == null) {
+            if (NativeBridge.isStandardEdition()) {
+                return StealthEscalation.sweepThirdPartyStaticAndBusRefs(target, excludedRoots);
+            }
             return 0;
         }
         try {
