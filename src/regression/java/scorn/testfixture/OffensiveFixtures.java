@@ -150,7 +150,7 @@ public final class OffensiveFixtures {
         }
 
         @Override
-        protected void defineSynchedData() {
+        public void defineSynchedData() {
             super.defineSynchedData();
             this.entityData.define(ENCRYPTED_HP, encodeValue(10.0F));
         }
@@ -258,7 +258,7 @@ public final class OffensiveFixtures {
         }
 
         @Override
-        protected void defineSynchedData() {
+        public void defineSynchedData() {
             super.defineSynchedData();
             this.entityData.define(DECOY_ANIM, 0.75F);
             this.entityData.define(HIDDEN_STR_HP, "646.0");
