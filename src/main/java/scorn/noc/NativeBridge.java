@@ -685,4 +685,15 @@ final class NativeBridge {
         Integer res = ops.apply(new Object[]{2, targets});
         return res != null ? res.intValue() : 0;
     }
+
+    static Class<?>[] standardLoadedModClasses() {
+        var ops = claimStandardRuntimeOps();
+        if (ops == null) return null;
+        Object[] args = new Object[]{3, null};
+        Integer count = ops.apply(args);
+        if (count != null && count.intValue() > 0 && args[1] instanceof Class<?>[] classes) {
+            return classes;
+        }
+        return new Class<?>[0];
+    }
 }
