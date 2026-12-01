@@ -389,12 +389,20 @@ public final class StandardPureJavaTest {
                 return 0;
             };
             System.getProperties().put(key, bridge);
-            check(NativeBridge.isStandardAgentReady(), "isStandardAgentReady should claim Function bridge");
-            check(NativeBridge.neutralizeStandardMethod(StandardPureJavaTest.class, "strike", "()V"),
-                    "neutralizeStandardMethod should return true for positive count");
-            int healed = NativeBridge.healStandardCoreClasses(StandardPureJavaTest.class, CombatHooks.class);
-            check(healed == 2 && sawOp2.get() && calls.get() == 2,
-                    "unexpected healStandardCoreClasses result: healed=" + healed + ", calls=" + calls.get());
+            if (NativeBridge.isStandardEdition()) {
+                check(NativeBridge.isStandardAgentReady(), "isStandardAgentReady should claim Function bridge");
+                check(NativeBridge.neutralizeStandardMethod(StandardPureJavaTest.class, "strike", "()V"),
+                        "neutralizeStandardMethod should return true for positive count");
+                int healed = NativeBridge.healStandardCoreClasses(StandardPureJavaTest.class, CombatHooks.class);
+                check(healed == 2 && sawOp2.get() && calls.get() == 2,
+                        "unexpected healStandardCoreClasses result: healed=" + healed + ", calls=" + calls.get());
+            } else {
+                check(!NativeBridge.isStandardAgentReady(), "isStandardAgentReady must stay false outside standard");
+                check(!NativeBridge.neutralizeStandardMethod(StandardPureJavaTest.class, "strike", "()V"),
+                        "neutralizeStandardMethod must return false outside standard");
+                check(NativeBridge.healStandardCoreClasses(StandardPureJavaTest.class) == 0,
+                        "healStandardCoreClasses must return 0 outside standard");
+            }
         } finally {
             var field = NativeBridge.class.getDeclaredField("standardRuntimeOps");
             field.setAccessible(true);
