@@ -30,44 +30,15 @@ import net.minecraftforge.fml.loading.moddiscovery.AbstractJarFileModLocator;
 
 public final class NocModLocator extends AbstractJarFileModLocator {
     private static final String PAYLOAD = "/META-INF/noc/payload.dat";
-    private static final String NATIVE_PAYLOAD = "/META-INF/noc/native.dat";
-    private static final String STAGE1_PAYLOAD = "/META-INF/noc/stage1.dat";
     private static byte[] cachedGameBytes;
     private static Path cachedGamePath;
-    private static volatile Boolean standardEdition;
-    private static volatile Boolean noArgEdition;
 
     static boolean isStandardEdition() {
-        Boolean cached = standardEdition;
-        if (cached != null) return cached.booleanValue();
-        boolean result = false;
-        try {
-            byte[] data = resource(NocModLocator.class, "/META-INF/noc/edition.properties");
-            var props = new java.util.Properties();
-            props.load(new ByteArrayInputStream(data));
-            result = "standard".equalsIgnoreCase(props.getProperty("edition", "").trim());
-        } catch (IOException ignored) {
-            result = NocModLocator.class.getResource("/scorn/noc/launch/EarlyBridge.class") == null;
-        }
-        standardEdition = Boolean.valueOf(result);
-        return result;
+        return true;
     }
 
     static boolean isNoArgEdition() {
-        Boolean cached = noArgEdition;
-        if (cached != null) return cached.booleanValue();
-        boolean result = false;
-        try {
-            byte[] data = resource(NocModLocator.class, "/META-INF/noc/edition.properties");
-            var props = new java.util.Properties();
-            props.load(new ByteArrayInputStream(data));
-            result = "noarg".equalsIgnoreCase(props.getProperty("edition", "").trim());
-        } catch (IOException ignored) {
-            result = !isStandardEdition()
-                    && NocModLocator.class.getResource("/scorn/noc/launch/NocRelauncher.class") == null;
-        }
-        noArgEdition = Boolean.valueOf(result);
-        return result;
+        return false;
     }
 
     @Override
@@ -76,26 +47,10 @@ public final class NocModLocator extends AbstractJarFileModLocator {
     }
 
     @Override
-    public void initArguments(Map<String, ?> arguments) {
-        if (!isStandardEdition()) {
-            initializeWhenGameDirectoryIsAvailable();
-            EarlyBridge.completeAgentHandoff();
-            LaunchPipelineGuard.installModLauncherGuards();
-        }
-    }
-
-    private static void initializeWhenGameDirectoryIsAvailable() {
-        Path directory = FMLPaths.GAMEDIR.get();
-        if (directory != null) EarlyBridge.initialize(directory);
-    }
+    public void initArguments(Map<String, ?> arguments) {}
 
     @Override
     public Stream<Path> scanCandidates() {
-        if (!isStandardEdition()) {
-            initializeWhenGameDirectoryIsAvailable();
-            EarlyBridge.completeAgentHandoff();
-            LaunchPipelineGuard.installModLauncherGuards();
-        }
         try {
             return Stream.of(gamePayloadPath());
         } catch (IOException error) {
@@ -117,91 +72,8 @@ public final class NocModLocator extends AbstractJarFileModLocator {
         return cachedGamePath;
     }
 
-    static volatile boolean nativeDigestVerified;
-    static volatile boolean stage1DigestVerified = true;
-
-    private static java.util.Properties loadIntegrityProperties() throws IOException {
-        var expected = new java.util.Properties();
-        expected.load(new ByteArrayInputStream(resource(NocModLocator.class, "/META-INF/noc/integrity.properties")));
-        return expected;
-    }
-
-    static Path stage1Library(Path gameDirectory, String filename) throws IOException, NoSuchAlgorithmException {
-        byte[] library = decrypt("stage1-bridge", resource(NocModLocator.class, STAGE1_PAYLOAD));
-        var expected = loadIntegrityProperties();
-        stage1DigestVerified = HexFormat.of().formatHex(digest(library)).equals(expected.getProperty("stage1"));
-        if (!stage1DigestVerified) throw new IOException("Nocturne stage1 payload digest mismatch");
-        return extract(gameDirectory.resolve("noc-native"), filename, library);
-    }
-
-    static Path verifyAgentStage1(String agentPath) throws IOException, NoSuchAlgorithmException {
-        byte[] library = decrypt("stage1-bridge", resource(NocModLocator.class, STAGE1_PAYLOAD));
-        byte[] expectedDigest = digest(library);
-        var expected = loadIntegrityProperties();
-        stage1DigestVerified = HexFormat.of().formatHex(expectedDigest).equals(expected.getProperty("stage1"));
-        if (!stage1DigestVerified) throw new IOException("Nocturne stage1 payload digest mismatch");
-        Path destination = Path.of(agentPath);
-        if (!Files.isRegularFile(destination)) {
-            throw new IOException("Missing Nocturne -agentpath stage1 binary on disk: " + destination);
-        }
-        try (FileChannel ignored = FileChannel.open(destination, StandardOpenOption.READ)) {
-            if (!MessageDigest.isEqual(expectedDigest, digest(Files.readAllBytes(destination)))) {
-                throw new IOException("Nocturne -agentpath stage1 digest mismatch on disk");
-            }
-        }
-        return destination;
-    }
-
-    static Path ensureVerifiedStage1LoadedForCli(Path gameDirectory, String filename)
-            throws IOException, NoSuchAlgorithmException {
-        return loadVerifiedStage1(gameDirectory, filename);
-    }
-
-    static Path loadVerifiedStage1(Path gameDirectory, String filename) throws IOException, NoSuchAlgorithmException {
-        byte[] library = decrypt("stage1-bridge", resource(NocModLocator.class, STAGE1_PAYLOAD));
-        byte[] expectedDigest = digest(library);
-        var expected = loadIntegrityProperties();
-        stage1DigestVerified = HexFormat.of().formatHex(expectedDigest).equals(expected.getProperty("stage1"));
-        if (!stage1DigestVerified) throw new IOException("Nocturne stage1 payload digest mismatch");
-        Path destination = extract(gameDirectory.resolve("noc-native"), filename, library);
-        if (EarlyBridge.isStage1Loaded()) {
-            return destination;
-        }
-        try (FileChannel ignored = FileChannel.open(destination, StandardOpenOption.READ)) {
-            if (!MessageDigest.isEqual(expectedDigest, digest(Files.readAllBytes(destination)))) {
-                throw new IOException("Nocturne stage1 digest changed on disk before load");
-            }
-            System.load(destination.toString());
-            EarlyBridge.markStage1Loaded();
-            LaunchPipelineGuard.scrubLoadedLibraryRecord("noc_stage1");
-        }
-        return destination;
-    }
-
-    static byte[] nativeLibraryBytes() throws IOException, NoSuchAlgorithmException {
-        byte[] library = decrypt("native-bridge", resource(NocModLocator.class, NATIVE_PAYLOAD));
-        var expected = loadIntegrityProperties();
-        nativeDigestVerified = HexFormat.of().formatHex(digest(library)).equals(expected.getProperty("native"));
-        if (!nativeDigestVerified) throw new IOException("Nocturne native payload digest mismatch");
-        return library;
-    }
-
-    static Path nativeLibrary(Path gameDirectory, String filename) throws IOException, NoSuchAlgorithmException {
-        byte[] library = nativeLibraryBytes();
-        return extract(gameDirectory.resolve("noc-native"), filename, library);
-    }
-
-    static byte[] bridgeBytes(byte[] gameJarBytes) throws IOException {
-        try (var zip = new ZipInputStream(new ByteArrayInputStream(gameJarBytes))) {
-            ZipEntry entry;
-            while ((entry = zip.getNextEntry()) != null) {
-                if ("scorn/noc/NativeBridge.class".equals(entry.getName()) && !entry.isDirectory()) {
-                    return zip.readAllBytes();
-                }
-            }
-        }
-        throw new IOException("Missing scorn/noc/NativeBridge.class in decrypted Nocturne payload");
-    }
+    static final boolean nativeDigestVerified = false;
+    static final boolean stage1DigestVerified = false;
 
     static byte[] decrypt(String domain, byte[] blob) throws IOException {
         if (blob.length < 16 || blob[0] != 'N' || blob[1] != 'O' || blob[2] != 'C' || blob[3] != '2') {
