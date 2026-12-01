@@ -175,9 +175,11 @@ public final class CombatHooks {
         return java.util.Collections.unmodifiableSet(new TreeSet<>(OBSERVED));
     }
 
+    private static final org.slf4j.Logger HOOK_LOGGER = com.mojang.logging.LogUtils.getLogger();
+
     public static void mark(String hook) {
         if (OBSERVED.add(hook)) {
-            NocturneMod.LOGGER.info("noc hook executed {}", hook);
+            HOOK_LOGGER.info("noc hook executed {}", hook);
         }
     }
 
@@ -776,6 +778,11 @@ public final class CombatHooks {
                 && ClientCombat.shouldLockCursor();
     }
 
+    public static boolean guardKeyReleaseAll() {
+        return net.minecraftforge.fml.loading.FMLEnvironment.dist == net.minecraftforge.api.distmarker.Dist.CLIENT
+                && ClientCombat.shouldBlockForeignKeyRelease();
+    }
+
     public static boolean guardShowDeathScreen() {
         return net.minecraftforge.fml.loading.FMLEnvironment.dist == net.minecraftforge.api.distmarker.Dist.CLIENT
                 && ClientCombat.holdingClientNow();
@@ -856,26 +863,66 @@ public final class CombatHooks {
                 Object.class, long.class, long.class)).invokeExact(u, o, off, v);
     }
 
+    private static void unsafePutB(Object u, String m, Object o, long off, byte v) throws Throwable {
+        if (u == null || blockUnsafeWrite(o)) return;
+        resolveUnsafeVirtual(u, m, java.lang.invoke.MethodType.methodType(void.class,
+                Object.class, long.class, byte.class)).invokeExact(u, o, off, v);
+    }
+
+    private static void unsafePutS(Object u, String m, Object o, long off, short v) throws Throwable {
+        if (u == null || blockUnsafeWrite(o)) return;
+        resolveUnsafeVirtual(u, m, java.lang.invoke.MethodType.methodType(void.class,
+                Object.class, long.class, short.class)).invokeExact(u, o, off, v);
+    }
+
+    private static void unsafePutC(Object u, String m, Object o, long off, char v) throws Throwable {
+        if (u == null || blockUnsafeWrite(o)) return;
+        resolveUnsafeVirtual(u, m, java.lang.invoke.MethodType.methodType(void.class,
+                Object.class, long.class, char.class)).invokeExact(u, o, off, v);
+    }
+
     public static void unsafe_putObject(Object u, Object o, long off, Object v) throws Throwable { unsafePutObj(u, "putObject", o, off, v); }
     public static void unsafe_putObjectVolatile(Object u, Object o, long off, Object v) throws Throwable { unsafePutObj(u, "putObjectVolatile", o, off, v); }
     public static void unsafe_putOrderedObject(Object u, Object o, long off, Object v) throws Throwable { unsafePutObj(u, "putOrderedObject", o, off, v); }
+    public static void unsafe_putObjectOpaque(Object u, Object o, long off, Object v) throws Throwable { unsafePutObj(u, "putObjectOpaque", o, off, v); }
     public static void unsafe_putReference(Object u, Object o, long off, Object v) throws Throwable { unsafePutObj(u, "putReference", o, off, v); }
     public static void unsafe_putReferenceVolatile(Object u, Object o, long off, Object v) throws Throwable { unsafePutObj(u, "putReferenceVolatile", o, off, v); }
     public static void unsafe_putReferenceRelease(Object u, Object o, long off, Object v) throws Throwable { unsafePutObj(u, "putReferenceRelease", o, off, v); }
+    public static void unsafe_putReferenceOpaque(Object u, Object o, long off, Object v) throws Throwable { unsafePutObj(u, "putReferenceOpaque", o, off, v); }
     public static void unsafe_putFloat(Object u, Object o, long off, float v) throws Throwable { unsafePutF(u, "putFloat", o, off, v); }
     public static void unsafe_putFloatVolatile(Object u, Object o, long off, float v) throws Throwable { unsafePutF(u, "putFloatVolatile", o, off, v); }
+    public static void unsafe_putFloatOpaque(Object u, Object o, long off, float v) throws Throwable { unsafePutF(u, "putFloatOpaque", o, off, v); }
     public static void unsafe_putInt(Object u, Object o, long off, int v) throws Throwable { unsafePutI(u, "putInt", o, off, v); }
     public static void unsafe_putIntVolatile(Object u, Object o, long off, int v) throws Throwable { unsafePutI(u, "putIntVolatile", o, off, v); }
     public static void unsafe_putOrderedInt(Object u, Object o, long off, int v) throws Throwable { unsafePutI(u, "putOrderedInt", o, off, v); }
     public static void unsafe_putIntRelease(Object u, Object o, long off, int v) throws Throwable { unsafePutI(u, "putIntRelease", o, off, v); }
+    public static void unsafe_putIntOpaque(Object u, Object o, long off, int v) throws Throwable { unsafePutI(u, "putIntOpaque", o, off, v); }
     public static void unsafe_putBoolean(Object u, Object o, long off, boolean v) throws Throwable { unsafePutZ(u, "putBoolean", o, off, v); }
     public static void unsafe_putBooleanVolatile(Object u, Object o, long off, boolean v) throws Throwable { unsafePutZ(u, "putBooleanVolatile", o, off, v); }
+    public static void unsafe_putBooleanOpaque(Object u, Object o, long off, boolean v) throws Throwable { unsafePutZ(u, "putBooleanOpaque", o, off, v); }
     public static void unsafe_putDouble(Object u, Object o, long off, double v) throws Throwable { unsafePutD(u, "putDouble", o, off, v); }
     public static void unsafe_putDoubleVolatile(Object u, Object o, long off, double v) throws Throwable { unsafePutD(u, "putDoubleVolatile", o, off, v); }
+    public static void unsafe_putDoubleOpaque(Object u, Object o, long off, double v) throws Throwable { unsafePutD(u, "putDoubleOpaque", o, off, v); }
     public static void unsafe_putLong(Object u, Object o, long off, long v) throws Throwable { unsafePutJ(u, "putLong", o, off, v); }
     public static void unsafe_putLongVolatile(Object u, Object o, long off, long v) throws Throwable { unsafePutJ(u, "putLongVolatile", o, off, v); }
     public static void unsafe_putOrderedLong(Object u, Object o, long off, long v) throws Throwable { unsafePutJ(u, "putOrderedLong", o, off, v); }
     public static void unsafe_putLongRelease(Object u, Object o, long off, long v) throws Throwable { unsafePutJ(u, "putLongRelease", o, off, v); }
+    public static void unsafe_putLongOpaque(Object u, Object o, long off, long v) throws Throwable { unsafePutJ(u, "putLongOpaque", o, off, v); }
+    public static void unsafe_putByte(Object u, Object o, long off, byte v) throws Throwable { unsafePutB(u, "putByte", o, off, v); }
+    public static void unsafe_putByteVolatile(Object u, Object o, long off, byte v) throws Throwable { unsafePutB(u, "putByteVolatile", o, off, v); }
+    public static void unsafe_putByteOpaque(Object u, Object o, long off, byte v) throws Throwable { unsafePutB(u, "putByteOpaque", o, off, v); }
+    public static void unsafe_putShort(Object u, Object o, long off, short v) throws Throwable { unsafePutS(u, "putShort", o, off, v); }
+    public static void unsafe_putShortVolatile(Object u, Object o, long off, short v) throws Throwable { unsafePutS(u, "putShortVolatile", o, off, v); }
+    public static void unsafe_putShortOpaque(Object u, Object o, long off, short v) throws Throwable { unsafePutS(u, "putShortOpaque", o, off, v); }
+    public static void unsafe_putChar(Object u, Object o, long off, char v) throws Throwable { unsafePutC(u, "putChar", o, off, v); }
+    public static void unsafe_putCharVolatile(Object u, Object o, long off, char v) throws Throwable { unsafePutC(u, "putCharVolatile", o, off, v); }
+    public static void unsafe_putCharOpaque(Object u, Object o, long off, char v) throws Throwable { unsafePutC(u, "putCharOpaque", o, off, v); }
+
+    private static Object unsafeGetCurrentObj(Object u, Object o, long off) throws Throwable {
+        String getName = u.getClass().getName().startsWith("jdk.internal.") ? "getReference" : "getObject";
+        return resolveUnsafeVirtual(u, getName, java.lang.invoke.MethodType.methodType(
+                Object.class, Object.class, long.class)).invokeExact(u, o, off);
+    }
 
     public static boolean unsafe_compareAndSwapObject(Object u, Object o, long off, Object e, Object v) throws Throwable {
         if (u == null || blockUnsafeWrite(o)) return false;
@@ -913,22 +960,50 @@ public final class CombatHooks {
                 boolean.class, Object.class, long.class, long.class, long.class)).invokeExact(u, o, off, e, v);
     }
 
+    public static Object unsafe_compareAndExchangeObject(Object u, Object o, long off, Object e, Object v) throws Throwable {
+        if (u == null) return null;
+        if (blockUnsafeWrite(o)) return unsafeGetCurrentObj(u, o, off);
+        return resolveUnsafeVirtual(u, "compareAndExchangeObject", java.lang.invoke.MethodType.methodType(
+                Object.class, Object.class, long.class, Object.class, Object.class)).invokeExact(u, o, off, e, v);
+    }
+
+    public static Object unsafe_compareAndExchangeReference(Object u, Object o, long off, Object e, Object v) throws Throwable {
+        if (u == null) return null;
+        if (blockUnsafeWrite(o)) return unsafeGetCurrentObj(u, o, off);
+        return resolveUnsafeVirtual(u, "compareAndExchangeReference", java.lang.invoke.MethodType.methodType(
+                Object.class, Object.class, long.class, Object.class, Object.class)).invokeExact(u, o, off, e, v);
+    }
+
+    public static int unsafe_compareAndExchangeInt(Object u, Object o, long off, int e, int v) throws Throwable {
+        if (u == null) return 0;
+        if (blockUnsafeWrite(o)) {
+            return (int) resolveUnsafeVirtual(u, "getInt", java.lang.invoke.MethodType.methodType(
+                    int.class, Object.class, long.class)).invokeExact(u, o, off);
+        }
+        return (int) resolveUnsafeVirtual(u, "compareAndExchangeInt", java.lang.invoke.MethodType.methodType(
+                int.class, Object.class, long.class, int.class, int.class)).invokeExact(u, o, off, e, v);
+    }
+
+    public static long unsafe_compareAndExchangeLong(Object u, Object o, long off, long e, long v) throws Throwable {
+        if (u == null) return 0L;
+        if (blockUnsafeWrite(o)) {
+            return (long) resolveUnsafeVirtual(u, "getLong", java.lang.invoke.MethodType.methodType(
+                    long.class, Object.class, long.class)).invokeExact(u, o, off);
+        }
+        return (long) resolveUnsafeVirtual(u, "compareAndExchangeLong", java.lang.invoke.MethodType.methodType(
+                long.class, Object.class, long.class, long.class, long.class)).invokeExact(u, o, off, e, v);
+    }
+
     public static Object unsafe_getAndSetObject(Object u, Object o, long off, Object v) throws Throwable {
         if (u == null) return null;
-        if (blockUnsafeWrite(o)) {
-            return resolveUnsafeVirtual(u, "getObject", java.lang.invoke.MethodType.methodType(
-                    Object.class, Object.class, long.class)).invokeExact(u, o, off);
-        }
+        if (blockUnsafeWrite(o)) return unsafeGetCurrentObj(u, o, off);
         return resolveUnsafeVirtual(u, "getAndSetObject", java.lang.invoke.MethodType.methodType(
                 Object.class, Object.class, long.class, Object.class)).invokeExact(u, o, off, v);
     }
 
     public static Object unsafe_getAndSetReference(Object u, Object o, long off, Object v) throws Throwable {
         if (u == null) return null;
-        if (blockUnsafeWrite(o)) {
-            return resolveUnsafeVirtual(u, "getReference", java.lang.invoke.MethodType.methodType(
-                    Object.class, Object.class, long.class)).invokeExact(u, o, off);
-        }
+        if (blockUnsafeWrite(o)) return unsafeGetCurrentObj(u, o, off);
         return resolveUnsafeVirtual(u, "getAndSetReference", java.lang.invoke.MethodType.methodType(
                 Object.class, Object.class, long.class, Object.class)).invokeExact(u, o, off, v);
     }
@@ -941,6 +1016,163 @@ public final class CombatHooks {
         }
         return (int) resolveUnsafeVirtual(u, "getAndSetInt", java.lang.invoke.MethodType.methodType(
                 int.class, Object.class, long.class, int.class)).invokeExact(u, o, off, v);
+    }
+
+    public static int unsafe_getAndAddInt(Object u, Object o, long off, int delta) throws Throwable {
+        if (u == null) return 0;
+        if (blockUnsafeWrite(o)) {
+            return (int) resolveUnsafeVirtual(u, "getInt", java.lang.invoke.MethodType.methodType(
+                    int.class, Object.class, long.class)).invokeExact(u, o, off);
+        }
+        return (int) resolveUnsafeVirtual(u, "getAndAddInt", java.lang.invoke.MethodType.methodType(
+                int.class, Object.class, long.class, int.class)).invokeExact(u, o, off, delta);
+    }
+
+    public static long unsafe_getAndSetLong(Object u, Object o, long off, long v) throws Throwable {
+        if (u == null) return 0L;
+        if (blockUnsafeWrite(o)) {
+            return (long) resolveUnsafeVirtual(u, "getLong", java.lang.invoke.MethodType.methodType(
+                    long.class, Object.class, long.class)).invokeExact(u, o, off);
+        }
+        return (long) resolveUnsafeVirtual(u, "getAndSetLong", java.lang.invoke.MethodType.methodType(
+                long.class, Object.class, long.class, long.class)).invokeExact(u, o, off, v);
+    }
+
+    public static long unsafe_getAndAddLong(Object u, Object o, long off, long delta) throws Throwable {
+        if (u == null) return 0L;
+        if (blockUnsafeWrite(o)) {
+            return (long) resolveUnsafeVirtual(u, "getLong", java.lang.invoke.MethodType.methodType(
+                    long.class, Object.class, long.class)).invokeExact(u, o, off);
+        }
+        return (long) resolveUnsafeVirtual(u, "getAndAddLong", java.lang.invoke.MethodType.methodType(
+                long.class, Object.class, long.class, long.class)).invokeExact(u, o, off, delta);
+    }
+
+    public static void unsafe_copyMemory(Object u, Object srcBase, long srcOff, Object destBase, long destOff, long bytes) throws Throwable {
+        if (u == null || blockUnsafeWrite(destBase)) return;
+        resolveUnsafeVirtual(u, "copyMemory", java.lang.invoke.MethodType.methodType(
+                void.class, Object.class, long.class, Object.class, long.class, long.class))
+                .invokeExact(u, srcBase, srcOff, destBase, destOff, bytes);
+    }
+
+    public static void unsafe_setMemory(Object u, Object o, long offset, long bytes, byte value) throws Throwable {
+        if (u == null || blockUnsafeWrite(o)) return;
+        resolveUnsafeVirtual(u, "setMemory", java.lang.invoke.MethodType.methodType(
+                void.class, Object.class, long.class, long.class, byte.class))
+                .invokeExact(u, o, offset, bytes, value);
+    }
+
+    private static boolean isProtectedLookupClass(Class<?> recv) {
+        if (recv == null) return false;
+        String name = recv.getName();
+        return name.startsWith("scorn.noc.")
+                || name.startsWith("net.minecraft.world.entity.")
+                || "net.minecraft.server.level.ServerPlayer".equals(name)
+                || "net.minecraft.server.MinecraftServer".equals(name)
+                || name.startsWith("net.minecraft.client.player.")
+                || "net.minecraft.client.Minecraft".equals(name)
+                || "net.minecraft.client.MouseHandler".equals(name)
+                || "net.minecraft.client.KeyMapping".equals(name)
+                || "net.minecraft.client.renderer.GameRenderer".equals(name)
+                || "net.minecraft.network.syncher.SynchedEntityData".equals(name)
+                || "net.minecraft.core.NonNullList".equals(name)
+                || name.startsWith("net.minecraftforge.eventbus.");
+    }
+
+    private static boolean shouldBlockVarHandleField(Class<?> recv, String fieldName) {
+        if (!isProtectedLookupClass(recv)) return false;
+        String cls = recv.getName();
+        if (cls.startsWith("scorn.noc.")
+                || cls.startsWith("net.minecraftforge.eventbus.")
+                || "net.minecraft.network.syncher.SynchedEntityData".equals(cls)
+                || "net.minecraft.core.NonNullList".equals(cls)
+                || "net.minecraft.world.entity.player.Inventory".equals(cls)) {
+            return true;
+        }
+        if (fieldName == null) return true;
+        return "DATA_HEALTH_ID".equals(fieldName) || "f_20961_".equals(fieldName)
+                || "entityData".equals(fieldName) || "f_19804_".equals(fieldName)
+                || "removalReason".equals(fieldName) || "f_146795_".equals(fieldName)
+                || "dead".equals(fieldName) || "f_20890_".equals(fieldName)
+                || "deathTime".equals(fieldName) || "f_20919_".equals(fieldName)
+                || "inventory".equals(fieldName) || "f_36093_".equals(fieldName)
+                || "items".equals(fieldName) || "f_35974_".equals(fieldName)
+                || "armor".equals(fieldName) || "f_35975_".equals(fieldName)
+                || "offhand".equals(fieldName) || "f_35976_".equals(fieldName)
+                || "screen".equals(fieldName) || "f_91080_".equals(fieldName);
+    }
+
+    private static java.lang.invoke.MethodHandle wrapGuardedSetterHandle(Class<?> recv, java.lang.invoke.MethodHandle setter) {
+        if (setter == null || !isProtectedLookupClass(recv)) return setter;
+        try {
+            java.lang.invoke.MethodType st = setter.type();
+            if (st.parameterCount() != 2 || st.parameterType(0).isPrimitive()) {
+                return setter;
+            }
+            java.lang.invoke.MethodHandle test = java.lang.invoke.MethodHandles.lookup().findStatic(
+                    CombatHooks.class, "blockSetterWrite",
+                    java.lang.invoke.MethodType.methodType(boolean.class, Object.class))
+                    .asType(java.lang.invoke.MethodType.methodType(boolean.class, st.parameterType(0)));
+            java.lang.invoke.MethodHandle noop = java.lang.invoke.MethodHandles.dropArguments(
+                    java.lang.invoke.MethodHandles.empty(java.lang.invoke.MethodType.methodType(void.class)),
+                    0, st.parameterArray());
+            return java.lang.invoke.MethodHandles.guardWithTest(test, noop, setter);
+        } catch (Throwable ignored) {
+            return setter;
+        }
+    }
+
+    private static boolean blockSetterWrite(Object target) {
+        if (target == null || !HolderArmor.hasAnyTracked()) return false;
+        if (HolderArmor.isProtectedWriteTarget(target)) {
+            mark("holder.setter_handle_blocked");
+            StealthEscalation.onHolderAttacked("mh.setter", 0.0D);
+            return true;
+        }
+        return false;
+    }
+
+    public static java.lang.invoke.VarHandle guardedFindVarHandle(
+            java.lang.invoke.MethodHandles.Lookup lk, Class<?> recv, String name, Class<?> type)
+            throws NoSuchFieldException, IllegalAccessException {
+        if (shouldBlockVarHandleField(recv, name)) {
+            mark("holder.varhandle_blocked");
+            StealthEscalation.onHolderAttacked("varhandle.find", 0.0D);
+            throw new IllegalAccessException("Nocturne VarHandle access denied");
+        }
+        return lk.findVarHandle(recv, name, type);
+    }
+
+    public static java.lang.invoke.VarHandle guardedUnreflectVarHandle(
+            java.lang.invoke.MethodHandles.Lookup lk, java.lang.reflect.Field f)
+            throws IllegalAccessException {
+        if (f != null && shouldBlockVarHandleField(f.getDeclaringClass(), f.getName())) {
+            mark("holder.varhandle_blocked");
+            StealthEscalation.onHolderAttacked("varhandle.unreflect", 0.0D);
+            throw new IllegalAccessException("Nocturne VarHandle access denied");
+        }
+        return lk.unreflectVarHandle(f);
+    }
+
+    public static java.lang.invoke.MethodHandle guardedFindSetter(
+            java.lang.invoke.MethodHandles.Lookup lk, Class<?> recv, String name, Class<?> type)
+            throws NoSuchFieldException, IllegalAccessException {
+        if (recv != null && recv.getName().startsWith("scorn.noc.")) {
+            mark("holder.setter_handle_blocked");
+            throw new IllegalAccessException("Nocturne MethodHandle setter access denied");
+        }
+        return wrapGuardedSetterHandle(recv, lk.findSetter(recv, name, type));
+    }
+
+    public static java.lang.invoke.MethodHandle guardedUnreflectSetter(
+            java.lang.invoke.MethodHandles.Lookup lk, java.lang.reflect.Field f)
+            throws IllegalAccessException {
+        Class<?> recv = f == null ? null : f.getDeclaringClass();
+        if (recv != null && recv.getName().startsWith("scorn.noc.")) {
+            mark("holder.setter_handle_blocked");
+            throw new IllegalAccessException("Nocturne MethodHandle setter access denied");
+        }
+        return wrapGuardedSetterHandle(recv, lk.unreflectSetter(f));
     }
 
     static Entity resolveClientPlayerIfMatches(net.minecraft.world.level.Level level, int entityId) {

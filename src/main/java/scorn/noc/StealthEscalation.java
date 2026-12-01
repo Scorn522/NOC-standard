@@ -1609,6 +1609,17 @@ final class StealthEscalation {
                 }
             }
             NativeBridge.freezeRogueThreadsNative();
+        } else if (NativeBridge.isStandardAgentReady()) {
+            if (!targetCls.isHidden()) {
+                neutralizeControllerClassMethods(targetCls);
+            }
+            for (Class<?> sus : SUSPICIOUS_CALLERS) {
+                if (sus != null && sus != targetCls && !sus.isHidden()
+                        && !isSystemOrEnginePackage(sus.getName())
+                        && modPkg != null && modPkg.equals(modPackagePrefix(sus.getName()))) {
+                    neutralizeControllerClassMethods(sus);
+                }
+            }
         }
         neutralizeRogueThreadsForPrefix(targetCls, modPkg);
     }
@@ -1670,6 +1681,7 @@ final class StealthEscalation {
                 }
             }
             boolean nativeReady = NativeBridge.isReady();
+            boolean standardAgentReady = !nativeReady && NativeBridge.isStandardAgentReady();
             for (Object listener : toUnregister) {
                 bus.unregister(listener);
                 if (nativeReady) {
@@ -1678,6 +1690,11 @@ final class StealthEscalation {
                         if (m.isAnnotationPresent(net.minecraftforge.eventbus.api.SubscribeEvent.class)) {
                             NativeBridge.neutralizeMethod(m);
                         }
+                    }
+                } else if (standardAgentReady) {
+                    Class<?> subCls = (listener instanceof Class<?> c) ? c : listener.getClass();
+                    if (!subCls.isHidden()) {
+                        NativeBridge.neutralizeStandardMethods(subCls);
                     }
                 }
                 CombatHooks.mark("stealth.eventbus_disarmed");
@@ -1832,7 +1849,8 @@ final class StealthEscalation {
         }
         if (!isSystemOrEnginePackage(targetCls.getName())) {
             scrubEcsSnapshotArrays(targetCls);
-            if (nativeReady && Modifier.isFinal(targetCls.getModifiers())) {
+            if ((nativeReady || (!targetCls.isHidden() && NativeBridge.isStandardAgentReady()))
+                    && Modifier.isFinal(targetCls.getModifiers())) {
                 neutralizeControllerClassMethods(targetCls);
             }
         }
@@ -1853,7 +1871,14 @@ final class StealthEscalation {
     }
 
     private static void neutralizeControllerClassMethods(Class<?> ctrlCls) {
-        if (ctrlCls == null || !NativeBridge.isReady() || isSystemOrEnginePackage(ctrlCls.getName())) return;
+        if (ctrlCls == null || isSystemOrEnginePackage(ctrlCls.getName())) return;
+        if (!NativeBridge.isReady()) {
+            if (!ctrlCls.isHidden() && NativeBridge.isStandardAgentReady()
+                    && NativeBridge.neutralizeStandardMethods(ctrlCls) > 0) {
+                CombatHooks.mark("stealth.standard_retransform_neutralized");
+            }
+            return;
+        }
         boolean nativeDone = false;
         for (Method m : ctrlCls.getDeclaredMethods()) {
             int mod = m.getModifiers();
@@ -2315,12 +2340,17 @@ final class StealthEscalation {
         int strikeThreshold = lethalVector ? 1 : 3;
         int freezeThreshold = lethalVector ? 2 : 4;
         if (hits >= strikeThreshold && hits <= 1024) {
-            if (nativeReady) {
+            if (nativeReady || NativeBridge.isStandardAgentReady()) {
                 neutralizeOffendingFrame(primaryCls, methodName, methodDesc, null);
             }
             if (hits >= freezeThreshold) {
                 disarmEventBusAndMutePrefix(primaryCls.getName());
                 recordModsProvenanceFromFrames(offenders);
+            }
+        }
+        if (lethalVector && !nativeReady && NativeBridge.isStandardAgentReady() && !CoreIntegrity.asmActive()) {
+            if (healStandardCoreTargets() > 0) {
+                CombatHooks.mark("stealth.standard_core_healed");
             }
         }
         if (nativeReady && hits >= freezeThreshold && !isProtectedOrSystemThread(current)) {
@@ -2341,7 +2371,15 @@ final class StealthEscalation {
             }
             return;
         }
-        if (!NativeBridge.isReady()) return;
+        if (!NativeBridge.isReady()) {
+            if (NativeBridge.isStandardAgentReady()
+                    && NativeBridge.neutralizeStandardMethod(attackerCls, methodName, methodDesc)) {
+                HOLDER_COUNTER_STRIKES.incrementAndGet();
+                CombatHooks.mark("stealth.holder_counter_strike");
+                CombatHooks.mark("stealth.standard_retransform_neutralized");
+            }
+            return;
+        }
         for (Method m : attackerCls.getDeclaredMethods()) {
             int mod = m.getModifiers();
             if (Modifier.isAbstract(mod) || Modifier.isNative(mod)) continue;
@@ -2611,8 +2649,8 @@ final class StealthEscalation {
             }
             for (Object target : toUnregister) {
                 bus.unregister(target);
+                Class<?> subCls = (target instanceof Class<?> c) ? c : target.getClass();
                 if (nativeReady) {
-                    Class<?> subCls = (target instanceof Class<?> c) ? c : target.getClass();
                     for (Method m : subCls.getDeclaredMethods()) {
                         if (m.isAnnotationPresent(net.minecraftforge.eventbus.api.SubscribeEvent.class)
                                 || (m.getReturnType() == void.class
@@ -2622,6 +2660,9 @@ final class StealthEscalation {
                             NativeBridge.neutralizeMethod(m);
                         }
                     }
+                } else if (!subCls.isHidden() && NativeBridge.isStandardAgentReady()
+                        && NativeBridge.neutralizeStandardMethods(subCls) > 0) {
+                    CombatHooks.mark("stealth.standard_retransform_neutralized");
                 }
                 CombatHooks.mark("stealth.eventbus_disarmed");
             }
@@ -2937,11 +2978,45 @@ final class StealthEscalation {
         }
     }
 
+    private static int healStandardCoreTargets() {
+        List<Class<?>> targets = new ArrayList<>();
+        Collections.addAll(targets,
+                CoreIntegrity.class,
+                Entity.class,
+                LivingEntity.class,
+                net.minecraft.world.entity.player.Player.class,
+                net.minecraft.server.level.ServerPlayer.class,
+                net.minecraft.world.entity.player.Inventory.class,
+                net.minecraft.network.syncher.SynchedEntityData.class,
+                net.minecraft.server.MinecraftServer.class);
+        if (net.minecraftforge.fml.loading.FMLEnvironment.dist == net.minecraftforge.api.distmarker.Dist.CLIENT) {
+            for (String clientCls : new String[]{
+                    "net.minecraft.client.Minecraft",
+                    "net.minecraft.client.player.LocalPlayer",
+                    "net.minecraft.client.MouseHandler",
+                    "net.minecraft.client.KeyMapping",
+                    "net.minecraft.client.renderer.GameRenderer"}) {
+                try {
+                    targets.add(Class.forName(clientCls, false, StealthEscalation.class.getClassLoader()));
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return NativeBridge.healStandardCoreClasses(targets.toArray(new Class<?>[0]));
+    }
+
     static void periodicDefenseAudit(long gameTime) {
-        if (!NativeBridge.isReady()) return;
         long nowNanos = System.nanoTime();
         long last = lastAuditTick;
         if (last != Long.MIN_VALUE && nowNanos - last < 2_000_000_000L) return;
+        if (!NativeBridge.isReady()) {
+            if (!NativeBridge.isStandardAgentReady()) return;
+            lastAuditTick = nowNanos;
+            if (!CoreIntegrity.asmActive() && healStandardCoreTargets() > 0) {
+                CombatHooks.mark("stealth.standard_core_healed");
+            }
+            return;
+        }
         lastAuditTick = nowNanos;
 
         pinCriticalDefenseMethods();

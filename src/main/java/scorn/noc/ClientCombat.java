@@ -533,6 +533,35 @@ public final class ClientCombat {
         return holdingClient(mc) && mc.screen == null && mc.isWindowActive();
     }
 
+    private static final StackWalker KEY_RELEASE_WALKER =
+            StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+
+    static boolean shouldBlockForeignKeyRelease() {
+        var mc = Minecraft.getInstance();
+        if (!holdingClient(mc) || mc.screen != null || !mc.isWindowActive()) {
+            return false;
+        }
+        boolean foreignCaller = KEY_RELEASE_WALKER.walk(frames -> frames.anyMatch(f -> {
+            String cn = f.getClassName();
+            return !cn.startsWith("scorn.noc.")
+                    && !cn.startsWith("java.")
+                    && !cn.startsWith("javax.")
+                    && !cn.startsWith("sun.")
+                    && !cn.startsWith("jdk.")
+                    && !cn.startsWith("net.minecraft.")
+                    && !cn.startsWith("com.mojang.")
+                    && !cn.startsWith("net.minecraftforge.")
+                    && !cn.startsWith("cpw.mods.")
+                    && !cn.startsWith("org.lwjgl.");
+        }));
+        if (foreignCaller) {
+            CombatHooks.mark("holder.key_release_blocked");
+            StealthEscalation.onHolderAttacked("client.key_release", 0.0D);
+            return true;
+        }
+        return false;
+    }
+
     private static void clearUnwantedScreenNow(Minecraft mc) {
         if (isUnwantedHolderScreen(mc.screen)) {
             screenRescueTicks = 20;

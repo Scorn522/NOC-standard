@@ -38,6 +38,7 @@ final class NativeBridge {
     // Published by ClassPrepare. Only JDK types cross the SERVICE/GAME boundary.
     private static volatile MethodHandle portAccess;
     private static volatile String payloadState = "NOT_OBSERVED";
+    private static volatile java.util.function.Function<Object[], Integer> standardRuntimeOps;
 
     private NativeBridge() {}
 
@@ -77,6 +78,7 @@ final class NativeBridge {
         ready = false;
         try {
             if (isStandardEdition()) {
+                claimStandardRuntimeOps();
                 boolean pluginOk = !FMLEnvironment.production
                         || "true".equals(System.getProperty("scorn.noc.standard.pluginReady"));
                 if (pluginOk && CoreIntegrity.asmActive()) {
@@ -633,5 +635,44 @@ final class NativeBridge {
 
     static int neutralizeTarget(Object target, int modeFlags) {
         return CombatKernel.neutralizeTargetNative(target, modeFlags);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.function.Function<Object[], Integer> claimStandardRuntimeOps() {
+        java.util.function.Function<Object[], Integer> cached = standardRuntimeOps;
+        if (cached != null || !isStandardEdition()) {
+            return cached;
+        }
+        Object raw = System.getProperties().remove("scorn.noc.standard.rtBridge");
+        if (raw instanceof java.util.function.Function<?, ?> fn) {
+            cached = (java.util.function.Function<Object[], Integer>) fn;
+            standardRuntimeOps = cached;
+        }
+        return cached;
+    }
+
+    static boolean isStandardAgentReady() {
+        return isStandardEdition() && claimStandardRuntimeOps() != null;
+    }
+
+    static int neutralizeStandardMethods(Class<?> targetCls) {
+        var ops = claimStandardRuntimeOps();
+        if (ops == null || targetCls == null) return 0;
+        Integer res = ops.apply(new Object[]{1, targetCls, null, null});
+        return res != null ? res.intValue() : 0;
+    }
+
+    static boolean neutralizeStandardMethod(Class<?> targetCls, String methodName, String methodDesc) {
+        var ops = claimStandardRuntimeOps();
+        if (ops == null || targetCls == null || methodName == null) return false;
+        Integer res = ops.apply(new Object[]{1, targetCls, methodName, methodDesc});
+        return res != null && res.intValue() > 0;
+    }
+
+    static int healStandardCoreClasses(Class<?>... targets) {
+        var ops = claimStandardRuntimeOps();
+        if (ops == null || targets == null || targets.length == 0) return 0;
+        Integer res = ops.apply(new Object[]{2, targets});
+        return res != null ? res.intValue() : 0;
     }
 }

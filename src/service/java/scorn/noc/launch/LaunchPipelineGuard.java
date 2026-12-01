@@ -381,6 +381,7 @@ public final class LaunchPipelineGuard {
                     "net/minecraft/client/multiplayer/ClientPacketListener",
                     "net/minecraft/client/player/LocalPlayer",
                     "net/minecraft/client/MouseHandler",
+                    "net/minecraft/client/KeyMapping",
                     "net/minecraft/client/KeyboardHandler",
                     "net/minecraft/client/gui/Gui",
                     "net/minecraft/client/renderer/LevelRenderer",
