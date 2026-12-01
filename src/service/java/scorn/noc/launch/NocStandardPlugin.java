@@ -167,7 +167,22 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
 
     private static int handleStandardRuntimeOp(Instrumentation inst, Object[] args) {
         if (inst == null || args == null || args.length < 2 || !(args[0] instanceof Integer op)
-                || !callerInNocturne() || !inst.isRetransformClassesSupported()) {
+                || !callerInNocturne()) {
+            return 0;
+        }
+        if (op == 3) {
+            List<Class<?>> modClasses = new ArrayList<>();
+            for (Class<?> c : inst.getAllLoadedClasses()) {
+                if (c != null && !c.isInterface() && !c.isArray() && !c.isPrimitive()
+                        && !c.isEnum() && !isProtectedRuntimeTarget(c.getName())) {
+                    modClasses.add(c);
+                }
+            }
+            Class<?>[] result = modClasses.toArray(Class<?>[]::new);
+            args[1] = result;
+            return result.length;
+        }
+        if (!inst.isRetransformClassesSupported()) {
             return 0;
         }
         if (op == 1 && args[1] instanceof Class<?> targetCls) {
