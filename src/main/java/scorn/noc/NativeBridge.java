@@ -709,7 +709,7 @@ final class NativeBridge {
     static int reassertStandardLaunchOwnership() {
         var ops = claimStandardRuntimeOps();
         if (ops != null) {
-            Integer res = ops.apply(new Object[]{4});
+            Integer res = ops.apply(new Object[]{4, null});
             return res != null ? res.intValue() : 0;
         }
         Object fn = System.getProperties().get("scorn.noc.launch.reassertFn");
@@ -717,6 +717,10 @@ final class NativeBridge {
             return supplier.getAsInt();
         }
         return 0;
+    }
+
+    static boolean hasStandardDirectEnvSuspect() {
+        return false;
     }
 
     static void pinStandardObjectKlass(Object obj, String label) {
