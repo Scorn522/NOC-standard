@@ -228,6 +228,13 @@ void sample_icd_gl_prologues_locked() {
             "glDrawArraysInstanced",
             "glDrawElementsInstanced",
             "glMultiDrawElements",
+            "glDrawArraysInstancedBaseInstance",
+            "glDrawElementsInstancedBaseVertex",
+            "glDrawElementsInstancedBaseInstance",
+            "glMultiDrawArrays",
+            "glMultiDrawElementsIndirect",
+            "glDrawArraysIndirect",
+            "glDrawElementsIndirect",
     };
     for (const char* proc_name : kIcdProcs) {
         PROC proc = gl.get_proc_address(proc_name);
