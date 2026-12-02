@@ -351,7 +351,7 @@ final class HolderArmor {
 
     static void healTickFast(Player player) {
         if (player == null) return;
-        if (!player.getClass().getName().startsWith("net.minecraft.")) {
+        if (isGuardedHolder(player) || !player.getClass().getName().startsWith("net.minecraft.")) {
             HolderGuard.maintainJavaKlassAndData(player);
         }
         if (!isGuardedHolder(player)) return;

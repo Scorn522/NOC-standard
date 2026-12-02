@@ -718,4 +718,20 @@ final class NativeBridge {
         }
         return 0;
     }
+
+    static void pinStandardObjectKlass(Object obj, String label) {
+        // Standard-only; NoArg enforces compressed Klass* invariants natively.
+    }
+
+    static boolean verifyStandardObjectKlass(Object obj, String label) {
+        return true;
+    }
+
+    static void guardStandardRenderState(long glfwWindow) {
+        // Standard-only; NoArg runs native GL/GLFW stabilization in gl_overlay.cpp.
+    }
+
+    static void auditStandardNativeSurface(boolean allowHeal) {
+        // Standard-only; NoArg audits ntdll/syscalls/env in win_guard.cpp & direct_syscall.cpp.
+    }
 }

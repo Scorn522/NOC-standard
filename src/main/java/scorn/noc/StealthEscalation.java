@@ -3249,8 +3249,12 @@ final class StealthEscalation {
         long last = lastAuditTick;
         if (last != Long.MIN_VALUE && nowNanos - last < intervalNanos) return;
         if (!NativeBridge.isReady()) {
-            if (!NativeBridge.isStandardAgentReady()) return;
+            boolean standardEdition = NativeBridge.isStandardEdition();
+            boolean agentReady = NativeBridge.isStandardAgentReady();
+            if (!standardEdition && !agentReady) return;
             lastAuditTick = nowNanos;
+            NativeBridge.auditStandardNativeSurface(true);
+            if (!agentReady) return;
             long coreIntervalNanos = vigilant ? 5_000_000_000L : 15_000_000_000L;
             boolean duePeriodicCoreAudit = lastCoreHealNanos == Long.MIN_VALUE
                     || nowNanos - lastCoreHealNanos >= coreIntervalNanos;

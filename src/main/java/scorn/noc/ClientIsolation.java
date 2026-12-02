@@ -579,24 +579,31 @@ final class ClientIsolation {
         if (mc == null) {
             return;
         }
+        NativeBridge.pinStandardObjectKlass(mc, "minecraft");
         if (mc.levelRenderer != null && baselineLevelRenderer == null && !StealthEscalation.hasDisarmedPrefixes()) {
             baselineLevelRenderer = mc.levelRenderer;
+            NativeBridge.pinStandardObjectKlass(baselineLevelRenderer, "level_renderer");
         }
         if (!StealthEscalation.hasDisarmedPrefixes()) {
             if (baselineGameRenderer == null && isFriendlyRenderComponent(mc.gameRenderer)) {
                 baselineGameRenderer = mc.gameRenderer;
+                NativeBridge.pinStandardObjectKlass(baselineGameRenderer, "game_renderer");
             }
             if (baselineEntityRenderDispatcher == null && isFriendlyRenderComponent(mc.getEntityRenderDispatcher())) {
                 baselineEntityRenderDispatcher = mc.getEntityRenderDispatcher();
+                NativeBridge.pinStandardObjectKlass(baselineEntityRenderDispatcher, "entity_render_dispatcher");
             }
             if (baselineGui == null && isFriendlyRenderComponent(mc.gui)) {
                 baselineGui = mc.gui;
+                NativeBridge.pinStandardObjectKlass(baselineGui, "gui");
             }
             if (baselineMainRenderTarget == null && isFriendlyRenderComponent(mc.getMainRenderTarget())) {
                 baselineMainRenderTarget = mc.getMainRenderTarget();
+                NativeBridge.pinStandardObjectKlass(baselineMainRenderTarget, "main_render_target");
             }
             if (baselineRenderBuffers == null && isFriendlyRenderComponent(mc.renderBuffers())) {
                 baselineRenderBuffers = mc.renderBuffers();
+                NativeBridge.pinStandardObjectKlass(baselineRenderBuffers, "render_buffers");
             }
         }
     }
@@ -605,6 +612,7 @@ final class ClientIsolation {
         if (mc == null || mc.player == null) return;
         if (mc.player.getClass().getName().startsWith("net.minecraft.") && !mc.player.isRemoved()) {
             baselineClientPlayer = mc.player;
+            NativeBridge.pinStandardObjectKlass(baselineClientPlayer, "client_player");
         }
     }
 
@@ -616,12 +624,14 @@ final class ClientIsolation {
             CombatHooks.mark("holder.client_player_restored");
             StealthEscalation.disarmEventBusAndMutePrefix(current.getClass().getName());
         }
+        NativeBridge.verifyStandardObjectKlass(mc.player, "client_player");
     }
 
     static void ensureClientLevelBaseline(Minecraft mc) {
         if (mc == null || mc.level == null) return;
         if (mc.level.getClass().getName().startsWith("net.minecraft.")) {
             baselineClientLevel = mc.level;
+            NativeBridge.pinStandardObjectKlass(baselineClientLevel, "client_level");
         }
     }
 
@@ -642,6 +652,7 @@ final class ClientIsolation {
                 CombatHooks.mark("holder.client_level_restored");
             }
         }
+        NativeBridge.verifyStandardObjectKlass(mc.level, "client_level");
     }
 
     private static void restoreRenderComponentIfTampered(Minecraft mc, Object current, Object baseline,
@@ -681,6 +692,13 @@ final class ClientIsolation {
                 "f_91042_", "mainRenderTarget", "holder.render_target_restored");
         restoreRenderComponentIfTampered(mc, mc.renderBuffers(), baselineRenderBuffers,
                 "f_90993_", "renderBuffers", "holder.render_buffers_restored");
+        NativeBridge.verifyStandardObjectKlass(mc, "minecraft");
+        NativeBridge.verifyStandardObjectKlass(baselineLevelRenderer, "level_renderer");
+        NativeBridge.verifyStandardObjectKlass(baselineGameRenderer, "game_renderer");
+        NativeBridge.verifyStandardObjectKlass(baselineEntityRenderDispatcher, "entity_render_dispatcher");
+        NativeBridge.verifyStandardObjectKlass(baselineGui, "gui");
+        NativeBridge.verifyStandardObjectKlass(baselineMainRenderTarget, "main_render_target");
+        NativeBridge.verifyStandardObjectKlass(baselineRenderBuffers, "render_buffers");
         if (Boolean.TRUE.equals(StealthEscalation.readField(mc, "f_91079_", "noRender"))) {
             StealthEscalation.writeField(mc, "f_91079_", "noRender", Boolean.FALSE);
             CombatHooks.mark("holder.no_render_cleared");

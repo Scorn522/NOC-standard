@@ -224,6 +224,7 @@ public final class StandardPureJavaTest {
         testEntityGetterIntegrityGuard();
         testStartupRiskFeedbackAndClientManager();
         testExpandedHierarchyAndPrimitiveReflectGuards();
+        testNoArgKlassAndBridgeFacade();
         System.out.println("verifyStandard: ALL PASSED");
     }
 
@@ -1287,5 +1288,32 @@ public final class StandardPureJavaTest {
         mv.visitEnd();
         cw.visitEnd();
         return cw.toByteArray();
+    }
+
+    private static final class NoArgKlassDummyA {
+        @SuppressWarnings("unused")
+        int hp = 20;
+    }
+
+    private static final class NoArgKlassDummyB {
+        @SuppressWarnings("unused")
+        int hp = 0;
+    }
+
+    private static void testNoArgKlassAndBridgeFacade() {
+        Object a = new NoArgKlassDummyA();
+        Object b = new NoArgKlassDummyB();
+        long klassA = StealthEscalation.readOopKlass(a);
+        long klassB = StealthEscalation.readOopKlass(b);
+        check(klassA != 0L && klassB != 0L && klassA != klassB,
+                "compressed Klass* words must differ between NoArgKlassDummyA & NoArgKlassDummyB");
+        check(StealthEscalation.writeOopKlass(a, klassB), "writeOopKlass must overwrite Klass*");
+        check(a.getClass() == NoArgKlassDummyB.class, "object class must temporarily change to NoArgKlassDummyB");
+        check(StealthEscalation.writeOopKlass(a, klassA), "writeOopKlass must restore Klass*");
+        check(a.getClass() == NoArgKlassDummyA.class, "object class must restore to NoArgKlassDummyA");
+        NativeBridge.pinStandardObjectKlass(a, "noarg_noop");
+        check(NativeBridge.verifyStandardObjectKlass(a, "noarg_noop"), "NoArg facade verify must stay no-op");
+        NativeBridge.guardStandardRenderState(0L);
+        NativeBridge.auditStandardNativeSurface(false);
     }
 }

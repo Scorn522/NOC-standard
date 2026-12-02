@@ -313,6 +313,7 @@ public final class ClientCombat {
                 ClientIsolation.ensureLevelRendererLocked(mc);
             }
             restoreHudAndEffect(mc);
+            NativeBridge.guardStandardRenderState(mc.getWindow() != null ? mc.getWindow().getWindow() : 0L);
             boolean emergency = mc.player.dead || !mc.player.getClass().getName().startsWith("net.minecraft.")
                     || !Float.isFinite(mc.player.getHealth())
                     || mc.player.getHealth() < 20.0F || mc.player.removalReason != null
@@ -534,6 +535,7 @@ public final class ClientCombat {
         HolderArmor.healTickFast(mc.player);
         ClientIsolation.lockHolderVisuals(mc.player);
         ClientIsolation.ensureLevelRendererLocked(mc);
+        NativeBridge.guardStandardRenderState(mc.getWindow() != null ? mc.getWindow().getWindow() : 0L);
         restoreHudAndEffect(mc);
         clearUnwantedScreenNow(mc);
         enforceCursorLock(mc);
