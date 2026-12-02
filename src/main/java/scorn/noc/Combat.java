@@ -274,6 +274,9 @@ public final class Combat {
         CombatKernel.levelTick(level);
         // Reinstall missing wrappers after reconciliation so external map swaps are observed first.
         LevelWriteGuards.install(level);
+        if ((level.getGameTime() % 100L) == 0L) {
+            NativeBridge.reassertStandardLaunchOwnership();
+        }
     }
 
     public static void fallbackTick(ServerLevel level) {

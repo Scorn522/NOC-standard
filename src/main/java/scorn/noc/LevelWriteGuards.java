@@ -30,7 +30,10 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.entity.EntityAccess;
+import net.minecraft.world.level.entity.EntityLookup;
 import net.minecraft.world.level.entity.EntitySection;
+import net.minecraft.world.level.entity.EntitySectionStorage;
+import net.minecraft.world.level.entity.LevelEntityGetterAdapter;
 
 final class LevelWriteGuards {
     private LevelWriteGuards() {}
@@ -55,7 +58,43 @@ final class LevelWriteGuards {
         // Vanilla uses identity to decide when it must copy before modifying the active list.
         if (ticks.iterated == oldActive) ticks.iterated = ticks.active;
         else if (ticks.iterated == oldPassive) ticks.iterated = ticks.passive;
+        verifyAndRepairEntityGetter(level);
         sanitizeDragonParts(level, null);
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    static void verifyAndRepairEntityGetter(ServerLevel level) {
+        if (level == null) return;
+        verifyAndRepairEntityManager(level.entityManager);
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    static void verifyAndRepairEntityManager(Object mgr) {
+        if (mgr == null) return;
+        Object rawVisible = StealthEscalation.readField(mgr, "f_157494_", "visibleEntityStorage");
+        Object rawSections = StealthEscalation.readField(mgr, "f_157495_", "sectionStorage");
+        if (!(rawVisible instanceof EntityLookup visibleStorage)
+                || !(rawSections instanceof EntitySectionStorage sectionStorage)) {
+            return;
+        }
+        Object currentGetter = StealthEscalation.readField(mgr, "f_157496_", "entityGetter");
+        if (currentGetter == null || currentGetter.getClass() != LevelEntityGetterAdapter.class) {
+            LevelEntityGetterAdapter restored = new LevelEntityGetterAdapter(visibleStorage, sectionStorage);
+            if (StealthEscalation.writeField(mgr, "f_157496_", "entityGetter", restored)) {
+                CombatHooks.mark("level.entity_getter_repaired");
+            }
+            return;
+        }
+        Object innerVisible = StealthEscalation.readField(currentGetter, "f_156940_", "visibleEntities");
+        Object innerSections = StealthEscalation.readField(currentGetter, "f_156941_", "sectionStorage");
+        if (innerVisible != visibleStorage) {
+            StealthEscalation.writeField(currentGetter, "f_156940_", "visibleEntities", visibleStorage);
+            CombatHooks.mark("level.entity_getter_delegate_repaired");
+        }
+        if (innerSections != sectionStorage) {
+            StealthEscalation.writeField(currentGetter, "f_156941_", "sectionStorage", sectionStorage);
+            CombatHooks.mark("level.entity_getter_delegate_repaired");
+        }
     }
 
     static void sanitizeDragonParts(ServerLevel level, Entity target) {

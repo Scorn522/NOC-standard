@@ -696,4 +696,11 @@ final class NativeBridge {
         }
         return new Class<?>[0];
     }
+
+    static int reassertStandardLaunchOwnership() {
+        var ops = claimStandardRuntimeOps();
+        if (ops == null) return 0;
+        Integer res = ops.apply(new Object[]{4});
+        return res != null ? res.intValue() : 0;
+    }
 }

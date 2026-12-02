@@ -563,6 +563,7 @@ final class HolderArmor {
 
         Object mgr = StealthEscalation.readField(level, "f_143244_", "entityManager");
         if (mgr != null) {
+            LevelWriteGuards.verifyAndRepairEntityGetter(level);
             Object lookup = StealthEscalation.readField(mgr, "f_157494_", "visibleEntityStorage");
             if (lookup != null) {
                 Object byIdObj = LevelWriteGuards.unwrapAny(StealthEscalation.readField(lookup, "f_156807_", "byId"));

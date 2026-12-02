@@ -111,8 +111,11 @@ public final class NocStandardService implements ITransformationService {
                 }
             }
             activator.getAsBoolean();
+            LaunchPipelineGuard.auditStartupEnvironment();
+            LaunchPipelineGuard.scanModsDirectoryHeaders();
             LaunchPipelineGuard.installModLauncherGuards();
             LaunchPipelineGuard.protectServiceLayerCatalog();
+            LaunchPipelineGuard.reassertLaunchOwnership();
             if (runtimeLoader != null) {
                 NocModLocator.gamePayloadPath();
             }

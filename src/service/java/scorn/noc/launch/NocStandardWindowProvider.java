@@ -4,6 +4,7 @@ import cpw.mods.modlauncher.Launcher;
 import cpw.mods.modlauncher.api.IModuleLayerManager;
 import java.util.Optional;
 import java.util.ServiceLoader;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
@@ -18,6 +19,7 @@ import net.minecraftforge.fml.loading.ImmediateWindowProvider;
  */
 public final class NocStandardWindowProvider implements ImmediateWindowProvider {
     private static final String STOCK_PROVIDER = "fmlearlywindow";
+    private static final AtomicReference<ImmediateWindowProvider> PINNED_FALLBACK = new AtomicReference<>();
     private volatile ImmediateWindowProvider fallback;
     private volatile boolean fallbackResolved;
 
@@ -33,6 +35,7 @@ public final class NocStandardWindowProvider implements ImmediateWindowProvider 
         NocStandardService.ensureBootstrapped();
         LaunchPipelineGuard.installModLauncherGuards();
         LaunchPipelineGuard.protectServiceLayerCatalog();
+        LaunchPipelineGuard.reassertLaunchOwnership();
     }
 
     @Override
@@ -92,13 +95,32 @@ public final class NocStandardWindowProvider implements ImmediateWindowProvider 
     }
 
     private ImmediateWindowProvider delegate() {
-        if (fallbackResolved) {
+        ImmediateWindowProvider pinned = PINNED_FALLBACK.get();
+        if (pinned != null) {
+            if (fallback != pinned || !fallbackResolved) {
+                fallback = pinned;
+                fallbackResolved = true;
+            }
+            return pinned;
+        }
+        if (fallbackResolved && fallback != null) {
+            PINNED_FALLBACK.compareAndSet(null, fallback);
             return fallback;
         }
         synchronized (this) {
-            if (!fallbackResolved) {
-                fallback = resolveBootFallbackProvider();
+            pinned = PINNED_FALLBACK.get();
+            if (pinned != null) {
+                fallback = pinned;
                 fallbackResolved = true;
+                return pinned;
+            }
+            if (!fallbackResolved) {
+                ImmediateWindowProvider resolved = resolveBootFallbackProvider();
+                if (resolved != null && !(resolved instanceof NocStandardWindowProvider)) {
+                    PINNED_FALLBACK.compareAndSet(null, resolved);
+                    fallback = resolved;
+                    fallbackResolved = true;
+                }
             }
             return fallback;
         }

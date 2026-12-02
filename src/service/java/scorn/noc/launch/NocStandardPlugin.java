@@ -277,6 +277,13 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                 inst.removeTransformer(oneShot);
             }
         }
+        if (op == 4) {
+            Object fn = System.getProperties().get("scorn.noc.launch.reassertFn");
+            if (fn instanceof java.util.function.IntSupplier supplier) {
+                return supplier.getAsInt();
+            }
+            return 0;
+        }
         return 0;
     }
 
