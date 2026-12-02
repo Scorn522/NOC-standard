@@ -657,7 +657,8 @@ void install_if_loaded_locked() {
     if (!overlay_enabled.load(std::memory_order_acquire) || overlay_shutting_down.load(std::memory_order_acquire)) {
         return;
     }
-    static constexpr const char* kClientModules[] = {"glfw.dll", "lwjgl.dll", "lwjgl_opengl.dll"};
+    static constexpr const char* kClientModules[] = {"glfw.dll", "glfw3.dll", "lwjgl.dll", "lwjgl_opengl.dll",
+            "lwjgl_glfw.dll"};
     for (const char* name : kClientModules) {
         HMODULE mod = GetModuleHandleA(name);
         if (mod != nullptr) {
@@ -694,8 +695,23 @@ void install_if_loaded_locked() {
     snapshot_swap_prologue_locked("user32.dll", "SetWindowLongPtrA");
     snapshot_swap_prologue_locked("user32.dll", "SetWindowLongPtrW");
     snapshot_swap_prologue_locked("msimg32.dll", "AlphaBlend");
-    snapshot_swap_prologue_locked("glfw.dll", "glfwCreateWindow");
-    snapshot_swap_prologue_locked("glfw3.dll", "glfwCreateWindow");
+    static constexpr const char* kGlfwDlls[] = {"glfw.dll", "glfw3.dll"};
+    static constexpr const char* kGlfwProcs[] = {
+            "glfwCreateWindow",
+            "glfwSwapBuffers",
+            "glfwHideWindow",
+            "glfwShowWindow",
+            "glfwSetWindowShouldClose",
+            "glfwDestroyWindow",
+            "glfwIconifyWindow",
+            "glfwPollEvents",
+    };
+    for (const char* dll : kGlfwDlls) {
+        if (GetModuleHandleA(dll) == nullptr) continue;
+        for (const char* fn : kGlfwProcs) {
+            snapshot_swap_prologue_locked(dll, fn);
+        }
+    }
 }
 
 }  // namespace
