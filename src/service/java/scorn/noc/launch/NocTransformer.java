@@ -901,6 +901,16 @@ final class NocTransformer implements Opcodes {
                             m.instructions.set(insn, invoke(HOOKS, "guardedUnreflect",
                                     "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Method;)Ljava/lang/invoke/MethodHandle;"));
                             modified = true;
+                        } else if ("findConstructor".equals(call.name)
+                                && "(Ljava/lang/Class;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "guardedFindConstructor",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;"));
+                            modified = true;
+                        } else if ("unreflectConstructor".equals(call.name)
+                                && "(Ljava/lang/reflect/Constructor;)Ljava/lang/invoke/MethodHandle;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "guardedUnreflectConstructor",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Constructor;)Ljava/lang/invoke/MethodHandle;"));
+                            modified = true;
                         }
                     } else if (call.getOpcode() == INVOKESTATIC
                             && "java/lang/invoke/MethodHandles".equals(call.owner)
@@ -981,6 +991,29 @@ final class NocTransformer implements Opcodes {
                     new String[]{"guardedFieldSetDouble", "(Ljava/lang/reflect/Field;Ljava/lang/Object;D)V"})
     );
 
+    private static final java.util.Map<String, String[]> CLASS_METADATA_REWRITES = java.util.Map.of(
+            "getDeclaredFields:()[Ljava/lang/reflect/Field;",
+            new String[]{"guardedGetDeclaredFields", "(Ljava/lang/Class;)[Ljava/lang/reflect/Field;"},
+            "getFields:()[Ljava/lang/reflect/Field;",
+            new String[]{"guardedGetFields", "(Ljava/lang/Class;)[Ljava/lang/reflect/Field;"},
+            "getDeclaredField:(Ljava/lang/String;)Ljava/lang/reflect/Field;",
+            new String[]{"guardedGetDeclaredField", "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/reflect/Field;"},
+            "getField:(Ljava/lang/String;)Ljava/lang/reflect/Field;",
+            new String[]{"guardedGetField", "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/reflect/Field;"},
+            "getDeclaredMethods:()[Ljava/lang/reflect/Method;",
+            new String[]{"guardedGetDeclaredMethods", "(Ljava/lang/Class;)[Ljava/lang/reflect/Method;"},
+            "getMethods:()[Ljava/lang/reflect/Method;",
+            new String[]{"guardedGetMethods", "(Ljava/lang/Class;)[Ljava/lang/reflect/Method;"},
+            "getDeclaredMethod:(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;",
+            new String[]{"guardedGetDeclaredMethod", "(Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;"},
+            "getMethod:(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;",
+            new String[]{"guardedGetMethod", "(Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;"},
+            "getDeclaredConstructors:()[Ljava/lang/reflect/Constructor;",
+            new String[]{"guardedGetDeclaredConstructors", "(Ljava/lang/Class;)[Ljava/lang/reflect/Constructor;"},
+            "getDeclaredConstructor:([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;",
+            new String[]{"guardedGetDeclaredConstructor", "(Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/reflect/Constructor;"}
+    );
+
     private static boolean rewriteReflectMemberCall(MethodNode m, AbstractInsnNode insn, MethodInsnNode call) {
         if (call.getOpcode() != INVOKEVIRTUAL) return false;
         if (("java/lang/reflect/AccessibleObject".equals(call.owner)
@@ -1011,6 +1044,41 @@ final class NocTransformer implements Opcodes {
             m.instructions.set(insn, invoke(HOOKS, "guardedMethodInvoke",
                     "(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;"));
             return true;
+        }
+        if ("java/lang/reflect/Constructor".equals(call.owner)
+                && "newInstance".equals(call.name)
+                && "([Ljava/lang/Object;)Ljava/lang/Object;".equals(call.desc)) {
+            return insertStackArgGuard(m, call, true, true,
+                    "guardConstructorNewInstance", "(Ljava/lang/reflect/Constructor;)V");
+        }
+        if ("java/lang/invoke/VarHandle".equals(call.owner)
+                && "toMethodHandle".equals(call.name)
+                && "(Ljava/lang/invoke/VarHandle$AccessMode;)Ljava/lang/invoke/MethodHandle;".equals(call.desc)) {
+            m.instructions.set(insn, invoke(HOOKS, "guardedVarHandleToMethodHandle",
+                    "(Ljava/lang/invoke/VarHandle;Ljava/lang/invoke/VarHandle$AccessMode;)Ljava/lang/invoke/MethodHandle;"));
+            return true;
+        }
+        if ("sun/reflect/ReflectionFactory".equals(call.owner)
+                || "jdk/internal/reflect/ReflectionFactory".equals(call.owner)) {
+            if ("newConstructorForSerialization".equals(call.name)
+                    && "(Ljava/lang/Class;Ljava/lang/reflect/Constructor;)Ljava/lang/reflect/Constructor;".equals(call.desc)) {
+                m.instructions.set(insn, invoke(HOOKS, "guardedNewConstructorForSerialization",
+                        "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/reflect/Constructor;)Ljava/lang/reflect/Constructor;"));
+                return true;
+            }
+            if ("newConstructorForSerialization".equals(call.name)
+                    && "(Ljava/lang/Class;)Ljava/lang/reflect/Constructor;".equals(call.desc)) {
+                m.instructions.set(insn, invoke(HOOKS, "guardedNewConstructorForSerialization1",
+                        "(Ljava/lang/Object;Ljava/lang/Class;)Ljava/lang/reflect/Constructor;"));
+                return true;
+            }
+        }
+        if ("java/lang/Class".equals(call.owner)) {
+            String[] spec = CLASS_METADATA_REWRITES.get(call.name + ":" + call.desc);
+            if (spec != null) {
+                m.instructions.set(insn, invoke(HOOKS, spec[0], spec[1]));
+                return true;
+            }
         }
         return false;
     }
