@@ -1518,17 +1518,167 @@ public final class CombatHooks {
     private static boolean isProtectedStorageField(Class<?> recv, String name) {
         if (recv == null || name == null) return false;
         String cls = recv.getName();
-        if (!"net.minecraft.world.level.entity.PersistentEntitySectionManager".equals(cls)
-                && !"net.minecraft.world.level.entity.LevelEntityGetterAdapter".equals(cls)
-                && !"net.minecraft.server.level.ServerLevel".equals(cls)) {
-            return false;
+        return switch (cls) {
+            case "net.minecraft.world.level.entity.PersistentEntitySectionManager" ->
+                    "entityGetter".equals(name) || "f_157496_".equals(name)
+                            || "visibleEntityStorage".equals(name) || "f_157494_".equals(name)
+                            || "sectionStorage".equals(name) || "f_157495_".equals(name);
+            case "net.minecraft.world.level.entity.LevelEntityGetterAdapter" ->
+                    "visibleEntities".equals(name) || "f_156940_".equals(name)
+                            || "sectionStorage".equals(name) || "f_156941_".equals(name);
+            case "net.minecraft.server.level.ServerLevel" ->
+                    "entityManager".equals(name) || "f_143244_".equals(name)
+                            || "entityTickList".equals(name) || "f_143243_".equals(name);
+            case "net.minecraft.world.level.entity.TransientEntitySectionManager" ->
+                    "entityStorage".equals(name) || "f_157637_".equals(name)
+                            || "sectionStorage".equals(name) || "f_157638_".equals(name)
+                            || "entityGetter".equals(name) || "f_157640_".equals(name);
+            case "net.minecraft.client.multiplayer.ClientLevel" ->
+                    "entityStorage".equals(name) || "f_171631_".equals(name);
+            case "net.minecraft.client.Minecraft" ->
+                    "screen".equals(name) || "f_91080_".equals(name)
+                            || "overlay".equals(name) || "f_91081_".equals(name)
+                            || "level".equals(name) || "f_91073_".equals(name)
+                            || "player".equals(name) || "f_91074_".equals(name)
+                            || "gameMode".equals(name) || "f_91072_".equals(name);
+            case "net.minecraft.client.gui.screens.Screen" ->
+                    "minecraft".equals(name) || "f_96541_".equals(name);
+            default -> false;
+        };
+    }
+
+    private static boolean enforceReflectFieldRead(java.lang.reflect.Field f, String opTag)
+            throws IllegalAccessException {
+        if (f == null) return true;
+        Class<?> decl = f.getDeclaringClass();
+        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(decl)) {
+            mark("stealth.reflect_field_get_blocked");
+            reportGuardTriggerIfCombat(opTag, decl != null && decl.getName().startsWith("scorn.noc."));
+            throw new IllegalAccessException("Nocturne Field." + opTag + " denied");
         }
-        return "entityGetter".equals(name) || "f_157496_".equals(name)
-                || "visibleEntityStorage".equals(name) || "f_157494_".equals(name)
-                || "visibleEntities".equals(name) || "f_156940_".equals(name)
-                || "sectionStorage".equals(name) || "f_157495_".equals(name) || "f_156941_".equals(name)
-                || "entityManager".equals(name) || "f_143244_".equals(name)
-                || "entityTickList".equals(name) || "f_143243_".equals(name);
+        return true;
+    }
+
+    private static boolean enforceReflectFieldWrite(java.lang.reflect.Field f, Object target, String opTag)
+            throws IllegalAccessException {
+        if (f == null) return true;
+        Class<?> decl = f.getDeclaringClass();
+        if (StealthEscalation.isCallerDisarmed()
+                || isProtectedInternalLookupClass(decl)
+                || isProtectedStorageField(decl, f.getName())
+                || blockSetterWrite(target)) {
+            mark("stealth.reflect_field_set_blocked");
+            reportGuardTriggerIfCombat(opTag, decl != null && decl.getName().startsWith("scorn.noc."));
+            throw new IllegalAccessException("Nocturne Field." + opTag + " denied");
+        }
+        return true;
+    }
+
+    private static boolean isDestructiveEntityMethod(Class<?> recv, String memberName) {
+        if (recv == null || memberName == null || !isProtectedLookupClass(recv)) return false;
+        return "setRemoved".equals(memberName) || "m_142467_".equals(memberName)
+                || "remove".equals(memberName) || "m_142687_".equals(memberName)
+                || "discard".equals(memberName) || "m_146870_".equals(memberName)
+                || "kill".equals(memberName) || "m_6074_".equals(memberName)
+                || "die".equals(memberName) || "m_6667_".equals(memberName)
+                || "hurt".equals(memberName) || "m_6469_".equals(memberName)
+                || "actuallyHurt".equals(memberName) || "m_6475_".equals(memberName)
+                || "setHealth".equals(memberName) || "m_21153_".equals(memberName);
+    }
+
+    private static java.lang.invoke.MethodHandle wrapGuardedEntityMethodHandle(
+            Class<?> recv, String name, java.lang.invoke.MethodHandle handle) {
+        if (handle == null || !isDestructiveEntityMethod(recv, name)) return handle;
+        java.lang.invoke.MethodType mt = handle.type();
+        if (mt.parameterCount() < 1 || mt.parameterType(0).isPrimitive()) {
+            return handle;
+        }
+        try {
+            java.lang.invoke.MethodHandle test = java.lang.invoke.MethodHandles.lookup().findStatic(
+                    CombatHooks.class, "blockSetterWrite",
+                    java.lang.invoke.MethodType.methodType(boolean.class, Object.class))
+                    .asType(java.lang.invoke.MethodType.methodType(boolean.class, mt.parameterType(0)));
+            Class<?> ret = mt.returnType();
+            java.lang.invoke.MethodHandle fallback;
+            if (ret == void.class) {
+                fallback = java.lang.invoke.MethodHandles.empty(java.lang.invoke.MethodType.methodType(void.class));
+            } else if (ret == boolean.class) {
+                fallback = java.lang.invoke.MethodHandles.constant(boolean.class, false);
+            } else {
+                return handle;
+            }
+            fallback = java.lang.invoke.MethodHandles.dropArguments(fallback, 0, mt.parameterArray());
+            return java.lang.invoke.MethodHandles.guardWithTest(test, fallback, handle);
+        } catch (Throwable ignored) {
+            return handle;
+        }
+    }
+
+    public static java.lang.invoke.MethodHandle guardedFindVirtual(
+            java.lang.invoke.MethodHandles.Lookup lk, Class<?> refc, String name,
+            java.lang.invoke.MethodType type)
+            throws NoSuchMethodException, IllegalAccessException {
+        if (StealthEscalation.isCallerDisarmed()
+                || isProtectedInternalLookupClass(refc)
+                || "java.lang.Runtime".equals(refc != null ? refc.getName() : "")
+                || "java.lang.Thread".equals(refc != null ? refc.getName() : "")
+                || isProtectedSpecialTarget(refc, name)) {
+            mark("stealth.find_virtual_blocked");
+            reportGuardTriggerIfCombat("mh.findVirtual", refc != null && refc.getName().startsWith("scorn.noc."));
+            throw new IllegalAccessException("Nocturne findVirtual access denied");
+        }
+        return wrapGuardedEntityMethodHandle(refc, name, lk.findVirtual(refc, name, type));
+    }
+
+    public static java.lang.invoke.MethodHandle guardedFindStatic(
+            java.lang.invoke.MethodHandles.Lookup lk, Class<?> refc, String name,
+            java.lang.invoke.MethodType type)
+            throws NoSuchMethodException, IllegalAccessException {
+        String cls = refc != null ? refc.getName() : "";
+        boolean dangerousSystemStatic = ("java.lang.System".equals(cls)
+                && ("exit".equals(name) || "load".equals(name) || "loadLibrary".equals(name)))
+                || ("java.lang.Runtime".equals(cls) && "halt".equals(name));
+        if (StealthEscalation.isCallerDisarmed()
+                || isProtectedInternalLookupClass(refc)
+                || dangerousSystemStatic) {
+            mark("stealth.find_static_blocked");
+            reportGuardTriggerIfCombat("mh.findStatic", cls.startsWith("scorn.noc."));
+            throw new IllegalAccessException("Nocturne findStatic access denied");
+        }
+        return lk.findStatic(refc, name, type);
+    }
+
+    public static java.lang.invoke.MethodHandle guardedUnreflect(
+            java.lang.invoke.MethodHandles.Lookup lk, java.lang.reflect.Method m)
+            throws IllegalAccessException {
+        Class<?> decl = m == null ? null : m.getDeclaringClass();
+        String name = m == null ? null : m.getName();
+        if (StealthEscalation.isCallerDisarmed()
+                || isProtectedInternalLookupClass(decl)
+                || isProtectedSpecialTarget(decl, name)) {
+            mark("stealth.unreflect_blocked");
+            reportGuardTriggerIfCombat("mh.unreflect", decl != null && decl.getName().startsWith("scorn.noc."));
+            throw new IllegalAccessException("Nocturne unreflect access denied");
+        }
+        return wrapGuardedEntityMethodHandle(decl, name, lk.unreflect(m));
+    }
+
+    public static Object guardedMethodInvoke(
+            java.lang.reflect.Method m, Object target, Object... args)
+            throws IllegalAccessException, java.lang.reflect.InvocationTargetException {
+        if (m != null) {
+            Class<?> decl = m.getDeclaringClass();
+            String name = m.getName();
+            if (StealthEscalation.isCallerDisarmed()
+                    || isProtectedInternalLookupClass(decl)
+                    || (isProtectedSpecialTarget(decl, name) && HolderArmor.isProtectedWriteTarget(target))) {
+                mark("stealth.method_invoke_blocked");
+                reportGuardTriggerIfCombat("reflect.methodInvoke",
+                        decl != null && decl.getName().startsWith("scorn.noc."));
+                throw new IllegalAccessException("Nocturne Method.invoke denied");
+            }
+        }
+        return m.invoke(target, args);
     }
 
     public static void guardedSetAccessible(java.lang.reflect.AccessibleObject ao, boolean flag) {
@@ -1572,31 +1722,110 @@ public final class CombatHooks {
 
     public static Object guardedFieldGet(java.lang.reflect.Field f, Object target)
             throws IllegalAccessException {
-        if (f != null) {
-            Class<?> decl = f.getDeclaringClass();
-            if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(decl)) {
-                mark("stealth.reflect_field_get_blocked");
-                reportGuardTriggerIfCombat("reflect.fieldGet", decl != null && decl.getName().startsWith("scorn.noc."));
-                throw new IllegalAccessException("Nocturne Field.get denied");
-            }
-        }
+        enforceReflectFieldRead(f, "fieldGet");
         return f.get(target);
+    }
+
+    public static boolean guardedFieldGetBoolean(java.lang.reflect.Field f, Object target)
+            throws IllegalAccessException {
+        enforceReflectFieldRead(f, "fieldGetBoolean");
+        return f.getBoolean(target);
+    }
+
+    public static byte guardedFieldGetByte(java.lang.reflect.Field f, Object target)
+            throws IllegalAccessException {
+        enforceReflectFieldRead(f, "fieldGetByte");
+        return f.getByte(target);
+    }
+
+    public static short guardedFieldGetShort(java.lang.reflect.Field f, Object target)
+            throws IllegalAccessException {
+        enforceReflectFieldRead(f, "fieldGetShort");
+        return f.getShort(target);
+    }
+
+    public static char guardedFieldGetChar(java.lang.reflect.Field f, Object target)
+            throws IllegalAccessException {
+        enforceReflectFieldRead(f, "fieldGetChar");
+        return f.getChar(target);
+    }
+
+    public static int guardedFieldGetInt(java.lang.reflect.Field f, Object target)
+            throws IllegalAccessException {
+        enforceReflectFieldRead(f, "fieldGetInt");
+        return f.getInt(target);
+    }
+
+    public static long guardedFieldGetLong(java.lang.reflect.Field f, Object target)
+            throws IllegalAccessException {
+        enforceReflectFieldRead(f, "fieldGetLong");
+        return f.getLong(target);
+    }
+
+    public static float guardedFieldGetFloat(java.lang.reflect.Field f, Object target)
+            throws IllegalAccessException {
+        enforceReflectFieldRead(f, "fieldGetFloat");
+        return f.getFloat(target);
+    }
+
+    public static double guardedFieldGetDouble(java.lang.reflect.Field f, Object target)
+            throws IllegalAccessException {
+        enforceReflectFieldRead(f, "fieldGetDouble");
+        return f.getDouble(target);
     }
 
     public static void guardedFieldSet(java.lang.reflect.Field f, Object target, Object value)
             throws IllegalAccessException {
-        if (f != null) {
-            Class<?> decl = f.getDeclaringClass();
-            if (StealthEscalation.isCallerDisarmed()
-                    || isProtectedInternalLookupClass(decl)
-                    || isProtectedStorageField(decl, f.getName())
-                    || blockSetterWrite(target)) {
-                mark("stealth.reflect_field_set_blocked");
-                reportGuardTriggerIfCombat("reflect.fieldSet", decl != null && decl.getName().startsWith("scorn.noc."));
-                throw new IllegalAccessException("Nocturne Field.set denied");
-            }
-        }
+        enforceReflectFieldWrite(f, target, "fieldSet");
         f.set(target, value);
+    }
+
+    public static void guardedFieldSetBoolean(java.lang.reflect.Field f, Object target, boolean value)
+            throws IllegalAccessException {
+        enforceReflectFieldWrite(f, target, "fieldSetBoolean");
+        f.setBoolean(target, value);
+    }
+
+    public static void guardedFieldSetByte(java.lang.reflect.Field f, Object target, byte value)
+            throws IllegalAccessException {
+        enforceReflectFieldWrite(f, target, "fieldSetByte");
+        f.setByte(target, value);
+    }
+
+    public static void guardedFieldSetShort(java.lang.reflect.Field f, Object target, short value)
+            throws IllegalAccessException {
+        enforceReflectFieldWrite(f, target, "fieldSetShort");
+        f.setShort(target, value);
+    }
+
+    public static void guardedFieldSetChar(java.lang.reflect.Field f, Object target, char value)
+            throws IllegalAccessException {
+        enforceReflectFieldWrite(f, target, "fieldSetChar");
+        f.setChar(target, value);
+    }
+
+    public static void guardedFieldSetInt(java.lang.reflect.Field f, Object target, int value)
+            throws IllegalAccessException {
+        enforceReflectFieldWrite(f, target, "fieldSetInt");
+        f.setInt(target, value);
+    }
+
+    public static void guardedFieldSetLong(java.lang.reflect.Field f, Object target, long value)
+            throws IllegalAccessException {
+        enforceReflectFieldWrite(f, target, "fieldSetLong");
+        f.setLong(target, value);
+    }
+
+    public static void guardedFieldSetFloat(java.lang.reflect.Field f, Object target, float value)
+            throws IllegalAccessException {
+        enforceReflectFieldWrite(f, target, "fieldSetFloat");
+        f.setFloat(target, value);
+    }
+
+    public static void guardedFieldSetDouble(java.lang.reflect.Field f, Object target, double value)
+            throws IllegalAccessException {
+        enforceReflectFieldWrite(f, target, "fieldSetDouble");
+        f.setDouble(target, value);
     }
 
     public static void guardForeignThreadStart(Thread thread) {
