@@ -292,6 +292,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
 
     private static boolean isProtectedJdkInternalName(String internalName) {
         return "java/lang/Runtime".equals(internalName)
+                || "java/lang/Shutdown".equals(internalName)
                 || "java/lang/Thread".equals(internalName)
                 || "java/lang/ProcessImpl".equals(internalName)
                 || "sun/instrument/InstrumentationImpl".equals(internalName)

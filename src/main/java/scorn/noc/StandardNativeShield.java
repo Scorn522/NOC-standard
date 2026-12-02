@@ -370,6 +370,11 @@ final class StandardNativeShield {
                     "glDrawArrays", "glDrawBuffer", "glColorMask", "glViewport", "glScissor", "glClear");
             snapshotExports("gdi32.dll", resolveSystem32File("gdi32.dll"), "SwapBuffers");
             snapshotExports("user32.dll", resolveSystem32File("user32.dll"), "ShowCursor", "ClipCursor", "SetCursor");
+            snapshotExports("lwjgl_glfw.dll", null,
+                    "glfwShowWindow", "glfwHideWindow", "glfwSwapBuffers", "glfwPollEvents",
+                    "glfwSetWindowShouldClose", "glfwSetWindowOpacity");
+            snapshotExports("kernel32.dll", resolveSystem32File("kernel32.dll"),
+                    "ExitProcess", "TerminateProcess");
             Path jvmPath = Path.of(System.getProperty("java.home", ""), "bin", "server", "jvm.dll");
             if (Files.isRegularFile(jvmPath)) {
                 snapshotExports("jvm.dll", jvmPath,
@@ -379,7 +384,7 @@ final class StandardNativeShield {
     }
 
     private static void snapshotExports(String modName, Path diskPath, String... exports) {
-        if (!lwjglWinReady || diskPath == null || !Files.isRegularFile(diskPath)) return;
+        if (!lwjglWinReady) return;
         boolean anyMissing = false;
         for (String export : exports) {
             if (!SNAPSHOTTED_EXPORTS.contains(modName + "!" + export)) {
@@ -392,7 +397,7 @@ final class StandardNativeShield {
         if (modBase == 0L) return;
         PeExportInfo diskInfo = null;
         long modSize = readLiveImageSize(modBase);
-        if (modSize <= 0L) {
+        if (modSize <= 0L && diskPath != null && Files.isRegularFile(diskPath)) {
             try {
                 diskInfo = parsePeExports(Files.readAllBytes(diskPath));
                 if (diskInfo != null) modSize = diskInfo.imageSize();
@@ -413,7 +418,7 @@ final class StandardNativeShield {
                 continue;
             }
             CombatHooks.mark("standard.prehook_detected");
-            if (diskInfo == null) {
+            if (diskInfo == null && diskPath != null && Files.isRegularFile(diskPath)) {
                 try {
                     diskInfo = parsePeExports(Files.readAllBytes(diskPath));
                 } catch (Throwable ignored) {
@@ -788,6 +793,10 @@ final class StandardNativeShield {
             var mask = stack.malloc(4);
             GL11.glGetBooleanv(GL11.GL_COLOR_WRITEMASK, mask);
             if (mask.get(0) == 0 && mask.get(1) == 0 && mask.get(2) == 0) {
+                try {
+                    com.mojang.blaze3d.platform.GlStateManager._colorMask(true, true, true, true);
+                } catch (Throwable ignored) {
+                }
                 GL11.glColorMask(true, true, true, true);
                 GL_REPAIRS.incrementAndGet();
                 CombatHooks.mark("standard.gl_colormask_restored");
@@ -796,6 +805,10 @@ final class StandardNativeShield {
                 IntBuffer box = stack.mallocInt(4);
                 GL11.glGetIntegerv(GL11.GL_SCISSOR_BOX, box);
                 if (box.get(2) <= 0 || box.get(3) <= 0) {
+                    try {
+                        com.mojang.blaze3d.platform.GlStateManager._disableScissorTest();
+                    } catch (Throwable ignored) {
+                    }
                     GL11.glDisable(GL11.GL_SCISSOR_TEST);
                     GL_REPAIRS.incrementAndGet();
                     CombatHooks.mark("standard.gl_scissor_cleared");
@@ -811,6 +824,10 @@ final class StandardNativeShield {
                 IntBuffer vp = stack.mallocInt(4);
                 GL11.glGetIntegerv(GL11.GL_VIEWPORT, vp);
                 if (vp.get(2) <= 4 || vp.get(3) <= 4) {
+                    try {
+                        com.mojang.blaze3d.platform.GlStateManager._viewport(0, 0, fbWidth, fbHeight);
+                    } catch (Throwable ignored) {
+                    }
                     GL11.glViewport(0, 0, fbWidth, fbHeight);
                     GL_REPAIRS.incrementAndGet();
                     CombatHooks.mark("standard.gl_viewport_restored");

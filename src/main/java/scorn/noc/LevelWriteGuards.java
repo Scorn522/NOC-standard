@@ -40,7 +40,10 @@ final class LevelWriteGuards {
 
     static void install(ServerLevel level) {
         requireThread(level);
+        NativeBridge.verifyStandardObjectKlass(level, "server_level");
+        NativeBridge.verifyStandardObjectKlass(level.entityManager, "server_entity_manager");
         var lookup = level.entityManager.visibleEntityStorage;
+        NativeBridge.verifyStandardObjectKlass(lookup, "server_entity_lookup");
         var ticks = level.entityTickList;
         var chunkMap = level.getChunkSource().chunkMap;
         chunkMap.entityMap = wrapTracked(level, chunkMap.entityMap);

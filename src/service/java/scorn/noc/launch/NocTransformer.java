@@ -679,6 +679,73 @@ final class NocTransformer implements Opcodes {
                 return true;
             }
         }
+        if (call.getOpcode() == INVOKESTATIC && "org/lwjgl/system/windows/WinBase".equals(call.owner)
+                && ("GetModuleHandle".equals(call.name) || "nGetModuleHandle".equals(call.name)
+                        || "LoadLibrary".equals(call.name) || "nLoadLibrary".equals(call.name)
+                        || "GetProcAddress".equals(call.name) || "nGetProcAddress".equals(call.name)
+                        || "FreeLibrary".equals(call.name) || "nFreeLibrary".equals(call.name))) {
+            AbstractInsnNode prev = previousOpcodeInsn(call);
+            if (prev == null || !calls(prev, HOOKS, "guardLwjglNativeEscape", "(Ljava/lang/String;)V")) {
+                InsnList pre = new InsnList();
+                pre.add(new LdcInsnNode("WinBase." + call.name));
+                pre.add(invoke(HOOKS, "guardLwjglNativeEscape", "(Ljava/lang/String;)V"));
+                m.instructions.insertBefore(call, pre);
+                return true;
+            }
+            return false;
+        }
+        if (call.getOpcode() == INVOKESTATIC && "org/lwjgl/system/JNI".equals(call.owner)
+                && (call.name.startsWith("invoke") || call.name.startsWith("call"))) {
+            AbstractInsnNode prev = previousOpcodeInsn(call);
+            if (prev == null || !calls(prev, HOOKS, "guardLwjglNativeEscape", "(Ljava/lang/String;)V")) {
+                InsnList pre = new InsnList();
+                pre.add(new LdcInsnNode("JNI." + call.name));
+                pre.add(invoke(HOOKS, "guardLwjglNativeEscape", "(Ljava/lang/String;)V"));
+                m.instructions.insertBefore(call, pre);
+                return true;
+            }
+            return false;
+        }
+        if (call.getOpcode() == INVOKESTATIC && "org/lwjgl/system/MemoryUtil".equals(call.owner)
+                && ("memPutByte".equals(call.name) || "memPutShort".equals(call.name)
+                        || "memPutInt".equals(call.name) || "memPutLong".equals(call.name)
+                        || "memPutFloat".equals(call.name) || "memPutDouble".equals(call.name)
+                        || "memPutAddress".equals(call.name)
+                        || ("memCopy".equals(call.name) && "(JJJ)V".equals(call.desc))
+                        || ("memSet".equals(call.name) && "(JIJ)V".equals(call.desc)))) {
+            AbstractInsnNode prev = previousOpcodeInsn(call);
+            if (prev == null || !calls(prev, HOOKS, "guardLwjglMemoryWrite", "()V")) {
+                m.instructions.insertBefore(call, invoke(HOOKS, "guardLwjglMemoryWrite", "()V"));
+                return true;
+            }
+            return false;
+        }
+        if (call.getOpcode() == INVOKESTATIC && "org/lwjgl/glfw/GLFW".equals(call.owner)) {
+            if ("glfwTerminate".equals(call.name) && "()V".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedGlfwTerminate", "()V"));
+                return true;
+            }
+            if ("glfwDestroyWindow".equals(call.name) && "(J)V".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedGlfwDestroyWindow", "(J)V"));
+                return true;
+            }
+            if ("glfwHideWindow".equals(call.name) && "(J)V".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedGlfwHideWindow", "(J)V"));
+                return true;
+            }
+            if ("glfwIconifyWindow".equals(call.name) && "(J)V".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedGlfwIconifyWindow", "(J)V"));
+                return true;
+            }
+            if ("glfwSetWindowShouldClose".equals(call.name) && "(JZ)V".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedGlfwSetWindowShouldClose", "(JZ)V"));
+                return true;
+            }
+            if ("glfwSetWindowOpacity".equals(call.name) && "(JF)V".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedGlfwSetWindowOpacity", "(JF)V"));
+                return true;
+            }
+        }
         if (call.getOpcode() == INVOKEVIRTUAL && "java/lang/Thread".equals(call.owner)
                 && "start".equals(call.name) && "()V".equals(call.desc)) {
             return insertStackArgGuard(m, call, false, false, "guardForeignThreadStart", "(Ljava/lang/Thread;)V");
@@ -1542,6 +1609,18 @@ final class NocTransformer implements Opcodes {
         MethodNode delayCrashRaw = optionalMethod(node, "delayCrashRaw", "m_231439_", crashReportDesc);
         if (delayCrashRaw != null) {
             guard(delayCrashRaw, null, "guardClientExternalShutdown", "()Z", RETURN);
+        }
+        MethodNode crash = optionalMethod(node, "crash", "m_91332_", crashReportDesc);
+        if (crash != null) {
+            guard(crash, null, "guardClientExternalShutdown", "()Z", RETURN);
+        }
+        MethodNode destroy = optionalMethod(node, "destroy", "m_91393_", "()V");
+        if (destroy != null) {
+            guard(destroy, null, "guardClientExternalShutdown", "()Z", RETURN);
+        }
+        MethodNode close = optionalMethod(node, "close", "close", "()V");
+        if (close != null) {
+            guard(close, null, "guardClientExternalShutdown", "()Z", RETURN);
         }
         wrapMainThreadExceptionShield(node, frame);
     }
@@ -3631,6 +3710,14 @@ final class NocTransformer implements Opcodes {
                             true, true, "Blocked unauthorized VM exit");
                     changed |= guardCallerStack(method(node, "halt", null, "(I)V"),
                             true, false, "Blocked unauthorized VM halt");
+                }
+            }
+            case "java/lang/Shutdown" -> {
+                if (guardExit || postTransformPropKey != null) {
+                    changed |= guardCallerStack(optionalMethod(node, "exit", "exit", "(I)V"),
+                            true, true, "Blocked unauthorized VM shutdown");
+                    changed |= guardCallerStack(optionalMethod(node, "halt", "halt", "(I)V"),
+                            true, true, "Blocked unauthorized VM shutdown halt");
                 }
             }
             case "java/lang/Thread" -> {
