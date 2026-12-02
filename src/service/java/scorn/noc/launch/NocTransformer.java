@@ -37,6 +37,8 @@ final class NocTransformer implements Opcodes {
     private static final ConcurrentHashMap<String, Boolean> ENTITY_HIERARCHY = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Boolean> BOSS_EVENT_HIERARCHY = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Boolean> LEVEL_HIERARCHY = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Boolean> GETTER_HIERARCHY = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Boolean> SECTION_STORAGE_HIERARCHY = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, String> SUPER_NAME_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, java.util.Set<String>> HEALTH_DELEGATES_BY_OWNER =
             new ConcurrentHashMap<>();
@@ -236,7 +238,8 @@ final class NocTransformer implements Opcodes {
                 changed |= guardForeignUnsafeCalls(node);
                 changed |= guardForeignInventoryMutations(node);
                 if ("net/minecraft/client/gui/screens/DeathScreen".equals(name)
-                        || "net/minecraft/client/gui/screens/DeathScreen".equals(node.superName)) {
+                        || "net/minecraft/client/gui/screens/DeathScreen".equals(node.superName)
+                        || isPreScannedSubclassOf(name, Set.of("net/minecraft/client/gui/screens/DeathScreen"))) {
                     changed |= deathScreen(node);
                 }
                 if (isEntityHierarchy(node.name, node.superName)) {
@@ -247,6 +250,12 @@ final class NocTransformer implements Opcodes {
                 }
                 if (isLevelHierarchy(node.name, node.superName)) {
                     changed |= levelSubclass(node);
+                }
+                if (isLevelGetterHierarchy(node)) {
+                    changed |= levelGetter(node);
+                }
+                if (isSectionStorageHierarchy(node)) {
+                    changed |= sectionStorage(node);
                 }
                 changed |= downgradedAllSuper;
             }
@@ -877,6 +886,21 @@ final class NocTransformer implements Opcodes {
                             m.instructions.set(insn, invoke(HOOKS, "guardedUnreflectGetter",
                                     "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Field;)Ljava/lang/invoke/MethodHandle;"));
                             modified = true;
+                        } else if ("findVirtual".equals(call.name)
+                                && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "guardedFindVirtual",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;"));
+                            modified = true;
+                        } else if ("findStatic".equals(call.name)
+                                && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "guardedFindStatic",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;"));
+                            modified = true;
+                        } else if ("unreflect".equals(call.name)
+                                && "(Ljava/lang/reflect/Method;)Ljava/lang/invoke/MethodHandle;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "guardedUnreflect",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Method;)Ljava/lang/invoke/MethodHandle;"));
+                            modified = true;
                         }
                     } else if (call.getOpcode() == INVOKESTATIC
                             && "java/lang/invoke/MethodHandles".equals(call.owner)
@@ -884,39 +908,7 @@ final class NocTransformer implements Opcodes {
                             && "(Ljava/lang/Class;Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/invoke/MethodHandles$Lookup;".equals(call.desc)) {
                         m.instructions.set(insn, invoke(HOOKS, "guardedPrivateLookupIn", call.desc));
                         modified = true;
-                    } else if (call.getOpcode() == INVOKEVIRTUAL
-                            && ("java/lang/reflect/AccessibleObject".equals(call.owner)
-                                    || "java/lang/reflect/Field".equals(call.owner)
-                                    || "java/lang/reflect/Method".equals(call.owner)
-                                    || "java/lang/reflect/Constructor".equals(call.owner))
-                            && "setAccessible".equals(call.name)
-                            && "(Z)V".equals(call.desc)) {
-                        m.instructions.set(insn, invoke(HOOKS, "guardedSetAccessible",
-                                "(Ljava/lang/reflect/AccessibleObject;Z)V"));
-                        modified = true;
-                    } else if (call.getOpcode() == INVOKEVIRTUAL
-                            && ("java/lang/reflect/AccessibleObject".equals(call.owner)
-                                    || "java/lang/reflect/Field".equals(call.owner)
-                                    || "java/lang/reflect/Method".equals(call.owner)
-                                    || "java/lang/reflect/Constructor".equals(call.owner))
-                            && "trySetAccessible".equals(call.name)
-                            && "()Z".equals(call.desc)) {
-                        m.instructions.set(insn, invoke(HOOKS, "guardedTrySetAccessible",
-                                "(Ljava/lang/reflect/AccessibleObject;)Z"));
-                        modified = true;
-                    } else if (call.getOpcode() == INVOKEVIRTUAL
-                            && "java/lang/reflect/Field".equals(call.owner)
-                            && "get".equals(call.name)
-                            && "(Ljava/lang/Object;)Ljava/lang/Object;".equals(call.desc)) {
-                        m.instructions.set(insn, invoke(HOOKS, "guardedFieldGet",
-                                "(Ljava/lang/reflect/Field;Ljava/lang/Object;)Ljava/lang/Object;"));
-                        modified = true;
-                    } else if (call.getOpcode() == INVOKEVIRTUAL
-                            && "java/lang/reflect/Field".equals(call.owner)
-                            && "set".equals(call.name)
-                            && "(Ljava/lang/Object;Ljava/lang/Object;)V".equals(call.desc)) {
-                        m.instructions.set(insn, invoke(HOOKS, "guardedFieldSet",
-                                "(Ljava/lang/reflect/Field;Ljava/lang/Object;Ljava/lang/Object;)V"));
+                    } else if (rewriteReflectMemberCall(m, insn, call)) {
                         modified = true;
                     } else if (("net/minecraftforge/eventbus/api/IEventBus".equals(call.owner)
                             || "net/minecraftforge/eventbus/EventBus".equals(call.owner))) {
@@ -948,6 +940,79 @@ final class NocTransformer implements Opcodes {
             }
         }
         return modified;
+    }
+
+    private static final java.util.Map<String, String[]> FIELD_PRIMITIVE_REWRITES = java.util.Map.ofEntries(
+            java.util.Map.entry("get:(Ljava/lang/Object;)Ljava/lang/Object;",
+                    new String[]{"guardedFieldGet", "(Ljava/lang/reflect/Field;Ljava/lang/Object;)Ljava/lang/Object;"}),
+            java.util.Map.entry("getBoolean:(Ljava/lang/Object;)Z",
+                    new String[]{"guardedFieldGetBoolean", "(Ljava/lang/reflect/Field;Ljava/lang/Object;)Z"}),
+            java.util.Map.entry("getByte:(Ljava/lang/Object;)B",
+                    new String[]{"guardedFieldGetByte", "(Ljava/lang/reflect/Field;Ljava/lang/Object;)B"}),
+            java.util.Map.entry("getShort:(Ljava/lang/Object;)S",
+                    new String[]{"guardedFieldGetShort", "(Ljava/lang/reflect/Field;Ljava/lang/Object;)S"}),
+            java.util.Map.entry("getChar:(Ljava/lang/Object;)C",
+                    new String[]{"guardedFieldGetChar", "(Ljava/lang/reflect/Field;Ljava/lang/Object;)C"}),
+            java.util.Map.entry("getInt:(Ljava/lang/Object;)I",
+                    new String[]{"guardedFieldGetInt", "(Ljava/lang/reflect/Field;Ljava/lang/Object;)I"}),
+            java.util.Map.entry("getLong:(Ljava/lang/Object;)J",
+                    new String[]{"guardedFieldGetLong", "(Ljava/lang/reflect/Field;Ljava/lang/Object;)J"}),
+            java.util.Map.entry("getFloat:(Ljava/lang/Object;)F",
+                    new String[]{"guardedFieldGetFloat", "(Ljava/lang/reflect/Field;Ljava/lang/Object;)F"}),
+            java.util.Map.entry("getDouble:(Ljava/lang/Object;)D",
+                    new String[]{"guardedFieldGetDouble", "(Ljava/lang/reflect/Field;Ljava/lang/Object;)D"}),
+            java.util.Map.entry("set:(Ljava/lang/Object;Ljava/lang/Object;)V",
+                    new String[]{"guardedFieldSet", "(Ljava/lang/reflect/Field;Ljava/lang/Object;Ljava/lang/Object;)V"}),
+            java.util.Map.entry("setBoolean:(Ljava/lang/Object;Z)V",
+                    new String[]{"guardedFieldSetBoolean", "(Ljava/lang/reflect/Field;Ljava/lang/Object;Z)V"}),
+            java.util.Map.entry("setByte:(Ljava/lang/Object;B)V",
+                    new String[]{"guardedFieldSetByte", "(Ljava/lang/reflect/Field;Ljava/lang/Object;B)V"}),
+            java.util.Map.entry("setShort:(Ljava/lang/Object;S)V",
+                    new String[]{"guardedFieldSetShort", "(Ljava/lang/reflect/Field;Ljava/lang/Object;S)V"}),
+            java.util.Map.entry("setChar:(Ljava/lang/Object;C)V",
+                    new String[]{"guardedFieldSetChar", "(Ljava/lang/reflect/Field;Ljava/lang/Object;C)V"}),
+            java.util.Map.entry("setInt:(Ljava/lang/Object;I)V",
+                    new String[]{"guardedFieldSetInt", "(Ljava/lang/reflect/Field;Ljava/lang/Object;I)V"}),
+            java.util.Map.entry("setLong:(Ljava/lang/Object;J)V",
+                    new String[]{"guardedFieldSetLong", "(Ljava/lang/reflect/Field;Ljava/lang/Object;J)V"}),
+            java.util.Map.entry("setFloat:(Ljava/lang/Object;F)V",
+                    new String[]{"guardedFieldSetFloat", "(Ljava/lang/reflect/Field;Ljava/lang/Object;F)V"}),
+            java.util.Map.entry("setDouble:(Ljava/lang/Object;D)V",
+                    new String[]{"guardedFieldSetDouble", "(Ljava/lang/reflect/Field;Ljava/lang/Object;D)V"})
+    );
+
+    private static boolean rewriteReflectMemberCall(MethodNode m, AbstractInsnNode insn, MethodInsnNode call) {
+        if (call.getOpcode() != INVOKEVIRTUAL) return false;
+        if (("java/lang/reflect/AccessibleObject".equals(call.owner)
+                || "java/lang/reflect/Field".equals(call.owner)
+                || "java/lang/reflect/Method".equals(call.owner)
+                || "java/lang/reflect/Constructor".equals(call.owner))) {
+            if ("setAccessible".equals(call.name) && "(Z)V".equals(call.desc)) {
+                m.instructions.set(insn, invoke(HOOKS, "guardedSetAccessible",
+                        "(Ljava/lang/reflect/AccessibleObject;Z)V"));
+                return true;
+            }
+            if ("trySetAccessible".equals(call.name) && "()Z".equals(call.desc)) {
+                m.instructions.set(insn, invoke(HOOKS, "guardedTrySetAccessible",
+                        "(Ljava/lang/reflect/AccessibleObject;)Z"));
+                return true;
+            }
+        }
+        if ("java/lang/reflect/Field".equals(call.owner)) {
+            String[] spec = FIELD_PRIMITIVE_REWRITES.get(call.name + ":" + call.desc);
+            if (spec != null) {
+                m.instructions.set(insn, invoke(HOOKS, spec[0], spec[1]));
+                return true;
+            }
+        }
+        if ("java/lang/reflect/Method".equals(call.owner)
+                && "invoke".equals(call.name)
+                && "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;".equals(call.desc)) {
+            m.instructions.set(insn, invoke(HOOKS, "guardedMethodInvoke",
+                    "(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;"));
+            return true;
+        }
+        return false;
     }
 
     private static boolean guardForeignInventoryMutations(ClassNode node) {
@@ -1298,20 +1363,22 @@ final class NocTransformer implements Opcodes {
         if (predList != null) filter(predList, "baselevel.pred_list", "filterList", "Ljava/util/List;");
     }
 
-    private static void levelGetter(ClassNode node) {
+    private static boolean levelGetter(ClassNode node) {
+        boolean changed = false;
         MethodNode byId = optionalMethod(node, "get", "m_142597_", "(I)" + ACCESS);
-        if (byId != null) filter(byId, "getter.id", "filter", ACCESS);
+        if (byId != null) { filter(byId, "getter.id", "filter", ACCESS); changed = true; }
         MethodNode byUuid = optionalMethod(node, "get", "m_142694_", "(Ljava/util/UUID;)" + ACCESS);
-        if (byUuid != null) filter(byUuid, "getter.uuid", "filter", ACCESS);
+        if (byUuid != null) { filter(byUuid, "getter.uuid", "filter", ACCESS); changed = true; }
         MethodNode all = optionalMethod(node, "getAll", "m_142273_", "()Ljava/lang/Iterable;");
-        if (all != null) filter(all, "getter.all", "filterAll", "Ljava/lang/Iterable;");
+        if (all != null) { filter(all, "getter.all", "filterAll", "Ljava/lang/Iterable;"); changed = true; }
         String consumer = "Lnet/minecraft/util/AbortableIterationConsumer;";
         MethodNode byType = optionalMethod(node, "get", "m_142690_",
                 "(Lnet/minecraft/world/level/entity/EntityTypeTest;" + consumer + ")V");
-        if (byType != null) wrapConsumerParam(byType, 2);
+        if (byType != null) { wrapConsumerParam(byType, 2); changed = true; }
         MethodNode byAabb = optionalMethod(node, "get", "m_142137_",
                 "(Lnet/minecraft/world/level/entity/EntityTypeTest;Lnet/minecraft/world/phys/AABB;" + consumer + ")V");
-        if (byAabb != null) wrapConsumerParam(byAabb, 3);
+        if (byAabb != null) { wrapConsumerParam(byAabb, 3); changed = true; }
+        return changed;
     }
 
     private static void client(ClassNode node) {
@@ -1401,18 +1468,22 @@ final class NocTransformer implements Opcodes {
         }
     }
 
-    private static void sectionStorage(ClassNode node) {
+    private static boolean sectionStorage(ClassNode node) {
+        boolean changed = false;
         MethodNode getByAabb = optionalMethod(node, "getEntities", "m_261111_",
                 "(Lnet/minecraft/world/phys/AABB;Lnet/minecraft/util/AbortableIterationConsumer;)V");
         if (getByAabb != null) {
             wrapConsumerParam(getByAabb, 2);
+            changed = true;
         }
         MethodNode getByType = optionalMethod(node, "getEntities", "m_261191_",
                 "(Lnet/minecraft/world/level/entity/EntityTypeTest;Lnet/minecraft/world/phys/AABB;"
                         + "Lnet/minecraft/util/AbortableIterationConsumer;)V");
         if (getByType != null) {
             wrapConsumerParam(getByType, 3);
+            changed = true;
         }
+        return changed;
     }
 
     private static void appendCallBeforeReturns(MethodNode method, String owner, String name, String desc) {
@@ -2476,7 +2547,7 @@ final class NocTransformer implements Opcodes {
         if (internalName == null) return false;
         Boolean cached = ENTITY_HIERARCHY.get(internalName);
         if (cached != null) return cached.booleanValue();
-        if (isPreScannedSubclassOfEntity(internalName)) {
+        if (isPreScannedSubclassOf(internalName, Set.of("net/minecraft/world/entity/Entity"))) {
             ENTITY_HIERARCHY.putIfAbsent(internalName, Boolean.TRUE);
             return true;
         }
@@ -2509,12 +2580,12 @@ final class NocTransformer implements Opcodes {
         return false;
     }
 
-    private static boolean isPreScannedSubclassOfEntity(String internalName) {
+    private static boolean isPreScannedSubclassOf(String internalName, Set<String> roots) {
+        if (internalName == null || roots == null || roots.isEmpty()) return false;
         Object raw = System.getProperties().get("scorn.noc.launch.modChildren");
         if (!(raw instanceof Map<?, ?> childrenMap)) return false;
-        java.util.HashSet<String> visited = new java.util.HashSet<>();
-        List<String> queue = new ArrayList<>();
-        queue.add("net/minecraft/world/entity/Entity");
+        java.util.HashSet<String> visited = new java.util.HashSet<>(roots);
+        List<String> queue = new ArrayList<>(roots);
         for (int i = 0; i < queue.size(); i++) {
             Object kids = childrenMap.get(queue.get(i));
             if (!(kids instanceof Set<?> set)) continue;
@@ -2527,12 +2598,21 @@ final class NocTransformer implements Opcodes {
         return false;
     }
 
-    private static boolean isLevelHierarchy(String internalName, String superName) {
-        if (internalName == null || superName == null || !isCustomNonVanillaEntity(internalName)) {
+    private static boolean isClassHierarchy(
+            String internalName,
+            String superName,
+            ConcurrentHashMap<String, Boolean> cache,
+            Set<String> roots) {
+        if (internalName == null || !isCustomNonVanillaEntity(internalName)) {
             return false;
         }
-        Boolean cached = LEVEL_HIERARCHY.get(internalName);
+        Boolean cached = cache.get(internalName);
         if (cached != null) return cached.booleanValue();
+        if (isPreScannedSubclassOf(internalName, roots)) {
+            cache.putIfAbsent(internalName, Boolean.TRUE);
+            return true;
+        }
+        if (superName == null) return false;
         List<String> chain = new ArrayList<>();
         chain.add(internalName);
         String cur = superName;
@@ -2540,13 +2620,11 @@ final class NocTransformer implements Opcodes {
         ClassLoader ctxLoader = Thread.currentThread().getContextClassLoader();
         ClassLoader selfLoader = NocTransformer.class.getClassLoader();
         for (int depth = 0; depth < 16 && cur != null; depth++) {
-            if ("net/minecraft/server/level/ServerLevel".equals(cur)
-                    || "net/minecraft/client/multiplayer/ClientLevel".equals(cur)
-                    || "net/minecraft/world/level/Level".equals(cur)) {
+            if (roots.contains(cur)) {
                 resolved = Boolean.TRUE;
                 break;
             }
-            Boolean known = LEVEL_HIERARCHY.get(cur);
+            Boolean known = cache.get(cur);
             if (known != null) {
                 resolved = known;
                 break;
@@ -2560,11 +2638,35 @@ final class NocTransformer implements Opcodes {
         }
         if (resolved != null) {
             for (String cls : chain) {
-                LEVEL_HIERARCHY.putIfAbsent(cls, resolved);
+                cache.putIfAbsent(cls, resolved);
             }
             return resolved.booleanValue();
         }
         return false;
+    }
+
+    private static boolean isLevelGetterHierarchy(ClassNode node) {
+        if (node == null || !isCustomNonVanillaEntity(node.name)) return false;
+        if (node.interfaces != null && node.interfaces.contains("net/minecraft/world/level/entity/LevelEntityGetter")) {
+            GETTER_HIERARCHY.putIfAbsent(node.name, Boolean.TRUE);
+            return true;
+        }
+        return isClassHierarchy(node.name, node.superName, GETTER_HIERARCHY,
+                Set.of("net/minecraft/world/level/entity/LevelEntityGetter",
+                        "net/minecraft/world/level/entity/LevelEntityGetterAdapter"));
+    }
+
+    private static boolean isSectionStorageHierarchy(ClassNode node) {
+        if (node == null || !isCustomNonVanillaEntity(node.name)) return false;
+        return isClassHierarchy(node.name, node.superName, SECTION_STORAGE_HIERARCHY,
+                Set.of("net/minecraft/world/level/entity/EntitySectionStorage"));
+    }
+
+    private static boolean isLevelHierarchy(String internalName, String superName) {
+        return isClassHierarchy(internalName, superName, LEVEL_HIERARCHY,
+                Set.of("net/minecraft/server/level/ServerLevel",
+                        "net/minecraft/client/multiplayer/ClientLevel",
+                        "net/minecraft/world/level/Level"));
     }
 
     private static boolean levelSubclass(ClassNode node) {
@@ -2656,42 +2758,9 @@ final class NocTransformer implements Opcodes {
     }
 
     private static boolean isBossEventSubclass(String internalName, String superName) {
-        if (internalName == null || superName == null || !isCustomNonVanillaEntity(internalName)) {
-            return false;
-        }
-        Boolean cached = BOSS_EVENT_HIERARCHY.get(internalName);
-        if (cached != null) return cached.booleanValue();
-        List<String> chain = new ArrayList<>();
-        chain.add(internalName);
-        String cur = superName;
-        Boolean resolved = null;
-        ClassLoader ctxLoader = Thread.currentThread().getContextClassLoader();
-        ClassLoader selfLoader = NocTransformer.class.getClassLoader();
-        for (int depth = 0; depth < 16 && cur != null; depth++) {
-            if ("net/minecraft/world/BossEvent".equals(cur)
-                    || "net/minecraft/server/level/ServerBossEvent".equals(cur)) {
-                resolved = Boolean.TRUE;
-                break;
-            }
-            Boolean known = BOSS_EVENT_HIERARCHY.get(cur);
-            if (known != null) {
-                resolved = known;
-                break;
-            }
-            if ("java/lang/Object".equals(cur) || cur.startsWith("java/") || cur.startsWith("net/minecraft/")) {
-                resolved = Boolean.FALSE;
-                break;
-            }
-            chain.add(cur);
-            cur = readSuperName(cur, ctxLoader, selfLoader);
-        }
-        if (resolved != null) {
-            for (String cls : chain) {
-                BOSS_EVENT_HIERARCHY.putIfAbsent(cls, resolved);
-            }
-            return resolved.booleanValue();
-        }
-        return false;
+        return isClassHierarchy(internalName, superName, BOSS_EVENT_HIERARCHY,
+                Set.of("net/minecraft/world/BossEvent",
+                        "net/minecraft/server/level/ServerBossEvent"));
     }
 
     private static boolean guardCustomBossEvent(ClassNode node) {

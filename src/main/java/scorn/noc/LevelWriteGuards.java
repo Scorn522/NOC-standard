@@ -62,26 +62,55 @@ final class LevelWriteGuards {
         sanitizeDragonParts(level, null);
     }
 
-    @SuppressWarnings({"rawtypes", "unchecked"})
     static void verifyAndRepairEntityGetter(ServerLevel level) {
         if (level == null) return;
         verifyAndRepairEntityManager(level.entityManager);
     }
 
-    @SuppressWarnings({"rawtypes", "unchecked"})
     static void verifyAndRepairEntityManager(Object mgr) {
+        verifyAndRepairSectionGetter(
+                mgr,
+                "f_157494_", "visibleEntityStorage",
+                "f_157495_", "sectionStorage",
+                "f_157496_", "entityGetter",
+                "level.entity_getter_repaired",
+                "level.entity_getter_delegate_repaired");
+    }
+
+    static void verifyAndRepairClientLevel(net.minecraft.client.multiplayer.ClientLevel level) {
+        if (level == null) return;
+        verifyAndRepairClientEntityManager(StealthEscalation.readField(level, "f_171631_", "entityStorage"));
+    }
+
+    static void verifyAndRepairClientEntityManager(Object mgr) {
+        verifyAndRepairSectionGetter(
+                mgr,
+                "f_157637_", "entityStorage",
+                "f_157638_", "sectionStorage",
+                "f_157640_", "entityGetter",
+                "client_level.entity_getter_repaired",
+                "client_level.entity_getter_delegate_repaired");
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static void verifyAndRepairSectionGetter(
+            Object mgr,
+            String visibleSrg, String visibleName,
+            String sectionSrg, String sectionName,
+            String getterSrg, String getterName,
+            String replacedMark, String delegateMark) {
         if (mgr == null) return;
-        Object rawVisible = StealthEscalation.readField(mgr, "f_157494_", "visibleEntityStorage");
-        Object rawSections = StealthEscalation.readField(mgr, "f_157495_", "sectionStorage");
+        Object rawVisible = StealthEscalation.readField(mgr, visibleSrg, visibleName);
+        Object rawSections = StealthEscalation.readField(mgr, sectionSrg, sectionName);
         if (!(rawVisible instanceof EntityLookup visibleStorage)
                 || !(rawSections instanceof EntitySectionStorage sectionStorage)) {
             return;
         }
-        Object currentGetter = StealthEscalation.readField(mgr, "f_157496_", "entityGetter");
+        Object currentGetter = StealthEscalation.readField(mgr, getterSrg, getterName);
         if (currentGetter == null || currentGetter.getClass() != LevelEntityGetterAdapter.class) {
             LevelEntityGetterAdapter restored = new LevelEntityGetterAdapter(visibleStorage, sectionStorage);
-            if (StealthEscalation.writeField(mgr, "f_157496_", "entityGetter", restored)) {
-                CombatHooks.mark("level.entity_getter_repaired");
+            if (StealthEscalation.writeField(mgr, getterSrg, getterName, restored)) {
+                CombatHooks.mark(replacedMark);
             }
             return;
         }
@@ -89,11 +118,11 @@ final class LevelWriteGuards {
         Object innerSections = StealthEscalation.readField(currentGetter, "f_156941_", "sectionStorage");
         if (innerVisible != visibleStorage) {
             StealthEscalation.writeField(currentGetter, "f_156940_", "visibleEntities", visibleStorage);
-            CombatHooks.mark("level.entity_getter_delegate_repaired");
+            CombatHooks.mark(delegateMark);
         }
         if (innerSections != sectionStorage) {
             StealthEscalation.writeField(currentGetter, "f_156941_", "sectionStorage", sectionStorage);
-            CombatHooks.mark("level.entity_getter_delegate_repaired");
+            CombatHooks.mark(delegateMark);
         }
     }
 

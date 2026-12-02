@@ -901,12 +901,19 @@ public final class LaunchPipelineGuard {
             String internalName,
             Set<String> tags) {
         risksMap.computeIfAbsent(internalName, k -> ConcurrentHashMap.newKeySet()).addAll(tags);
-        int s1 = internalName.indexOf('/');
-        int s2 = s1 > 0 ? internalName.indexOf('/', s1 + 1) : -1;
-        if (s2 > 0) {
-            String pkg = internalName.substring(0, s2 + 1);
+        String pkg = riskPackagePrefix(internalName);
+        if (pkg != null) {
             risksMap.computeIfAbsent(pkg, k -> ConcurrentHashMap.newKeySet()).addAll(tags);
         }
+    }
+
+    private static String riskPackagePrefix(String internalName) {
+        int s1 = internalName.indexOf('/');
+        int s2 = s1 > 0 ? internalName.indexOf('/', s1 + 1) : -1;
+        int s3 = s2 > 0 ? internalName.indexOf('/', s2 + 1) : -1;
+        if (s3 > 0) return internalName.substring(0, s3 + 1);
+        if (s2 > 0) return internalName.substring(0, s2 + 1);
+        return s1 > 0 ? internalName.substring(0, s1 + 1) : null;
     }
 
     @SuppressWarnings("unchecked")
@@ -922,12 +929,11 @@ public final class LaunchPipelineGuard {
         if (direct != null && !direct.isEmpty()) {
             return direct;
         }
-        int s1 = internalName.indexOf('/');
-        int s2 = s1 > 0 ? internalName.indexOf('/', s1 + 1) : -1;
-        if (s2 > 0) {
-            Set<String> pkg = (Set<String>) map.get(internalName.substring(0, s2 + 1));
-            if (pkg != null) {
-                return pkg;
+        String pkg = riskPackagePrefix(internalName);
+        if (pkg != null) {
+            Set<String> byPkg = (Set<String>) map.get(pkg);
+            if (byPkg != null) {
+                return byPkg;
             }
         }
         return Set.of();

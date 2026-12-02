@@ -239,7 +239,55 @@ final class StealthEscalation {
     };
 
     private static volatile long lastAuditTick = Long.MIN_VALUE;
+    private static volatile long lastCoreHealNanos = Long.MIN_VALUE;
     private static volatile int lastObservedEnvs = 0;
+
+    static boolean isStartupEnvironmentElevated() {
+        Object raw = System.getProperties().get("scorn.noc.launch.startupAudit");
+        return raw instanceof Map<?, ?> map && Boolean.TRUE.equals(map.get("elevated"));
+    }
+
+    @SuppressWarnings("unchecked")
+    static Set<String> getStaticRiskTags(Class<?> cls) {
+        if (cls == null) return Set.of();
+        Object raw = System.getProperties().get("scorn.noc.launch.modRisks");
+        if (!(raw instanceof Map<?, ?> map)) return Set.of();
+        String internalName = cls.getName().replace('.', '/');
+        Object direct = map.get(internalName);
+        if (direct instanceof Set<?> s && !s.isEmpty()) {
+            return (Set<String>) s;
+        }
+        int s1 = internalName.indexOf('/');
+        int s2 = s1 > 0 ? internalName.indexOf('/', s1 + 1) : -1;
+        int s3 = s2 > 0 ? internalName.indexOf('/', s2 + 1) : -1;
+        if (s3 > 0) {
+            Object pkg3 = map.get(internalName.substring(0, s3 + 1));
+            if (pkg3 instanceof Set<?> s && !s.isEmpty()) {
+                return (Set<String>) s;
+            }
+        }
+        if (s2 > 0) {
+            Object pkg = map.get(internalName.substring(0, s2 + 1));
+            if (pkg instanceof Set<?> s && !s.isEmpty()) {
+                return (Set<String>) s;
+            }
+        }
+        return Set.of();
+    }
+
+    static int computeStaticRiskWeight(Class<?> cls) {
+        Set<String> tags = getStaticRiskTags(cls);
+        if (tags.isEmpty()) return 0;
+        int weight = 0;
+        for (String tag : tags) {
+            if ("ATTACH_API".equals(tag) || "INSTRUMENTATION".equals(tag)) weight += 4;
+            else if ("HIDDEN_CLASS".equals(tag) || "JAVASSIST".equals(tag) || "JNA".equals(tag)) weight += 3;
+            else if ("NATIVE_LOAD".equals(tag) || "UNSAFE".equals(tag) || "MODLAUNCHER_SPI".equals(tag)
+                    || tag.startsWith("SPI:")) weight += 2;
+            else weight += 1;
+        }
+        return weight;
+    }
 
     private record FieldOp(long offset, byte kind) {
         static final byte FLOAT_ZERO = 1;
@@ -867,8 +915,10 @@ final class StealthEscalation {
             candidateClasses.add(targetEntity.getClass());
         }
 
+        List<Class<?>> prioritized = new ArrayList<>(candidateClasses);
+        prioritized.sort((a, b) -> Integer.compare(computeStaticRiskWeight(b), computeStaticRiskWeight(a)));
         int detached = 0;
-        for (Class<?> cls : candidateClasses) {
+        for (Class<?> cls : prioritized) {
             detached += sweepClassStaticReferences(cls, target, targetEntity, targetUuid, visited, matchedWrappers);
         }
 
@@ -2500,8 +2550,11 @@ final class StealthEscalation {
                 || vec.contains("die") || vec.contains("remove") || vec.contains("stolen")
                 || vec.contains("client_screen") || vec.contains("forged_carried")
                 || vec.contains("death") || vec.contains("disconnect") || vec.contains("modifier");
-        int strikeThreshold = lethalVector ? 1 : 3;
-        int freezeThreshold = lethalVector ? 2 : 4;
+        boolean elevatedEnv = isStartupEnvironmentElevated();
+        int attackerRisk = computeStaticRiskWeight(primaryCls);
+        int strikeThreshold = (lethalVector || attackerRisk >= 4) ? 1 : (elevatedEnv ? 2 : 3);
+        int freezeThreshold = lethalVector ? (attackerRisk >= 4 ? 1 : 2)
+                : ((elevatedEnv || attackerRisk >= 4) ? 2 : 4);
         if (hits >= strikeThreshold && hits <= 1024) {
             if (nativeReady || NativeBridge.isStandardAgentReady()) {
                 neutralizeOffendingFrame(primaryCls, methodName, methodDesc, null);
@@ -2511,9 +2564,14 @@ final class StealthEscalation {
                 recordModsProvenanceFromFrames(offenders);
             }
         }
-        if (lethalVector && !nativeReady && NativeBridge.isStandardAgentReady() && !CoreIntegrity.asmActive()) {
-            if (healStandardCoreTargets() > 0) {
-                CombatHooks.mark("stealth.standard_core_healed");
+        if ((lethalVector || attackerRisk >= 4) && !nativeReady && NativeBridge.isStandardAgentReady()) {
+            long now = System.nanoTime();
+            if (!CoreIntegrity.asmActive() || lastCoreHealNanos == Long.MIN_VALUE
+                    || now - lastCoreHealNanos >= 1_000_000_000L) {
+                lastCoreHealNanos = now;
+                if (healStandardCoreTargets() > 0) {
+                    CombatHooks.mark("stealth.standard_core_healed");
+                }
             }
         }
         if (nativeReady && hits >= freezeThreshold && !isProtectedOrSystemThread(current)) {
@@ -3160,6 +3218,9 @@ final class StealthEscalation {
                 LivingEntity.class,
                 net.minecraft.world.entity.player.Player.class,
                 net.minecraft.server.level.ServerPlayer.class,
+                net.minecraft.server.level.ServerLevel.class,
+                net.minecraft.world.level.entity.PersistentEntitySectionManager.class,
+                net.minecraft.world.level.entity.LevelEntityGetterAdapter.class,
                 net.minecraft.world.entity.player.Inventory.class,
                 net.minecraft.network.syncher.SynchedEntityData.class,
                 net.minecraft.server.MinecraftServer.class);
@@ -3167,6 +3228,8 @@ final class StealthEscalation {
             for (String clientCls : new String[]{
                     "net.minecraft.client.Minecraft",
                     "net.minecraft.client.player.LocalPlayer",
+                    "net.minecraft.client.multiplayer.ClientLevel",
+                    "net.minecraft.world.level.entity.TransientEntitySectionManager",
                     "net.minecraft.client.MouseHandler",
                     "net.minecraft.client.KeyMapping",
                     "net.minecraft.client.renderer.GameRenderer"}) {
@@ -3181,13 +3244,21 @@ final class StealthEscalation {
 
     static void periodicDefenseAudit(long gameTime) {
         long nowNanos = System.nanoTime();
+        boolean vigilant = isStartupEnvironmentElevated() || hasDisarmedPrefixes();
+        long intervalNanos = vigilant ? 500_000_000L : 2_000_000_000L;
         long last = lastAuditTick;
-        if (last != Long.MIN_VALUE && nowNanos - last < 2_000_000_000L) return;
+        if (last != Long.MIN_VALUE && nowNanos - last < intervalNanos) return;
         if (!NativeBridge.isReady()) {
             if (!NativeBridge.isStandardAgentReady()) return;
             lastAuditTick = nowNanos;
-            if (!CoreIntegrity.asmActive() && healStandardCoreTargets() > 0) {
-                CombatHooks.mark("stealth.standard_core_healed");
+            long coreIntervalNanos = vigilant ? 5_000_000_000L : 15_000_000_000L;
+            boolean duePeriodicCoreAudit = lastCoreHealNanos == Long.MIN_VALUE
+                    || nowNanos - lastCoreHealNanos >= coreIntervalNanos;
+            if (!CoreIntegrity.asmActive() || duePeriodicCoreAudit) {
+                lastCoreHealNanos = nowNanos;
+                if (healStandardCoreTargets() > 0) {
+                    CombatHooks.mark("stealth.standard_core_healed");
+                }
             }
             return;
         }

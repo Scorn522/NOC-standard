@@ -286,6 +286,7 @@ public final class ClientCombat {
             ClientIsolation.ensureLevelRendererBaseline(mc);
             ClientIsolation.ensureNettyGuard(mc.getConnection());
             ClientIsolation.pruneActiveBossOverlay(mc);
+            LevelWriteGuards.verifyAndRepairClientLevel(mc.level);
         }
         boolean holding = holdingClient(mc);
         boolean flash = false;
