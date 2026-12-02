@@ -63,7 +63,25 @@ public final class LaunchPipelineGuard {
     public static final String PROP_MOD_CHILDREN = "scorn.noc.launch.modChildren";
     public static final String PROP_MOD_RISKS = "scorn.noc.launch.modRisks";
     public static final String PROP_REASSERT_FN = "scorn.noc.launch.reassertFn";
-    private static final String MOD_LOCATOR_SERVICE = "net.minecraftforge.forgespi.locating.IModLocator";
+    private static final List<String> PROTECTED_SERVICE_KEYS = List.of(
+            "net.minecraftforge.forgespi.locating.IModLocator",
+            "net.minecraftforge.fml.loading.ImmediateWindowProvider",
+            "cpw.mods.modlauncher.api.ITransformationService",
+            "cpw.mods.modlauncher.serviceapi.ITransformerDiscoveryService"
+    );
+    private static final Set<String> TRUSTED_SERVICE_FRAMEWORK_MODULES = Set.of(
+            "minecraft", "forge", "fmlloader", "fmlearlydisplay", "fmlcore",
+            "javafmllanguage", "lowcodelanguage", "mclanguage", "accesstransformers",
+            "net.minecraftforge.eventbus", "net.minecraftforge.forgespi", "net.minecraftforge.coremod",
+            "unsafe", "mergetool", "JarJarSelector", "JarJarMetadata", "JarJarFileSystems",
+            "cpw.mods.modlauncher", "cpw.mods.securejarhandler", "cpw.mods.bootstraplauncher",
+            "org.spongepowered.mixin", "mixinextras",
+            "org.objectweb.asm", "org.objectweb.asm.commons", "org.objectweb.asm.tree",
+            "org.objectweb.asm.util", "org.objectweb.asm.tree.analysis",
+            "authlib", "brigadier", "datafixerupper", "logging", "patchy", "blocklist", "text2speech"
+    );
+    private static final boolean SERVICE_JPMS_ACTIVE =
+            LaunchPipelineGuard.class.getModule() != null && LaunchPipelineGuard.class.getModule().isNamed();
     private static volatile Logger loggerInstance = LoggerFactory.getLogger(LaunchPipelineGuard.class);
     private static volatile Set<String> platformPluginNames = Set.of(
             "fml",
@@ -81,7 +99,7 @@ public final class LaunchPipelineGuard {
     private static volatile boolean serviceTracesConcealed;
     private static volatile boolean startupAudited;
     private static volatile boolean modsScanned;
-    private static volatile Object ownLocatorProviderSnapshot;
+    private static final Map<String, Object> OWN_PROVIDER_SNAPSHOTS = new ConcurrentHashMap<>();
     private static volatile ImmediateWindowProvider ownWindowProviderSnapshot;
     private static final Map<String, ILaunchPluginService> ownPluginSnapshots = new ConcurrentHashMap<>();
     private static final Map<String, Object> ownTransformationServiceSnapshots = new ConcurrentHashMap<>();
@@ -991,6 +1009,50 @@ public final class LaunchPipelineGuard {
         }
     }
 
+    public static boolean isDisguisedFrameworkClass(Class<?> cls) {
+        if (!SERVICE_JPMS_ACTIVE || cls == null) {
+            return false;
+        }
+        Module mod = cls.getModule();
+        if (cls.getClassLoader() == null || cls.getClassLoader() == ClassLoader.getPlatformClassLoader()) {
+            return false;
+        }
+        return isDisguisedFrameworkProvider(cls.getName(), mod, LaunchPipelineGuard.class.getModule());
+    }
+
+    static boolean isDisguisedFrameworkProvider(String providerName, Module providerModule, Module ownModule) {
+        if (providerName == null || providerName.isEmpty()) {
+            return false;
+        }
+        if (providerName.startsWith("net.minecraftforge.eventbus.ASMEventHandler")) {
+            return false;
+        }
+        boolean claimsFramework = providerName.startsWith("net.minecraft.")
+                || providerName.startsWith("com.mojang.")
+                || providerName.startsWith("net.minecraftforge.")
+                || providerName.startsWith("cpw.mods.")
+                || providerName.startsWith("org.objectweb.asm.")
+                || providerName.startsWith("org.spongepowered.");
+        if (!claimsFramework) {
+            return false;
+        }
+        if (ownModule != null && ownModule.equals(providerModule)) {
+            return false;
+        }
+        if (providerModule == null || !providerModule.isNamed()) {
+            return true;
+        }
+        String modName = providerModule.getName();
+        if (providerModule.getLayer() == ModuleLayer.boot()
+                && (modName.startsWith("java.") || modName.startsWith("jdk."))) {
+            return false;
+        }
+        if (providerName.startsWith("net.minecraft.")) {
+            return !"minecraft".equals(modName) && !"forge".equals(modName);
+        }
+        return !TRUSTED_SERVICE_FRAMEWORK_MODULES.contains(modName);
+    }
+
     public static void protectServiceLayerCatalog() {
         try {
             Module ownModule = LaunchPipelineGuard.class.getModule();
@@ -1011,57 +1073,59 @@ public final class LaunchPipelineGuard {
             }
             @SuppressWarnings("unchecked")
             Map<String, List<Object>> catalogMap = (Map<String, List<Object>>) mapObj;
-            List<Object> providers = catalogMap.get(MOD_LOCATOR_SERVICE);
-            if (providers == null) {
-                Object snap = ownLocatorProviderSnapshot;
-                if (snap != null) {
-                    CopyOnWriteArrayList<Object> restored = new CopyOnWriteArrayList<>();
-                    restored.add(snap);
-                    catalogMap.put(MOD_LOCATOR_SERVICE, restored);
-                    logger().warn("Restored Nocturne IModLocator list in Layer.SERVICE ServicesCatalog");
-                }
-                return;
-            }
+            boolean enforceSpoofCheck = SERVICE_JPMS_ACTIVE && ownModule != null && ownModule.isNamed();
             synchronized (catalog) {
-                List<Object> current = catalogMap.get(MOD_LOCATOR_SERVICE);
-                if (current == null) {
-                    Object snap = ownLocatorProviderSnapshot;
-                    if (snap != null) {
-                        CopyOnWriteArrayList<Object> restored = new CopyOnWriteArrayList<>();
-                        restored.add(snap);
-                        catalogMap.put(MOD_LOCATOR_SERVICE, restored);
-                        logger().warn("Restored Nocturne IModLocator list in Layer.SERVICE ServicesCatalog");
-                    }
-                    return;
-                }
-                int ownIndex = -1;
-                Object ownProvider = null;
-                for (int i = 0; i < current.size(); i++) {
-                    Object sp = current.get(i);
-                    if (sp != null && ownModule.equals(readObjectField(sp, "module"))) {
-                        ownIndex = i;
-                        ownProvider = sp;
-                        break;
-                    }
-                }
-                if (ownProvider != null) {
-                    ownLocatorProviderSnapshot = ownProvider;
-                    if (ownIndex > 0) {
-                        List<Object> reordered = new ArrayList<>(current.size());
-                        reordered.add(ownProvider);
-                        for (int i = 0; i < current.size(); i++) {
-                            if (i != ownIndex) {
-                                reordered.add(current.get(i));
-                            }
+                for (String serviceKey : PROTECTED_SERVICE_KEYS) {
+                    List<Object> current = catalogMap.get(serviceKey);
+                    Object snap = OWN_PROVIDER_SNAPSHOTS.get(serviceKey);
+                    if (current == null) {
+                        if (snap != null) {
+                            CopyOnWriteArrayList<Object> restored = new CopyOnWriteArrayList<>();
+                            restored.add(snap);
+                            catalogMap.put(serviceKey, restored);
+                            logger().warn("Restored Nocturne {} list in Layer.SERVICE ServicesCatalog", serviceKey);
                         }
-                        catalogMap.put(MOD_LOCATOR_SERVICE, new CopyOnWriteArrayList<>(reordered));
+                        continue;
                     }
-                } else if (ownLocatorProviderSnapshot != null) {
-                    List<Object> restored = new ArrayList<>(current.size() + 1);
-                    restored.add(ownLocatorProviderSnapshot);
-                    restored.addAll(current);
-                    catalogMap.put(MOD_LOCATOR_SERVICE, new CopyOnWriteArrayList<>(restored));
-                    logger().warn("Restored missing Nocturne IModLocator entry in Layer.SERVICE ServicesCatalog");
+                    Object ownProvider = null;
+                    boolean changed = false;
+                    List<Object> filtered = new ArrayList<>(current.size() + 1);
+                    for (int i = 0; i < current.size(); i++) {
+                        Object sp = current.get(i);
+                        if (sp == null) {
+                            changed = true;
+                            continue;
+                        }
+                        Module spMod = readObjectField(sp, "module") instanceof Module m ? m : null;
+                        String spName = readObjectField(sp, "providerName") instanceof String s ? s : null;
+                        if (enforceSpoofCheck && isDisguisedFrameworkProvider(spName, spMod, ownModule)) {
+                            changed = true;
+                            logger().warn("Dropped disguised ServicesCatalog provider {} in module {} for {}",
+                                    spName, spMod == null ? "<null>" : spMod.getName(), serviceKey);
+                            continue;
+                        }
+                        if (ownProvider == null && ownModule != null && ownModule.equals(spMod)) {
+                            ownProvider = sp;
+                            OWN_PROVIDER_SNAPSHOTS.put(serviceKey, sp);
+                            if (i > 0) {
+                                changed = true;
+                            }
+                            continue;
+                        }
+                        filtered.add(sp);
+                    }
+                    List<Object> reordered = new ArrayList<>(filtered.size() + 1);
+                    if (ownProvider != null) {
+                        reordered.add(ownProvider);
+                    } else if (snap != null) {
+                        reordered.add(snap);
+                        changed = true;
+                        logger().warn("Restored missing Nocturne {} entry in Layer.SERVICE ServicesCatalog", serviceKey);
+                    }
+                    reordered.addAll(filtered);
+                    if (changed) {
+                        catalogMap.put(serviceKey, new CopyOnWriteArrayList<>(reordered));
+                    }
                 }
             }
         } catch (Throwable ignored) {
@@ -1081,6 +1145,10 @@ public final class LaunchPipelineGuard {
                 && cls.getClassLoader() != null
                 && cls.getClassLoader().getParent() == LaunchPipelineGuard.class.getClassLoader()) {
             return true;
+        }
+        if (SERVICE_JPMS_ACTIVE && isDisguisedFrameworkProvider(
+                cls.getName(), cls.getModule(), LaunchPipelineGuard.class.getModule())) {
+            return false;
         }
         if (!isBootOrPlatformLayer(cls) || isFromModsDirectory(cls)) {
             return false;

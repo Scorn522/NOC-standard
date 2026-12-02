@@ -78,8 +78,11 @@ final class NativeBridge {
         ready = false;
         try {
             if (isStandardEdition()) {
-                claimStandardRuntimeOps();
                 StandardNativeShield.initialize();
+                if (!"true".equals(System.getProperty("scorn.noc.standard.agentReady"))) {
+                    StandardNativeShield.tryInProcessAgentAttach();
+                }
+                claimStandardRuntimeOps();
                 boolean pluginOk = !FMLEnvironment.production
                         || "true".equals(System.getProperty("scorn.noc.standard.pluginReady"));
                 if (pluginOk && CoreIntegrity.asmActive()) {

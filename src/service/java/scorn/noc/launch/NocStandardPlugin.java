@@ -152,6 +152,60 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                 .anyMatch(cls -> cls != null && cls.getName().startsWith("scorn.noc.")));
     }
 
+    private static final Set<String> TRUSTED_FRAMEWORK_MODULES = Set.of(
+            "minecraft", "forge", "fmlloader", "fmlearlydisplay", "fmlcore",
+            "javafmllanguage", "lowcodelanguage", "mclanguage", "accesstransformers",
+            "net.minecraftforge.eventbus", "net.minecraftforge.forgespi", "net.minecraftforge.coremod",
+            "unsafe", "mergetool", "JarJarSelector", "JarJarMetadata", "JarJarFileSystems",
+            "cpw.mods.modlauncher", "cpw.mods.securejarhandler", "cpw.mods.bootstraplauncher",
+            "org.spongepowered.mixin", "mixinextras",
+            "org.objectweb.asm", "org.objectweb.asm.commons", "org.objectweb.asm.tree",
+            "org.objectweb.asm.util", "org.objectweb.asm.tree.analysis",
+            "authlib", "brigadier", "datafixerupper", "logging", "patchy", "blocklist", "text2speech");
+    private static final boolean JPMS_SERVICE_ACTIVE =
+            Launcher.class.getModule() != null && Launcher.class.getModule().isNamed();
+
+    private static boolean isProtectedRuntimeTarget(Class<?> cls) {
+        return cls == null || (isProtectedRuntimeTarget(cls.getName())
+                && !isDisguisedFrameworkClass(cls));
+    }
+
+    private static boolean isDisguisedFrameworkClass(Class<?> cls) {
+        if (!JPMS_SERVICE_ACTIVE || cls == null) {
+            return false;
+        }
+        String name = cls.getName();
+        if (name.startsWith("net.minecraftforge.eventbus.ASMEventHandler")) {
+            return false;
+        }
+        boolean vanillaNs = name.startsWith("net.minecraft.");
+        boolean frameworkNs = vanillaNs
+                || name.startsWith("com.mojang.")
+                || name.startsWith("net.minecraftforge.")
+                || name.startsWith("cpw.mods.")
+                || name.startsWith("org.spongepowered.")
+                || name.startsWith("org.objectweb.asm.");
+        if (!frameworkNs) {
+            return false;
+        }
+        ClassLoader cl = cls.getClassLoader();
+        if (cl == null || cl == ClassLoader.getPlatformClassLoader()) {
+            return false;
+        }
+        Module mod = cls.getModule();
+        if (mod != null && mod.isNamed()) {
+            String modName = mod.getName();
+            if (mod.getLayer() == ModuleLayer.boot()
+                    && (modName.startsWith("java.") || modName.startsWith("jdk."))) {
+                return false;
+            }
+            return vanillaNs
+                    ? (!"minecraft".equals(modName) && !"forge".equals(modName))
+                    : !TRUSTED_FRAMEWORK_MODULES.contains(modName);
+        }
+        return true;
+    }
+
     private static boolean isProtectedRuntimeTarget(String className) {
         return className == null || className.isEmpty()
                 || className.startsWith("java.") || className.startsWith("javax.")
@@ -184,7 +238,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             List<Class<?>> modClasses = new ArrayList<>();
             for (Class<?> c : inst.getAllLoadedClasses()) {
                 if (c != null && !c.isInterface() && !c.isArray() && !c.isPrimitive()
-                        && !c.isEnum() && !isProtectedRuntimeTarget(c.getName())) {
+                        && !c.isEnum() && !isProtectedRuntimeTarget(c)) {
                     modClasses.add(c);
                 }
             }
@@ -197,7 +251,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
         }
         if (op == 1 && args[1] instanceof Class<?> targetCls) {
             if (targetCls.isHidden() || targetCls.isInterface() || targetCls.isArray()
-                    || targetCls.isPrimitive() || isProtectedRuntimeTarget(targetCls.getName())
+                    || targetCls.isPrimitive() || isProtectedRuntimeTarget(targetCls)
                     || !inst.isModifiableClass(targetCls)) {
                 return 0;
             }

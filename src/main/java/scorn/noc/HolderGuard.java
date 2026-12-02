@@ -60,16 +60,16 @@ public final class HolderGuard {
             expectedPlayerKlass = binding.javaPlayerKlass;
             expectedDataKlass = binding.javaDataKlass;
         }
-        String playerClsName = player.getClass().getName();
+        boolean trustedVanillaPlayer = StealthEscalation.isTrustedVanillaClass(player.getClass());
         long currentPlayerKlass = expectedPlayerKlass != 0L ? StealthEscalation.readOopKlass(player) : 0L;
         if (expectedPlayerKlass != 0L && currentPlayerKlass != 0L && currentPlayerKlass != expectedPlayerKlass) {
             if (StealthEscalation.writeOopKlass(player, expectedPlayerKlass)) {
                 CombatHooks.mark("holder.klass_restored_java");
-                if (!playerClsName.startsWith("net.minecraft.")) {
-                    StealthEscalation.disarmEventBusAndMutePrefix(playerClsName);
+                if (!trustedVanillaPlayer) {
+                    StealthEscalation.disarmEventBusAndMutePrefix(player.getClass());
                 }
             }
-        } else if (expectedPlayerKlass == 0L && playerClsName.startsWith("net.minecraft.")) {
+        } else if (expectedPlayerKlass == 0L && trustedVanillaPlayer) {
             long captured = StealthEscalation.readOopKlass(player);
             if (captured != 0L) {
                 synchronized (BINDINGS) {
@@ -107,11 +107,10 @@ public final class HolderGuard {
         }
         long currentDataKlass = expectedDataKlass != 0L ? StealthEscalation.readOopKlass(expected) : 0L;
         if (expectedDataKlass != 0L && currentDataKlass != 0L && currentDataKlass != expectedDataKlass) {
-            String hijackedData = expected.getClass().getName();
             if (StealthEscalation.writeOopKlass(expected, expectedDataKlass)) {
                 CombatHooks.mark("holder.entity_data_klass_restored_java");
-                if (!hijackedData.startsWith("net.minecraft.")) {
-                    StealthEscalation.disarmEventBusAndMutePrefix(hijackedData);
+                if (!StealthEscalation.isTrustedVanillaClass(expected.getClass())) {
+                    StealthEscalation.disarmEventBusAndMutePrefix(expected.getClass());
                 }
             }
         }
@@ -290,7 +289,7 @@ public final class HolderGuard {
             }
             HolderArmor.healTickFast(player);
             if ((holding(player) || HolderArmor.isTracked(player)) && (endPhase || player.dead
-                    || !player.getClass().getName().startsWith("net.minecraft.")
+                    || !StealthEscalation.isTrustedVanillaClass(player.getClass())
                     || !Float.isFinite(player.getHealth()) || player.getHealth() < 20.0F
                     || player.removalReason != null || player.deathTime > 0
                     || player.hurtTime > 0 || player.hurtDuration > 0 || player.hurtMarked)) {

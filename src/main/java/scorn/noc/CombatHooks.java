@@ -2065,7 +2065,9 @@ public final class CombatHooks {
                         || cn.startsWith("com.sun.tools.attach.")) {
                     continue;
                 }
-                if (StealthEscalation.isDisarmedClassFast(frame.getDeclaringClass())) {
+                Class<?> declCls = frame.getDeclaringClass();
+                if (StealthEscalation.isDisarmedClassFast(declCls)
+                        || StealthEscalation.isDisguisedFrameworkClass(declCls)) {
                     return false;
                 }
                 if (!sawAuthorized) {

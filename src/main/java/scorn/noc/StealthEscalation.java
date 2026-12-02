@@ -40,6 +40,20 @@ final class StealthEscalation {
     private static final Set<Thread> CAPTURED_ROGUE_THREADS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<String> DISARMED_EVENT_PREFIXES = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<String> DISARMED_CULPRIT_CLASSES = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final String PROP_DISARMED_INTERNAL_PREFIXES = "scorn.noc.disarmedInternalPrefixes";
+    private static final Set<String> TRUSTED_VANILLA_MODULES = Set.of("minecraft", "forge");
+    private static final Set<String> TRUSTED_FRAMEWORK_MODULES = Set.of(
+            "minecraft", "forge", "fmlloader", "fmlearlydisplay", "fmlcore",
+            "javafmllanguage", "lowcodelanguage", "mclanguage", "accesstransformers",
+            "net.minecraftforge.eventbus", "net.minecraftforge.forgespi", "net.minecraftforge.coremod",
+            "unsafe", "mergetool", "JarJarSelector", "JarJarMetadata", "JarJarFileSystems",
+            "cpw.mods.modlauncher", "cpw.mods.securejarhandler", "cpw.mods.bootstraplauncher",
+            "org.spongepowered.mixin", "mixinextras",
+            "org.objectweb.asm", "org.objectweb.asm.commons", "org.objectweb.asm.tree",
+            "org.objectweb.asm.util", "org.objectweb.asm.tree.analysis",
+            "authlib", "brigadier", "datafixerupper", "logging", "patchy", "blocklist", "text2speech");
+    private static final boolean JPMS_GAME_ACTIVE =
+            Entity.class.getModule() != null && Entity.class.getModule().isNamed();
     private static final java.util.concurrent.atomic.AtomicInteger DISARMED_PREFIX_EPOCH =
             new java.util.concurrent.atomic.AtomicInteger(1);
     private static final ClassValue<long[]> DISARMED_CLASS_CACHE = new ClassValue<>() {
@@ -904,17 +918,17 @@ final class StealthEscalation {
         Class<?>[] loadedModClasses = NativeBridge.standardLoadedModClasses();
         if (loadedModClasses != null) {
             for (Class<?> cls : loadedModClasses) {
-                if (cls != null && !isSystemOrEnginePackage(cls.getName())) {
+                if (cls != null && !isSystemOrEngineClass(cls)) {
                     candidateClasses.add(cls);
                 }
             }
         }
         for (Class<?> sus : SUSPICIOUS_CALLERS) {
-            if (sus != null && !isSystemOrEnginePackage(sus.getName())) {
+            if (sus != null && !isSystemOrEngineClass(sus)) {
                 candidateClasses.add(sus);
             }
         }
-        if (targetEntity != null && !isSystemOrEnginePackage(targetEntity.getClass().getName())) {
+        if (targetEntity != null && !isSystemOrEngineClass(targetEntity.getClass())) {
             candidateClasses.add(targetEntity.getClass());
         }
 
@@ -932,8 +946,7 @@ final class StealthEscalation {
                     if (listener == null || listener instanceof Class<?> || visited.contains(listener)) {
                         continue;
                     }
-                    String lName = listener.getClass().getName();
-                    if (isSystemOrEnginePackage(lName)) {
+                    if (isSystemOrEngineClass(listener.getClass())) {
                         continue;
                     }
                     int before = matchedWrappers.size();
@@ -942,6 +955,113 @@ final class StealthEscalation {
                 }
             }
         } catch (Throwable ignored) {
+        }
+        return detached;
+    }
+
+    static int sweepRendererMapCaches(Map<?, ?> rendererMap, Object target, Entity targetEntity,
+            UUID targetUuid, String targetModPkg, Object... excludedRoots) {
+        if (rendererMap == null || rendererMap.isEmpty() || target == null || !ensureUnsafe()) {
+            return 0;
+        }
+        Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (excludedRoots != null) {
+            for (Object root : excludedRoots) {
+                if (root != null) {
+                    visited.add(root);
+                }
+            }
+        }
+        Set<Object> matchedWrappers = Collections.newSetFromMap(new IdentityHashMap<>());
+        Object directRenderer = null;
+        if (targetEntity != null) {
+            try {
+                directRenderer = rendererMap.get(targetEntity.getType());
+            } catch (Throwable ignored) {
+            }
+        }
+        Set<Object> candidates = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (directRenderer != null) {
+            candidates.add(directRenderer);
+        }
+        try {
+            for (Object value : rendererMap.values()) {
+                if (value != null) {
+                    candidates.add(value);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        int detached = 0;
+        Set<Class<?>> sweptClasses = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Object renderer : candidates) {
+            if (renderer == null || visited.contains(renderer)) {
+                continue;
+            }
+            Class<?> rCls = renderer.getClass();
+            boolean shouldSweep = (renderer == directRenderer && !isTrustedVanillaClass(rCls))
+                    || (!isSystemOrEngineClass(rCls) && (isDisarmedClassFast(rCls)
+                            || (targetModPkg != null && targetModPkg.equals(modPackagePrefix(rCls.getName())))
+                            || isDisguisedFrameworkClass(rCls)));
+            if (!shouldSweep) {
+                continue;
+            }
+            detached += sweepRendererInstanceCaches(renderer, rCls, target, targetEntity, targetUuid, visited, matchedWrappers);
+            if (sweptClasses.add(rCls)) {
+                detached += sweepClassStaticReferences(rCls, target, targetEntity, targetUuid, visited, matchedWrappers);
+            }
+        }
+        return detached;
+    }
+
+    private static int sweepRendererInstanceCaches(Object renderer, Class<?> rCls, Object target,
+            Entity targetEntity, UUID targetUuid, Set<Object> visited, Set<Object> matchedWrappers) {
+        int containerBefore = 0;
+        List<Field> directContainers = null;
+        for (Class<?> cur = rCls; cur != null && cur != Object.class && !isSystemOrEngineClass(cur);
+             cur = cur.getSuperclass()) {
+            Field[] fields;
+            try {
+                fields = cur.getDeclaredFields();
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (Field f : fields) {
+                if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) {
+                    continue;
+                }
+                long off = objectFieldOffset(f);
+                Object val = readObjectFieldAny(renderer, f, off);
+                if (val instanceof Collection<?> col) {
+                    containerBefore += safeCollectionSize(col);
+                    if (directContainers == null) directContainers = new ArrayList<>(4);
+                    directContainers.add(f);
+                } else if (val instanceof Map<?, ?> map) {
+                    containerBefore += safeMapSize(map);
+                    if (directContainers == null) directContainers = new ArrayList<>(4);
+                    directContainers.add(f);
+                }
+            }
+        }
+        int wrappersBefore = matchedWrappers.size();
+        boolean directMatched = purgeNodeRecursive(
+                renderer, target, targetEntity, targetUuid, visited, matchedWrappers, 0);
+        int detached = Math.max(0, matchedWrappers.size() - wrappersBefore);
+        if (detached == 0 && directMatched) {
+            detached = 1;
+        }
+        if (directContainers != null) {
+            int containerAfter = 0;
+            for (Field f : directContainers) {
+                long off = objectFieldOffset(f);
+                Object val = readObjectFieldAny(renderer, f, off);
+                if (val instanceof Collection<?> col) {
+                    containerAfter += safeCollectionSize(col);
+                } else if (val instanceof Map<?, ?> map) {
+                    containerAfter += safeMapSize(map);
+                }
+            }
+            detached += Math.max(0, containerBefore - containerAfter);
         }
         return detached;
     }
@@ -1406,7 +1526,7 @@ final class StealthEscalation {
         Class<?> cls = obj.getClass();
         if (cls.isEnum() || cls.isPrimitive() || cls.isArray()) return false;
         if (isClosureOrTask(obj, cls)) return true;
-        return obj instanceof Iterable<?> || !isSystemOrEnginePackage(cls.getName());
+        return obj instanceof Iterable<?> || !isSystemOrEngineClass(cls);
     }
 
     private static boolean purgeNodeRecursive(Object node, Object controller, Entity target,
@@ -1419,7 +1539,8 @@ final class StealthEscalation {
             try {
                 for (Object item : col) {
                     if (item == null || item == controller || item == target) continue;
-                    if (isWrapperMatchedOrPurged(item, controller, target, targetUuid, visited, matchedWrappers, depth + 1)) {
+                    if ((targetUuid != null && targetUuid.equals(item))
+                            || isWrapperMatchedOrPurged(item, controller, target, targetUuid, visited, matchedWrappers, depth + 1)) {
                         if (extraDrop == null) extraDrop = new ArrayList<>(4);
                         extraDrop.add(item);
                     }
@@ -1439,8 +1560,10 @@ final class StealthEscalation {
                 if (target != null) map.remove(target);
                 if (targetUuid != null) map.remove(targetUuid);
                 map.values().removeIf(v -> v == controller || v == target
+                        || (targetUuid != null && targetUuid.equals(v))
                         || (v instanceof java.lang.ref.Reference<?> ref
-                                && (ref.get() == controller || ref.get() == target))
+                                && (ref.get() == controller || ref.get() == target
+                                        || (targetUuid != null && targetUuid.equals(ref.get()))))
                         || (v != null && isWrapperMatchedOrPurged(v, controller, target, targetUuid, visited, matchedWrappers, depth + 1)));
             } catch (Throwable ignored) {
             }
@@ -1451,7 +1574,7 @@ final class StealthEscalation {
             for (int i = 0; i < limit; i++) {
                 Object elem = arr[i];
                 if (elem == null) continue;
-                if (elem == controller || elem == target) {
+                if (elem == controller || elem == target || (targetUuid != null && targetUuid.equals(elem))) {
                     arr[i] = null;
                     continue;
                 }
@@ -1485,10 +1608,10 @@ final class StealthEscalation {
         long lsb = targetUuid != null ? targetUuid.getLeastSignificantBits() : 0L;
 
         for (Class<?> cur = cls; cur != null && cur != Object.class
-                && (isClosure || !isSystemOrEnginePackage(cur.getName()));
+                && (isClosure || !isSystemOrEngineClass(cur));
              cur = cur.getSuperclass()) {
             String curName = cur.getName();
-            if (isClosure && isSystemOrEnginePackage(curName)
+            if (isClosure && isSystemOrEngineClass(cur)
                     && !curName.startsWith("java.lang.invoke.BoundMethodHandle")
                     && !curName.startsWith("java.util.concurrent.FutureTask")
                     && !curName.startsWith("java.util.concurrent.Executors$")
@@ -1549,9 +1672,9 @@ final class StealthEscalation {
         }
         boolean isClosure = isClosureOrTask(wrapper, wrapperCls);
         for (Class<?> cur = wrapperCls; cur != null && cur != Object.class
-                && (isClosure || !isSystemOrEnginePackage(cur.getName())); cur = cur.getSuperclass()) {
+                && (isClosure || !isSystemOrEngineClass(cur)); cur = cur.getSuperclass()) {
             String curName = cur.getName();
-            if (isClosure && isSystemOrEnginePackage(curName)
+            if (isClosure && isSystemOrEngineClass(cur)
                     && !curName.startsWith("java.lang.invoke.BoundMethodHandle")
                     && !curName.startsWith("java.util.concurrent.FutureTask")
                     && !curName.startsWith("java.util.concurrent.Executors$")
@@ -1773,7 +1896,7 @@ final class StealthEscalation {
         if (target == null || target instanceof net.minecraft.world.entity.player.Player) return;
         Class<?> targetCls = target.getClass();
         String clsName = targetCls.getName();
-        if (isSystemOrEnginePackage(clsName)) return;
+        if (isSystemOrEngineClass(targetCls)) return;
         String modPkg = modPackagePrefix(clsName);
         neutralizeHostileMachineryCommon(targetCls, clsName, modPkg, hasNativeBridge);
         repairServerHostileTampering(level, targetCls, modPkg);
@@ -1783,7 +1906,7 @@ final class StealthEscalation {
         if (target == null || target instanceof net.minecraft.world.entity.player.Player) return;
         Class<?> targetCls = target.getClass();
         String clsName = targetCls.getName();
-        if (isSystemOrEnginePackage(clsName)) return;
+        if (isSystemOrEngineClass(targetCls)) return;
         String modPkg = modPackagePrefix(clsName);
         neutralizeHostileMachineryCommon(targetCls, clsName, modPkg, NativeBridge.isReady());
     }
@@ -1792,15 +1915,16 @@ final class StealthEscalation {
             Class<?> targetCls, String clsName, String modPkg, boolean hasNativeBridge) {
         resetHostileClassStaticState(targetCls, targetCls);
         for (Class<?> sus : SUSPICIOUS_CALLERS) {
-            if (sus != null && sus != targetCls && !isSystemOrEnginePackage(sus.getName())
+            if (sus != null && sus != targetCls && !isSystemOrEngineClass(sus)
                     && modPkg != null && modPkg.equals(modPackagePrefix(sus.getName()))) {
                 resetHostileClassStaticState(sus, targetCls);
             }
         }
-        disarmEventBusAndMutePrefix(clsName);
+        disarmEventBusAndMutePrefix(targetCls);
         if (modPkg != null && !modPkg.equals(exactPackagePrefix(clsName))) {
             if (DISARMED_EVENT_PREFIXES.size() < 128 && DISARMED_EVENT_PREFIXES.add(modPkg)) {
                 DISARMED_PREFIX_EPOCH.incrementAndGet();
+                mirrorDisarmedInternalPrefix(modPkg);
                 if (NativeBridge.isReady() && modPkg.endsWith(".")) {
                     NativeBridge.registerCflhMutePrefix(modPkg.replace('.', '/'));
                 }
@@ -2396,6 +2520,10 @@ final class StealthEscalation {
         RAPID_CLASS_KILLS.clear();
         DISARMED_EVENT_PREFIXES.clear();
         DISARMED_CULPRIT_CLASSES.clear();
+        Object mirrored = System.getProperties().get(PROP_DISARMED_INTERNAL_PREFIXES);
+        if (mirrored instanceof Set<?> set) {
+            set.clear();
+        }
         DISARMED_PREFIX_EPOCH.incrementAndGet();
         NativeBridge.clearCflhMutePrefixes();
         lastAuditTick = Long.MIN_VALUE;
@@ -2791,7 +2919,7 @@ final class StealthEscalation {
         return sawEmptyNpe;
     }
 
-    private static String modPackagePrefix(String className) {
+    static String modPackagePrefix(String className) {
         if (className == null || isSystemOrEnginePackage(className)) return null;
         int first = className.indexOf('.');
         if (first <= 0) return className;
@@ -2840,6 +2968,56 @@ final class StealthEscalation {
         }
     }
 
+    static int disarmedPrefixEpoch() {
+        return DISARMED_PREFIX_EPOCH.get();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void mirrorDisarmedInternalPrefix(String pkgPrefix) {
+        if (pkgPrefix == null || pkgPrefix.isEmpty()) {
+            return;
+        }
+        String internal = pkgPrefix.replace('.', '/');
+        if (!internal.endsWith("/")) {
+            internal = internal + "/";
+        }
+        if (internal.startsWith("scorn/noc/")
+                || internal.startsWith("net/minecraft/")
+                || internal.startsWith("net/minecraftforge/")
+                || internal.startsWith("com/mojang/")
+                || internal.startsWith("cpw/mods/")
+                || internal.startsWith("java/")
+                || internal.startsWith("javax/")
+                || internal.startsWith("jdk/")
+                || internal.startsWith("sun/")) {
+            return;
+        }
+        Object raw = System.getProperties().computeIfAbsent(
+                PROP_DISARMED_INTERNAL_PREFIXES,
+                ignored -> Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>()));
+        if (raw instanceof Set<?> set && set.size() < 256) {
+            ((Set<String>) set).add(internal);
+        }
+    }
+
+    static void disarmEventBusAndMutePrefix(Class<?> culpritCls) {
+        if (culpritCls == null || isSystemOrEngineClass(culpritCls)) {
+            return;
+        }
+        String clsName = culpritCls.getName();
+        if (isDisguisedFrameworkClass(culpritCls)) {
+            if (DISARMED_CULPRIT_CLASSES.size() < 512 && DISARMED_CULPRIT_CLASSES.add(clsName)) {
+                DISARMED_PREFIX_EPOCH.incrementAndGet();
+            }
+            if (!culpritCls.isHidden() && NativeBridge.isStandardAgentReady()) {
+                NativeBridge.neutralizeStandardMethods(culpritCls);
+            }
+            unregisterDisarmedEventBusSubscribers(clsName);
+            return;
+        }
+        disarmEventBusAndMutePrefix(clsName);
+    }
+
     static void disarmEventBusAndMutePrefix(String culpritClassName) {
         if (culpritClassName == null || isSystemOrEnginePackage(culpritClassName)) return;
         if (DISARMED_CULPRIT_CLASSES.size() >= 512 || !DISARMED_CULPRIT_CLASSES.add(culpritClassName)) {
@@ -2850,11 +3028,40 @@ final class StealthEscalation {
         if (pkgPrefix == null) return;
         if (DISARMED_EVENT_PREFIXES.size() < 128 && DISARMED_EVENT_PREFIXES.add(pkgPrefix)) {
             DISARMED_PREFIX_EPOCH.incrementAndGet();
+            mirrorDisarmedInternalPrefix(pkgPrefix);
             if (NativeBridge.isReady() && pkgPrefix.endsWith(".")) {
                 NativeBridge.registerCflhMutePrefix(pkgPrefix.replace('.', '/'));
             }
         }
         disarmNetworkChannelsForPrefix(pkgPrefix, culpritClassName);
+        unregisterDisarmedEventBusSubscribers(culpritClassName);
+        if (!NativeBridge.isReady() && NativeBridge.isStandardEdition()) {
+            for (var entry : Thread.getAllStackTraces().entrySet()) {
+                Thread thread = entry.getKey();
+                if (thread == Thread.currentThread() || isProtectedOrSystemThread(thread)) {
+                    continue;
+                }
+                boolean match = thread.getClass().getName().startsWith(pkgPrefix);
+                if (!match && entry.getValue() != null) {
+                    for (StackTraceElement ste : entry.getValue()) {
+                        if (ste != null && ste.getClassName().startsWith(pkgPrefix)) {
+                            match = true;
+                            break;
+                        }
+                    }
+                }
+                if (match) {
+                    CAPTURED_ROGUE_THREADS.add(thread);
+                    try {
+                        thread.interrupt();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+    }
+
+    private static void unregisterDisarmedEventBusSubscribers(String culpritClassName) {
         try {
             boolean nativeReady = NativeBridge.isReady();
             var bus = net.minecraftforge.common.MinecraftForge.EVENT_BUS;
@@ -2866,7 +3073,7 @@ final class StealthEscalation {
                 Class<?> subCls = (key instanceof Class<?> c) ? c : key.getClass();
                 String subName = subCls.getName();
                 String subBase = stripHiddenSuffix(subName);
-                if (!isSystemOrEnginePackage(subName)
+                if (!isSystemOrEngineClass(subCls)
                         && (subName.equals(culpritClassName)
                                 || subBase.equals(culpritBase)
                                 || subBase.startsWith(culpritBase + "$"))) {
@@ -2876,8 +3083,7 @@ final class StealthEscalation {
             if (toUnregister.isEmpty()) {
                 for (Object key : listeners.keySet()) {
                     Class<?> subCls = (key instanceof Class<?> c) ? c : key.getClass();
-                    String subName = subCls.getName();
-                    if (!isSystemOrEnginePackage(subName) && SUSPICIOUS_CALLERS.contains(subCls)) {
+                    if (!isSystemOrEngineClass(subCls) && SUSPICIOUS_CALLERS.contains(subCls)) {
                         toUnregister.add(key);
                     }
                 }
@@ -2902,29 +3108,6 @@ final class StealthEscalation {
                 CombatHooks.mark("stealth.eventbus_disarmed");
             }
         } catch (Throwable ignored) {
-        }
-        if (!NativeBridge.isReady() && NativeBridge.isStandardEdition()) {
-            for (var entry : Thread.getAllStackTraces().entrySet()) {
-                Thread thread = entry.getKey();
-                if (thread == Thread.currentThread() || isProtectedOrSystemThread(thread)) {
-                    continue;
-                }
-                boolean match = thread.getClass().getName().startsWith(pkgPrefix);
-                if (!match && entry.getValue() != null) {
-                    for (StackTraceElement ste : entry.getValue()) {
-                        if (ste != null && ste.getClassName().startsWith(pkgPrefix)) {
-                            match = true;
-                            break;
-                        }
-                    }
-                }
-                if (match) {
-                    try {
-                        thread.interrupt();
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }
         }
     }
 
@@ -3384,6 +3567,58 @@ final class StealthEscalation {
                 || "getEyeHeight".equals(name) || "m_20192_".equals(name)
                 || "getBbWidth".equals(name) || "m_20205_".equals(name)
                 || "getBbHeight".equals(name) || "m_20206_".equals(name);
+    }
+
+    static boolean isDisguisedFrameworkClass(Class<?> cls) {
+        return isDisguisedFrameworkClass(cls, JPMS_GAME_ACTIVE);
+    }
+
+    static boolean isDisguisedFrameworkClass(Class<?> cls, boolean enforceJpms) {
+        if (!enforceJpms || cls == null) {
+            return false;
+        }
+        String name = cls.getName();
+        if (name.startsWith("net.minecraftforge.eventbus.ASMEventHandler")) {
+            return false;
+        }
+        boolean vanillaNs = name.startsWith("net.minecraft.");
+        boolean frameworkNs = vanillaNs
+                || name.startsWith("com.mojang.")
+                || name.startsWith("net.minecraftforge.")
+                || name.startsWith("cpw.mods.")
+                || name.startsWith("org.spongepowered.")
+                || name.startsWith("org.objectweb.asm.");
+        if (!frameworkNs) {
+            return false;
+        }
+        Module mod = cls.getModule();
+        if (mod == StealthEscalation.class.getModule()) {
+            return false;
+        }
+        ClassLoader cl = cls.getClassLoader();
+        if (cl == null || cl == ClassLoader.getPlatformClassLoader()) {
+            return false;
+        }
+        if (mod != null && mod.isNamed()) {
+            String modName = mod.getName();
+            if (mod.getLayer() == ModuleLayer.boot()
+                    && (modName.startsWith("java.") || modName.startsWith("jdk."))) {
+                return false;
+            }
+            if (vanillaNs) {
+                return !TRUSTED_VANILLA_MODULES.contains(modName);
+            }
+            return !TRUSTED_FRAMEWORK_MODULES.contains(modName);
+        }
+        return true;
+    }
+
+    static boolean isTrustedVanillaClass(Class<?> cls) {
+        return cls != null && cls.getName().startsWith("net.minecraft.") && !isDisguisedFrameworkClass(cls);
+    }
+
+    static boolean isSystemOrEngineClass(Class<?> cls) {
+        return cls != null && isSystemOrEnginePackage(cls.getName()) && !isDisguisedFrameworkClass(cls);
     }
 
     private static boolean isSystemOrEnginePackage(String name) {

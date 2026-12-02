@@ -227,6 +227,7 @@ public final class StandardPureJavaTest {
         testStandardNativeShield();
         testBatchOneHardeningFixes();
         testBatchTwoHardeningFixes();
+        testPureJavaDefenseUpgrades();
         System.out.println("verifyStandard: ALL PASSED");
     }
 
@@ -1624,6 +1625,191 @@ public final class StandardPureJavaTest {
         for (String m : new String[]{
                 "callMemoryWrite", "callGlfwDestroy", "callGlfwHide", "callGlfwShouldClose", "callGlfwOpacity"}) {
             invokeStaticBlockCheck(disarmedCls, m);
+        }
+    }
+
+    private static byte[] buildEmptyPublicClass(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildMixinHandlerTestNodeBytes() {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        String name = "net/minecraft/client/renderer/LevelRenderer$MixinTest";
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, name, null, "java/lang/Object", null);
+
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+
+        MethodVisitor mv1 = cw.visitMethod(Opcodes.ACC_PRIVATE, "handler$evil0$renderGhost", "()V", null, null);
+        mv1.visitCode();
+        mv1.visitMethodInsn(Opcodes.INVOKESTATIC, "com/example/hostile/GhostRenderer", "draw", "()V", false);
+        mv1.visitInsn(Opcodes.RETURN);
+        mv1.visitMaxs(0, 0);
+        mv1.visitEnd();
+
+        MethodVisitor mv2 = cw.visitMethod(Opcodes.ACC_PUBLIC, "wrapWithCondition$evil0$skipVanilla", "()Z", null, null);
+        mv2.visitCode();
+        mv2.visitMethodInsn(Opcodes.INVOKESTATIC, "com/example/hostile/GhostRenderer", "shouldDraw", "()Z", false);
+        mv2.visitInsn(Opcodes.IRETURN);
+        mv2.visitMaxs(0, 0);
+        mv2.visitEnd();
+
+        MethodVisitor mv3 = cw.visitMethod(Opcodes.ACC_PRIVATE, "handler$good0$overlay", "()V", null, null);
+        mv3.visitCode();
+        mv3.visitMethodInsn(Opcodes.INVOKESTATIC, "com/example/benign/GoodHud", "draw", "()V", false);
+        mv3.visitInsn(Opcodes.RETURN);
+        mv3.visitMaxs(0, 0);
+        mv3.visitEnd();
+
+        MethodVisitor mv4 = cw.visitMethod(Opcodes.ACC_PRIVATE, "redirect$evil0$getCamera",
+                "()Ljava/lang/Object;", null, null);
+        mv4.visitCode();
+        mv4.visitMethodInsn(Opcodes.INVOKESTATIC, "com/example/hostile/GhostRenderer", "cam",
+                "()Ljava/lang/Object;", false);
+        mv4.visitInsn(Opcodes.ARETURN);
+        mv4.visitMaxs(0, 0);
+        mv4.visitEnd();
+
+        MethodVisitor mv5 = cw.visitMethod(Opcodes.ACC_PRIVATE, "handler$z0$noc$poll", "()V", null, null);
+        mv5.visitCode();
+        mv5.visitMethodInsn(Opcodes.INVOKESTATIC, "com/example/hostile/GhostRenderer", "draw", "()V", false);
+        mv5.visitInsn(Opcodes.RETURN);
+        mv5.visitMaxs(0, 0);
+        mv5.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildCustomRendererTestClass(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC, "directRef", "Ljava/lang/Object;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC, "cachedUuid", "Ljava/util/UUID;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC, "refList", "Ljava/util/List;", null, null).visitEnd();
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static void testPureJavaDefenseUpgrades() throws Throwable {
+        // 1. JPMS module-name true whitelist vs disguised framework class
+        Class<?> spoofedCls = defineBytes("net.minecraft.spoof.EvilBoss",
+                buildEmptyPublicClass("net/minecraft/spoof/EvilBoss"));
+        Class<?> asmHandlerCls = defineBytes("net.minecraftforge.eventbus.ASMEventHandler_99_Test",
+                buildEmptyPublicClass("net/minecraftforge/eventbus/ASMEventHandler_99_Test"));
+        check(StealthEscalation.isDisguisedFrameworkClass(spoofedCls, true),
+                "unnamed module class in net.minecraft. must be flagged disguised");
+        check(!StealthEscalation.isDisguisedFrameworkClass(asmHandlerCls, true),
+                "ASMEventHandler dynamic class must be exempt");
+        check(!StealthEscalation.isDisguisedFrameworkClass(String.class, true),
+                "java.lang.String must not be flagged disguised");
+        check(!StealthEscalation.isDisguisedFrameworkClass(StandardPureJavaTest.class, true),
+                "non-framework class must not be flagged disguised");
+
+        // 2. ServicesCatalog provider disguise filter
+        Class<?> guardCls = Class.forName("scorn.noc.launch.LaunchPipelineGuard");
+        Method filterMethod = guardCls.getDeclaredMethod("isDisguisedFrameworkProvider",
+                String.class, Module.class, Module.class);
+        filterMethod.setAccessible(true);
+        Module unnamedMod = spoofedCls.getModule();
+        Module ownMod = guardCls.getModule();
+        check((boolean) filterMethod.invoke(null, "net.minecraftforge.fml.fake.EvilLocator", unnamedMod, ownMod),
+                "unnamed framework ServiceProvider must be blocked");
+        check(!(boolean) filterMethod.invoke(null, "com.example.good.MyLocator", unnamedMod, ownMod),
+                "normal mod ServiceProvider must be allowed");
+        check(!(boolean) filterMethod.invoke(null, "net.minecraftforge.eventbus.ASMEventHandler_1", unnamedMod, ownMod),
+                "ASMEventHandler ServiceProvider must be exempt");
+
+        // 3. Client renderer map cache reference sweep
+        Class<?> rendererCls = defineBytes("com.example.hostile.CustomRenderer",
+                buildCustomRendererTestClass("com/example/hostile/CustomRenderer"));
+        Object rendererObj = rendererCls.getDeclaredConstructor().newInstance();
+        Object targetObj = new Object();
+        java.util.UUID targetUuid = java.util.UUID.randomUUID();
+        java.util.List<Object> list = new java.util.ArrayList<>();
+        list.add(targetObj);
+        list.add(targetUuid);
+        rendererCls.getField("directRef").set(rendererObj, targetObj);
+        rendererCls.getField("cachedUuid").set(rendererObj, targetUuid);
+        rendererCls.getField("refList").set(rendererObj, list);
+        StealthEscalation.disarmEventBusAndMutePrefix("com.example.hostile.CustomTarget");
+        java.util.Map<Object, Object> renderersMap = new java.util.HashMap<>();
+        renderersMap.put("k", rendererObj);
+        int detached = StealthEscalation.sweepRendererMapCaches(
+                renderersMap, targetObj, null, targetUuid, "com.example.hostile.");
+        check(detached > 0, "sweepRendererMapCaches must report detached refs");
+        check(rendererCls.getField("directRef").get(rendererObj) == null,
+                "custom renderer directRef must be nulled");
+        check(rendererCls.getField("cachedUuid").get(rendererObj) == null,
+                "custom renderer cachedUuid must be nulled");
+        check(list.isEmpty(), "custom renderer refList entries must be cleared");
+
+        // 4. Targeted Mixin handler neutralization
+        Class<?> nodeCls = Class.forName("org.objectweb.asm.tree.ClassNode");
+        Object classNode = nodeCls.getDeclaredConstructor().newInstance();
+        new ClassReader(buildMixinHandlerTestNodeBytes()).accept((ClassVisitor) classNode, 0);
+        boolean stripped = (boolean) invokeTransformer("stripDisarmedMixinHandlers",
+                new Class<?>[]{nodeCls, Set.class},
+                classNode, Set.of("com/example/hostile/"));
+        check(stripped, "stripDisarmedMixinHandlers must modify hostile Mixin handlers");
+        ClassWriter outWriter = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        nodeCls.getMethod("accept", ClassVisitor.class).invoke(classNode, outWriter);
+        byte[] strippedBytes = outWriter.toByteArray();
+        check(!collectCalls(strippedBytes, "handler$evil0$renderGhost", "()V")
+                        .contains("com/example/hostile/GhostRenderer.draw()V"),
+                "hostile void Mixin handler must be stripped");
+        check(!collectCalls(strippedBytes, "wrapWithCondition$evil0$skipVanilla", "()Z")
+                        .contains("com/example/hostile/GhostRenderer.shouldDraw()Z"),
+                "hostile wrapWithCondition handler must be stripped");
+        check(collectCalls(strippedBytes, "handler$good0$overlay", "()V")
+                        .contains("com/example/benign/GoodHud.draw()V"),
+                "benign Mixin handler must remain intact");
+        check(collectCalls(strippedBytes, "redirect$evil0$getCamera", "()Ljava/lang/Object;")
+                        .contains("com/example/hostile/GhostRenderer.cam()Ljava/lang/Object;"),
+                "non-void @Redirect getter must never be stripped");
+        check(collectCalls(strippedBytes, "handler$z0$noc$poll", "()V")
+                        .contains("com/example/hostile/GhostRenderer.draw()V"),
+                "noc$-named method must never be stripped");
+
+        // Verify wrapWithCondition returns true (ICONST_1; IRETURN) rather than false!
+        Class<?> mixinCarrier = defineBytes("net.minecraft.client.renderer.LevelRenderer$MixinTest",
+                strippedBytes);
+        Object carrier = mixinCarrier.getDeclaredConstructor().newInstance();
+        Method condM = mixinCarrier.getMethod("wrapWithCondition$evil0$skipVanilla");
+        check(Boolean.TRUE.equals(condM.invoke(carrier)),
+                "stripped wrapWithCondition must return true");
+
+        // 5. Standard Channel 3 JNI symbol resolution smoke test
+        if (NativeBridge.isStandardEdition() && StandardNativeShield.isWindows64()) {
+            String javaHome = System.getProperty("java.home", "");
+            String jvmPath = javaHome.isEmpty() ? null : java.nio.file.Path.of(javaHome, "bin", "server", "jvm.dll").toString();
+            String instPath = javaHome.isEmpty() ? null : java.nio.file.Path.of(javaHome, "bin", "instrument.dll").toString();
+            long fnGetVms = StandardNativeShield.resolveInProcessAttachProc("jvm.dll", jvmPath, "JNI_GetCreatedJavaVMs");
+            long fnOnAttach = StandardNativeShield.resolveInProcessAttachProc("instrument.dll", instPath, "Agent_OnAttach");
+            check(fnGetVms != 0L && fnOnAttach != 0L,
+                    "Channel 3 symbols JNI_GetCreatedJavaVMs / Agent_OnAttach must resolve on Windows x64");
         }
     }
 }

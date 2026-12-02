@@ -9,6 +9,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -136,34 +138,109 @@ public final class NocStandardService implements ITransformationService {
             return;
         }
         attachAttempted = true;
+        byte[] gameBytes;
+        try {
+            gameBytes = NocModLocator.gamePayloadBytes();
+        } catch (IOException failure) {
+            LOGGER.warn("Nocturne Standard unable to load game payload for self-attach", failure);
+            return;
+        }
+        String pid = Long.toString(ProcessHandle.current().pid());
+        Object attachedInst = tryAttachChannel1(selfJar, pid);
+        if (attachedInst == null) {
+            attachedInst = tryAttachChannel2(selfJar, pid);
+        }
+        if (attachedInst != null) {
+            if (activator instanceof Function<?, ?> fn) {
+                ((Function<Object, Object>) fn).apply(new Object[]{attachedInst, gameBytes});
+            }
+            return;
+        }
+        // Channel 3 fallback handoff: consumed in-process via LWJGL WinBase + JNI once LWJGL loads.
+        System.getProperties().put("scorn.noc.standard.selfJarPath", selfJar.toString());
+        Consumer<Object> lateBridge = inst -> {
+            if (inst != null && activator instanceof Function<?, ?> fn) {
+                ((Function<Object, Object>) fn).apply(new Object[]{inst, gameBytes});
+            }
+        };
+        System.getProperties().put("scorn.noc.standard.lateAttachFn", lateBridge);
+        LOGGER.warn("Nocturne Standard early self-attach deferred to in-process Channel 3 fallback");
+    }
+
+    private static Object tryAttachChannel1(Path selfJar, String pid) {
+        String token = "scorn.noc.std.attach." + UUID.randomUUID();
+        Object[] holder = new Object[1];
+        Consumer<Object> bridge = inst -> holder[0] = inst;
+        System.getProperties().put(token, bridge);
         try {
             enableSelfAttach();
-            byte[] gameBytes = NocModLocator.gamePayloadBytes();
-            String token = "scorn.noc.std.attach." + UUID.randomUUID();
-            Object[] holder = new Object[1];
-            Consumer<Object> bridge = inst -> holder[0] = inst;
-            System.getProperties().put(token, bridge);
+            Class<?> vmClass = Class.forName("com.sun.tools.attach.VirtualMachine");
+            Object vm = vmClass.getMethod("attach", String.class).invoke(null, pid);
             try {
-                Class<?> vmClass = Class.forName("com.sun.tools.attach.VirtualMachine");
-                String pid = Long.toString(ProcessHandle.current().pid());
-                Object vm = vmClass.getMethod("attach", String.class).invoke(null, pid);
-                try {
-                    vmClass.getMethod("loadAgent", String.class, String.class)
-                            .invoke(vm, selfJar.toString(), token);
-                } finally {
-                    try {
-                        vmClass.getMethod("detach").invoke(vm);
-                    } catch (Throwable ignored) {
-                    }
-                }
+                vmClass.getMethod("loadAgent", String.class, String.class)
+                        .invoke(vm, selfJar.toString(), token);
             } finally {
-                System.getProperties().remove(token);
+                try {
+                    vmClass.getMethod("detach").invoke(vm);
+                } catch (Throwable ignored) {
+                }
             }
-            if (holder[0] != null && activator instanceof Function<?, ?> fn) {
-                ((Function<Object, Object>) fn).apply(new Object[]{holder[0], gameBytes});
-            }
+            return holder[0];
         } catch (Throwable failure) {
-            LOGGER.warn("Nocturne Standard self-attach unavailable; falling back to Phase.AFTER plugin only", failure);
+            LOGGER.debug("Nocturne Standard Channel 1 self-attach failed", failure);
+            return null;
+        } finally {
+            System.getProperties().remove(token);
+        }
+    }
+
+    private static Object tryAttachChannel2(Path selfJar, String pid) {
+        String token = "scorn.noc.std.attach2." + UUID.randomUUID();
+        Object[] holder = new Object[1];
+        Consumer<Object> bridge = inst -> holder[0] = inst;
+        System.getProperties().put(token, bridge);
+        try {
+            enableSelfAttach();
+            Class<?> vmClass = Class.forName("com.sun.tools.attach.VirtualMachine");
+            Class<?> provCls = Class.forName("sun.tools.attach.AttachProviderImpl");
+            MethodHandles.Lookup trusted = resolveImplLookup();
+            Object prov = trusted != null
+                    ? trusted.findConstructor(provCls, MethodType.methodType(void.class)).invoke()
+                    : provCls.getDeclaredConstructor().newInstance();
+            Object vm = trusted != null
+                    ? trusted.findVirtual(provCls, "attachVirtualMachine",
+                            MethodType.methodType(vmClass, String.class)).invoke(prov, pid)
+                    : provCls.getMethod("attachVirtualMachine", String.class).invoke(prov, pid);
+            try {
+                vmClass.getMethod("loadAgent", String.class, String.class)
+                        .invoke(vm, selfJar.toString(), token);
+            } finally {
+                try {
+                    vmClass.getMethod("detach").invoke(vm);
+                } catch (Throwable ignored) {
+                }
+            }
+            return holder[0];
+        } catch (Throwable failure) {
+            LOGGER.debug("Nocturne Standard Channel 2 self-attach failed", failure);
+            return null;
+        } finally {
+            System.getProperties().remove(token);
+        }
+    }
+
+    private static MethodHandles.Lookup resolveImplLookup() {
+        try {
+            Field unsafeField = Unsafe.class.getDeclaredField("theUnsafe");
+            unsafeField.setAccessible(true);
+            Unsafe unsafe = (Unsafe) unsafeField.get(null);
+            Field implField = MethodHandles.Lookup.class.getDeclaredField("IMPL_LOOKUP");
+            Object base = unsafe.staticFieldBase(implField);
+            long off = unsafe.staticFieldOffset(implField);
+            Object lk = unsafe.getObject(base, off);
+            return lk instanceof MethodHandles.Lookup trusted ? trusted : null;
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 

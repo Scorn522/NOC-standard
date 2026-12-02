@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -840,6 +841,81 @@ final class StandardNativeShield {
                 CombatHooks.mark("standard.gl_drawbuf_restored");
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    static long resolveInProcessAttachProc(String dllName, String fallbackFullPath, String procName) {
+        if (!isWindows64() || dllName == null || procName == null) {
+            return 0L;
+        }
+        if (!lwjglWinReady) {
+            initLwjglWin32Api();
+        }
+        try {
+            long hMod = WinBase.GetModuleHandle(dllName);
+            if (hMod == 0L && fallbackFullPath != null && !fallbackFullPath.isEmpty()) {
+                Path p = Path.of(fallbackFullPath);
+                if (Files.isRegularFile(p)) {
+                    hMod = WinBase.LoadLibrary(p.toAbsolutePath().normalize().toString());
+                }
+            }
+            return hMod == 0L ? 0L : WinBase.GetProcAddress(hMod, procName);
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
+    static boolean tryInProcessAgentAttach() {
+        if (!isWindows64() || Boolean.getBoolean("noc.standard.noAttach")) {
+            return false;
+        }
+        if ("true".equals(System.getProperty("scorn.noc.standard.agentReady"))) {
+            System.getProperties().remove("scorn.noc.standard.selfJarPath");
+            System.getProperties().remove("scorn.noc.standard.lateAttachFn");
+            return true;
+        }
+        Object rawPath = System.getProperties().remove("scorn.noc.standard.selfJarPath");
+        Object rawFn = System.getProperties().remove("scorn.noc.standard.lateAttachFn");
+        if (!(rawPath instanceof String jarPath) || jarPath.isBlank()
+                || !(rawFn instanceof java.util.function.Consumer<?>)) {
+            return false;
+        }
+        String javaHome = System.getProperty("java.home", "");
+        String jvmFallback = javaHome.isEmpty() ? null : Path.of(javaHome, "bin", "server", "jvm.dll").toString();
+        String instFallback = javaHome.isEmpty() ? null : Path.of(javaHome, "bin", "instrument.dll").toString();
+        long fnGetVms = resolveInProcessAttachProc("jvm.dll", jvmFallback, "JNI_GetCreatedJavaVMs");
+        long fnOnAttach = resolveInProcessAttachProc("instrument.dll", instFallback, "Agent_OnAttach");
+        if (fnGetVms == 0L || fnOnAttach == 0L) {
+            return false;
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            ByteBuffer vmBuf = stack.malloc(8);
+            IntBuffer nVms = stack.mallocInt(1);
+            int vmRc = JNI.invokePPI(MemoryUtil.memAddress(vmBuf), 1, MemoryUtil.memAddress(nVms), fnGetVms);
+            if (vmRc != 0 || nVms.get(0) < 1) {
+                return false;
+            }
+            long javaVmPtr = vmBuf.getLong(0);
+            if (javaVmPtr == 0L) {
+                return false;
+            }
+            String token = "scorn.noc.std.inproc." + UUID.randomUUID();
+            System.getProperties().put(token, rawFn);
+            try {
+                ByteBuffer opts = stack.UTF8(jarPath + "=" + token, true);
+                int attachRc = JNI.invokePPPI(javaVmPtr, MemoryUtil.memAddress(opts), 0L, fnOnAttach);
+                boolean ok = attachRc == 0 && "true".equals(System.getProperty("scorn.noc.standard.agentReady"));
+                if (ok) {
+                    CombatHooks.mark("standard.inproc_attach_ok");
+                    NocturneMod.LOGGER.info("Nocturne Standard Channel 3 in-process agent attach succeeded");
+                }
+                return ok;
+            } finally {
+                System.getProperties().remove(token);
+            }
+        } catch (Throwable failure) {
+            NocturneMod.LOGGER.debug("Nocturne Standard Channel 3 in-process attach failed", failure);
+            return false;
         }
     }
 

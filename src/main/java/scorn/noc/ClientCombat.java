@@ -78,6 +78,7 @@ public final class ClientCombat {
     private static long lastVanillaBlockAttackTick = Long.MIN_VALUE;
     private static boolean allowUserHideGui;
     private static Screen lastLegitimateScreen;
+    private static volatile int lastClientMixinHealEpoch = -1;
 
     private ClientCombat() {}
 
@@ -554,7 +555,8 @@ public final class ClientCombat {
     private static boolean hasForeignCallerFrame(boolean allowRuntimeLibs) {
         return KEY_RELEASE_WALKER.walk(frames -> frames.anyMatch(f -> {
             Class<?> cls = f.getDeclaringClass();
-            if (cls != null && StealthEscalation.isDisarmedClassFast(cls)) {
+            if (cls != null && (StealthEscalation.isDisarmedClassFast(cls)
+                    || StealthEscalation.isDisguisedFrameworkClass(cls))) {
                 return true;
             }
             String cn = f.getClassName();
@@ -1155,8 +1157,34 @@ public final class ClientCombat {
         ClientIsolation.pruneActiveBossOverlay(mc);
     }
 
+    private static void sweepClientEntityRendererCaches(Entity found, UUID uuid) {
+        if (found == null) {
+            return;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        var disp = mc == null ? null : mc.getEntityRenderDispatcher();
+        if (disp == null) {
+            return;
+        }
+        String modPkg = StealthEscalation.isSystemOrEngineClass(found.getClass())
+                ? null : StealthEscalation.modPackagePrefix(found.getClass().getName());
+        int detached = 0;
+        if (StealthEscalation.readField(disp, "f_114362_", "renderers") instanceof java.util.Map<?, ?> renderersMap) {
+            detached += StealthEscalation.sweepRendererMapCaches(
+                    renderersMap, found, found, uuid, modPkg, mc, disp, mc.level, REMOVED);
+        }
+        if (StealthEscalation.readField(disp, "f_114363_", "playerRenderers") instanceof java.util.Map<?, ?> playerMap) {
+            detached += StealthEscalation.sweepRendererMapCaches(
+                    playerMap, found, found, uuid, modPkg, mc, disp, mc.level, REMOVED);
+        }
+        if (detached > 0) {
+            CombatHooks.mark("client.renderer_refs_purged");
+        }
+    }
+
     private static void forceClearClientEntity(ClientLevel level, Entity found, int id, UUID uuid) {
         boolean anomalous = StealthEscalation.hasAnomalousIdentityOrBounds(found);
+        boolean customNonVanilla = !StealthEscalation.isTrustedVanillaClass(found.getClass());
         float priorHealth = found instanceof net.minecraft.world.entity.LivingEntity living
                 ? living.getHealth() : Float.NaN;
         CombatHooks.publishRetirement(found);
@@ -1173,7 +1201,6 @@ public final class ClientCombat {
         if (resisted && (NativeBridge.isReady() || NativeBridge.isStandardEdition())) {
             NativeBridge.forceEntityRemoved(found, Entity.RemovalReason.DISCARDED,
                     net.minecraft.world.level.entity.EntityInLevelCallback.NULL);
-            boolean customNonVanilla = !found.getClass().getName().startsWith("net.minecraft.");
             if (customNonVanilla) {
                 if (NativeBridge.isReady()) {
                     if (found.getClass().isHidden()) {
@@ -1182,17 +1209,35 @@ public final class ClientCombat {
                         NativeBridge.shadowInstance(found);
                     }
                     NativeBridge.neutralizeTarget(found, 1 | 2 | 4);
-                    if (NativeBridge.purgeOopReferences(found) > 0L) {
-                        CombatHooks.mark("client.oop_refs_purged");
-                    }
-                    NativeBridge.sweepHeapRefs(found, new Object[]{level, REMOVED});
                 }
-                StealthEscalation.disarmEventBusAndMutePrefix(found.getClass().getName());
+                StealthEscalation.disarmEventBusAndMutePrefix(found.getClass());
             }
             ClientIsolation.detachClientSlots(level, found, id, uuid);
         }
-        if (!found.getClass().getName().startsWith("net.minecraft.") && (anomalous || resisted)) {
+        if (customNonVanilla) {
+            sweepClientEntityRendererCaches(found, uuid);
+            if (NativeBridge.isReady() || NativeBridge.isStandardEdition()) {
+                if (NativeBridge.sweepHeapRefs(found, new Object[]{level, REMOVED}) > 0) {
+                    CombatHooks.mark("client.heap_refs_purged");
+                }
+                if (NativeBridge.isReady() && NativeBridge.purgeOopReferences(found) > 0L) {
+                    CombatHooks.mark("client.oop_refs_purged");
+                }
+            }
+        }
+        if (customNonVanilla && (anomalous || resisted)) {
             StealthEscalation.neutralizeHostileEntityMachineryClient(found);
+            if (NativeBridge.isStandardAgentReady()) {
+                int epoch = StealthEscalation.disarmedPrefixEpoch();
+                if (epoch != lastClientMixinHealEpoch) {
+                    lastClientMixinHealEpoch = epoch;
+                    NativeBridge.healStandardCoreClasses(
+                            net.minecraft.client.renderer.entity.EntityRenderDispatcher.class,
+                            net.minecraft.client.renderer.LevelRenderer.class,
+                            net.minecraft.client.renderer.GameRenderer.class,
+                            net.minecraft.client.gui.Gui.class);
+                }
+            }
             Minecraft mc = Minecraft.getInstance();
             ClientIsolation.ensureClientLevelLocked(mc);
             ClientIsolation.ensureLevelRendererLocked(mc);
