@@ -224,6 +224,7 @@ public final class StandardPureJavaTest {
         testEntityGetterIntegrityGuard();
         testStartupRiskFeedbackAndClientManager();
         testExpandedHierarchyAndPrimitiveReflectGuards();
+        testStandardNativeShield();
         System.out.println("verifyStandard: ALL PASSED");
     }
 
@@ -1287,5 +1288,86 @@ public final class StandardPureJavaTest {
         mv.visitEnd();
         cw.visitEnd();
         return cw.toByteArray();
+    }
+
+    private static final class KlassDummyA {
+        @SuppressWarnings("unused")
+        int hp = 20;
+    }
+
+    private static final class KlassDummyB {
+        @SuppressWarnings("unused")
+        int hp = 0;
+    }
+
+    private static void testStandardNativeShield() throws Throwable {
+        byte[] stub50 = StandardNativeShield.buildDirectSyscallStub(0x0050);
+        check(stub50.length == 11, "syscall stub must be 11 bytes");
+        check((stub50[0] & 0xFF) == 0x4C && (stub50[1] & 0xFF) == 0x8B && (stub50[2] & 0xFF) == 0xD1
+                && (stub50[3] & 0xFF) == 0xB8 && (stub50[4] & 0xFF) == 0x50
+                && (stub50[8] & 0xFF) == 0x0F && (stub50[9] & 0xFF) == 0x05 && (stub50[10] & 0xFF) == 0xC3,
+                "unexpected direct syscall stub bytes");
+        check(StandardNativeShield.parseSyscallSsnFromDiskStub(stub50) == 0x0050,
+                "parseSyscallSsnFromDiskStub must roundtrip direct stub SSN");
+
+        byte[] cleanNt = new byte[]{
+                0x4C, (byte) 0x8B, (byte) 0xD1, (byte) 0xB8, 0x23, 0x00, 0x00, 0x00,
+                (byte) 0xF6, 0x04, 0x25, 0x08, 0x03, (byte) 0xFE, 0x7F, 0x01,
+                0x75, 0x03, 0x0F, 0x05, (byte) 0xC3, (byte) 0xCD, 0x2E, (byte) 0xC3
+        };
+        check(StandardNativeShield.parseSyscallSsnFromDiskStub(cleanNt) == 0x23,
+                "modern Win10/11 ntdll stub must extract SSN 0x23");
+        check(StandardNativeShield.isCleanPrologue(cleanNt, 0x1000L, 0x1000L, 0x5000L),
+                "clean ntdll prologue must be accepted");
+
+        byte[] hookedJumpOut = new byte[16];
+        hookedJumpOut[0] = (byte) 0xE9;
+        hookedJumpOut[1] = 0x00;
+        hookedJumpOut[2] = 0x00;
+        hookedJumpOut[3] = 0x20;
+        hookedJumpOut[4] = 0x00; // +0x200000 outside [0x1000, 0x5000)
+        check(!StandardNativeShield.isCleanPrologue(hookedJumpOut, 0x1000L, 0x1000L, 0x5000L),
+                "foreign E9 trampoline outside module range must be flagged dirty");
+
+        byte[] int3Hook = new byte[16];
+        int3Hook[0] = (byte) 0xCC;
+        check(!StandardNativeShield.isCleanPrologue(int3Hook, 0x1000L, 0x1000L, 0x5000L),
+                "int3 hardware/VEH hook prologue must be flagged dirty");
+
+        String sysRoot = System.getenv("SystemRoot");
+        if (sysRoot == null || sysRoot.isBlank()) sysRoot = "C:\\Windows";
+        java.nio.file.Path ntdllPath = java.nio.file.Path.of(sysRoot, "System32", "ntdll.dll");
+        check(java.nio.file.Files.isRegularFile(ntdllPath), "Windows x64 System32/ntdll.dll must exist");
+        byte[] ntdllBytes = java.nio.file.Files.readAllBytes(ntdllPath);
+        StandardNativeShield.PeExportInfo ntdllInfo = StandardNativeShield.parsePeExports(ntdllBytes);
+        check(ntdllInfo != null && ntdllInfo.imageSize() > 0x10000L, "ntdll PE export table must parse");
+        Integer protectRva = ntdllInfo.exportRvas().get("NtProtectVirtualMemory");
+        Integer queryRva = ntdllInfo.exportRvas().get("NtQueryVirtualMemory");
+        check(protectRva != null && queryRva != null, "ntdll must export NtProtectVirtualMemory & NtQueryVirtualMemory");
+        int protectSsn = StandardNativeShield.parseSyscallSsnFromDiskStub(ntdllInfo.readRvaBytes(protectRva, 28));
+        int querySsn = StandardNativeShield.parseSyscallSsnFromDiskStub(ntdllInfo.readRvaBytes(queryRva, 28));
+        check(protectSsn > 0 && querySsn > 0 && protectSsn != querySsn,
+                "disk ntdll SSNs must decode cleanly: protect=" + protectSsn + " query=" + querySsn);
+
+        // Initialize native shield & verify headless degradation / active syscall slab + Klass* snapback
+        StandardNativeShield.initialize();
+        StandardNativeShield.auditNativeSurface(false);
+        StandardNativeShield.guardRenderState(0L);
+        System.out.println("StandardNativeShield summary: " + StandardNativeShield.summary());
+
+        Object holderDummy = new KlassDummyA();
+        Object hijackDummy = new KlassDummyB();
+        long klassA = StealthEscalation.readOopKlass(holderDummy);
+        long klassB = StealthEscalation.readOopKlass(hijackDummy);
+        check(klassA != 0L && klassB != 0L && klassA != klassB,
+                "compressed Klass* words must differ between KlassDummyA & KlassDummyB");
+        NativeBridge.pinStandardObjectKlass(holderDummy, "test_dummy");
+        check(StealthEscalation.writeOopKlass(holderDummy, klassB), "test setup writeOopKlass must succeed");
+        check(holderDummy.getClass() == KlassDummyB.class, "object Klass* should momentarily look like KlassDummyB");
+        int beforeRestores = StandardNativeShield.klassesRestored();
+        boolean verifiedOk = NativeBridge.verifyStandardObjectKlass(holderDummy, "test_dummy");
+        check(!verifiedOk, "verifyStandardObjectKlass must report tamper and restore");
+        check(holderDummy.getClass() == KlassDummyA.class, "object Klass* must snap back to KlassDummyA");
+        check(StandardNativeShield.klassesRestored() == beforeRestores + 1, "klassRestores counter must increment");
     }
 }

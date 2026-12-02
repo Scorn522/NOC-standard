@@ -61,22 +61,23 @@ public final class HolderGuard {
             expectedDataKlass = binding.javaDataKlass;
         }
         String playerClsName = player.getClass().getName();
-        if (playerClsName.startsWith("net.minecraft.")) {
-            if (expectedPlayerKlass == 0L) {
-                long captured = StealthEscalation.readOopKlass(player);
-                if (captured != 0L) {
-                    synchronized (BINDINGS) {
-                        HolderBinding latest = BINDINGS.get(player);
-                        if (latest == binding && latest.javaPlayerKlass == 0L) {
-                            latest.javaPlayerKlass = captured;
-                        }
-                    }
-                }
-            }
-        } else if (expectedPlayerKlass != 0L) {
+        long currentPlayerKlass = expectedPlayerKlass != 0L ? StealthEscalation.readOopKlass(player) : 0L;
+        if (expectedPlayerKlass != 0L && currentPlayerKlass != 0L && currentPlayerKlass != expectedPlayerKlass) {
             if (StealthEscalation.writeOopKlass(player, expectedPlayerKlass)) {
                 CombatHooks.mark("holder.klass_restored_java");
-                StealthEscalation.disarmEventBusAndMutePrefix(playerClsName);
+                if (!playerClsName.startsWith("net.minecraft.")) {
+                    StealthEscalation.disarmEventBusAndMutePrefix(playerClsName);
+                }
+            }
+        } else if (expectedPlayerKlass == 0L && playerClsName.startsWith("net.minecraft.")) {
+            long captured = StealthEscalation.readOopKlass(player);
+            if (captured != 0L) {
+                synchronized (BINDINGS) {
+                    HolderBinding latest = BINDINGS.get(player);
+                    if (latest == binding && latest.javaPlayerKlass == 0L) {
+                        latest.javaPlayerKlass = captured;
+                    }
+                }
             }
         }
         SynchedEntityData current = player.getEntityData();
@@ -104,11 +105,14 @@ public final class HolderGuard {
                 StealthEscalation.disarmEventBusAndMutePrefix(current.getClass().getName());
             }
         }
-        if (expected.getClass() != SynchedEntityData.class && expectedDataKlass != 0L) {
+        long currentDataKlass = expectedDataKlass != 0L ? StealthEscalation.readOopKlass(expected) : 0L;
+        if (expectedDataKlass != 0L && currentDataKlass != 0L && currentDataKlass != expectedDataKlass) {
             String hijackedData = expected.getClass().getName();
             if (StealthEscalation.writeOopKlass(expected, expectedDataKlass)) {
                 CombatHooks.mark("holder.entity_data_klass_restored_java");
-                StealthEscalation.disarmEventBusAndMutePrefix(hijackedData);
+                if (!hijackedData.startsWith("net.minecraft.")) {
+                    StealthEscalation.disarmEventBusAndMutePrefix(hijackedData);
+                }
             }
         }
     }

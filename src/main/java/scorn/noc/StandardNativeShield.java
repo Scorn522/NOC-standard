@@ -1,0 +1,772 @@
+package scorn.noc;
+
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.IntBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.lwjgl.glfw.GLFW;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL30;
+import org.lwjgl.system.JNI;
+import org.lwjgl.system.Library;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.system.windows.WinBase;
+import sun.misc.Unsafe;
+
+/**
+ * Pure-Java Windows x64 defense layer for the Standard edition.
+ * Uses Minecraft's built-in LWJGL Win32/OpenGL/JNI bindings and Unsafe (no external DLL):
+ * 1. Compressed Klass* object-header verification and snapback recovery.
+ * 2. Direct Win32 PEB environment block audit via GetEnvironmentStringsW.
+ * 3. Disk PE export SSN/prologue extraction paired with a tiny read-only 4KB Direct Syscall slab
+ *    (NtProtectVirtualMemory / NtQueryVirtualMemory) to audit and heal ntdll/jvm/opengl prologues.
+ * 4. Render-thread OpenGL/GLFW state anti-blackout and visibility recovery.
+ */
+final class StandardNativeShield {
+    private static final int MEM_COMMIT = 0x1000;
+    private static final int MEM_RESERVE = 0x2000;
+    private static final int PAGE_NOACCESS = 0x01;
+    private static final int PAGE_READONLY = 0x02;
+    private static final int PAGE_READWRITE = 0x04;
+    private static final int PAGE_WRITECOPY = 0x08;
+    private static final int PAGE_EXECUTE = 0x10;
+    private static final int PAGE_EXECUTE_READ = 0x20;
+    private static final int PAGE_EXECUTE_READWRITE = 0x40;
+    private static final int PAGE_EXECUTE_WRITECOPY = 0x80;
+    private static final int PAGE_GUARD = 0x100;
+    private static final long KERNEL_CURRENT_PROCESS = -1L;
+    private static final long MBI_SIZE = 48L;
+    private static final int PROLOGUE_LEN = 16;
+    private static final int MAX_PINNED_OBJECTS = 64;
+
+    private static final Unsafe UNSAFE = resolveUnsafe();
+    private static final AtomicBoolean INITIALIZED = new AtomicBoolean(false);
+    private static final Object PIN_LOCK = new Object();
+    private static final ReferenceQueue<Object> PIN_QUEUE = new ReferenceQueue<>();
+    private static final List<PinnedKlass> PINNED_KLASSES = new ArrayList<>();
+    private static final List<PrologueBaseline> PROLOGUE_BASELINES = new ArrayList<>();
+    private static final List<NtStubBaseline> NT_STUB_BASELINES = new ArrayList<>();
+
+    private static final AtomicInteger PROLOGUES_HEALED = new AtomicInteger();
+    private static final AtomicInteger NTDLL_HEALED = new AtomicInteger();
+    private static final AtomicInteger KLASS_RESTORES = new AtomicInteger();
+    private static final AtomicInteger GL_REPAIRS = new AtomicInteger();
+    private static volatile int directEnvVarMask;
+    private static volatile int directEnvSuspectMask;
+
+    private static volatile boolean lwjglWinReady;
+    private static volatile boolean directSyscallReady;
+    private static volatile long fnGetCurrentProcess;
+    private static volatile long fnVirtualQuery;
+    private static volatile long fnVirtualProtect;
+    private static volatile long fnVirtualAlloc;
+    private static volatile long fnFlushInstructionCache;
+    private static volatile long fnGetEnvStringsW;
+    private static volatile long fnFreeEnvStringsW;
+    private static volatile long syscallSlabAddr;
+    private static volatile long stubNtProtectVirtualMemory;
+    private static volatile long stubNtQueryVirtualMemory;
+    private static volatile long hCurrentProcess;
+    private static volatile long ntdllModBase;
+    private static volatile long ntdllModEnd;
+
+    private static final class PinnedKlass extends WeakReference<Object> {
+        final long expectedKlass;
+        final String label;
+
+        PinnedKlass(Object referent, long expectedKlass, String label) {
+            super(referent, PIN_QUEUE);
+            this.expectedKlass = expectedKlass;
+            this.label = label;
+        }
+    }
+
+    private record PrologueBaseline(String moduleName, String exportName, long address,
+                                    long modStart, long modEnd, byte[] expectedBytes) {}
+
+    private record NtStubBaseline(String exportName, long address, int ssn, byte[] diskBytes) {}
+
+    record PeExportInfo(long imageSize, Map<String, Integer> exportRvas, byte[] rawImage) {
+        byte[] readRvaBytes(int rva, int length) {
+            if (rva <= 0 || length <= 0 || rawImage == null) return null;
+            int offset = rvaToFileOffset(rawImage, rva);
+            if (offset < 0 || offset + length > rawImage.length) return null;
+            return Arrays.copyOfRange(rawImage, offset, offset + length);
+        }
+    }
+
+    private StandardNativeShield() {}
+
+    private static Unsafe resolveUnsafe() {
+        try {
+            var f = Unsafe.class.getDeclaredField("theUnsafe");
+            f.setAccessible(true);
+            return (Unsafe) f.get(null);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static boolean isWindows64() {
+        return UNSAFE != null
+                && Unsafe.ADDRESS_SIZE == 8
+                && System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+    }
+
+    static void initialize() {
+        if (!INITIALIZED.compareAndSet(false, true) || !isWindows64()) {
+            return;
+        }
+        try {
+            initLwjglWin32Api();
+            if (lwjglWinReady) {
+                auditDirectEnvironmentStrings();
+                buildDirectSyscallSlab();
+                snapshotModuleBaselines();
+                auditNativeSurface(Boolean.parseBoolean(System.getProperty("noc.standardHealInlineHooks", "true")));
+            }
+        } catch (Throwable failure) {
+            NocturneMod.LOGGER.debug("StandardNativeShield initialized in degraded mode", failure);
+        }
+    }
+
+    private static void initLwjglWin32Api() {
+        try {
+            Library.initialize();
+        } catch (Throwable ignored) {
+            // Continue checking if lwjgl.dll is already loaded into the process.
+        }
+        long k32;
+        try {
+            k32 = WinBase.GetModuleHandle("kernel32.dll");
+        } catch (Throwable ignored) {
+            return;
+        }
+        if (k32 == 0L) return;
+        fnGetCurrentProcess = WinBase.GetProcAddress(k32, "GetCurrentProcess");
+        fnVirtualQuery = WinBase.GetProcAddress(k32, "VirtualQuery");
+        fnVirtualProtect = WinBase.GetProcAddress(k32, "VirtualProtect");
+        fnVirtualAlloc = WinBase.GetProcAddress(k32, "VirtualAlloc");
+        fnFlushInstructionCache = WinBase.GetProcAddress(k32, "FlushInstructionCache");
+        fnGetEnvStringsW = WinBase.GetProcAddress(k32, "GetEnvironmentStringsW");
+        fnFreeEnvStringsW = WinBase.GetProcAddress(k32, "FreeEnvironmentStringsW");
+        if (fnVirtualQuery == 0L || fnVirtualProtect == 0L || fnVirtualAlloc == 0L || fnFlushInstructionCache == 0L) {
+            return;
+        }
+        hCurrentProcess = fnGetCurrentProcess != 0L ? JNI.invokeP(fnGetCurrentProcess) : KERNEL_CURRENT_PROCESS;
+        if (hCurrentProcess == 0L) hCurrentProcess = KERNEL_CURRENT_PROCESS;
+        lwjglWinReady = true;
+    }
+
+    static byte[] buildDirectSyscallStub(int ssn) {
+        return new byte[]{
+                0x4C, (byte) 0x8B, (byte) 0xD1,
+                (byte) 0xB8, (byte) (ssn & 0xFF), (byte) ((ssn >>> 8) & 0xFF), 0x00, 0x00,
+                0x0F, 0x05,
+                (byte) 0xC3
+        };
+    }
+
+    static int parseSyscallSsnFromDiskStub(byte[] bytes) {
+        if (bytes == null || bytes.length < 11) return -1;
+        if ((bytes[0] & 0xFF) != 0x4C || (bytes[1] & 0xFF) != 0x8B || (bytes[2] & 0xFF) != 0xD1
+                || (bytes[3] & 0xFF) != 0xB8 || (bytes[6] & 0xFF) != 0x00 || (bytes[7] & 0xFF) != 0x00) {
+            return -1;
+        }
+        int ssn = (bytes[4] & 0xFF) | ((bytes[5] & 0xFF) << 8);
+        if (ssn <= 0 || ssn >= 0x0600) return -1;
+        for (int i = 8; i + 2 < Math.min(bytes.length, 28); i++) {
+            if ((bytes[i] & 0xFF) == 0x0F && (bytes[i + 1] & 0xFF) == 0x05 && (bytes[i + 2] & 0xFF) == 0xC3) {
+                return ssn;
+            }
+        }
+        return -1;
+    }
+
+    static PeExportInfo parsePeExports(byte[] raw) {
+        if (raw == null || raw.length < 0x100) return null;
+        ByteBuffer buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+        if ((buf.getShort(0) & 0xFFFF) != 0x5A4D) return null;
+        int eLfanew = buf.getInt(0x3C);
+        if (eLfanew <= 0 || eLfanew + 0x108 > raw.length) return null;
+        if (buf.getInt(eLfanew) != 0x00004550) return null;
+        if ((buf.getShort(eLfanew + 4) & 0xFFFF) != 0x8664) return null;
+        int optOffset = eLfanew + 24;
+        if ((buf.getShort(optOffset) & 0xFFFF) != 0x020B) return null;
+        long sizeOfImage = Integer.toUnsignedLong(buf.getInt(optOffset + 56));
+        int exportRva = buf.getInt(optOffset + 112);
+        int exportSize = buf.getInt(optOffset + 116);
+        Map<String, Integer> exports = new HashMap<>();
+        if (exportRva > 0 && exportSize >= 40) {
+            int expOff = rvaToFileOffset(raw, exportRva);
+            if (expOff >= 0 && expOff + 40 <= raw.length) {
+                int numNames = buf.getInt(expOff + 24);
+                int funcsRva = buf.getInt(expOff + 28);
+                int namesRva = buf.getInt(expOff + 32);
+                int ordsRva = buf.getInt(expOff + 36);
+                int funcsOff = rvaToFileOffset(raw, funcsRva);
+                int namesOff = rvaToFileOffset(raw, namesRva);
+                int ordsOff = rvaToFileOffset(raw, ordsRva);
+                if (funcsOff >= 0 && namesOff >= 0 && ordsOff >= 0) {
+                    int bounded = Math.min(numNames, 16384);
+                    for (int i = 0; i < bounded; i++) {
+                        if (namesOff + (i + 1) * 4 > raw.length || ordsOff + (i + 1) * 2 > raw.length) break;
+                        int nameRva = buf.getInt(namesOff + i * 4);
+                        int ord = buf.getShort(ordsOff + i * 2) & 0xFFFF;
+                        int nameOff = rvaToFileOffset(raw, nameRva);
+                        if (nameOff < 0 || funcsOff + (ord + 1) * 4 > raw.length) continue;
+                        String name = readAsciiZ(raw, nameOff, 192);
+                        int fnRva = buf.getInt(funcsOff + ord * 4);
+                        if (!name.isEmpty() && fnRva > 0
+                                && !(fnRva >= exportRva && fnRva < exportRva + exportSize)) {
+                            exports.putIfAbsent(name, fnRva);
+                        }
+                    }
+                }
+            }
+        }
+        return new PeExportInfo(sizeOfImage, exports, raw);
+    }
+
+    private static int rvaToFileOffset(byte[] raw, int rva) {
+        if (raw == null || rva < 0 || raw.length < 0x100) return -1;
+        ByteBuffer buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+        int eLfanew = buf.getInt(0x3C);
+        if (eLfanew <= 0 || eLfanew + 24 > raw.length) return -1;
+        int sections = buf.getShort(eLfanew + 6) & 0xFFFF;
+        int optSize = buf.getShort(eLfanew + 20) & 0xFFFF;
+        int secTable = eLfanew + 24 + optSize;
+        if (rva < 0x1000 && rva < raw.length) return rva;
+        for (int i = 0; i < sections; i++) {
+            int off = secTable + i * 40;
+            if (off + 40 > raw.length) break;
+            long vSize = Integer.toUnsignedLong(buf.getInt(off + 8));
+            long vAddr = Integer.toUnsignedLong(buf.getInt(off + 12));
+            long rawSize = Integer.toUnsignedLong(buf.getInt(off + 16));
+            long rawPtr = Integer.toUnsignedLong(buf.getInt(off + 20));
+            long span = Math.max(vSize, rawSize);
+            long urva = Integer.toUnsignedLong(rva);
+            if (urva >= vAddr && urva < vAddr + span) {
+                long delta = urva - vAddr;
+                if (delta < rawSize && rawPtr + delta < raw.length) {
+                    return (int) (rawPtr + delta);
+                }
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    private static String readAsciiZ(byte[] raw, int offset, int maxLen) {
+        int end = offset;
+        int limit = Math.min(raw.length, offset + maxLen);
+        while (end < limit && raw[end] != 0) end++;
+        return new String(raw, offset, end - offset, java.nio.charset.StandardCharsets.US_ASCII);
+    }
+
+    private static void buildDirectSyscallSlab() {
+        if (!lwjglWinReady || fnVirtualAlloc == 0L || UNSAFE == null) return;
+        Path ntdllDisk = resolveSystem32File("ntdll.dll");
+        if (ntdllDisk == null) return;
+        byte[] raw;
+        try {
+            raw = Files.readAllBytes(ntdllDisk);
+        } catch (Throwable ignored) {
+            return;
+        }
+        PeExportInfo ntdllInfo = parsePeExports(raw);
+        if (ntdllInfo == null) return;
+        long liveNtdll = WinBase.GetModuleHandle("ntdll.dll");
+        if (liveNtdll == 0L) return;
+        ntdllModBase = liveNtdll;
+        ntdllModEnd = liveNtdll + ntdllInfo.imageSize();
+
+        Integer protectRva = ntdllInfo.exportRvas().get("NtProtectVirtualMemory");
+        Integer queryRva = ntdllInfo.exportRvas().get("NtQueryVirtualMemory");
+        if (protectRva == null || queryRva == null) return;
+        int protectSsn = parseSyscallSsnFromDiskStub(ntdllInfo.readRvaBytes(protectRva, 28));
+        int querySsn = parseSyscallSsnFromDiskStub(ntdllInfo.readRvaBytes(queryRva, 28));
+        if (protectSsn < 0 || querySsn < 0) return;
+
+        long slab = JNI.invokePPP(0L, 4096L, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE, fnVirtualAlloc);
+        if (slab == 0L) return;
+
+        writeBytes(slab, buildDirectSyscallStub(protectSsn));
+        writeBytes(slab + 16L, buildDirectSyscallStub(querySsn));
+
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            long oldProtPtr = stack.nmalloc(4, 4);
+            if (JNI.invokePPPI(slab, 4096L, PAGE_EXECUTE_READ, oldProtPtr, fnVirtualProtect) == 0) {
+                return;
+            }
+        }
+        JNI.invokePPPI(hCurrentProcess, slab, 4096L, fnFlushInstructionCache);
+
+        // Self-test NtQueryVirtualMemory syscall stub against an off-heap buffer before trusting syscalls.
+        long testBuf = MemoryUtil.nmemAlloc(64L);
+        long mbiBuf = MemoryUtil.nmemAlloc(MBI_SIZE);
+        long retPtr = MemoryUtil.nmemAlloc(8L);
+        try {
+            if (testBuf != 0L && mbiBuf != 0L && retPtr != 0L) {
+                int st = JNI.invokePPPPPPI(KERNEL_CURRENT_PROCESS, testBuf, 0L, mbiBuf, MBI_SIZE, retPtr, slab + 16L);
+                int state = UNSAFE.getInt(mbiBuf + 32L);
+                if (st >= 0 && state == MEM_COMMIT) {
+                    syscallSlabAddr = slab;
+                    stubNtProtectVirtualMemory = slab;
+                    stubNtQueryVirtualMemory = slab + 16L;
+                    directSyscallReady = true;
+                }
+            }
+        } finally {
+            if (testBuf != 0L) MemoryUtil.nmemFree(testBuf);
+            if (mbiBuf != 0L) MemoryUtil.nmemFree(mbiBuf);
+            if (retPtr != 0L) MemoryUtil.nmemFree(retPtr);
+        }
+
+        if (directSyscallReady) {
+            NT_STUB_BASELINES.clear();
+            for (String ntName : new String[]{
+                    "NtProtectVirtualMemory", "NtWriteVirtualMemory", "NtSetContextThread",
+                    "NtSuspendThread", "NtOpenThread", "NtTerminateThread", "NtTerminateProcess"}) {
+                Integer rva = ntdllInfo.exportRvas().get(ntName);
+                if (rva == null) continue;
+                byte[] diskStub = ntdllInfo.readRvaBytes(rva, 24);
+                int ssn = parseSyscallSsnFromDiskStub(diskStub);
+                long liveFn = WinBase.GetProcAddress(liveNtdll, ntName);
+                if (ssn >= 0 && diskStub != null && liveFn != 0L) {
+                    NT_STUB_BASELINES.add(new NtStubBaseline(ntName, liveFn, ssn, diskStub));
+                }
+            }
+        }
+    }
+
+    private static void snapshotModuleBaselines() {
+        PROLOGUE_BASELINES.clear();
+        snapshotExports("opengl32.dll", resolveSystem32File("opengl32.dll"),
+                "wglSwapBuffers", "wglMakeCurrent", "wglGetProcAddress", "glDrawElements",
+                "glDrawArrays", "glDrawBuffer", "glColorMask", "glViewport", "glScissor", "glClear");
+        snapshotExports("gdi32.dll", resolveSystem32File("gdi32.dll"), "SwapBuffers");
+        snapshotExports("user32.dll", resolveSystem32File("user32.dll"), "ShowCursor", "ClipCursor", "SetCursor");
+        Path jvmPath = Path.of(System.getProperty("java.home", ""), "bin", "server", "jvm.dll");
+        if (Files.isRegularFile(jvmPath)) {
+            snapshotExports("jvm.dll", jvmPath,
+                    "JNI_GetCreatedJavaVMs", "JVM_Halt", "JVM_DefineClass", "JVM_FindClassFromBootLoader");
+        }
+    }
+
+    private static void snapshotExports(String modName, Path diskPath, String... exports) {
+        if (!lwjglWinReady || diskPath == null || !Files.isRegularFile(diskPath)) return;
+        long modBase = WinBase.GetModuleHandle(modName);
+        if (modBase == 0L) return;
+        long modSize = readLiveImageSize(modBase);
+        if (modSize <= 0L) {
+            try {
+                PeExportInfo diskInfo = parsePeExports(Files.readAllBytes(diskPath));
+                if (diskInfo != null) modSize = diskInfo.imageSize();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (modSize <= 0L) return;
+        long modEnd = modBase + modSize;
+        for (String export : exports) {
+            long fn = WinBase.GetProcAddress(modBase, export);
+            if (fn == 0L || !isReadableRange(fn, PROLOGUE_LEN, false)) continue;
+            byte[] live = readBytes(fn, PROLOGUE_LEN);
+            if (isCleanPrologue(live, fn, modBase, modEnd)) {
+                PROLOGUE_BASELINES.add(new PrologueBaseline(modName, export, fn, modBase, modEnd, live));
+            }
+        }
+    }
+
+    private static long readLiveImageSize(long modBase) {
+        if (!isReadableRange(modBase, 0x120L, false) || UNSAFE == null) return 0L;
+        if ((UNSAFE.getShort(modBase) & 0xFFFF) != 0x5A4D) return 0L;
+        int lfanew = UNSAFE.getInt(modBase + 0x3CL);
+        if (lfanew <= 0 || lfanew > 0x400 || !isReadableRange(modBase + lfanew, 0x108L, false)) return 0L;
+        if (UNSAFE.getInt(modBase + lfanew) != 0x00004550) return 0L;
+        return Integer.toUnsignedLong(UNSAFE.getInt(modBase + lfanew + 24L + 56L));
+    }
+
+    private static Path resolveSystem32File(String filename) {
+        String root = System.getenv("SystemRoot");
+        if (root == null || root.isBlank()) root = "C:\\Windows";
+        Path p = Path.of(root, "System32", filename);
+        return Files.isRegularFile(p) ? p : null;
+    }
+
+    static void auditDirectEnvironmentStrings() {
+        if (!lwjglWinReady || fnGetEnvStringsW == 0L || fnFreeEnvStringsW == 0L || UNSAFE == null) return;
+        long block = JNI.invokeP(fnGetEnvStringsW);
+        if (block == 0L) return;
+        int varMask = 0;
+        int suspectMask = 0;
+        try {
+            long cursor = block;
+            for (int entries = 0; entries < 4096; entries++) {
+                String line = readWideZ(cursor, 8192);
+                if (line.isEmpty()) break;
+                cursor += (long) (line.length() + 1) * 2L;
+                int eq = line.indexOf('=');
+                if (eq <= 0) continue;
+                String key = line.substring(0, eq).toUpperCase(Locale.ROOT);
+                int bit = switch (key) {
+                    case "JAVA_TOOL_OPTIONS" -> 1;
+                    case "JDK_JAVA_OPTIONS" -> 2;
+                    case "_JAVA_OPTIONS" -> 4;
+                    default -> 0;
+                };
+                if (bit == 0) continue;
+                String val = line.substring(eq + 1).trim();
+                if (val.isEmpty()) continue;
+                varMask |= bit;
+                String lower = val.toLowerCase(Locale.ROOT);
+                if (lower.contains("-javaagent")
+                        || lower.contains("-agentlib")
+                        || lower.contains("-agentpath")
+                        || lower.contains("-xbootclasspath")
+                        || lower.contains("-xrun")
+                        || lower.contains("-dnocturne.")
+                        || lower.contains("-dnoc.")) {
+                    suspectMask |= bit;
+                }
+            }
+        } finally {
+            JNI.invokePI(block, fnFreeEnvStringsW);
+        }
+        directEnvVarMask |= varMask;
+        directEnvSuspectMask |= suspectMask;
+        if (suspectMask != 0) {
+            CombatHooks.mark("standard.direct_env_suspect");
+        }
+    }
+
+    private static String readWideZ(long addr, int maxChars) {
+        if (UNSAFE == null || !isReadableRange(addr, 2L, false)) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < maxChars; i++) {
+            long cur = addr + (long) i * 2L;
+            if ((i & 63) == 0 && !isReadableRange(cur, 2L, false)) break;
+            char ch = UNSAFE.getChar(cur);
+            if (ch == '\0') break;
+            sb.append(ch);
+        }
+        return sb.toString();
+    }
+
+    static void auditNativeSurface(boolean allowHeal) {
+        if (!lwjglWinReady || UNSAFE == null) return;
+        auditDirectEnvironmentStrings();
+        for (NtStubBaseline entry : NT_STUB_BASELINES) {
+            if (!isReadableRange(entry.address(), 24L, false)) continue;
+            byte[] live = readBytes(entry.address(), 24);
+            int liveSsn = parseSyscallSsnFromDiskStub(live);
+            boolean corrupted = liveSsn != entry.ssn()
+                    || !isCleanPrologue(live, entry.address(), ntdllModBase, ntdllModEnd);
+            if (corrupted && allowHeal && writeProtectedBytes(entry.address(), entry.diskBytes())) {
+                NTDLL_HEALED.incrementAndGet();
+                CombatHooks.mark("standard.ntdll_healed");
+            }
+        }
+        for (PrologueBaseline base : PROLOGUE_BASELINES) {
+            if (!isReadableRange(base.address(), PROLOGUE_LEN, false)) continue;
+            byte[] live = readBytes(base.address(), PROLOGUE_LEN);
+            if (!Arrays.equals(live, base.expectedBytes())
+                    && !isCleanPrologue(live, base.address(), base.modStart(), base.modEnd())) {
+                if (allowHeal && writeProtectedBytes(base.address(), base.expectedBytes())) {
+                    PROLOGUES_HEALED.incrementAndGet();
+                    CombatHooks.mark("standard.native_prologue_healed");
+                }
+            }
+        }
+    }
+
+    private static boolean writeProtectedBytes(long targetAddr, byte[] data) {
+        if (targetAddr == 0L || data == null || data.length == 0 || UNSAFE == null) return false;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            long basePtr = stack.nmalloc(8, 8);
+            long sizePtr = stack.nmalloc(8, 8);
+            long oldProtPtr = stack.nmalloc(4, 4);
+            if (directSyscallReady && stubNtProtectVirtualMemory != 0L) {
+                UNSAFE.putLong(basePtr, targetAddr);
+                UNSAFE.putLong(sizePtr, data.length);
+                int st = JNI.invokePPPPI(KERNEL_CURRENT_PROCESS, basePtr, sizePtr, PAGE_EXECUTE_READWRITE,
+                        oldProtPtr, stubNtProtectVirtualMemory);
+                if (st < 0) return false;
+                writeBytes(targetAddr, data);
+                JNI.invokePPPI(hCurrentProcess, targetAddr, (long) data.length, fnFlushInstructionCache);
+                UNSAFE.putLong(basePtr, targetAddr);
+                UNSAFE.putLong(sizePtr, data.length);
+                int oldProt = UNSAFE.getInt(oldProtPtr);
+                JNI.invokePPPPI(KERNEL_CURRENT_PROCESS, basePtr, sizePtr, oldProt, oldProtPtr,
+                        stubNtProtectVirtualMemory);
+                return true;
+            }
+            if (JNI.invokePPPI(targetAddr, (long) data.length, PAGE_EXECUTE_READWRITE, oldProtPtr, fnVirtualProtect) != 0) {
+                writeBytes(targetAddr, data);
+                JNI.invokePPPI(hCurrentProcess, targetAddr, (long) data.length, fnFlushInstructionCache);
+                int oldProt = UNSAFE.getInt(oldProtPtr);
+                JNI.invokePPPI(targetAddr, (long) data.length, oldProt, oldProtPtr, fnVirtualProtect);
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static boolean isCleanPrologue(byte[] live, long addr, long modStart, long modEnd) {
+        if (live == null || live.length < 14) return false;
+        int b0 = live[0] & 0xFF;
+        int b1 = live[1] & 0xFF;
+        if (b0 == 0xCC) return false;
+        if (b0 == 0xE9 || b0 == 0xE8) {
+            int rel = leInt(live, 1);
+            long dst = addr + 5L + rel;
+            return dst >= modStart && dst < modEnd;
+        }
+        if (((b0 == 0x48 && (b1 == 0xB8 || b1 == 0xBA) && (live[10] & 0xFF) == 0xFF
+                        && ((live[11] & 0xFF) == 0xE0 || (live[11] & 0xFF) == 0xE2))
+                || (b0 == 0x49 && (b1 == 0xBA || b1 == 0xBB) && (live[10] & 0xFF) == 0x41
+                        && (live[11] & 0xFF) == 0xFF && ((live[12] & 0xFF) == 0xE2 || (live[12] & 0xFF) == 0xE3)))) {
+            long dst = leLong(live, 2);
+            return dst >= modStart && dst < modEnd;
+        }
+        if (b0 == 0x68 && (live[5] & 0xFF) == 0xC7 && (live[6] & 0xFF) == 0x44
+                && (live[7] & 0xFF) == 0x24 && (live[8] & 0xFF) == 0x04 && (live[13] & 0xFF) == 0xC3) {
+            long dst = (leInt(live, 1) & 0xFFFFFFFFL) | ((leInt(live, 9) & 0xFFFFFFFFL) << 32);
+            return dst >= modStart && dst < modEnd;
+        }
+        if (b0 == 0xFF && b1 == 0x25) {
+            int rel = leInt(live, 2);
+            long slot = addr + 6L + rel;
+            if (isReadableRange(slot, 8L, false) && UNSAFE != null) {
+                long dst = UNSAFE.getLong(slot);
+                return dst >= modStart && dst < modEnd;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isReadableRange(long addr, long size, boolean requireWrite) {
+        if (!lwjglWinReady || UNSAFE == null || addr < 0x10000L || size <= 0L) return false;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            long mbiBuf = stack.nmalloc(8, (int) MBI_SIZE);
+            boolean queried = false;
+            if (directSyscallReady && stubNtQueryVirtualMemory != 0L) {
+                long retPtr = stack.nmalloc(8, 8);
+                queried = JNI.invokePPPPPPI(KERNEL_CURRENT_PROCESS, addr, 0L, mbiBuf, MBI_SIZE,
+                        retPtr, stubNtQueryVirtualMemory) >= 0;
+            } else if (fnVirtualQuery != 0L) {
+                queried = JNI.invokePPPP(addr, mbiBuf, MBI_SIZE, fnVirtualQuery) >= MBI_SIZE;
+            }
+            if (!queried) return false;
+            int state = UNSAFE.getInt(mbiBuf + 32L);
+            int protect = UNSAFE.getInt(mbiBuf + 36L);
+            if (state != MEM_COMMIT || (protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+            int baseProt = protect & 0xFF;
+            boolean ok = requireWrite
+                    ? (baseProt == PAGE_READWRITE || baseProt == PAGE_WRITECOPY
+                            || baseProt == PAGE_EXECUTE_READWRITE || baseProt == PAGE_EXECUTE_WRITECOPY)
+                    : (baseProt == PAGE_READONLY || baseProt == PAGE_READWRITE || baseProt == PAGE_WRITECOPY
+                            || baseProt == PAGE_EXECUTE_READ || baseProt == PAGE_EXECUTE_READWRITE
+                            || baseProt == PAGE_EXECUTE_WRITECOPY);
+            if (!ok) return false;
+            long baseAddr = UNSAFE.getLong(mbiBuf);
+            long regionSize = UNSAFE.getLong(mbiBuf + 24L);
+            return addr + size <= baseAddr + regionSize;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static byte[] readBytes(long addr, int len) {
+        byte[] out = new byte[len];
+        for (int i = 0; i < len; i++) {
+            out[i] = UNSAFE.getByte(addr + i);
+        }
+        return out;
+    }
+
+    private static void writeBytes(long addr, byte[] data) {
+        for (int i = 0; i < data.length; i++) {
+            UNSAFE.putByte(addr + i, data[i]);
+        }
+    }
+
+    private static int leInt(byte[] b, int off) {
+        return (b[off] & 0xFF)
+                | ((b[off + 1] & 0xFF) << 8)
+                | ((b[off + 2] & 0xFF) << 16)
+                | ((b[off + 3] & 0xFF) << 24);
+    }
+
+    private static long leLong(byte[] b, int off) {
+        return (leInt(b, off) & 0xFFFFFFFFL) | ((leInt(b, off + 4) & 0xFFFFFFFFL) << 32);
+    }
+
+    static void pinObjectKlass(Object obj, String label) {
+        if (obj == null) return;
+        long klass = StealthEscalation.readOopKlass(obj);
+        if (klass == 0L) return;
+        synchronized (PIN_LOCK) {
+            prunePinnedLocked();
+            for (PinnedKlass entry : PINNED_KLASSES) {
+                if (entry.get() == obj) {
+                    return;
+                }
+            }
+            if (PINNED_KLASSES.size() >= MAX_PINNED_OBJECTS) {
+                PINNED_KLASSES.remove(0);
+            }
+            PINNED_KLASSES.add(new PinnedKlass(obj, klass, label == null ? "obj" : label));
+        }
+    }
+
+    static boolean verifyObjectKlass(Object obj, String label) {
+        if (obj == null) return true;
+        long current = StealthEscalation.readOopKlass(obj);
+        if (current == 0L) return true;
+        long expected = 0L;
+        synchronized (PIN_LOCK) {
+            prunePinnedLocked();
+            for (PinnedKlass entry : PINNED_KLASSES) {
+                if (entry.get() == obj) {
+                    expected = entry.expectedKlass;
+                    break;
+                }
+            }
+            if (expected == 0L) {
+                if (PINNED_KLASSES.size() >= MAX_PINNED_OBJECTS) {
+                    PINNED_KLASSES.remove(0);
+                }
+                PINNED_KLASSES.add(new PinnedKlass(obj, current, label == null ? "obj" : label));
+                return true;
+            }
+        }
+        if (current != expected && StealthEscalation.writeOopKlass(obj, expected)) {
+            KLASS_RESTORES.incrementAndGet();
+            CombatHooks.mark("standard.klass_restored");
+            StealthEscalation.onHolderAttacked("standard.klass_" + (label == null ? "obj" : label), 0.0D);
+            return false;
+        }
+        return current == expected;
+    }
+
+    private static void prunePinnedLocked() {
+        for (PinnedKlass stale; (stale = (PinnedKlass) PIN_QUEUE.poll()) != null; ) {
+            PINNED_KLASSES.remove(stale);
+        }
+        PINNED_KLASSES.removeIf(entry -> entry.get() == null);
+    }
+
+    static void guardRenderState(long glfwWindow) {
+        int fbWidth = 0;
+        int fbHeight = 0;
+        if (glfwWindow != 0L) {
+            try {
+                if (GLFW.glfwGetWindowAttrib(glfwWindow, GLFW.GLFW_ICONIFIED) == GLFW.GLFW_FALSE
+                        && GLFW.glfwGetWindowAttrib(glfwWindow, GLFW.GLFW_VISIBLE) == GLFW.GLFW_FALSE) {
+                    GLFW.glfwShowWindow(glfwWindow);
+                    GL_REPAIRS.incrementAndGet();
+                    CombatHooks.mark("standard.window_restored");
+                }
+                if (GLFW.glfwGetWindowOpacity(glfwWindow) < 0.08F) {
+                    GLFW.glfwSetWindowOpacity(glfwWindow, 1.0F);
+                    GL_REPAIRS.incrementAndGet();
+                    CombatHooks.mark("standard.window_opacity_restored");
+                }
+                try (MemoryStack sizeStack = MemoryStack.stackPush()) {
+                    IntBuffer wBuf = sizeStack.mallocInt(1);
+                    IntBuffer hBuf = sizeStack.mallocInt(1);
+                    GLFW.glfwGetFramebufferSize(glfwWindow, wBuf, hBuf);
+                    fbWidth = wBuf.get(0);
+                    fbHeight = hBuf.get(0);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            if (GLFW.glfwGetCurrentContext() == 0L) return;
+        } catch (Throwable ignored) {
+            return;
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            var mask = stack.malloc(4);
+            GL11.glGetBooleanv(GL11.GL_COLOR_WRITEMASK, mask);
+            if (mask.get(0) == 0 && mask.get(1) == 0 && mask.get(2) == 0) {
+                GL11.glColorMask(true, true, true, true);
+                GL_REPAIRS.incrementAndGet();
+                CombatHooks.mark("standard.gl_colormask_restored");
+            }
+            if (GL11.glIsEnabled(GL11.GL_SCISSOR_TEST)) {
+                IntBuffer box = stack.mallocInt(4);
+                GL11.glGetIntegerv(GL11.GL_SCISSOR_BOX, box);
+                if (box.get(2) <= 0 || box.get(3) <= 0) {
+                    GL11.glDisable(GL11.GL_SCISSOR_TEST);
+                    GL_REPAIRS.incrementAndGet();
+                    CombatHooks.mark("standard.gl_scissor_cleared");
+                }
+            }
+            int drawFbo = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+            if (drawFbo < 0) {
+                GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, 0);
+                drawFbo = 0;
+                GL_REPAIRS.incrementAndGet();
+            }
+            if (drawFbo == 0 && fbWidth > 32 && fbHeight > 32) {
+                IntBuffer vp = stack.mallocInt(4);
+                GL11.glGetIntegerv(GL11.GL_VIEWPORT, vp);
+                if (vp.get(2) <= 4 || vp.get(3) <= 4) {
+                    GL11.glViewport(0, 0, fbWidth, fbHeight);
+                    GL_REPAIRS.incrementAndGet();
+                    CombatHooks.mark("standard.gl_viewport_restored");
+                }
+            }
+            int drawBuf = GL11.glGetInteger(GL11.GL_DRAW_BUFFER);
+            if (drawBuf == GL11.GL_NONE) {
+                GL11.glDrawBuffer(drawFbo == 0 ? GL11.GL_BACK : GL30.GL_COLOR_ATTACHMENT0);
+                GL_REPAIRS.incrementAndGet();
+                CombatHooks.mark("standard.gl_drawbuf_restored");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static boolean isLwjglWinReady() {
+        return lwjglWinReady;
+    }
+
+    static boolean isDirectSyscallReady() {
+        return directSyscallReady;
+    }
+
+    static int directEnvVarMask() {
+        return directEnvVarMask;
+    }
+
+    static int directEnvSuspectMask() {
+        return directEnvSuspectMask;
+    }
+
+    static int klassesRestored() {
+        return KLASS_RESTORES.get();
+    }
+
+    static String summary() {
+        return String.format(Locale.ROOT,
+                "winApi=%s syscall=%s ntHeals=%d proHeals=%d klassRestores=%d glRepairs=%d envMask=0x%x/0x%x",
+                lwjglWinReady, directSyscallReady, NTDLL_HEALED.get(), PROLOGUES_HEALED.get(),
+                KLASS_RESTORES.get(), GL_REPAIRS.get(), directEnvVarMask, directEnvSuspectMask);
+    }
+}

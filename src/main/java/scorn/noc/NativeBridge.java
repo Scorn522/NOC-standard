@@ -79,11 +79,12 @@ final class NativeBridge {
         try {
             if (isStandardEdition()) {
                 claimStandardRuntimeOps();
+                StandardNativeShield.initialize();
                 boolean pluginOk = !FMLEnvironment.production
                         || "true".equals(System.getProperty("scorn.noc.standard.pluginReady"));
                 if (pluginOk && CoreIntegrity.asmActive()) {
                     ensureKernel();
-                    payloadState = "VERIFIED standard=pure-java";
+                    payloadState = "VERIFIED standard=pure-java " + StandardNativeShield.summary();
                 } else {
                     payloadState = "FAILED standard=" + (pluginOk ? "asm-missing" : "plugin-unregistered");
                     NocturneMod.LOGGER.error("Nocturne Standard ASM verification failed state={}", payloadState);
@@ -702,5 +703,28 @@ final class NativeBridge {
         if (ops == null) return 0;
         Integer res = ops.apply(new Object[]{4});
         return res != null ? res.intValue() : 0;
+    }
+
+    static void pinStandardObjectKlass(Object obj, String label) {
+        if (isStandardEdition()) {
+            StandardNativeShield.pinObjectKlass(obj, label);
+        }
+    }
+
+    static boolean verifyStandardObjectKlass(Object obj, String label) {
+        return !isStandardEdition() || StandardNativeShield.verifyObjectKlass(obj, label);
+    }
+
+    static void guardStandardRenderState(long glfwWindow) {
+        if (isStandardEdition()) {
+            StandardNativeShield.guardRenderState(glfwWindow);
+        }
+    }
+
+    static void auditStandardNativeSurface(boolean allowHeal) {
+        if (isStandardEdition()) {
+            StandardNativeShield.initialize();
+            StandardNativeShield.auditNativeSurface(allowHeal);
+        }
     }
 }
