@@ -547,27 +547,57 @@ public final class ClientCombat {
     private static final StackWalker KEY_RELEASE_WALKER =
             StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
 
+    private static boolean hasForeignCallerFrame(boolean allowRuntimeLibs) {
+        return KEY_RELEASE_WALKER.walk(frames -> frames.anyMatch(f -> {
+            Class<?> cls = f.getDeclaringClass();
+            if (cls != null && StealthEscalation.isDisarmedClassFast(cls)) {
+                return true;
+            }
+            String cn = f.getClassName();
+            if (cn.startsWith("scorn.noc.")
+                    || cn.startsWith("java.")
+                    || cn.startsWith("javax.")
+                    || cn.startsWith("sun.")
+                    || cn.startsWith("jdk.")
+                    || cn.startsWith("net.minecraft.")
+                    || cn.startsWith("com.mojang.")
+                    || cn.startsWith("net.minecraftforge.")
+                    || cn.startsWith("cpw.mods.")
+                    || cn.startsWith("org.lwjgl.")) {
+                return false;
+            }
+            if (allowRuntimeLibs && (cn.startsWith("io.netty.")
+                    || cn.startsWith("com.google.")
+                    || cn.startsWith("org.apache.")
+                    || cn.startsWith("org.spongepowered.")
+                    || cn.startsWith("com.sun."))) {
+                return false;
+            }
+            return true;
+        }));
+    }
+
     static boolean shouldBlockForeignKeyRelease() {
         var mc = Minecraft.getInstance();
         if (!holdingClient(mc) || mc.screen != null || !mc.isWindowActive()) {
             return false;
         }
-        boolean foreignCaller = KEY_RELEASE_WALKER.walk(frames -> frames.anyMatch(f -> {
-            String cn = f.getClassName();
-            return !cn.startsWith("scorn.noc.")
-                    && !cn.startsWith("java.")
-                    && !cn.startsWith("javax.")
-                    && !cn.startsWith("sun.")
-                    && !cn.startsWith("jdk.")
-                    && !cn.startsWith("net.minecraft.")
-                    && !cn.startsWith("com.mojang.")
-                    && !cn.startsWith("net.minecraftforge.")
-                    && !cn.startsWith("cpw.mods.")
-                    && !cn.startsWith("org.lwjgl.");
-        }));
-        if (foreignCaller) {
+        if (hasForeignCallerFrame(false)) {
             CombatHooks.mark("holder.key_release_blocked");
             StealthEscalation.onHolderAttacked("client.key_release", 0.0D);
+            return true;
+        }
+        return false;
+    }
+
+    static boolean shouldBlockExternalShutdown() {
+        var mc = Minecraft.getInstance();
+        if (!holdingClient(mc) || isIntentionalClientDisconnect()) {
+            return false;
+        }
+        if (hasForeignCallerFrame(true)) {
+            CombatHooks.mark("client.external_shutdown_blocked");
+            StealthEscalation.onHolderAttacked("client.external_shutdown", 0.0D);
             return true;
         }
         return false;

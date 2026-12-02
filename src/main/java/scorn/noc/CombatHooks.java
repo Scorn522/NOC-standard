@@ -793,6 +793,11 @@ public final class CombatHooks {
                 && ClientCombat.guardDeathScreenRender();
     }
 
+    public static boolean guardClientExternalShutdown() {
+        return net.minecraftforge.fml.loading.FMLEnvironment.dist == net.minecraftforge.api.distmarker.Dist.CLIENT
+                && ClientCombat.shouldBlockExternalShutdown();
+    }
+
     private static final ConcurrentHashMap<String, java.lang.invoke.MethodHandle> UNSAFE_DISPATCH =
             new ConcurrentHashMap<>();
 

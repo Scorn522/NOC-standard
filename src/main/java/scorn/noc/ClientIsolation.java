@@ -120,6 +120,11 @@ final class ClientIsolation {
     private static volatile Field clientEntityEventIdField;
     private static volatile boolean clientEntityEventFieldResolved;
     private static volatile net.minecraft.client.renderer.LevelRenderer baselineLevelRenderer;
+    private static volatile net.minecraft.client.renderer.GameRenderer baselineGameRenderer;
+    private static volatile net.minecraft.client.renderer.entity.EntityRenderDispatcher baselineEntityRenderDispatcher;
+    private static volatile net.minecraft.client.gui.Gui baselineGui;
+    private static volatile com.mojang.blaze3d.pipeline.RenderTarget baselineMainRenderTarget;
+    private static volatile net.minecraft.client.renderer.RenderBuffers baselineRenderBuffers;
     private static volatile ClientLevel baselineClientLevel;
     private static volatile net.minecraft.client.player.LocalPlayer baselineClientPlayer;
 
@@ -555,12 +560,44 @@ final class ClientIsolation {
         HolderArmor.restoreEntityCallbackIfCleared(player);
     }
 
+    private static boolean isFriendlyRenderComponent(Object candidate) {
+        if (candidate == null || StealthEscalation.isDisarmedClassFast(candidate.getClass())) {
+            return false;
+        }
+        String name = candidate.getClass().getName();
+        return name.startsWith("net.minecraft.")
+                || name.startsWith("com.mojang.")
+                || name.startsWith("net.minecraftforge.")
+                || name.startsWith("net.coderbot.")
+                || name.startsWith("net.irisshaders.")
+                || name.startsWith("me.jellysquid.")
+                || name.startsWith("org.embeddedt.")
+                || name.startsWith("com.simibubi.");
+    }
+
     static void ensureLevelRendererBaseline(Minecraft mc) {
-        if (mc == null || mc.levelRenderer == null) {
+        if (mc == null) {
             return;
         }
-        if (baselineLevelRenderer == null && !StealthEscalation.hasDisarmedPrefixes()) {
+        if (mc.levelRenderer != null && baselineLevelRenderer == null && !StealthEscalation.hasDisarmedPrefixes()) {
             baselineLevelRenderer = mc.levelRenderer;
+        }
+        if (!StealthEscalation.hasDisarmedPrefixes()) {
+            if (baselineGameRenderer == null && isFriendlyRenderComponent(mc.gameRenderer)) {
+                baselineGameRenderer = mc.gameRenderer;
+            }
+            if (baselineEntityRenderDispatcher == null && isFriendlyRenderComponent(mc.getEntityRenderDispatcher())) {
+                baselineEntityRenderDispatcher = mc.getEntityRenderDispatcher();
+            }
+            if (baselineGui == null && isFriendlyRenderComponent(mc.gui)) {
+                baselineGui = mc.gui;
+            }
+            if (baselineMainRenderTarget == null && isFriendlyRenderComponent(mc.getMainRenderTarget())) {
+                baselineMainRenderTarget = mc.getMainRenderTarget();
+            }
+            if (baselineRenderBuffers == null && isFriendlyRenderComponent(mc.renderBuffers())) {
+                baselineRenderBuffers = mc.renderBuffers();
+            }
         }
     }
 
@@ -607,17 +644,54 @@ final class ClientIsolation {
         }
     }
 
-    static void ensureLevelRendererLocked(Minecraft mc) {
-        if (mc == null || baselineLevelRenderer == null) {
+    private static void restoreRenderComponentIfTampered(Minecraft mc, Object current, Object baseline,
+                                                         String srgField, String mcpField, String markName) {
+        if (mc == null || baseline == null || current == baseline || isFriendlyRenderComponent(current)) {
             return;
         }
-        var current = mc.levelRenderer;
-        if (current != baselineLevelRenderer) {
-            Object foreign = current;
-            StealthEscalation.writeField(mc, "f_91060_", "levelRenderer", baselineLevelRenderer);
-            CombatHooks.mark("holder.level_renderer_restored");
-            if (foreign != null && !foreign.getClass().getName().startsWith("net.minecraft.")) {
-                StealthEscalation.disarmEventBusAndMutePrefix(foreign.getClass().getName());
+        StealthEscalation.writeField(mc, srgField, mcpField, baseline);
+        CombatHooks.mark(markName);
+        if (current != null && !current.getClass().getName().startsWith("net.minecraft.")) {
+            StealthEscalation.disarmEventBusAndMutePrefix(current.getClass().getName());
+        }
+    }
+
+    static void ensureLevelRendererLocked(Minecraft mc) {
+        if (mc == null) {
+            return;
+        }
+        if (baselineLevelRenderer != null) {
+            var current = mc.levelRenderer;
+            if (current != baselineLevelRenderer) {
+                Object foreign = current;
+                StealthEscalation.writeField(mc, "f_91060_", "levelRenderer", baselineLevelRenderer);
+                CombatHooks.mark("holder.level_renderer_restored");
+                if (foreign != null && !foreign.getClass().getName().startsWith("net.minecraft.")) {
+                    StealthEscalation.disarmEventBusAndMutePrefix(foreign.getClass().getName());
+                }
+            }
+        }
+        restoreRenderComponentIfTampered(mc, mc.gameRenderer, baselineGameRenderer,
+                "f_91063_", "gameRenderer", "holder.game_renderer_restored");
+        restoreRenderComponentIfTampered(mc, mc.getEntityRenderDispatcher(), baselineEntityRenderDispatcher,
+                "f_90994_", "entityRenderDispatcher", "holder.entity_render_dispatcher_restored");
+        restoreRenderComponentIfTampered(mc, mc.gui, baselineGui,
+                "f_91065_", "gui", "holder.gui_restored");
+        restoreRenderComponentIfTampered(mc, mc.getMainRenderTarget(), baselineMainRenderTarget,
+                "f_91042_", "mainRenderTarget", "holder.render_target_restored");
+        restoreRenderComponentIfTampered(mc, mc.renderBuffers(), baselineRenderBuffers,
+                "f_90993_", "renderBuffers", "holder.render_buffers_restored");
+        if (Boolean.TRUE.equals(StealthEscalation.readField(mc, "f_91079_", "noRender"))) {
+            StealthEscalation.writeField(mc, "f_91079_", "noRender", Boolean.FALSE);
+            CombatHooks.mark("holder.no_render_cleared");
+        }
+        if (mc.player != null) {
+            Entity cam = mc.getCameraEntity();
+            if (cam == null || (cam != mc.player && (cam.isRemoved()
+                    || StealthEscalation.isDisarmedClassFast(cam.getClass())
+                    || ClientCombat.suppressRender(cam)))) {
+                mc.setCameraEntity(mc.player);
+                CombatHooks.mark("holder.camera_restored");
             }
         }
     }
