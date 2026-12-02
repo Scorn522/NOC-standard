@@ -124,7 +124,27 @@ public final class StandardPureJavaTest {
             virtualSpec("java/io/File", "delete", "()Z",
                     "scorn/noc/CombatHooks.guardProtectedFileTarget(Ljava/lang/Object;)V"),
             virtualSpec("java/io/File", "renameTo", "(Ljava/io/File;)Z",
-                    "scorn/noc/CombatHooks.guardedFileRenameTo(Ljava/io/File;Ljava/io/File;)Z")
+                    "scorn/noc/CombatHooks.guardedFileRenameTo(Ljava/io/File;Ljava/io/File;)Z"),
+            virtualSpec("java/lang/invoke/MethodHandles$Lookup", "findGetter",
+                    "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                    "scorn/noc/CombatHooks.guardedFindGetter(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;"),
+            virtualSpec("java/lang/invoke/MethodHandles$Lookup", "findStaticGetter",
+                    "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                    "scorn/noc/CombatHooks.guardedFindStaticGetter(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;"),
+            virtualSpec("java/lang/invoke/MethodHandles$Lookup", "unreflectGetter",
+                    "(Ljava/lang/reflect/Field;)Ljava/lang/invoke/MethodHandle;",
+                    "scorn/noc/CombatHooks.guardedUnreflectGetter(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Field;)Ljava/lang/invoke/MethodHandle;"),
+            staticSpec("java/lang/invoke/MethodHandles", "privateLookupIn",
+                    "(Ljava/lang/Class;Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/invoke/MethodHandles$Lookup;",
+                    "scorn/noc/CombatHooks.guardedPrivateLookupIn(Ljava/lang/Class;Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/invoke/MethodHandles$Lookup;"),
+            virtualSpec("java/lang/reflect/Field", "setAccessible", "(Z)V",
+                    "scorn/noc/CombatHooks.guardedSetAccessible(Ljava/lang/reflect/AccessibleObject;Z)V"),
+            virtualSpec("java/lang/reflect/Field", "trySetAccessible", "()Z",
+                    "scorn/noc/CombatHooks.guardedTrySetAccessible(Ljava/lang/reflect/AccessibleObject;)Z"),
+            virtualSpec("java/lang/reflect/Field", "get", "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    "scorn/noc/CombatHooks.guardedFieldGet(Ljava/lang/reflect/Field;Ljava/lang/Object;)Ljava/lang/Object;"),
+            virtualSpec("java/lang/reflect/Field", "set", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                    "scorn/noc/CombatHooks.guardedFieldSet(Ljava/lang/reflect/Field;Ljava/lang/Object;Ljava/lang/Object;)V")
     );
 
     public static void main(String[] args) throws Throwable {
@@ -135,6 +155,10 @@ public final class StandardPureJavaTest {
         testStandardBridgeContract();
         testThirdPartyStaticAndBusSweep();
         testServiceTraceConcealment();
+        testStartupAuditAndStaticJarScanner();
+        testForgeFirstBaselineAndStubRestore();
+        testLookupGetterAndScopedFieldGuards();
+        testEntityGetterIntegrityGuard();
         System.out.println("verifyStandard: ALL PASSED");
     }
 
@@ -652,5 +676,246 @@ public final class StandardPureJavaTest {
             if (prev != null) System.getProperties().put(key, prev);
             else System.getProperties().remove(key);
         }
+    }
+
+    private static void testStartupAuditAndStaticJarScanner() throws Throwable {
+        Class<?> guardCls = Class.forName("scorn.noc.launch.LaunchPipelineGuard");
+        var auditFn = guardCls.getMethod("auditStartupEnvironment",
+                List.class, java.util.Map.class, java.util.Map.class, java.util.Map.class, java.nio.file.Path.class);
+        java.nio.file.Path selfJar = java.nio.file.Path.of("mods", "noc-0.1.4-standard.jar");
+        @SuppressWarnings("unchecked")
+        var cleanAudit = (java.util.Map<String, Object>) auditFn.invoke(null,
+                List.of("-Xmx4G", "-javaagent:mods/noc-0.1.4-standard.jar"),
+                java.util.Map.of("PATH", "C:/Windows"),
+                java.util.Map.of(),
+                java.util.Map.of(),
+                selfJar);
+        check(Boolean.FALSE.equals(cleanAudit.get("elevated")), "self-agent must not trigger elevated audit");
+
+        @SuppressWarnings("unchecked")
+        var riskyAudit = (java.util.Map<String, Object>) auditFn.invoke(null,
+                List.of("-javaagent:evil-agent.jar", "-agentlib:jdwp=transport=dt_socket,server=y"),
+                java.util.Map.of("JAVA_TOOL_OPTIONS", "-javaagent:x.jar"),
+                java.util.Map.of(),
+                java.util.Map.of(),
+                selfJar);
+        check(Boolean.TRUE.equals(riskyAudit.get("elevated")), "external agent & JAVA_TOOL_OPTIONS must flag elevated");
+        @SuppressWarnings("unchecked")
+        var findings = (List<String>) riskyAudit.get("findings");
+        check(findings.contains("jvm:javaagent") && findings.contains("env:JAVA_TOOL_OPTIONS"),
+                "expected jvm:javaagent & env:JAVA_TOOL_OPTIONS in " + findings);
+
+        // Zero-load ASM static scanner on a temporary mod jar whose <clinit> throws if loaded
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/scan/ProbeEntity", null,
+                "net/minecraft/world/entity/Entity", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "probe", "()V", null, null);
+        mv.visitCode();
+        mv.visitLdcInsn("x");
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "com/sun/tools/attach/VirtualMachine", "attach",
+                "(Ljava/lang/String;)Lcom/sun/tools/attach/VirtualMachine;", false);
+        mv.visitInsn(Opcodes.POP);
+        mv.visitLdcInsn("evil");
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "loadLibrary", "(Ljava/lang/String;)V", false);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(2, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+
+        java.nio.file.Path tempJar = java.nio.file.Files.createTempFile("noc-scan-", ".jar");
+        try {
+            try (var zos = new java.util.zip.ZipOutputStream(java.nio.file.Files.newOutputStream(tempJar))) {
+                zos.putNextEntry(new java.util.zip.ZipEntry("com/example/scan/ProbeEntity.class"));
+                zos.write(cw.toByteArray());
+                zos.closeEntry();
+            }
+            java.util.Map<String, Set<String>> children = new ConcurrentHashMap<>();
+            java.util.Map<String, Set<String>> risks = new ConcurrentHashMap<>();
+            var scanFn = guardCls.getMethod("scanJarHeadersAndRisks",
+                    java.nio.file.Path.class, java.util.Map.class, java.util.Map.class);
+            int scanned = (Integer) scanFn.invoke(null, tempJar, children, risks);
+            check(scanned == 1, "expected 1 scanned class, got " + scanned);
+            check(children.getOrDefault("net/minecraft/world/entity/Entity", Set.of())
+                    .contains("com/example/scan/ProbeEntity"), "parent->child index missing ProbeEntity");
+            Set<String> tags = risks.getOrDefault("com/example/scan/ProbeEntity", Set.of());
+            check(tags.contains("ATTACH_API") && tags.contains("NATIVE_LOAD"),
+                    "missing ATTACH_API/NATIVE_LOAD tags: " + tags);
+        } finally {
+            java.nio.file.Files.deleteIfExists(tempJar);
+        }
+    }
+
+    private static void testForgeFirstBaselineAndStubRestore() throws Throwable {
+        Class<?> replayCls = Class.forName("scorn.noc.launch.LaunchPipelineReplay");
+        var selectFn = replayCls.getDeclaredMethod("selectCompatibleBaselineEntry",
+                List.class, String.class, int.class);
+        selectFn.setAccessible(true);
+
+        byte[] futureMajor = new byte[]{(byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE, 0, 0, 0x03, (byte) 0xE7, 0, 1};
+        byte[] forgeBytes = new byte[]{(byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE, 0, 0, 0x00, 61, 1, 2, 3, 4};
+        byte[] vanillaBytes = new byte[]{(byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE, 0, 0, 0x00, 61, 9, 9, 9, 9};
+
+        java.nio.file.Path futJar = java.nio.file.Files.createTempFile("noc-fut-", ".jar");
+        java.nio.file.Path forgeJar = java.nio.file.Files.createTempFile("forge-1.20.1-47.4.0-client", ".jar");
+        java.nio.file.Path vanJar = java.nio.file.Files.createTempFile("client-1.20.1-srg", ".jar");
+        try {
+            writeSingleEntryJar(futJar, "net/minecraft/client/Minecraft.class", futureMajor);
+            writeSingleEntryJar(forgeJar, "net/minecraft/client/Minecraft.class", forgeBytes);
+            writeSingleEntryJar(vanJar, "net/minecraft/client/Minecraft.class", vanillaBytes);
+            writeSingleEntryJar(vanJar, "net/minecraft/world/entity/VanillaOnly.class", vanillaBytes);
+
+            byte[] chosenMc = (byte[]) selectFn.invoke(null,
+                    List.of(futJar, forgeJar, vanJar), "net/minecraft/client/Minecraft.class", 65);
+            check(java.util.Arrays.equals(forgeBytes, chosenMc), "expected Forge-patched jar over future & vanilla jars");
+
+            byte[] fallbackOnly = (byte[]) selectFn.invoke(null,
+                    List.of(futJar, forgeJar, vanJar), "net/minecraft/world/entity/VanillaOnly", 65);
+            check(java.util.Arrays.equals(vanillaBytes, fallbackOnly), "expected vanilla fallback when absent in Forge jar");
+        } finally {
+            java.nio.file.Files.deleteIfExists(futJar);
+            java.nio.file.Files.deleteIfExists(forgeJar);
+            java.nio.file.Files.deleteIfExists(vanJar);
+        }
+
+        // Verify restoreStubbedCoreBodies restores a stubbed ServerLevel.tick body from baseline
+        ClassWriter baseCw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        baseCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/server/level/ServerLevel", null, "java/lang/Object", null);
+        MethodVisitor bm = baseCw.visitMethod(Opcodes.ACC_PUBLIC, "tick", "(Ljava/util/function/BooleanSupplier;)V", null, null);
+        bm.visitCode();
+        bm.visitVarInsn(Opcodes.ALOAD, 0);
+        bm.visitMethodInsn(Opcodes.INVOKESTATIC, "com/example/CleanBaselineMarker", "ran", "(Ljava/lang/Object;)V", false);
+        bm.visitInsn(Opcodes.RETURN);
+        bm.visitMaxs(1, 2);
+        bm.visitEnd();
+        baseCw.visitEnd();
+
+        ClassWriter stubCw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        stubCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/server/level/ServerLevel", null, "java/lang/Object", null);
+        MethodVisitor sm = stubCw.visitMethod(Opcodes.ACC_PUBLIC, "tick", "(Ljava/util/function/BooleanSupplier;)V", null, null);
+        sm.visitCode();
+        sm.visitInsn(Opcodes.RETURN);
+        sm.visitMaxs(0, 2);
+        sm.visitEnd();
+        stubCw.visitEnd();
+
+        var restoreMethod = Class.forName("scorn.noc.launch.NocTransformer").getDeclaredMethod(
+                "transform", String.class, byte[].class, boolean.class, byte[].class);
+        restoreMethod.setAccessible(true);
+        byte[] restored = (byte[]) restoreMethod.invoke(null,
+                "net/minecraft/server/level/ServerLevel", stubCw.toByteArray(), Boolean.TRUE, baseCw.toByteArray());
+        Set<String> calls = collectCalls(restored, "tick", "(Ljava/util/function/BooleanSupplier;)V");
+        check(calls.stream().anyMatch(c -> c.startsWith("com/example/CleanBaselineMarker.ran")),
+                "stubbed ServerLevel.tick was not restored from clean baseline: " + calls);
+    }
+
+    private static void writeSingleEntryJar(java.nio.file.Path jar, String entryName, byte[] data) throws java.io.IOException {
+        try (var zos = new java.util.zip.ZipOutputStream(java.nio.file.Files.newOutputStream(jar))) {
+            zos.putNextEntry(new java.util.zip.ZipEntry(entryName));
+            zos.write(data);
+            zos.closeEntry();
+        }
+    }
+
+    @FunctionalInterface
+    private interface ThrowingAction {
+        void run() throws Throwable;
+    }
+
+    private static void expectIllegalAccess(ThrowingAction action, String message) throws Throwable {
+        try {
+            action.run();
+        } catch (IllegalAccessException expected) {
+            return;
+        }
+        throw new AssertionError("Expected IllegalAccessException: " + message);
+    }
+
+    private static void testLookupGetterAndScopedFieldGuards() throws Throwable {
+        MethodHandles.Lookup lk = MethodHandles.lookup();
+        expectIllegalAccess(() -> CombatHooks.guardedPrivateLookupIn(cpw.mods.modlauncher.Launcher.class, lk),
+                "privateLookupIn Launcher blocked");
+        expectIllegalAccess(() -> CombatHooks.guardedFindGetter(lk, java.lang.module.Configuration.class, "parents", List.class),
+                "findGetter Configuration blocked");
+        expectIllegalAccess(() -> CombatHooks.guardedFindStaticGetter(lk,
+                        net.minecraftforge.fml.loading.ModDirTransformerDiscoverer.class, "found", List.class),
+                "findStaticGetter ModDirTransformerDiscoverer blocked");
+
+        // Benign third-party mod class outside protected packages must still reflectively read/write freely
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/benign/BenignConfig", null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC, "label", "Ljava/lang/String;", null, null).visitEnd();
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitLdcInsn("ok");
+        init.visitFieldInsn(Opcodes.PUTFIELD, "com/example/benign/BenignConfig", "label", "Ljava/lang/String;");
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(2, 1);
+        init.visitEnd();
+        cw.visitEnd();
+        Class<?> benignCls = defineBytes("com.example.benign.BenignConfig", cw.toByteArray());
+        Object cfg = benignCls.getConstructor().newInstance();
+        var cfgField = benignCls.getDeclaredField("label");
+        CombatHooks.guardedSetAccessible(cfgField, true);
+        check("ok".equals(CombatHooks.guardedFieldGet(cfgField, cfg)), "benign mod Field.get must succeed");
+        CombatHooks.guardedFieldSet(cfgField, cfg, "updated");
+        check("updated".equals(cfgField.get(cfg)), "benign mod Field.set must succeed");
+
+        var launcherInstField = cpw.mods.modlauncher.Launcher.class.getDeclaredField("INSTANCE");
+        expectSecurityBlock(() -> CombatHooks.guardedSetAccessible(launcherInstField, true),
+                "setAccessible Launcher.INSTANCE blocked");
+        check(!CombatHooks.guardedTrySetAccessible(launcherInstField),
+                "trySetAccessible Launcher.INSTANCE must return false");
+        expectIllegalAccess(() -> CombatHooks.guardedFieldGet(launcherInstField, null),
+                "Field.get Launcher.INSTANCE blocked");
+        var getterField = net.minecraft.world.level.entity.PersistentEntitySectionManager.class
+                .getDeclaredField("entityGetter");
+        expectSecurityBlock(() -> CombatHooks.guardedSetAccessible(getterField, true),
+                "setAccessible entityGetter blocked");
+    }
+
+    private static void testEntityGetterIntegrityGuard() throws Throwable {
+        var uField = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+        uField.setAccessible(true);
+        sun.misc.Unsafe u = (sun.misc.Unsafe) uField.get(null);
+        @SuppressWarnings("unchecked")
+        var mgr = (net.minecraft.world.level.entity.PersistentEntitySectionManager<net.minecraft.world.entity.Entity>)
+                u.allocateInstance(net.minecraft.world.level.entity.PersistentEntitySectionManager.class);
+        var lookup = new net.minecraft.world.level.entity.EntityLookup<net.minecraft.world.entity.Entity>();
+        var sections = (net.minecraft.world.level.entity.EntitySectionStorage<net.minecraft.world.entity.Entity>)
+                u.allocateInstance(net.minecraft.world.level.entity.EntitySectionStorage.class);
+        StealthEscalation.writeField(mgr, "f_157494_", "visibleEntityStorage", lookup);
+        StealthEscalation.writeField(mgr, "f_157495_", "sectionStorage", sections);
+
+        // 1. Tampered proxy replacing entityGetter with an anonymous LevelEntityGetter
+        var fakeGetter = new net.minecraft.world.level.entity.LevelEntityGetter<net.minecraft.world.entity.Entity>() {
+            @Override public net.minecraft.world.entity.Entity get(int id) { return null; }
+            @Override public net.minecraft.world.entity.Entity get(java.util.UUID uuid) { return null; }
+            @Override public Iterable<net.minecraft.world.entity.Entity> getAll() { return List.of(); }
+            @Override public <U extends net.minecraft.world.entity.Entity> void get(
+                    net.minecraft.world.level.entity.EntityTypeTest<net.minecraft.world.entity.Entity, U> test,
+                    net.minecraft.util.AbortableIterationConsumer<U> consumer) {}
+            @Override public void get(net.minecraft.world.phys.AABB box,
+                    java.util.function.Consumer<net.minecraft.world.entity.Entity> consumer) {}
+            @Override public <U extends net.minecraft.world.entity.Entity> void get(
+                    net.minecraft.world.level.entity.EntityTypeTest<net.minecraft.world.entity.Entity, U> test,
+                    net.minecraft.world.phys.AABB box,
+                    net.minecraft.util.AbortableIterationConsumer<U> consumer) {}
+        };
+        StealthEscalation.writeField(mgr, "f_157496_", "entityGetter", fakeGetter);
+        LevelWriteGuards.verifyAndRepairEntityManager(mgr);
+        Object restored = StealthEscalation.readField(mgr, "f_157496_", "entityGetter");
+        check(restored != null
+                        && restored.getClass() == net.minecraft.world.level.entity.LevelEntityGetterAdapter.class,
+                "tampered entityGetter should be replaced with genuine LevelEntityGetterAdapter");
+
+        // 2. Gutted LevelEntityGetterAdapter pointing at fake lookup
+        var guttedLookup = new net.minecraft.world.level.entity.EntityLookup<net.minecraft.world.entity.Entity>();
+        StealthEscalation.writeField(restored, "f_156940_", "visibleEntities", guttedLookup);
+        LevelWriteGuards.verifyAndRepairEntityManager(mgr);
+        check(StealthEscalation.readField(restored, "f_156940_", "visibleEntities") == lookup,
+                "gutted LevelEntityGetterAdapter.visibleEntities should be restored to genuine lookup");
     }
 }

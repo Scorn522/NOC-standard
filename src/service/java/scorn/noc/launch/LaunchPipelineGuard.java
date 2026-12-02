@@ -6,6 +6,7 @@ import cpw.mods.modlauncher.api.IModuleLayerManager;
 import cpw.mods.modlauncher.api.NamedPath;
 import cpw.mods.niofs.union.UnionFileSystem;
 import cpw.mods.modlauncher.serviceapi.ILaunchPluginService;
+import java.lang.management.ManagementFactory;
 import java.lang.module.Configuration;
 import java.lang.module.ResolvedModule;
 import java.lang.reflect.Field;
@@ -13,16 +14,19 @@ import java.lang.reflect.Modifier;
 import java.net.URISyntaxException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.CodeSource;
 import java.security.ProtectionDomain;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -31,8 +35,17 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 import net.minecraftforge.fml.loading.FMLPaths;
+import net.minecraftforge.fml.loading.ImmediateWindowHandler;
+import net.minecraftforge.fml.loading.ImmediateWindowProvider;
 import net.minecraftforge.fml.loading.ModDirTransformerDiscoverer;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.ClassNode;
 import org.slf4j.Logger;
@@ -46,6 +59,10 @@ import org.slf4j.LoggerFactory;
  *    plus Layer.SERVICE ServicesCatalog locator entries.
  */
 public final class LaunchPipelineGuard {
+    public static final String PROP_STARTUP_AUDIT = "scorn.noc.launch.startupAudit";
+    public static final String PROP_MOD_CHILDREN = "scorn.noc.launch.modChildren";
+    public static final String PROP_MOD_RISKS = "scorn.noc.launch.modRisks";
+    public static final String PROP_REASSERT_FN = "scorn.noc.launch.reassertFn";
     private static final String MOD_LOCATOR_SERVICE = "net.minecraftforge.forgespi.locating.IModLocator";
     private static volatile Logger loggerInstance = LoggerFactory.getLogger(LaunchPipelineGuard.class);
     private static volatile Set<String> platformPluginNames = Set.of(
@@ -62,7 +79,12 @@ public final class LaunchPipelineGuard {
     private static volatile boolean unsafeInitDone;
     private static volatile boolean launchPluginsGuarded;
     private static volatile boolean serviceTracesConcealed;
+    private static volatile boolean startupAudited;
+    private static volatile boolean modsScanned;
     private static volatile Object ownLocatorProviderSnapshot;
+    private static volatile ImmediateWindowProvider ownWindowProviderSnapshot;
+    private static final Map<String, ILaunchPluginService> ownPluginSnapshots = new ConcurrentHashMap<>();
+    private static final Map<String, Object> ownTransformationServiceSnapshots = new ConcurrentHashMap<>();
     private static volatile Set<ILaunchPluginService> wrappedPluginsSet =
             java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
 
@@ -366,6 +388,10 @@ public final class LaunchPipelineGuard {
                 for (Map.Entry<String, ILaunchPluginService> entry : snapshot.entrySet()) {
                     String name = entry.getKey();
                     ILaunchPluginService plugin = entry.getValue();
+                    if (isOwnLaunchPlugin(name, plugin)) {
+                        ownPluginSnapshots.putIfAbsent(name, plugin);
+                        continue;
+                    }
                     if (plugin == null || plugin instanceof IsolatedLaunchPlugin
                             || isPlatformLaunchPlugin(name, plugin)) {
                         continue;
@@ -375,12 +401,587 @@ public final class LaunchPipelineGuard {
                     typed.put(name, wrapped);
                     mutated = true;
                 }
+                for (Map.Entry<String, ILaunchPluginService> own : ownPluginSnapshots.entrySet()) {
+                    if (!typed.containsKey(own.getKey())) {
+                        typed.put(own.getKey(), own.getValue());
+                        mutated = true;
+                        logger().warn("Restored missing Nocturne launch plugin entry: {}", own.getKey());
+                    }
+                }
             }
+            captureAndVerifyServiceOwnership(launcher);
             if (mutated && !launchPluginsGuarded) {
                 launchPluginsGuarded = true;
                 logger().info("Nocturne LaunchPlugin guard armed isolateCore={}", isolateCore);
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Re-asserts Nocturne ownership across ModLauncher plugins, TransformationServicesHandler,
+     * Layer.SERVICE ServicesCatalog, and ImmediateWindowHandler provider.
+     *
+     * @return number of tampered or missing entries repaired during this check
+     */
+    @SuppressWarnings("unchecked")
+    public static int reassertLaunchOwnership() {
+        System.getProperties().putIfAbsent(
+                PROP_REASSERT_FN, (java.util.function.IntSupplier) LaunchPipelineGuard::reassertLaunchOwnership);
+        int repairs = 0;
+        try {
+            protectServiceLayerCatalog();
+            Launcher launcher = Launcher.INSTANCE;
+            if (launcher != null) {
+                Object handler = readObjectField(launcher, "launchPlugins");
+                Object rawPlugins = handler != null ? readObjectField(handler, "plugins") : null;
+                if (rawPlugins instanceof Map<?, ?> map) {
+                    Map<String, ILaunchPluginService> typed = (Map<String, ILaunchPluginService>) map;
+                    synchronized (map) {
+                        for (Map.Entry<String, ILaunchPluginService> entry : typed.entrySet()) {
+                            if (isOwnLaunchPlugin(entry.getKey(), entry.getValue())) {
+                                ownPluginSnapshots.putIfAbsent(entry.getKey(), entry.getValue());
+                            }
+                        }
+                        for (Map.Entry<String, ILaunchPluginService> own : ownPluginSnapshots.entrySet()) {
+                            ILaunchPluginService current = typed.get(own.getKey());
+                            if (current == null || !isOwnLaunchPlugin(own.getKey(), current)) {
+                                typed.put(own.getKey(), own.getValue());
+                                repairs++;
+                                logger().warn("Re-asserted Nocturne launch plugin '{}'", own.getKey());
+                            }
+                        }
+                    }
+                }
+                repairs += captureAndVerifyServiceOwnership(launcher);
+            }
+            repairs += verifyImmediateWindowProvider();
+        } catch (Throwable ignored) {
+        }
+        return repairs;
+    }
+
+    private static boolean isOwnLaunchPlugin(String name, ILaunchPluginService plugin) {
+        if (plugin == null) {
+            return false;
+        }
+        Class<?> cls = plugin.getClass();
+        if (cls.getModule() == LaunchPipelineGuard.class.getModule()) {
+            return true;
+        }
+        return name != null && name.startsWith("noc")
+                && (cls.getName().startsWith("scorn.noc.launch.") || cls.getName().startsWith("scorn.noc.runtime."))
+                && cls.getClassLoader() != null
+                && (cls.getClassLoader() == LaunchPipelineGuard.class.getClassLoader()
+                        || cls.getClassLoader().getParent() == LaunchPipelineGuard.class.getClassLoader());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static int captureAndVerifyServiceOwnership(Launcher launcher) {
+        int repairs = 0;
+        try {
+            Object tsh = readObjectField(launcher, "transformationServicesHandler");
+            Object rawLookup = tsh != null ? readObjectField(tsh, "serviceLookup") : null;
+            if (rawLookup instanceof Map<?, ?> rawMap) {
+                Map<String, Object> lookup = (Map<String, Object>) rawMap;
+                synchronized (rawMap) {
+                    for (Map.Entry<String, Object> entry : lookup.entrySet()) {
+                        String key = entry.getKey();
+                        Object decorator = entry.getValue();
+                        if (key != null && decorator != null && isOwnTransformationDecorator(key, decorator)) {
+                            ownTransformationServiceSnapshots.putIfAbsent(key, decorator);
+                        }
+                    }
+                    for (Map.Entry<String, Object> snap : ownTransformationServiceSnapshots.entrySet()) {
+                        if (!lookup.containsKey(snap.getKey())) {
+                            lookup.put(snap.getKey(), snap.getValue());
+                            repairs++;
+                            logger().warn("Restored missing Nocturne TransformationService '{}'", snap.getKey());
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return repairs;
+    }
+
+    private static boolean isOwnTransformationDecorator(String key, Object decorator) {
+        Object service = readObjectField(decorator, "service");
+        if (service == null) {
+            return key != null && key.startsWith("noc");
+        }
+        Class<?> cls = service.getClass();
+        return cls.getModule() == LaunchPipelineGuard.class.getModule()
+                || cls.getName().startsWith("scorn.noc.launch.")
+                || cls.getName().startsWith("scorn.noc.runtime.");
+    }
+
+    private static int verifyImmediateWindowProvider() {
+        try {
+            Object raw = readStaticField(ImmediateWindowHandler.class, "provider");
+            if (raw instanceof ImmediateWindowProvider provider) {
+                String clsName = provider.getClass().getName();
+                if (clsName.startsWith("scorn.noc.launch.")) {
+                    ownWindowProviderSnapshot = provider;
+                    return 0;
+                }
+                ImmediateWindowProvider snap = ownWindowProviderSnapshot;
+                if (snap != null && provider != snap) {
+                    if (putStaticField(ImmediateWindowHandler.class, "provider", snap)) {
+                        logger().warn("Restored replaced ImmediateWindowHandler.provider from {} back to {}",
+                                clsName, snap.getClass().getName());
+                        return 1;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
+    /**
+     * Read-only startup audit of JVM arguments, environment variables, and early ModLauncher plugins/services.
+     * Publishes findings to system property {@link #PROP_STARTUP_AUDIT} without aborting launch or disabling mods.
+     */
+    public static Map<String, Object> auditStartupEnvironment() {
+        if (startupAudited) {
+            Object existing = System.getProperties().get(PROP_STARTUP_AUDIT);
+            if (existing instanceof Map<?, ?> m) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> typed = (Map<String, Object>) m;
+                return typed;
+            }
+        }
+        List<String> jvmArgs = collectJvmInputArguments();
+        Map<String, String> env = Collections.emptyMap();
+        try {
+            env = System.getenv();
+        } catch (Throwable ignored) {
+        }
+        Map<String, ILaunchPluginService> plugins = Collections.emptyMap();
+        Map<String, Object> services = Collections.emptyMap();
+        try {
+            Launcher launcher = Launcher.INSTANCE;
+            if (launcher != null) {
+                Object lp = readObjectField(launcher, "launchPlugins");
+                Object rawP = lp != null ? readObjectField(lp, "plugins") : null;
+                if (rawP instanceof Map<?, ?> pm) {
+                    Map<String, ILaunchPluginService> copy = new LinkedHashMap<>();
+                    for (Map.Entry<?, ?> e : pm.entrySet()) {
+                        if (e.getKey() != null && e.getValue() instanceof ILaunchPluginService p) {
+                            copy.put(String.valueOf(e.getKey()), p);
+                        }
+                    }
+                    plugins = copy;
+                }
+                Object tsh = readObjectField(launcher, "transformationServicesHandler");
+                Object rawS = tsh != null ? readObjectField(tsh, "serviceLookup") : null;
+                if (rawS instanceof Map<?, ?> sm) {
+                    Map<String, Object> copy = new LinkedHashMap<>();
+                    for (Map.Entry<?, ?> e : sm.entrySet()) {
+                        if (e.getKey() != null && e.getValue() != null) {
+                            copy.put(String.valueOf(e.getKey()), e.getValue());
+                        }
+                    }
+                    services = copy;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        Map<String, Object> audit = auditStartupEnvironment(jvmArgs, env, plugins, services, resolveOwnLayerJarPath());
+        System.getProperties().put(PROP_STARTUP_AUDIT, audit);
+        startupAudited = true;
+        if (Boolean.TRUE.equals(audit.get("elevated"))) {
+            logger().warn("Nocturne startup audit flagged elevated environment signals: {}", audit.get("findings"));
+        }
+        return audit;
+    }
+
+    public static Map<String, Object> auditStartupEnvironment(
+            List<String> jvmArgs,
+            Map<String, String> env,
+            Map<String, ?> plugins,
+            Map<String, ?> services,
+            Path selfJar) {
+        List<String> jvmFlags = new ArrayList<>();
+        List<String> envFlags = new ArrayList<>();
+        List<String> thirdPartyPlugins = new ArrayList<>();
+        List<String> thirdPartyServices = new ArrayList<>();
+        List<String> findings = new ArrayList<>();
+        String selfName = selfJar != null && selfJar.getFileName() != null
+                ? selfJar.getFileName().toString().toLowerCase(Locale.ROOT)
+                : "";
+        if (jvmArgs != null) {
+            for (String raw : jvmArgs) {
+                if (raw == null || raw.isEmpty()) continue;
+                String lower = raw.toLowerCase(Locale.ROOT);
+                if (lower.startsWith("-javaagent:")) {
+                    String agentSpec = raw.substring("-javaagent:".length());
+                    String agentLower = agentSpec.toLowerCase(Locale.ROOT);
+                    boolean isSelf = (!selfName.isEmpty() && agentLower.contains(selfName))
+                            || agentLower.contains("noc-agent-");
+                    if (!isSelf) {
+                        jvmFlags.add(raw);
+                        findings.add("jvm:javaagent");
+                    }
+                } else if (lower.startsWith("-agentlib:")
+                        || lower.startsWith("-agentpath:")
+                        || lower.startsWith("-xbootclasspath")
+                        || lower.startsWith("--patch-module")
+                        || lower.startsWith("--upgrade-module-path")
+                        || lower.startsWith("-xxaltjvm")
+                        || lower.startsWith("-djava.system.class.loader=")) {
+                    jvmFlags.add(raw);
+                    findings.add("jvm:" + raw.split("[:=]", 2)[0]);
+                }
+            }
+        }
+        if (env != null) {
+            for (String key : List.of("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")) {
+                String val = env.get(key);
+                if (val != null && !val.isBlank()) {
+                    envFlags.add(key);
+                    findings.add("env:" + key);
+                }
+            }
+        }
+        if (plugins != null) {
+            for (Map.Entry<String, ?> e : plugins.entrySet()) {
+                String key = e.getKey();
+                Object val = e.getValue();
+                if (val instanceof ILaunchPluginService p) {
+                    if (p instanceof IsolatedLaunchPlugin
+                            || isOwnLaunchPlugin(key, p)
+                            || isPlatformLaunchPlugin(key, p)) {
+                        continue;
+                    }
+                    String detail = key + "@" + p.getClass().getName();
+                    thirdPartyPlugins.add(detail);
+                    findings.add("plugin:" + key);
+                }
+            }
+        }
+        if (services != null) {
+            for (Map.Entry<String, ?> e : services.entrySet()) {
+                String key = e.getKey();
+                Object dec = e.getValue();
+                if (dec == null) continue;
+                Object svc = readObjectField(dec, "service");
+                String clsName = svc != null ? svc.getClass().getName() : dec.getClass().getName();
+                if (clsName.startsWith("net.minecraftforge.")
+                        || clsName.startsWith("cpw.mods.")
+                        || clsName.startsWith("org.spongepowered.")
+                        || clsName.startsWith("scorn.noc.")) {
+                    continue;
+                }
+                thirdPartyServices.add(key + "@" + clsName);
+                findings.add("service:" + key);
+            }
+        }
+        boolean elevated = !jvmFlags.isEmpty() || !envFlags.isEmpty()
+                || !thirdPartyPlugins.isEmpty() || !thirdPartyServices.isEmpty();
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("elevated", elevated);
+        result.put("findings", List.copyOf(findings));
+        result.put("jvmFlags", List.copyOf(jvmFlags));
+        result.put("envFlags", List.copyOf(envFlags));
+        result.put("thirdPartyPlugins", List.copyOf(thirdPartyPlugins));
+        result.put("thirdPartyServices", List.copyOf(thirdPartyServices));
+        result.put("timestampMs", System.currentTimeMillis());
+        return Collections.unmodifiableMap(result);
+    }
+
+    private static List<String> collectJvmInputArguments() {
+        List<String> combined = new ArrayList<>();
+        try {
+            List<String> mx = ManagementFactory.getRuntimeMXBean().getInputArguments();
+            if (mx != null) combined.addAll(mx);
+        } catch (Throwable ignored) {
+        }
+        try {
+            ProcessHandle.current().info().arguments().ifPresent(arr -> {
+                for (String a : arr) {
+                    if (a != null && !combined.contains(a)) {
+                        combined.add(a);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+        return combined;
+    }
+
+    /**
+     * Performs a one-time zero-load ASM scan over mod jars in {@code mods/} to build
+     * a parent->children inheritance map and static SPI/sensitive-API risk index.
+     */
+    public static int scanModsDirectoryHeaders() {
+        if (modsScanned) {
+            return 0;
+        }
+        modsScanned = true;
+        try {
+            Path modsDir = FMLPaths.MODSDIR.get();
+            if (modsDir == null || !Files.isDirectory(modsDir)) {
+                return 0;
+            }
+            Path selfJar = resolveOwnLayerJarPath();
+            Map<String, Set<String>> childrenMap = new ConcurrentHashMap<>();
+            Map<String, Set<String>> risksMap = new ConcurrentHashMap<>();
+            int scannedClasses = 0;
+            try (Stream<Path> files = Files.list(modsDir)) {
+                for (Path p : files.toList()) {
+                    if (!Files.isRegularFile(p)) continue;
+                    String fn = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                    if (!fn.endsWith(".jar")) continue;
+                    if (selfJar != null && p.toAbsolutePath().normalize().equals(selfJar)) continue;
+                    scannedClasses += scanJarHeadersAndRisks(p, childrenMap, risksMap);
+                }
+            }
+            System.getProperties().put(PROP_MOD_CHILDREN, childrenMap);
+            System.getProperties().put(PROP_MOD_RISKS, risksMap);
+            return scannedClasses;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    /**
+     * Scans a single jar via ASM {@link ClassReader} without loading or initializing any classes.
+     */
+    public static int scanJarHeadersAndRisks(
+            Path jarPath,
+            Map<String, Set<String>> parentToChildren,
+            Map<String, Set<String>> riskTagsByOwner) {
+        if (jarPath == null || !Files.isRegularFile(jarPath)) {
+            return 0;
+        }
+        int count = 0;
+        Set<String> jarSpiTags = new LinkedHashSet<>();
+        Set<String> jarClasses = new LinkedHashSet<>();
+        try (ZipInputStream zis = new ZipInputStream(Files.newInputStream(jarPath))) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                if (entry.isDirectory()) continue;
+                String entryName = entry.getName();
+                if (entryName.startsWith("META-INF/services/")) {
+                    String svc = entryName.substring("META-INF/services/".length());
+                    if (svc.startsWith("cpw.mods.modlauncher.")
+                            || "net.minecraftforge.forgespi.locating.IModLocator".equals(svc)) {
+                        jarSpiTags.add("SPI:" + svc);
+                    }
+                    continue;
+                }
+                if (!entryName.endsWith(".class")
+                        || entryName.equals("module-info.class")
+                        || entryName.startsWith("META-INF/versions/")) {
+                    continue;
+                }
+                byte[] classBytes = zis.readAllBytes();
+                if (classBytes.length < 10) continue;
+                try {
+                    Set<String> classTags = scanSingleClassHeaderAndApis(classBytes, parentToChildren);
+                    String internalName = entryName.substring(0, entryName.length() - 6);
+                    jarClasses.add(internalName);
+                    if (!classTags.isEmpty() && riskTagsByOwner != null) {
+                        recordRiskTags(riskTagsByOwner, internalName, classTags);
+                    }
+                    count++;
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (!jarSpiTags.isEmpty() && riskTagsByOwner != null) {
+            for (String internalName : jarClasses) {
+                recordRiskTags(riskTagsByOwner, internalName, jarSpiTags);
+            }
+        }
+        return count;
+    }
+
+    private static Set<String> scanSingleClassHeaderAndApis(
+            byte[] classBytes,
+            Map<String, Set<String>> parentToChildren) {
+        ClassReader cr = new ClassReader(classBytes);
+        Set<String> tags = new LinkedHashSet<>();
+        MethodVisitor mv = new MethodVisitor(Opcodes.ASM9) {
+            @Override
+            public void visitMethodInsn(int opcode, String owner, String name, String descriptor, boolean isInterface) {
+                tagApiRef(owner, name, tags);
+            }
+
+            @Override
+            public void visitFieldInsn(int opcode, String owner, String name, String descriptor) {
+                tagApiRef(owner, name, tags);
+            }
+
+            @Override
+            public void visitTypeInsn(int opcode, String type) {
+                tagApiRef(type, "", tags);
+            }
+
+            @Override
+            public void visitLdcInsn(Object value) {
+                if (value instanceof Type t) {
+                    tagApiRef(t.getInternalName(), "", tags);
+                } else if (value instanceof String s && s.length() <= 160) {
+                    if (s.contains("com.sun.tools.attach.VirtualMachine")
+                            || s.contains("defineHiddenClass")
+                            || s.contains("kernel32")) {
+                        tags.add("STR:" + s);
+                    }
+                }
+            }
+        };
+        cr.accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
+                if (name == null || parentToChildren == null) return;
+                if (superName != null && !"java/lang/Object".equals(superName)) {
+                    parentToChildren.computeIfAbsent(superName, k -> ConcurrentHashMap.newKeySet()).add(name);
+                }
+                if (interfaces != null) {
+                    for (String iface : interfaces) {
+                        if (iface != null) {
+                            parentToChildren.computeIfAbsent(iface, k -> ConcurrentHashMap.newKeySet()).add(name);
+                        }
+                    }
+                }
+                if (superName != null && (superName.startsWith("cpw/mods/modlauncher/")
+                        || superName.startsWith("net/minecraftforge/forgespi/"))) {
+                    tags.add("MODLAUNCHER_SPI");
+                }
+                if (interfaces != null) {
+                    for (String iface : interfaces) {
+                        if (iface != null && (iface.startsWith("cpw/mods/modlauncher/serviceapi/")
+                                || "net/minecraftforge/forgespi/locating/IModLocator".equals(iface)
+                                || "cpw/mods/modlauncher/api/ITransformationService".equals(iface)
+                                || "cpw/mods/modlauncher/api/ITransformer".equals(iface))) {
+                            tags.add("MODLAUNCHER_SPI");
+                        }
+                    }
+                }
+            }
+
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                return mv;
+            }
+        }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        return tags;
+    }
+
+    private static void tagApiRef(String owner, String name, Set<String> tags) {
+        if (owner == null || owner.isEmpty()) return;
+        if (owner.startsWith("com/sun/tools/attach/") || owner.startsWith("sun/tools/attach/")) {
+            tags.add("ATTACH_API");
+        } else if ("java/lang/invoke/MethodHandles$Lookup".equals(owner)
+                && ("defineHiddenClass".equals(name) || "defineClass".equals(name))) {
+            tags.add("HIDDEN_CLASS");
+        } else if (("java/lang/System".equals(owner) || "java/lang/Runtime".equals(owner))
+                && ("load".equals(name) || "loadLibrary".equals(name))) {
+            tags.add("NATIVE_LOAD");
+        } else if (owner.startsWith("jdk/internal/loader/NativeLibraries")) {
+            tags.add("NATIVE_LOAD");
+        } else if (owner.startsWith("com/sun/jna/")) {
+            tags.add("JNA");
+        } else if (owner.startsWith("javassist/")) {
+            tags.add("JAVASSIST");
+        } else if ("java/lang/instrument/Instrumentation".equals(owner)) {
+            tags.add("INSTRUMENTATION");
+        } else if ("sun/misc/Unsafe".equals(owner) || "jdk/internal/misc/Unsafe".equals(owner)) {
+            tags.add("UNSAFE");
+        }
+    }
+
+    private static void recordRiskTags(
+            Map<String, Set<String>> risksMap,
+            String internalName,
+            Set<String> tags) {
+        risksMap.computeIfAbsent(internalName, k -> ConcurrentHashMap.newKeySet()).addAll(tags);
+        int s1 = internalName.indexOf('/');
+        int s2 = s1 > 0 ? internalName.indexOf('/', s1 + 1) : -1;
+        if (s2 > 0) {
+            String pkg = internalName.substring(0, s2 + 1);
+            risksMap.computeIfAbsent(pkg, k -> ConcurrentHashMap.newKeySet()).addAll(tags);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Set<String> getStaticRiskTags(String internalName) {
+        if (internalName == null || internalName.isEmpty()) {
+            return Set.of();
+        }
+        Object raw = System.getProperties().get(PROP_MOD_RISKS);
+        if (!(raw instanceof Map<?, ?> map)) {
+            return Set.of();
+        }
+        Set<String> direct = (Set<String>) map.get(internalName);
+        if (direct != null && !direct.isEmpty()) {
+            return direct;
+        }
+        int s1 = internalName.indexOf('/');
+        int s2 = s1 > 0 ? internalName.indexOf('/', s1 + 1) : -1;
+        if (s2 > 0) {
+            Set<String> pkg = (Set<String>) map.get(internalName.substring(0, s2 + 1));
+            if (pkg != null) {
+                return pkg;
+            }
+        }
+        return Set.of();
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean isScannedSubclass(String candidateInternalName, String ancestorInternalName) {
+        if (candidateInternalName == null || ancestorInternalName == null) {
+            return false;
+        }
+        Object raw = System.getProperties().get(PROP_MOD_CHILDREN);
+        if (!(raw instanceof Map<?, ?> map)) {
+            return false;
+        }
+        Set<String> visited = new HashSet<>();
+        List<String> queue = new ArrayList<>();
+        queue.add(ancestorInternalName);
+        for (int i = 0; i < queue.size(); i++) {
+            String cur = queue.get(i);
+            Object kids = map.get(cur);
+            if (!(kids instanceof Set<?> set)) continue;
+            for (Object ko : set) {
+                if (!(ko instanceof String child)) continue;
+                if (candidateInternalName.equals(child)) {
+                    return true;
+                }
+                if (visited.add(child)) {
+                    queue.add(child);
+                }
+            }
+        }
+        return false;
+    }
+
+    private static Object readStaticField(Class<?> owner, String fieldName) {
+        try {
+            Field f = findDeclaredField(owner, fieldName);
+            sun.misc.Unsafe u = unsafe();
+            if (f == null || u == null) return null;
+            return u.getObject(u.staticFieldBase(f), u.staticFieldOffset(f));
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean putStaticField(Class<?> owner, String fieldName, Object value) {
+        try {
+            Field f = findDeclaredField(owner, fieldName);
+            sun.misc.Unsafe u = unsafe();
+            if (f == null || u == null) return false;
+            u.putObject(u.staticFieldBase(f), u.staticFieldOffset(f), value);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 

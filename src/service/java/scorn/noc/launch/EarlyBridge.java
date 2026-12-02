@@ -61,8 +61,11 @@ public final class EarlyBridge {
         if (!alreadyReady && isInitialized()) {
             logger().info("Nocturne Layer 1 initialized from {}", source);
         }
+        LaunchPipelineGuard.auditStartupEnvironment();
+        LaunchPipelineGuard.scanModsDirectoryHeaders();
         LaunchPipelineGuard.installModLauncherGuards();
         LaunchPipelineGuard.protectServiceLayerCatalog();
+        LaunchPipelineGuard.reassertLaunchOwnership();
     }
 
     static boolean isInitialized() {

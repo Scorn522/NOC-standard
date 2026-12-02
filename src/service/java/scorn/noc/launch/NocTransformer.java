@@ -4,6 +4,8 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
@@ -171,8 +173,8 @@ final class NocTransformer implements Opcodes {
         if (name != null && node.superName != null) {
             SUPER_NAME_CACHE.putIfAbsent(name, node.superName);
         }
-        if (rewriting && "net/minecraft/client/Minecraft".equals(name)) {
-            restoreClientBodies(node, firstLoad);
+        if (rewriting && CORE_RESTORE_METHODS.containsKey(name)) {
+            restoreStubbedCoreBodies(node, firstLoad, CORE_RESTORE_METHODS.get(name));
         }
         boolean downgradedAllSuper = LaunchPipelineReplay.isAllSuperTarget(name)
                 && LaunchPipelineReplay.allSuperDowngrade(node);
@@ -264,7 +266,25 @@ final class NocTransformer implements Opcodes {
         return changed;
     }
 
-    private static void restoreClientBodies(ClassNode node, byte[] firstLoad) {
+    private static final Map<String, Set<String>> CORE_RESTORE_METHODS = Map.of(
+            "net/minecraft/client/Minecraft", Set.of(
+                    "tick", "m_91398_", "runTick", "m_91383_",
+                    "setScreen", "m_91152_", "forceSetScreen", "m_91346_",
+                    "setOverlay", "m_91150_", "handleKeybinds", "m_91279_",
+                    "startAttack", "m_202354_"),
+            "net/minecraft/world/entity/LivingEntity", Set.of(
+                    "getHealth", "m_21223_", "setHealth", "m_21153_",
+                    "isAlive", "m_6084_", "isDeadOrDying", "m_21224_",
+                    "hurt", "m_6469_", "actuallyHurt", "m_6475_", "die", "m_6667_"),
+            "net/minecraft/server/level/ServerPlayer", Set.of(
+                    "tick", "m_8119_", "doTick", "m_9240_",
+                    "hurt", "m_6469_", "die", "m_6667_", "setHealth", "m_21153_"),
+            "net/minecraft/server/level/ServerLevel", Set.of(
+                    "tick", "m_8793_", "getEntities", "m_142646_", "getEntity", "m_8791_")
+    );
+
+    private static void restoreStubbedCoreBodies(ClassNode node, byte[] firstLoad, Set<String> targetMethods) {
+        if (targetMethods == null || targetMethods.isEmpty()) return;
         if (firstLoad == null) {
             firstLoad = LaunchPipelineReplay.replayPluginsOnly(node.name, Thread.currentThread().getContextClassLoader());
         }
@@ -272,21 +292,17 @@ final class NocTransformer implements Opcodes {
         ClassNode baseline = new ClassNode();
         new ClassReader(firstLoad).accept(baseline, 0);
         for (MethodNode target : node.methods) {
-            if (!(target.name.equals("tick") || target.name.equals("m_91398_")
-                    || target.name.equals("runTick") || target.name.equals("m_91383_")
-                    || target.name.equals("setScreen") || target.name.equals("m_91152_")
-                    || target.name.equals("forceSetScreen") || target.name.equals("m_91346_")
-                    || target.name.equals("setOverlay") || target.name.equals("m_91150_")
-                    || target.name.equals("handleKeybinds") || target.name.equals("m_91279_")
-                    || target.name.equals("startAttack") || target.name.equals("m_202354_"))) continue;
+            if (!targetMethods.contains(target.name)) continue;
             AbstractInsnNode first = opcode(target.instructions.getFirst(), true);
             if (first == null) continue;
             boolean stubbedVoid = first.getOpcode() == RETURN;
             boolean stubbedConstRet = false;
             if ((first.getOpcode() >= ICONST_M1 && first.getOpcode() <= ICONST_5)
-                    || first.getOpcode() == ACONST_NULL) {
+                    || first.getOpcode() == ACONST_NULL || first.getOpcode() == FCONST_0
+                    || first.getOpcode() == FCONST_1 || first.getOpcode() == FCONST_2) {
                 AbstractInsnNode second = opcode(first.getNext(), true);
-                stubbedConstRet = second != null && (second.getOpcode() == IRETURN || second.getOpcode() == ARETURN);
+                stubbedConstRet = second != null && (second.getOpcode() == IRETURN
+                        || second.getOpcode() == FRETURN || second.getOpcode() == ARETURN);
             }
             if (!stubbedVoid && !stubbedConstRet) continue;
             MethodNode original = optionalMethod(baseline, target.name, target.name, target.desc);
@@ -846,7 +862,62 @@ final class NocTransformer implements Opcodes {
                             m.instructions.set(insn, invoke(HOOKS, "guardedUnreflectSpecial",
                                     "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Method;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;"));
                             modified = true;
+                        } else if ("findGetter".equals(call.name)
+                                && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "guardedFindGetter",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;"));
+                            modified = true;
+                        } else if ("findStaticGetter".equals(call.name)
+                                && "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "guardedFindStaticGetter",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;"));
+                            modified = true;
+                        } else if ("unreflectGetter".equals(call.name)
+                                && "(Ljava/lang/reflect/Field;)Ljava/lang/invoke/MethodHandle;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "guardedUnreflectGetter",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Field;)Ljava/lang/invoke/MethodHandle;"));
+                            modified = true;
                         }
+                    } else if (call.getOpcode() == INVOKESTATIC
+                            && "java/lang/invoke/MethodHandles".equals(call.owner)
+                            && "privateLookupIn".equals(call.name)
+                            && "(Ljava/lang/Class;Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/invoke/MethodHandles$Lookup;".equals(call.desc)) {
+                        m.instructions.set(insn, invoke(HOOKS, "guardedPrivateLookupIn", call.desc));
+                        modified = true;
+                    } else if (call.getOpcode() == INVOKEVIRTUAL
+                            && ("java/lang/reflect/AccessibleObject".equals(call.owner)
+                                    || "java/lang/reflect/Field".equals(call.owner)
+                                    || "java/lang/reflect/Method".equals(call.owner)
+                                    || "java/lang/reflect/Constructor".equals(call.owner))
+                            && "setAccessible".equals(call.name)
+                            && "(Z)V".equals(call.desc)) {
+                        m.instructions.set(insn, invoke(HOOKS, "guardedSetAccessible",
+                                "(Ljava/lang/reflect/AccessibleObject;Z)V"));
+                        modified = true;
+                    } else if (call.getOpcode() == INVOKEVIRTUAL
+                            && ("java/lang/reflect/AccessibleObject".equals(call.owner)
+                                    || "java/lang/reflect/Field".equals(call.owner)
+                                    || "java/lang/reflect/Method".equals(call.owner)
+                                    || "java/lang/reflect/Constructor".equals(call.owner))
+                            && "trySetAccessible".equals(call.name)
+                            && "()Z".equals(call.desc)) {
+                        m.instructions.set(insn, invoke(HOOKS, "guardedTrySetAccessible",
+                                "(Ljava/lang/reflect/AccessibleObject;)Z"));
+                        modified = true;
+                    } else if (call.getOpcode() == INVOKEVIRTUAL
+                            && "java/lang/reflect/Field".equals(call.owner)
+                            && "get".equals(call.name)
+                            && "(Ljava/lang/Object;)Ljava/lang/Object;".equals(call.desc)) {
+                        m.instructions.set(insn, invoke(HOOKS, "guardedFieldGet",
+                                "(Ljava/lang/reflect/Field;Ljava/lang/Object;)Ljava/lang/Object;"));
+                        modified = true;
+                    } else if (call.getOpcode() == INVOKEVIRTUAL
+                            && "java/lang/reflect/Field".equals(call.owner)
+                            && "set".equals(call.name)
+                            && "(Ljava/lang/Object;Ljava/lang/Object;)V".equals(call.desc)) {
+                        m.instructions.set(insn, invoke(HOOKS, "guardedFieldSet",
+                                "(Ljava/lang/reflect/Field;Ljava/lang/Object;Ljava/lang/Object;)V"));
+                        modified = true;
                     } else if (("net/minecraftforge/eventbus/api/IEventBus".equals(call.owner)
                             || "net/minecraftforge/eventbus/EventBus".equals(call.owner))) {
                         if ("register".equals(call.name) && "(Ljava/lang/Object;)V".equals(call.desc)) {
@@ -2405,6 +2476,10 @@ final class NocTransformer implements Opcodes {
         if (internalName == null) return false;
         Boolean cached = ENTITY_HIERARCHY.get(internalName);
         if (cached != null) return cached.booleanValue();
+        if (isPreScannedSubclassOfEntity(internalName)) {
+            ENTITY_HIERARCHY.putIfAbsent(internalName, Boolean.TRUE);
+            return true;
+        }
         List<String> chain = new ArrayList<>();
         chain.add(internalName);
         String cur = superName;
@@ -2430,6 +2505,24 @@ final class NocTransformer implements Opcodes {
                 ENTITY_HIERARCHY.putIfAbsent(cls, resolved);
             }
             return resolved.booleanValue();
+        }
+        return false;
+    }
+
+    private static boolean isPreScannedSubclassOfEntity(String internalName) {
+        Object raw = System.getProperties().get("scorn.noc.launch.modChildren");
+        if (!(raw instanceof Map<?, ?> childrenMap)) return false;
+        java.util.HashSet<String> visited = new java.util.HashSet<>();
+        List<String> queue = new ArrayList<>();
+        queue.add("net/minecraft/world/entity/Entity");
+        for (int i = 0; i < queue.size(); i++) {
+            Object kids = childrenMap.get(queue.get(i));
+            if (!(kids instanceof Set<?> set)) continue;
+            for (Object ko : set) {
+                if (!(ko instanceof String child)) continue;
+                if (internalName.equals(child)) return true;
+                if (visited.add(child)) queue.add(child);
+            }
         }
         return false;
     }

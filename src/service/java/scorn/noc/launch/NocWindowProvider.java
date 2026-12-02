@@ -5,6 +5,7 @@ import cpw.mods.modlauncher.api.IModuleLayerManager;
 import java.nio.file.Path;
 import java.util.Optional;
 import java.util.ServiceLoader;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
@@ -20,6 +21,7 @@ import org.slf4j.LoggerFactory;
  */
 public final class NocWindowProvider implements ImmediateWindowProvider {
     private static final String STOCK_PROVIDER = "fmlearlywindow";
+    private static final AtomicReference<ImmediateWindowProvider> PINNED_FALLBACK = new AtomicReference<>();
     private volatile ImmediateWindowProvider fallback;
     private volatile boolean fallbackResolved;
 
@@ -43,8 +45,11 @@ public final class NocWindowProvider implements ImmediateWindowProvider {
                             .info("Nocturne Layer 1 initialized from ImmediateWindowProvider");
                 }
             }
+            LaunchPipelineGuard.auditStartupEnvironment();
+            LaunchPipelineGuard.scanModsDirectoryHeaders();
             LaunchPipelineGuard.installModLauncherGuards();
             LaunchPipelineGuard.protectServiceLayerCatalog();
+            LaunchPipelineGuard.reassertLaunchOwnership();
         } catch (Throwable ignored) {
             // FMLPaths may not be bound during speculative ServiceLoader initialization.
         }
@@ -107,13 +112,32 @@ public final class NocWindowProvider implements ImmediateWindowProvider {
     }
 
     private ImmediateWindowProvider delegate() {
-        if (fallbackResolved) {
+        ImmediateWindowProvider pinned = PINNED_FALLBACK.get();
+        if (pinned != null) {
+            if (fallback != pinned || !fallbackResolved) {
+                fallback = pinned;
+                fallbackResolved = true;
+            }
+            return pinned;
+        }
+        if (fallbackResolved && fallback != null) {
+            PINNED_FALLBACK.compareAndSet(null, fallback);
             return fallback;
         }
         synchronized (this) {
-            if (!fallbackResolved) {
-                fallback = resolveFallbackProvider();
+            pinned = PINNED_FALLBACK.get();
+            if (pinned != null) {
+                fallback = pinned;
                 fallbackResolved = true;
+                return pinned;
+            }
+            if (!fallbackResolved) {
+                ImmediateWindowProvider resolved = resolveFallbackProvider();
+                if (resolved != null && !(resolved instanceof NocWindowProvider)) {
+                    PINNED_FALLBACK.compareAndSet(null, resolved);
+                    fallback = resolved;
+                    fallbackResolved = true;
+                }
             }
             return fallback;
         }

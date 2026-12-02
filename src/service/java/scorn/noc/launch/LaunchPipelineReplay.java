@@ -3,13 +3,22 @@ package scorn.noc.launch;
 import cpw.mods.modlauncher.Launcher;
 import cpw.mods.modlauncher.serviceapi.ILaunchPluginService;
 import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.CodeSource;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
@@ -61,6 +70,8 @@ final class LaunchPipelineReplay {
 
     static final Set<String> ALL_SUPER_CLASSES = ConcurrentHashMap.newKeySet();
     private static volatile boolean published;
+    private static volatile List<Path> cachedBaselineJars;
+    private static volatile boolean baselineJarsResolved;
 
     private LaunchPipelineReplay() {}
 
@@ -81,6 +92,13 @@ final class LaunchPipelineReplay {
     static byte[] readRawResourceBytes(String internalName, ClassLoader preferredLoader) {
         if (internalName == null || internalName.isEmpty()) return null;
         String res = internalName.replace('.', '/') + ".class";
+        if (shouldPreferDiskBaseline()) {
+            byte[] baselineBytes = selectCompatibleBaselineEntry(
+                    resolveDiskBaselineJars(), res, Runtime.version().feature() + 44);
+            if (baselineBytes != null) {
+                return baselineBytes;
+            }
+        }
         ClassLoader[] loaders = new ClassLoader[]{
                 preferredLoader,
                 Thread.currentThread().getContextClassLoader(),
@@ -99,6 +117,163 @@ final class LaunchPipelineReplay {
         try (InputStream in = ClassLoader.getSystemResourceAsStream(res)) {
             if (in != null) {
                 return in.readAllBytes();
+            }
+        } catch (Throwable ignored) {
+        }
+        return selectCompatibleBaselineEntry(
+                resolveDiskBaselineJars(), res, Runtime.version().feature() + 44);
+    }
+
+    /**
+     * Selects the first clean baseline class entry from ordered jars (Forge-patched client jars
+     * first, vanilla SRG jars fallback) whose bytecode major version is compatible with the JVM.
+     */
+    static byte[] selectCompatibleBaselineEntry(List<Path> orderedJars, String entryPath, int maxMajorVersion) {
+        if (orderedJars == null || orderedJars.isEmpty() || entryPath == null || entryPath.isEmpty()) {
+            return null;
+        }
+        String normalized = entryPath.endsWith(".class") ? entryPath : entryPath.replace('.', '/') + ".class";
+        for (Path jar : orderedJars) {
+            if (jar == null || !Files.isRegularFile(jar)) continue;
+            try (ZipFile zip = new ZipFile(jar.toFile())) {
+                ZipEntry entry = zip.getEntry(normalized);
+                if (entry == null) continue;
+                try (InputStream in = zip.getInputStream(entry)) {
+                    byte[] bytes = in.readAllBytes();
+                    if (isCompatibleClassVersion(bytes, maxMajorVersion)) {
+                        return bytes;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    static boolean isCompatibleClassVersion(byte[] classBytes, int maxMajorVersion) {
+        if (classBytes == null || classBytes.length < 10) return false;
+        int magic = ((classBytes[0] & 0xFF) << 24)
+                | ((classBytes[1] & 0xFF) << 16)
+                | ((classBytes[2] & 0xFF) << 8)
+                | (classBytes[3] & 0xFF);
+        if (magic != 0xCAFEBABE) return false;
+        int major = ((classBytes[6] & 0xFF) << 8) | (classBytes[7] & 0xFF);
+        return major >= 45 && major <= maxMajorVersion;
+    }
+
+    private static boolean shouldPreferDiskBaseline() {
+        if (Boolean.getBoolean("noc.devMapped")) {
+            return false;
+        }
+        try {
+            if (Launcher.INSTANCE == null) {
+                return false;
+            }
+            var args = ProcessHandle.current().info().arguments().orElse(null);
+            if (args != null) {
+                for (int i = 0; i < args.length - 1; i++) {
+                    if ("--launchTarget".equals(args[i]) && args[i + 1] != null
+                            && args[i + 1].toLowerCase(Locale.ROOT).contains("dev")) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static List<Path> resolveDiskBaselineJars() {
+        if (baselineJarsResolved) {
+            return cachedBaselineJars != null ? cachedBaselineJars : List.of();
+        }
+        baselineJarsResolved = true;
+        try {
+            String mcVer = extractCmdFlag("--fml.mcVersion");
+            String forgeVer = extractCmdFlag("--fml.forgeVersion");
+            Path librariesRoot = locateLibrariesRoot();
+            if (librariesRoot == null || !Files.isDirectory(librariesRoot)) {
+                cachedBaselineJars = List.of();
+                return cachedBaselineJars;
+            }
+            List<Path> ordered = new ArrayList<>();
+            // 1. Prioritize Forge-patched client jar so Forge hooks/patches are preserved.
+            Path forgeBase = librariesRoot.resolve("net/minecraftforge/forge");
+            if (Files.isDirectory(forgeBase)) {
+                if (mcVer != null && forgeVer != null) {
+                    Path exact = forgeBase.resolve(mcVer + "-" + forgeVer)
+                            .resolve("forge-" + mcVer + "-" + forgeVer + "-client.jar");
+                    if (Files.isRegularFile(exact)) {
+                        ordered.add(exact);
+                    }
+                }
+                try (Stream<Path> walk = Files.walk(forgeBase, 2)) {
+                    for (Path p : walk.toList()) {
+                        String n = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                        if (Files.isRegularFile(p) && n.startsWith("forge-") && n.endsWith("-client.jar")
+                                && (mcVer == null || n.contains("-" + mcVer.toLowerCase(Locale.ROOT) + "-"))
+                                && !ordered.contains(p)) {
+                            ordered.add(p);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            // 2. Fallback to vanilla clean SRG client jar.
+            Path mcClientBase = librariesRoot.resolve("net/minecraft/client");
+            if (Files.isDirectory(mcClientBase)) {
+                try (Stream<Path> walk = Files.walk(mcClientBase, 2)) {
+                    for (Path p : walk.toList()) {
+                        String n = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                        if (Files.isRegularFile(p) && n.startsWith("client-") && n.endsWith("-srg.jar")
+                                && (mcVer == null || n.contains("-" + mcVer.toLowerCase(Locale.ROOT) + "-"))
+                                && !ordered.contains(p)) {
+                            ordered.add(p);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            cachedBaselineJars = Collections.unmodifiableList(ordered);
+            return cachedBaselineJars;
+        } catch (Throwable ignored) {
+            cachedBaselineJars = List.of();
+            return cachedBaselineJars;
+        }
+    }
+
+    private static String extractCmdFlag(String flag) {
+        try {
+            var argsOpt = ProcessHandle.current().info().arguments();
+            if (argsOpt.isPresent()) {
+                String[] args = argsOpt.get();
+                for (int i = 0; i < args.length - 1; i++) {
+                    if (flag.equals(args[i]) && args[i + 1] != null && !args[i + 1].isBlank()) {
+                        return args[i + 1];
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static Path locateLibrariesRoot() {
+        String libDir = System.getProperty("libraryDirectory");
+        if (libDir != null && !libDir.isBlank()) {
+            Path p = Path.of(libDir);
+            if (Files.isDirectory(p)) return p;
+        }
+        try {
+            CodeSource cs = Launcher.class.getProtectionDomain().getCodeSource();
+            if (cs != null && cs.getLocation() != null) {
+                Path jar = Path.of(cs.getLocation().toURI()).toAbsolutePath().normalize();
+                for (Path cur = jar.getParent(); cur != null; cur = cur.getParent()) {
+                    if ("libraries".equalsIgnoreCase(String.valueOf(cur.getFileName()))) {
+                        return cur;
+                    }
+                }
             }
         } catch (Throwable ignored) {
         }

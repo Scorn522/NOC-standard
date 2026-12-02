@@ -56,10 +56,12 @@ using GlScissorFn = void(WINAPI*)(int, int, int, int);
 using GlColorMaskFn = void(WINAPI*)(unsigned char, unsigned char, unsigned char, unsigned char);
 using GlClearColorFn = void(WINAPI*)(float, float, float, float);
 using GlClearFn = void(WINAPI*)(unsigned int);
+using WglGetProcAddressFn = PROC(WINAPI*)(LPCSTR);
 
 struct GlProcs {
     bool resolved{false};
     WglGetCurrentContextFn current_context{nullptr};
+    WglGetProcAddressFn get_proc_address{nullptr};
     GlGetIntegervFn get_integerv{nullptr};
     GlGetFloatvFn get_floatv{nullptr};
     GlGetBooleanvFn get_booleanv{nullptr};
@@ -79,6 +81,8 @@ GlProcs& resolve_gl_procs() {
         if (gl != nullptr) {
             procs.current_context = reinterpret_cast<WglGetCurrentContextFn>(
                     GetProcAddress(gl, "wglGetCurrentContext"));
+            procs.get_proc_address = reinterpret_cast<WglGetProcAddressFn>(
+                    GetProcAddress(gl, "wglGetProcAddress"));
             procs.get_integerv = reinterpret_cast<GlGetIntegervFn>(GetProcAddress(gl, "glGetIntegerv"));
             procs.get_floatv = reinterpret_cast<GlGetFloatvFn>(GetProcAddress(gl, "glGetFloatv"));
             procs.get_booleanv = reinterpret_cast<GlGetBooleanvFn>(GetProcAddress(gl, "glGetBooleanv"));
@@ -178,22 +182,21 @@ bool is_clean_swap_prologue(const unsigned char* code, std::uintptr_t mod_start,
     return true;
 }
 
-void snapshot_swap_prologue_locked(const char* dll_name, const char* fn_name) {
-    HMODULE mod = GetModuleHandleA(dll_name);
-    if (mod == nullptr) return;
-    void* fn = reinterpret_cast<void*>(GetProcAddress(mod, fn_name));
+void snapshot_prologue_addr_locked(void* fn, HMODULE mod_hint) {
     if (fn == nullptr) return;
     for (const auto& existing : swap_baselines) {
         if (existing.addr == fn) return;
     }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(fn, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT) return;
+    HMODULE mod = mod_hint != nullptr ? mod_hint : reinterpret_cast<HMODULE>(mbi.AllocationBase);
+    if (mod == nullptr) return;
     const auto base = reinterpret_cast<std::uintptr_t>(mod);
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage == 0) return;
     const std::uintptr_t mod_end = base + nt->OptionalHeader.SizeOfImage;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(fn, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT) return;
     const auto* code = reinterpret_cast<const unsigned char*>(fn);
     if (!is_clean_swap_prologue(code, base, mod_end)) return;
     SwapPrologueBaseline entry{};
@@ -202,6 +205,38 @@ void snapshot_swap_prologue_locked(const char* dll_name, const char* fn_name) {
     entry.mod_end = mod_end;
     std::memcpy(entry.bytes, code, sizeof(entry.bytes));
     swap_baselines.push_back(entry);
+}
+
+void snapshot_swap_prologue_locked(const char* dll_name, const char* fn_name) {
+    HMODULE mod = GetModuleHandleA(dll_name);
+    if (mod == nullptr) return;
+    void* fn = reinterpret_cast<void*>(GetProcAddress(mod, fn_name));
+    snapshot_prologue_addr_locked(fn, mod);
+}
+
+std::atomic<bool> icd_procs_sampled{false};
+
+void sample_icd_gl_prologues_locked() {
+    if (icd_procs_sampled.load(std::memory_order_acquire)) {
+        return;
+    }
+    auto& gl = resolve_gl_procs();
+    if (gl.current_context == nullptr || gl.current_context() == nullptr || gl.get_proc_address == nullptr) {
+        return;
+    }
+    static constexpr const char* kIcdProcs[] = {
+            "glDrawArraysInstanced",
+            "glDrawElementsInstanced",
+            "glMultiDrawElements",
+    };
+    for (const char* proc_name : kIcdProcs) {
+        PROC proc = gl.get_proc_address(proc_name);
+        const auto addr = reinterpret_cast<std::uintptr_t>(proc);
+        if (addr > 4ULL && addr != static_cast<std::uintptr_t>(-1)) {
+            snapshot_prologue_addr_locked(reinterpret_cast<void*>(proc), nullptr);
+        }
+    }
+    icd_procs_sampled.store(true, std::memory_order_release);
 }
 
 void repair_patched_slots_locked() {
@@ -331,10 +366,12 @@ BOOL WINAPI hooked_swap_buffers(HDC hdc) {
     if (overlay_enabled.load(std::memory_order_acquire) && (flags & 1U) != 0U) {
         draw_native_hud_reticle(flags);
     }
-    if ((flags & 2U) != 0U || (drawn % 180ULL) == 0ULL) {
+    if (!icd_procs_sampled.load(std::memory_order_acquire)
+            || (flags & 2U) != 0U || (drawn % 180ULL) == 0ULL) {
         std::unique_lock<std::mutex> lock(overlay_mutex, std::try_to_lock);
         if (lock.owns_lock() && overlay_enabled.load(std::memory_order_acquire)
                 && !overlay_shutting_down.load(std::memory_order_acquire)) {
+            sample_icd_gl_prologues_locked();
             repair_patched_slots_locked();
         }
     }

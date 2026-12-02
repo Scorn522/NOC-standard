@@ -696,4 +696,17 @@ final class NativeBridge {
         }
         return new Class<?>[0];
     }
+
+    static int reassertStandardLaunchOwnership() {
+        var ops = claimStandardRuntimeOps();
+        if (ops != null) {
+            Integer res = ops.apply(new Object[]{4});
+            return res != null ? res.intValue() : 0;
+        }
+        Object fn = System.getProperties().get("scorn.noc.launch.reassertFn");
+        if (fn instanceof java.util.function.IntSupplier supplier) {
+            return supplier.getAsInt();
+        }
+        return 0;
+    }
 }

@@ -1149,6 +1149,9 @@ public final class CombatHooks {
         String name = recv.getName();
         return name.startsWith("scorn.noc.")
                 || name.startsWith("net.minecraft.world.entity.")
+                || "net.minecraft.server.level.ServerLevel".equals(name)
+                || "net.minecraft.world.level.entity.PersistentEntitySectionManager".equals(name)
+                || "net.minecraft.world.level.entity.LevelEntityGetterAdapter".equals(name)
                 || "net.minecraft.server.level.ServerPlayer".equals(name)
                 || "net.minecraft.server.MinecraftServer".equals(name)
                 || name.startsWith("net.minecraft.client.player.")
@@ -1167,6 +1170,8 @@ public final class CombatHooks {
         return isProtectedSystemMetaClass(cls)
                 || cls.startsWith("cpw.mods.modlauncher.")
                 || "net.minecraftforge.fml.loading.ModDirTransformerDiscoverer".equals(cls)
+                || "net.minecraftforge.fml.loading.ImmediateWindowHandler".equals(cls)
+                || "net.minecraftforge.fml.loading.ImmediateWindowProvider".equals(cls)
                 || "java.lang.module.Configuration".equals(cls);
     }
 
@@ -1197,7 +1202,13 @@ public final class CombatHooks {
                 || "items".equals(fieldName) || "f_35974_".equals(fieldName)
                 || "armor".equals(fieldName) || "f_35975_".equals(fieldName)
                 || "offhand".equals(fieldName) || "f_35976_".equals(fieldName)
-                || "screen".equals(fieldName) || "f_91080_".equals(fieldName);
+                || "screen".equals(fieldName) || "f_91080_".equals(fieldName)
+                || "entityManager".equals(fieldName) || "f_143244_".equals(fieldName)
+                || "entityTickList".equals(fieldName) || "f_143243_".equals(fieldName)
+                || "visibleEntityStorage".equals(fieldName) || "f_157494_".equals(fieldName)
+                || "sectionStorage".equals(fieldName) || "f_157495_".equals(fieldName) || "f_156941_".equals(fieldName)
+                || "entityGetter".equals(fieldName) || "f_157496_".equals(fieldName)
+                || "visibleEntities".equals(fieldName) || "f_156940_".equals(fieldName);
     }
 
     private static java.lang.invoke.MethodHandle wrapGuardedSetterHandle(Class<?> recv, java.lang.invoke.MethodHandle setter) {
@@ -1457,6 +1468,135 @@ public final class CombatHooks {
             throw new IllegalAccessException("Nocturne unreflectSpecial access denied");
         }
         return lk.unreflectSpecial(m, specialCaller);
+    }
+
+    public static java.lang.invoke.MethodHandles.Lookup guardedPrivateLookupIn(
+            Class<?> target, java.lang.invoke.MethodHandles.Lookup caller)
+            throws IllegalAccessException {
+        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(target)) {
+            mark("stealth.private_lookup_blocked");
+            reportGuardTriggerIfCombat("mh.privateLookupIn", target != null && target.getName().startsWith("scorn.noc."));
+            throw new IllegalAccessException("Nocturne privateLookupIn access denied");
+        }
+        return java.lang.invoke.MethodHandles.privateLookupIn(target, caller);
+    }
+
+    public static java.lang.invoke.MethodHandle guardedFindGetter(
+            java.lang.invoke.MethodHandles.Lookup lk, Class<?> recv, String name, Class<?> type)
+            throws NoSuchFieldException, IllegalAccessException {
+        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(recv)) {
+            mark("stealth.getter_handle_blocked");
+            reportGuardTriggerIfCombat("mh.findGetter", recv != null && recv.getName().startsWith("scorn.noc."));
+            throw new IllegalAccessException("Nocturne MethodHandle getter access denied");
+        }
+        return lk.findGetter(recv, name, type);
+    }
+
+    public static java.lang.invoke.MethodHandle guardedFindStaticGetter(
+            java.lang.invoke.MethodHandles.Lookup lk, Class<?> recv, String name, Class<?> type)
+            throws NoSuchFieldException, IllegalAccessException {
+        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(recv)) {
+            mark("stealth.static_getter_handle_blocked");
+            reportGuardTriggerIfCombat("mh.findStaticGetter", recv != null && recv.getName().startsWith("scorn.noc."));
+            throw new IllegalAccessException("Nocturne static MethodHandle getter access denied");
+        }
+        return lk.findStaticGetter(recv, name, type);
+    }
+
+    public static java.lang.invoke.MethodHandle guardedUnreflectGetter(
+            java.lang.invoke.MethodHandles.Lookup lk, java.lang.reflect.Field f)
+            throws IllegalAccessException {
+        Class<?> recv = f == null ? null : f.getDeclaringClass();
+        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(recv)) {
+            mark("stealth.getter_handle_blocked");
+            reportGuardTriggerIfCombat("mh.unreflectGetter", recv != null && recv.getName().startsWith("scorn.noc."));
+            throw new IllegalAccessException("Nocturne MethodHandle unreflectGetter denied");
+        }
+        return lk.unreflectGetter(f);
+    }
+
+    private static boolean isProtectedStorageField(Class<?> recv, String name) {
+        if (recv == null || name == null) return false;
+        String cls = recv.getName();
+        if (!"net.minecraft.world.level.entity.PersistentEntitySectionManager".equals(cls)
+                && !"net.minecraft.world.level.entity.LevelEntityGetterAdapter".equals(cls)
+                && !"net.minecraft.server.level.ServerLevel".equals(cls)) {
+            return false;
+        }
+        return "entityGetter".equals(name) || "f_157496_".equals(name)
+                || "visibleEntityStorage".equals(name) || "f_157494_".equals(name)
+                || "visibleEntities".equals(name) || "f_156940_".equals(name)
+                || "sectionStorage".equals(name) || "f_157495_".equals(name) || "f_156941_".equals(name)
+                || "entityManager".equals(name) || "f_143244_".equals(name)
+                || "entityTickList".equals(name) || "f_143243_".equals(name);
+    }
+
+    public static void guardedSetAccessible(java.lang.reflect.AccessibleObject ao, boolean flag) {
+        if (flag && ao != null) {
+            if (StealthEscalation.isCallerDisarmed()) {
+                mark("stealth.reflect_set_accessible_blocked");
+                throw new SecurityException("Nocturne reflection access denied");
+            }
+            if (ao instanceof java.lang.reflect.Member m) {
+                Class<?> decl = m.getDeclaringClass();
+                if (isProtectedInternalLookupClass(decl) || isProtectedStorageField(decl, m.getName())) {
+                    mark("stealth.reflect_set_accessible_blocked");
+                    reportGuardTriggerIfCombat("reflect.setAccessible",
+                            decl != null && decl.getName().startsWith("scorn.noc."));
+                    throw new SecurityException("Nocturne reflection access denied: "
+                            + (decl != null ? decl.getName() : "unknown"));
+                }
+            }
+        }
+        ao.setAccessible(flag);
+    }
+
+    public static boolean guardedTrySetAccessible(java.lang.reflect.AccessibleObject ao) {
+        if (ao != null) {
+            if (StealthEscalation.isCallerDisarmed()) {
+                mark("stealth.reflect_set_accessible_blocked");
+                return false;
+            }
+            if (ao instanceof java.lang.reflect.Member m) {
+                Class<?> decl = m.getDeclaringClass();
+                if (isProtectedInternalLookupClass(decl) || isProtectedStorageField(decl, m.getName())) {
+                    mark("stealth.reflect_set_accessible_blocked");
+                    reportGuardTriggerIfCombat("reflect.trySetAccessible",
+                            decl != null && decl.getName().startsWith("scorn.noc."));
+                    return false;
+                }
+            }
+        }
+        return ao != null && ao.trySetAccessible();
+    }
+
+    public static Object guardedFieldGet(java.lang.reflect.Field f, Object target)
+            throws IllegalAccessException {
+        if (f != null) {
+            Class<?> decl = f.getDeclaringClass();
+            if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(decl)) {
+                mark("stealth.reflect_field_get_blocked");
+                reportGuardTriggerIfCombat("reflect.fieldGet", decl != null && decl.getName().startsWith("scorn.noc."));
+                throw new IllegalAccessException("Nocturne Field.get denied");
+            }
+        }
+        return f.get(target);
+    }
+
+    public static void guardedFieldSet(java.lang.reflect.Field f, Object target, Object value)
+            throws IllegalAccessException {
+        if (f != null) {
+            Class<?> decl = f.getDeclaringClass();
+            if (StealthEscalation.isCallerDisarmed()
+                    || isProtectedInternalLookupClass(decl)
+                    || isProtectedStorageField(decl, f.getName())
+                    || blockSetterWrite(target)) {
+                mark("stealth.reflect_field_set_blocked");
+                reportGuardTriggerIfCombat("reflect.fieldSet", decl != null && decl.getName().startsWith("scorn.noc."));
+                throw new IllegalAccessException("Nocturne Field.set denied");
+            }
+        }
+        f.set(target, value);
     }
 
     public static void guardForeignThreadStart(Thread thread) {
