@@ -38,6 +38,9 @@ std::array<SyscallEntry, kSyscallCount> table = {{
     {"NtQuerySystemInformation", -1, 0},
     {"NtTerminateProcess", -1, 0},
     {"NtOpenThread", -1, 0},
+    {"NtAllocateVirtualMemory", -1, 0},
+    {"NtCreateThreadEx", -1, 0},
+    {"NtQueueApcThread", -1, 0},
 }};
 
 std::uintptr_t void_stub_addr{0};
@@ -433,6 +436,48 @@ LONG nt_open_thread(PHANDLE thread_handle, ACCESS_MASK desired_access,
     auto fn = reinterpret_cast<Fn>(stub_address(SyscallId::NtOpenThread));
     if (fn == nullptr) fn = fallback_ntdll<Fn>("NtOpenThread");
     return fn != nullptr ? fn(thread_handle, desired_access, object_attributes, client_id)
+                         : static_cast<LONG>(0xC0000002L);
+}
+
+LONG nt_write_virtual_memory(HANDLE process, PVOID base_address, PVOID buffer,
+        SIZE_T bytes_to_write, PSIZE_T bytes_written) {
+    using Fn = LONG(NTAPI*)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
+    auto fn = reinterpret_cast<Fn>(stub_address(SyscallId::NtWriteVirtualMemory));
+    if (fn == nullptr) fn = fallback_ntdll<Fn>("NtWriteVirtualMemory");
+    return fn != nullptr ? fn(process, base_address, buffer, bytes_to_write, bytes_written)
+                         : static_cast<LONG>(0xC0000002L);
+}
+
+LONG nt_allocate_virtual_memory(HANDLE process, PVOID* base_address, ULONG_PTR zero_bits,
+        PSIZE_T region_size, ULONG allocation_type, ULONG protect) {
+    using Fn = LONG(NTAPI*)(HANDLE, PVOID*, ULONG_PTR, PSIZE_T, ULONG, ULONG);
+    auto fn = reinterpret_cast<Fn>(stub_address(SyscallId::NtAllocateVirtualMemory));
+    if (fn == nullptr) fn = fallback_ntdll<Fn>("NtAllocateVirtualMemory");
+    return fn != nullptr
+            ? fn(process, base_address, zero_bits, region_size, allocation_type, protect)
+            : static_cast<LONG>(0xC0000002L);
+}
+
+LONG nt_create_thread_ex(PHANDLE thread_handle, ACCESS_MASK desired_access, PVOID object_attributes,
+        HANDLE process_handle, PVOID start_routine, PVOID argument, ULONG create_flags,
+        SIZE_T zero_bits, SIZE_T stack_size, SIZE_T maximum_stack_size, PVOID attribute_list) {
+    using Fn = LONG(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, HANDLE, PVOID, PVOID,
+            ULONG, SIZE_T, SIZE_T, SIZE_T, PVOID);
+    auto fn = reinterpret_cast<Fn>(stub_address(SyscallId::NtCreateThreadEx));
+    if (fn == nullptr) fn = fallback_ntdll<Fn>("NtCreateThreadEx");
+    return fn != nullptr
+            ? fn(thread_handle, desired_access, object_attributes, process_handle,
+                    start_routine, argument, create_flags, zero_bits, stack_size,
+                    maximum_stack_size, attribute_list)
+            : static_cast<LONG>(0xC0000002L);
+}
+
+LONG nt_queue_apc_thread(HANDLE thread_handle, PVOID apc_routine,
+        PVOID apc_arg1, PVOID apc_arg2, PVOID apc_arg3) {
+    using Fn = LONG(NTAPI*)(HANDLE, PVOID, PVOID, PVOID, PVOID);
+    auto fn = reinterpret_cast<Fn>(stub_address(SyscallId::NtQueueApcThread));
+    if (fn == nullptr) fn = fallback_ntdll<Fn>("NtQueueApcThread");
+    return fn != nullptr ? fn(thread_handle, apc_routine, apc_arg1, apc_arg2, apc_arg3)
                          : static_cast<LONG>(0xC0000002L);
 }
 

@@ -17,7 +17,10 @@ enum class SyscallId : std::uint8_t {
     NtQuerySystemInformation = 7,
     NtTerminateProcess = 8,
     NtOpenThread = 9,
-    Count = 10
+    NtAllocateVirtualMemory = 10,
+    NtCreateThreadEx = 11,
+    NtQueueApcThread = 12,
+    Count = 13
 };
 
 // Initializes clean KnownDlls / disk ntdll.dll SSN table and W^X-protected direct syscall stub page.
@@ -45,6 +48,15 @@ LONG nt_set_context_thread(HANDLE thread, PCONTEXT context);
 LONG nt_terminate_process(HANDLE process, LONG exit_status);
 LONG nt_open_thread(PHANDLE thread_handle, ACCESS_MASK desired_access,
         PVOID object_attributes, PVOID client_id);
+LONG nt_write_virtual_memory(HANDLE process, PVOID base_address, PVOID buffer,
+        SIZE_T bytes_to_write, PSIZE_T bytes_written);
+LONG nt_allocate_virtual_memory(HANDLE process, PVOID* base_address, ULONG_PTR zero_bits,
+        PSIZE_T region_size, ULONG allocation_type, ULONG protect);
+LONG nt_create_thread_ex(PHANDLE thread_handle, ACCESS_MASK desired_access, PVOID object_attributes,
+        HANDLE process_handle, PVOID start_routine, PVOID argument, ULONG create_flags,
+        SIZE_T zero_bits, SIZE_T stack_size, SIZE_T maximum_stack_size, PVOID attribute_list);
+LONG nt_queue_apc_thread(HANDLE thread_handle, PVOID apc_routine,
+        PVOID apc_arg1, PVOID apc_arg2, PVOID apc_arg3);
 
 // Emits or reuses an RX x64 HotSpot leaf stub returning int32/bool (mov eax, imm32; ret) or float zero (xorps xmm0, xmm0; ret).
 std::uintptr_t acquire_leaf_int_stub(std::int32_t value);

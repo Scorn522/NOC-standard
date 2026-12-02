@@ -36,6 +36,8 @@ struct WinGuardMetrics {
     std::uint32_t private_pe_clone_count{0};
     std::uint32_t direct_env_var_mask{0};
     std::uint32_t direct_env_suspect_mask{0};
+    std::uint32_t blocked_dll_loads{0};
+    std::uint32_t blocked_injections{0};
 };
 
 // Marks the current thread as authorized for noc_core's own self-healing or DR arming syscalls.

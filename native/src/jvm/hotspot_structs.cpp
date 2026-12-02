@@ -65,7 +65,9 @@ std::mutex shadow_mutex;
 jvmtiInterface_1 private_jvmti_iface{};
 std::atomic<bool> private_iface_ready{false};
 const jvmtiInterface_1* baseline_jvmti_iface = nullptr;
-jvmtiInterface_1 shadow_jvmti_table{};
+jvmtiInterface_1 shadow_jvmti_table_fallback{};
+jvmtiInterface_1* shadow_jvmti_table_ptr = &shadow_jvmti_table_fallback;
+void* shadow_jvmti_page = nullptr;
 jvmtiInterface_1 shadow_jvmti_baseline{};
 std::atomic<bool> shadow_table_ready{false};
 
@@ -81,7 +83,48 @@ ShadowEnvSlot shadow_env_slots[kMaxShadowEnvs]{};
 
 bool is_shadow_jvmti_table_ptr(std::uintptr_t ptr) {
     return shadow_table_ready.load(std::memory_order_acquire)
-            && ptr == reinterpret_cast<std::uintptr_t>(&shadow_jvmti_table);
+            && ptr == reinterpret_cast<std::uintptr_t>(shadow_jvmti_table_ptr);
+}
+
+void set_shadow_page_protection(DWORD protect) {
+    if (shadow_jvmti_page == nullptr) return;
+    noc::platform::ScopedSelfProtect auth;
+    PVOID prot_base = shadow_jvmti_page;
+    SIZE_T prot_sz = 0x1000;
+    ULONG old_prot = 0;
+    if (noc::direct_syscall::ready()) {
+        noc::direct_syscall::nt_protect_virtual_memory(
+                GetCurrentProcess(), &prot_base, &prot_sz, protect, &old_prot);
+    } else {
+        DWORD old_w = 0;
+        VirtualProtect(shadow_jvmti_page, 0x1000, protect, &old_w);
+    }
+}
+
+bool is_protected_jvmti_thread_name(const char* name) {
+    if (name == nullptr || name[0] == '\0') return false;
+    return _strnicmp(name, "Nocturne", 8) == 0
+            || _strnicmp(name, "noc-", 4) == 0
+            || std::strcmp(name, "main") == 0
+            || std::strcmp(name, "Render thread") == 0
+            || std::strcmp(name, "Server thread") == 0
+            || _strnicmp(name, "Watchdog", 8) == 0;
+}
+
+bool is_protected_jvmti_thread(jvmtiEnv* env, jthread thread) {
+    if (env == nullptr || thread == nullptr || baseline_jvmti_iface == nullptr
+            || baseline_jvmti_iface->GetThreadInfo == nullptr) {
+        return false;
+    }
+    jvmtiThreadInfo info{};
+    if (baseline_jvmti_iface->GetThreadInfo(env, thread, &info) != JVMTI_ERROR_NONE) {
+        return false;
+    }
+    const bool match = is_protected_jvmti_thread_name(info.name);
+    if (info.name != nullptr && baseline_jvmti_iface->Deallocate != nullptr) {
+        baseline_jvmti_iface->Deallocate(env, reinterpret_cast<unsigned char*>(info.name));
+    }
+    return match;
 }
 
 ShadowEnvSlot* find_or_alloc_shadow_slot_locked(jvmtiEnv* env) {
@@ -176,6 +219,13 @@ jvmtiError JNICALL shadow_add_capabilities(jvmtiEnv* env, const jvmtiCapabilitie
     jvmtiCapabilities forward = *capabilities_ptr;
     forward.can_retransform_classes = 0;
     forward.can_redefine_classes = 0;
+    forward.can_generate_all_class_hook_events = 0;
+    forward.can_generate_native_method_bind_events = 0;
+    forward.can_generate_breakpoint_events = 0;
+    forward.can_suspend = 0;
+    forward.can_signal_thread = 0;
+    forward.can_pop_frame = 0;
+    forward.can_force_early_return = 0;
     bool any_other = false;
     const auto* raw = reinterpret_cast<const unsigned char*>(&forward);
     for (std::size_t i = 0; i < sizeof(forward); ++i) {
@@ -214,16 +264,98 @@ jvmtiError JNICALL shadow_set_event_callbacks(jvmtiEnv* env, const jvmtiEventCal
             static_cast<std::size_t>(size_of_callbacks), sizeof(sanitized));
     std::memcpy(&sanitized, callbacks, copy_bytes);
     sanitized.ClassFileLoadHook = nullptr;
+    sanitized.NativeMethodBind = nullptr;
+    sanitized.Breakpoint = nullptr;
+    sanitized.SingleStep = nullptr;
+    sanitized.MethodEntry = nullptr;
+    sanitized.FramePop = nullptr;
+    sanitized.FieldModification = nullptr;
+    sanitized.FieldAccess = nullptr;
+    sanitized.VMDeath = nullptr;
     return baseline_jvmti_iface->SetEventCallbacks(env, &sanitized, static_cast<jint>(copy_bytes));
 }
 
 jvmtiError JNICALL shadow_set_event_notification_mode(jvmtiEnv* env, jvmtiEventMode mode,
         jvmtiEvent event_type, jthread event_thread, ...) {
     if (baseline_jvmti_iface == nullptr) return JVMTI_ERROR_INTERNAL;
-    if (event_type == JVMTI_EVENT_CLASS_FILE_LOAD_HOOK && mode == JVMTI_ENABLE) {
+    if (mode == JVMTI_ENABLE && (event_type == JVMTI_EVENT_CLASS_FILE_LOAD_HOOK
+            || event_type == JVMTI_EVENT_NATIVE_METHOD_BIND
+            || event_type == JVMTI_EVENT_BREAKPOINT
+            || event_type == JVMTI_EVENT_SINGLE_STEP
+            || event_type == JVMTI_EVENT_METHOD_ENTRY
+            || event_type == JVMTI_EVENT_FRAME_POP
+            || event_type == JVMTI_EVENT_FIELD_MODIFICATION
+            || event_type == JVMTI_EVENT_FIELD_ACCESS
+            || event_type == JVMTI_EVENT_VM_DEATH)) {
         return JVMTI_ERROR_NONE;
     }
     return baseline_jvmti_iface->SetEventNotificationMode(env, mode, event_type, event_thread);
+}
+
+jvmtiError JNICALL shadow_stop_thread(jvmtiEnv* env, jthread thread, jobject exception) {
+    if (baseline_jvmti_iface == nullptr) return JVMTI_ERROR_INTERNAL;
+    if (is_protected_jvmti_thread(env, thread)) {
+        return JVMTI_ERROR_NONE;
+    }
+    return baseline_jvmti_iface->StopThread(env, thread, exception);
+}
+
+jvmtiError JNICALL shadow_suspend_thread(jvmtiEnv* env, jthread thread) {
+    if (baseline_jvmti_iface == nullptr) return JVMTI_ERROR_INTERNAL;
+    if (is_protected_jvmti_thread(env, thread)) {
+        return JVMTI_ERROR_NONE;
+    }
+    return baseline_jvmti_iface->SuspendThread(env, thread);
+}
+
+jvmtiError JNICALL shadow_suspend_thread_list(jvmtiEnv* env, jint request_count,
+        const jthread* request_list, jvmtiError* results) {
+    if (baseline_jvmti_iface == nullptr) return JVMTI_ERROR_INTERNAL;
+    if (request_count < 0) return JVMTI_ERROR_ILLEGAL_ARGUMENT;
+    if (request_count == 0) return JVMTI_ERROR_NONE;
+    if (request_list == nullptr || results == nullptr) return JVMTI_ERROR_NULL_POINTER;
+    std::vector<jthread> filtered;
+    std::vector<jint> filtered_indices;
+    filtered.reserve(static_cast<std::size_t>(request_count));
+    filtered_indices.reserve(static_cast<std::size_t>(request_count));
+    for (jint i = 0; i < request_count; ++i) {
+        if (is_protected_jvmti_thread(env, request_list[i])) {
+            results[i] = JVMTI_ERROR_NONE;
+        } else {
+            filtered.push_back(request_list[i]);
+            filtered_indices.push_back(i);
+        }
+    }
+    if (filtered.empty()) {
+        return JVMTI_ERROR_NONE;
+    }
+    std::vector<jvmtiError> sub_results(filtered.size(), JVMTI_ERROR_NONE);
+    const jvmtiError err = baseline_jvmti_iface->SuspendThreadList(
+            env, static_cast<jint>(filtered.size()), filtered.data(), sub_results.data());
+    for (std::size_t i = 0; i < filtered_indices.size(); ++i) {
+        results[filtered_indices[i]] = sub_results[i];
+    }
+    return err;
+}
+
+jvmtiError JNICALL shadow_set_breakpoint(jvmtiEnv*, jmethodID, jlocation) {
+    return JVMTI_ERROR_NONE;
+}
+
+jvmtiError JNICALL shadow_add_to_bootstrap_search(jvmtiEnv*, const char*) {
+    return JVMTI_ERROR_NONE;
+}
+
+jvmtiError JNICALL shadow_add_to_system_search(jvmtiEnv*, const char*) {
+    return JVMTI_ERROR_NONE;
+}
+
+jvmtiError JNICALL shadow_set_native_method_prefix(jvmtiEnv*, const char*) {
+    return JVMTI_ERROR_NONE;
+}
+
+jvmtiError JNICALL shadow_set_native_method_prefixes(jvmtiEnv*, jint, char**) {
+    return JVMTI_ERROR_NONE;
 }
 
 jvmtiError JNICALL shadow_retransform_classes(jvmtiEnv* env, jint class_count, const jclass* classes) {
@@ -309,16 +441,34 @@ void init_shadow_jvmti_table() {
     std::memcpy(&private_jvmti_iface, baseline_jvmti_table, sizeof(jvmtiInterface_1));
     private_iface_ready.store(true, std::memory_order_release);
     baseline_jvmti_iface = &private_jvmti_iface;
-    std::memcpy(&shadow_jvmti_table, baseline_jvmti_iface, sizeof(jvmtiInterface_1));
-    shadow_jvmti_table.GetCapabilities = shadow_get_capabilities;
-    shadow_jvmti_table.AddCapabilities = shadow_add_capabilities;
-    shadow_jvmti_table.RelinquishCapabilities = shadow_relinquish_capabilities;
-    shadow_jvmti_table.SetEventCallbacks = shadow_set_event_callbacks;
-    shadow_jvmti_table.SetEventNotificationMode = shadow_set_event_notification_mode;
-    shadow_jvmti_table.RetransformClasses = shadow_retransform_classes;
-    shadow_jvmti_table.RedefineClasses = shadow_redefine_classes;
-    shadow_jvmti_table.DisposeEnvironment = shadow_dispose_environment;
-    std::memcpy(&shadow_jvmti_baseline, &shadow_jvmti_table, sizeof(jvmtiInterface_1));
+
+    void* page = VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (page != nullptr) {
+        shadow_jvmti_page = page;
+        shadow_jvmti_table_ptr = reinterpret_cast<jvmtiInterface_1*>(page);
+    } else {
+        shadow_jvmti_table_ptr = &shadow_jvmti_table_fallback;
+    }
+
+    std::memcpy(shadow_jvmti_table_ptr, baseline_jvmti_iface, sizeof(jvmtiInterface_1));
+    shadow_jvmti_table_ptr->GetCapabilities = shadow_get_capabilities;
+    shadow_jvmti_table_ptr->AddCapabilities = shadow_add_capabilities;
+    shadow_jvmti_table_ptr->RelinquishCapabilities = shadow_relinquish_capabilities;
+    shadow_jvmti_table_ptr->SetEventCallbacks = shadow_set_event_callbacks;
+    shadow_jvmti_table_ptr->SetEventNotificationMode = shadow_set_event_notification_mode;
+    shadow_jvmti_table_ptr->RetransformClasses = shadow_retransform_classes;
+    shadow_jvmti_table_ptr->RedefineClasses = shadow_redefine_classes;
+    shadow_jvmti_table_ptr->DisposeEnvironment = shadow_dispose_environment;
+    shadow_jvmti_table_ptr->StopThread = shadow_stop_thread;
+    shadow_jvmti_table_ptr->SuspendThread = shadow_suspend_thread;
+    shadow_jvmti_table_ptr->SuspendThreadList = shadow_suspend_thread_list;
+    shadow_jvmti_table_ptr->SetBreakpoint = shadow_set_breakpoint;
+    shadow_jvmti_table_ptr->AddToBootstrapClassLoaderSearch = shadow_add_to_bootstrap_search;
+    shadow_jvmti_table_ptr->AddToSystemClassLoaderSearch = shadow_add_to_system_search;
+    shadow_jvmti_table_ptr->SetNativeMethodPrefix = shadow_set_native_method_prefix;
+    shadow_jvmti_table_ptr->SetNativeMethodPrefixes = shadow_set_native_method_prefixes;
+    std::memcpy(&shadow_jvmti_baseline, shadow_jvmti_table_ptr, sizeof(jvmtiInterface_1));
+    set_shadow_page_protection(PAGE_READONLY);
     shadow_table_ready.store(true, std::memory_order_release);
 }
 
@@ -1128,7 +1278,7 @@ std::uint32_t walk_env_chain(jvmtiEnv* start, jvmtiEnv* primary_env, jvmtiEnv* w
                     && is_writable_range(cur_addr, sizeof(void*))) {
                 InterlockedExchangePointer(
                         reinterpret_cast<PVOID volatile*>(cursor),
-                        reinterpret_cast<PVOID>(&shadow_jvmti_table));
+                        reinterpret_cast<PVOID>(shadow_jvmti_table_ptr));
                 if (shadowed_out != nullptr) ++(*shadowed_out);
             }
         }
@@ -1334,29 +1484,22 @@ void verify_dispatch_and_prologues(jvmtiEnv* primary_env, JNIEnv* jni) {
                 &jvmti_tamper, &unhealed_dispatch);
 
         if (shadow_table_ready.load(std::memory_order_acquire)) {
-            struct ShadowSlotCheck {
-                void** cur;
-                void* expected;
-            };
-            ShadowSlotCheck slots[8] = {
-                {reinterpret_cast<void**>(&shadow_jvmti_table.GetCapabilities), reinterpret_cast<void*>(shadow_jvmti_baseline.GetCapabilities)},
-                {reinterpret_cast<void**>(&shadow_jvmti_table.AddCapabilities), reinterpret_cast<void*>(shadow_jvmti_baseline.AddCapabilities)},
-                {reinterpret_cast<void**>(&shadow_jvmti_table.RelinquishCapabilities), reinterpret_cast<void*>(shadow_jvmti_baseline.RelinquishCapabilities)},
-                {reinterpret_cast<void**>(&shadow_jvmti_table.SetEventCallbacks), reinterpret_cast<void*>(shadow_jvmti_baseline.SetEventCallbacks)},
-                {reinterpret_cast<void**>(&shadow_jvmti_table.SetEventNotificationMode), reinterpret_cast<void*>(shadow_jvmti_baseline.SetEventNotificationMode)},
-                {reinterpret_cast<void**>(&shadow_jvmti_table.RetransformClasses), reinterpret_cast<void*>(shadow_jvmti_baseline.RetransformClasses)},
-                {reinterpret_cast<void**>(&shadow_jvmti_table.RedefineClasses), reinterpret_cast<void*>(shadow_jvmti_baseline.RedefineClasses)},
-                {reinterpret_cast<void**>(&shadow_jvmti_table.DisposeEnvironment), reinterpret_cast<void*>(shadow_jvmti_baseline.DisposeEnvironment)},
-            };
-            for (const auto& sc : slots) {
-                if (*sc.cur != sc.expected) {
-                    ++jvmti_tamper;
-                    if (should_heal) {
-                        *sc.cur = sc.expected;
-                        ++metrics.shadow_table_heals;
-                    } else {
-                        ++unhealed_dispatch;
-                    }
+            if (shadow_jvmti_page != nullptr) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (VirtualQuery(shadow_jvmti_page, &mbi, sizeof(mbi)) == sizeof(mbi)
+                        && (mbi.Protect & 0xFFU) != PAGE_READONLY) {
+                    set_shadow_page_protection(PAGE_READONLY);
+                }
+            }
+            if (std::memcmp(shadow_jvmti_table_ptr, &shadow_jvmti_baseline, sizeof(jvmtiInterface_1)) != 0) {
+                ++jvmti_tamper;
+                if (should_heal) {
+                    set_shadow_page_protection(PAGE_READWRITE);
+                    std::memcpy(shadow_jvmti_table_ptr, &shadow_jvmti_baseline, sizeof(jvmtiInterface_1));
+                    set_shadow_page_protection(PAGE_READONLY);
+                    ++metrics.shadow_table_heals;
+                } else {
+                    ++unhealed_dispatch;
                 }
             }
         }
@@ -3136,14 +3279,7 @@ const jvmtiInterface_1* get_trusted_jvmti_iface() {
 bool is_shadow_table_intact() {
     if (!shadow_table_ready.load(std::memory_order_acquire)) return true;
     std::lock_guard<std::mutex> lock(state_mutex);
-    return shadow_jvmti_table.GetCapabilities == shadow_jvmti_baseline.GetCapabilities
-            && shadow_jvmti_table.AddCapabilities == shadow_jvmti_baseline.AddCapabilities
-            && shadow_jvmti_table.RelinquishCapabilities == shadow_jvmti_baseline.RelinquishCapabilities
-            && shadow_jvmti_table.SetEventCallbacks == shadow_jvmti_baseline.SetEventCallbacks
-            && shadow_jvmti_table.SetEventNotificationMode == shadow_jvmti_baseline.SetEventNotificationMode
-            && shadow_jvmti_table.RetransformClasses == shadow_jvmti_baseline.RetransformClasses
-            && shadow_jvmti_table.RedefineClasses == shadow_jvmti_baseline.RedefineClasses
-            && shadow_jvmti_table.DisposeEnvironment == shadow_jvmti_baseline.DisposeEnvironment;
+    return std::memcmp(shadow_jvmti_table_ptr, &shadow_jvmti_baseline, sizeof(jvmtiInterface_1)) == 0;
 }
 
 void adopt_delayed_foreign_envs() {
