@@ -1537,6 +1537,172 @@ void scan_existing_foreign_modules() {
     CloseHandle(snap);
 }
 
+bool read_bool_prop(jvmtiEnv* runtime_env, const char* key, bool default_value);
+
+bool ranges_overlap(std::uintptr_t a_lo, std::uintptr_t a_hi, std::uintptr_t b_lo, std::uintptr_t b_hi) {
+    if (a_lo >= a_hi || b_lo >= b_hi) return false;
+    return !(a_hi <= b_lo || a_lo >= b_hi);
+}
+
+bool is_clone_scan_protect(DWORD protect) {
+    if ((protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+    const DWORD base = protect & 0xff;
+    return base == PAGE_EXECUTE_READ
+            || base == PAGE_EXECUTE_READWRITE
+            || base == PAGE_EXECUTE_WRITECOPY;
+}
+
+std::vector<std::uintptr_t> seen_clone_addrs;
+std::uint64_t next_clone_scan_ms = 0;
+
+void scan_direct_env_block_locked() {
+    LPWCH raw_env = GetEnvironmentStringsW();
+    if (raw_env == nullptr) return;
+    struct EnvTarget {
+        const wchar_t* prefix;
+        std::size_t prefix_chars;
+        std::uint32_t bit;
+    };
+    static constexpr EnvTarget kTargets[] = {
+        {L"JAVA_TOOL_OPTIONS=", 18, 1U << 0},
+        {L"JDK_JAVA_OPTIONS=", 17, 1U << 1},
+        {L"_JAVA_OPTIONS=", 14, 1U << 2},
+    };
+    std::uint32_t var_mask = 0;
+    std::uint32_t suspect_mask = 0;
+    for (const wchar_t* cur = raw_env; *cur != L'\0'; cur += std::wcslen(cur) + 1U) {
+        for (const auto& t : kTargets) {
+            if (!starts_with_ci(cur, t.prefix, t.prefix_chars)) continue;
+            const wchar_t* val = cur + t.prefix_chars;
+            while (*val == L' ' || *val == L'\t') ++val;
+            if (*val == L'\0') break;
+            var_mask |= t.bit;
+            if (contains_ci(val, L"-javaagent")
+                    || contains_ci(val, L"-agentlib")
+                    || contains_ci(val, L"-agentpath")
+                    || contains_ci(val, L"-xbootclasspath")
+                    || contains_ci(val, L"-xrun")
+                    || contains_ci(val, L"-dnocturne.")
+                    || contains_ci(val, L"-dnoc.")) {
+                suspect_mask |= t.bit;
+            }
+            break;
+        }
+    }
+    FreeEnvironmentStringsW(raw_env);
+    metrics.direct_env_var_mask |= var_mask;
+    metrics.direct_env_suspect_mask |= suspect_mask;
+}
+
+void scan_private_syscall_clones_locked(bool force) {
+    const std::uint64_t now = GetTickCount64();
+    if (!force && next_clone_scan_ms != 0 && now < next_clone_scan_ms) return;
+    next_clone_scan_ms = now + 8000ULL;
+
+    scan_direct_env_block_locked();
+
+    const std::uintptr_t self_lo = core_range_base.load(std::memory_order_acquire);
+    const std::uintptr_t self_hi = core_range_end.load(std::memory_order_acquire);
+    std::uintptr_t slab_base = 0;
+    std::size_t slab_size = 0;
+    const bool has_slab = direct_syscall::stub_slab_range(&slab_base, &slab_size);
+    const std::uintptr_t slab_hi = has_slab ? (slab_base + slab_size) : 0;
+
+    const bool allow_neutralize = metrics.direct_syscalls_ready
+            && !deferred_win_guard_override.load(std::memory_order_acquire)
+            && read_bool_prop(saved_runtime_env, "noc.extremeNative", true)
+            && !read_bool_prop(saved_runtime_env, "noc.deferWinGuard", false)
+            && read_bool_prop(saved_runtime_env, "noc.neutralizeCloneStubs", true);
+
+    constexpr std::size_t kChunk = 65536;
+    constexpr std::size_t kOverlap = 32;
+    std::vector<unsigned char> buf(kChunk + kOverlap);
+    const HANDLE self_proc = GetCurrentProcess();
+
+    std::uintptr_t cursor = 0x10000ULL;
+    constexpr std::uintptr_t kUserLimit = 0x00007FFFFFFE0000ULL;
+    MEMORY_BASIC_INFORMATION mbi{};
+    while (cursor < kUserLimit && VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &mbi, sizeof(mbi)) != 0) {
+        const auto reg_base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+        const auto reg_end = reg_base + mbi.RegionSize;
+        if (mbi.RegionSize == 0 || reg_end <= cursor) break;
+        cursor = reg_end;
+
+        if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE) continue;
+        if (!is_clone_scan_protect(mbi.Protect)) continue;
+        // Skip multi-megabyte allocations such as HotSpot JIT CodeCache segments.
+        if (mbi.RegionSize < 16 || mbi.RegionSize > (2ULL * 1024ULL * 1024ULL)) continue;
+        if (ranges_overlap(reg_base, reg_end, self_lo, self_hi)) continue;
+        if (has_slab && ranges_overlap(reg_base, reg_end, slab_base, slab_hi)) continue;
+
+        for (std::uintptr_t off = reg_base; off < reg_end; off += kChunk) {
+            const std::size_t remain = static_cast<std::size_t>(reg_end - off);
+            const std::size_t payload = std::min<std::size_t>(remain, kChunk);
+            const std::size_t to_read = std::min<std::size_t>(remain, kChunk + kOverlap);
+            SIZE_T bytes_read = 0;
+            if (!ReadProcessMemory(self_proc, reinterpret_cast<LPCVOID>(off), buf.data(), to_read, &bytes_read)
+                    || bytes_read < 11) {
+                continue;
+            }
+            const std::size_t scan_end = std::min<std::size_t>(payload, bytes_read - 10);
+            for (std::size_t i = 0; i < scan_end; ++i) {
+                if (buf[i] != 0x4C || buf[i + 1] != 0x8B || buf[i + 2] != 0xD1 || buf[i + 3] != 0xB8
+                        || buf[i + 6] != 0x00 || buf[i + 7] != 0x00) {
+                    continue;
+                }
+                const std::uint16_t ssn = static_cast<std::uint16_t>(buf[i + 4])
+                        | (static_cast<std::uint16_t>(buf[i + 5]) << 8);
+                if (ssn >= 0x0600U) continue;
+
+                bool matched = false;
+                if (i + 11 <= bytes_read && buf[i + 8] == 0x0F && buf[i + 9] == 0x05 && buf[i + 10] == 0xC3) {
+                    matched = true;
+                } else if (i + 21 <= bytes_read && buf[i + 8] == 0xF6 && buf[i + 9] == 0x04 && buf[i + 10] == 0x25) {
+                    const std::size_t max_k = std::min<std::size_t>(bytes_read - 3, i + 28);
+                    for (std::size_t k = i + 14; k <= max_k; ++k) {
+                        if (buf[k] == 0x0F && buf[k + 1] == 0x05 && buf[k + 2] == 0xC3) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (!matched) continue;
+
+                const std::uintptr_t stub_addr = off + i;
+                if (std::find(seen_clone_addrs.begin(), seen_clone_addrs.end(), stub_addr)
+                        == seen_clone_addrs.end()) {
+                    if (seen_clone_addrs.size() < 256) {
+                        seen_clone_addrs.push_back(stub_addr);
+                    }
+                    ++metrics.clone_stub_count;
+                }
+                if (allow_neutralize) {
+                    // Return STATUS_ACCESS_DENIED (0xC0000022) before the cloned syscall executes.
+                    ScopedSelfProtect auth;
+                    PVOID prot_base = reinterpret_cast<PVOID>(stub_addr);
+                    SIZE_T prot_sz = 8;
+                    ULONG old_prot = 0;
+                    if (direct_syscall::nt_protect_virtual_memory(
+                            self_proc, &prot_base, &prot_sz, PAGE_EXECUTE_READWRITE, &old_prot) >= 0) {
+                        static constexpr unsigned char kDenyStub[8] = {
+                            0xB8, 0x22, 0x00, 0x00, 0xC0, 0xC3, 0x90, 0x90
+                        };
+                        std::memcpy(reinterpret_cast<void*>(stub_addr), kDenyStub, sizeof(kDenyStub));
+                        FlushInstructionCache(self_proc, reinterpret_cast<LPCVOID>(stub_addr), sizeof(kDenyStub));
+                        prot_base = reinterpret_cast<PVOID>(stub_addr);
+                        prot_sz = 8;
+                        direct_syscall::nt_protect_virtual_memory(
+                                self_proc, &prot_base, &prot_sz, old_prot, &old_prot);
+                        ++metrics.clone_stub_heals;
+                        atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                i += 7;
+            }
+        }
+    }
+}
+
 void audit_locked() {
     if (metrics.text_baseline_ready) {
         bool regions_ok = false;
@@ -1548,6 +1714,7 @@ void audit_locked() {
     verify_ntdll_stubs_locked();
     verify_win32_thread_stubs_locked();
     verify_java_iat_guards_locked();
+    scan_private_syscall_clones_locked(false);
 }
 
 std::atomic<std::uintptr_t> arm_epoch{1};
@@ -1692,6 +1859,7 @@ void init_win_guard(jvmtiEnv* runtime_env, void* anchor_fn, std::uintptr_t jvm_b
         snapshot_ntdll_stubs(ntdll);
     }
     metrics.direct_syscalls_ready = direct_syscall::init();
+    scan_direct_env_block_locked();
     heal_ntdll_stubs.store(read_bool_prop(runtime_env, "noc.healInlineHooks", true),
             std::memory_order_release);
 
@@ -1715,6 +1883,7 @@ void init_win_guard(jvmtiEnv* runtime_env, void* anchor_fn, std::uintptr_t jvm_b
     }
     if (extreme_enabled && !deferred) {
         install_java_iat_guards_locked();
+        scan_private_syscall_clones_locked(true);
     }
     if (extreme_enabled && !deferred && !metrics.veh_armed) {
         if (ntdll != nullptr) {

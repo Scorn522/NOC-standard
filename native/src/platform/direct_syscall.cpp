@@ -367,6 +367,13 @@ std::uintptr_t stub_address(SyscallId id) {
     return table[idx].stub;
 }
 
+bool stub_slab_range(std::uintptr_t* base_out, std::size_t* size_out) {
+    if (!ready() || stub_slab == 0) return false;
+    if (base_out != nullptr) *base_out = stub_slab;
+    if (size_out != nullptr) *size_out = kSlabSize;
+    return true;
+}
+
 LONG probe_query_basic_info() {
     const auto stub = stub_address(SyscallId::NtQuerySystemInformation);
     if (stub == 0) return static_cast<LONG>(0xC0000001L);

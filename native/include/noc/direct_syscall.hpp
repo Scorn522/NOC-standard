@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <windows.h>
 
@@ -47,6 +48,8 @@ LONG nt_open_thread(PHANDLE thread_handle, ACCESS_MASK desired_access,
 
 // Emits or reuses an RX x64 HotSpot leaf stub returning int32/bool (mov eax, imm32; ret) or float zero (xorps xmm0, xmm0; ret).
 std::uintptr_t acquire_leaf_int_stub(std::int32_t value);
+std::uintptr_t stub_address(SyscallId id);
+bool stub_slab_range(std::uintptr_t* base_out, std::size_t* size_out);
 std::uintptr_t acquire_leaf_float_zero_stub();
 std::uintptr_t acquire_leaf_void_stub();
 std::uintptr_t acquire_sandbox_sleep_stub();

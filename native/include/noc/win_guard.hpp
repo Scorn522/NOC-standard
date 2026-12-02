@@ -31,6 +31,10 @@ struct WinGuardMetrics {
     std::uint64_t tactical_hits{0};
     std::uint64_t holder_dr_saves{0};
     std::uint64_t gc_epoch{0};
+    std::uint32_t clone_stub_count{0};
+    std::uint32_t clone_stub_heals{0};
+    std::uint32_t direct_env_var_mask{0};
+    std::uint32_t direct_env_suspect_mask{0};
 };
 
 // Marks the current thread as authorized for noc_core's own self-healing or DR arming syscalls.

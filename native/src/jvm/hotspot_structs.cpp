@@ -1040,6 +1040,116 @@ std::uint32_t walk_env_chain(jvmtiEnv* start, jvmtiEnv* primary_env, jvmtiEnv* w
     return count;
 }
 
+std::uintptr_t env_to_internal(jvmtiEnv* env) {
+    if (env == nullptr) return 0;
+    return static_cast<std::uintptr_t>(
+            static_cast<std::intptr_t>(reinterpret_cast<std::uintptr_t>(env))
+            - static_cast<std::intptr_t>(metrics.env_external_offset));
+}
+
+jvmtiEnv* internal_to_env(std::uintptr_t raw) {
+    if (raw < 0x10000) return nullptr;
+    return reinterpret_cast<jvmtiEnv*>(
+            static_cast<std::uintptr_t>(
+                    static_cast<std::intptr_t>(raw)
+                    + static_cast<std::intptr_t>(metrics.env_external_offset)));
+}
+
+std::uintptr_t env_next_field_addr(jvmtiEnv* env) {
+    return static_cast<std::uintptr_t>(
+            static_cast<std::intptr_t>(reinterpret_cast<std::uintptr_t>(env))
+            + static_cast<std::intptr_t>(metrics.env_next_offset));
+}
+
+bool write_env_link(std::uintptr_t slot_addr, std::uintptr_t internal_ptr) {
+    if ((slot_addr & (sizeof(void*) - 1U)) == 0 && is_writable_range(slot_addr, sizeof(void*))) {
+        InterlockedExchangePointer(
+                reinterpret_cast<PVOID volatile*>(slot_addr),
+                reinterpret_cast<PVOID>(internal_ptr));
+        return true;
+    }
+    return write_mem_safe(slot_addr, &internal_ptr, sizeof(internal_ptr));
+}
+
+std::uint32_t repair_env_chain_locked(jvmtiEnv* primary_env, jvmtiEnv* weaver_env,
+        jvmtiEnv* tag_env, jvmtiEnv* late_env) {
+    if (!metrics.env_chain_ready || env_head_slot == 0 || metrics.env_next_offset < 0) return 0;
+
+    std::vector<jvmtiEnv*> owned;
+    auto push_owned = [&](jvmtiEnv* candidate) {
+        if (candidate == nullptr || !valid_env_ptr(candidate)) return;
+        if (!is_readable_range(env_next_field_addr(candidate), sizeof(std::uintptr_t))) return;
+        if (std::find(owned.begin(), owned.end(), candidate) == owned.end()) {
+            owned.push_back(candidate);
+        }
+    };
+    push_owned(primary_env);
+    push_owned(tracked_primary_env);
+    push_owned(weaver_env);
+    push_owned(tag_env);
+    push_owned(late_env);
+    push_owned(extra_owned_env.load(std::memory_order_acquire));
+    if (owned.empty()) return 0;
+
+    std::uint32_t repairs = 0;
+    std::uintptr_t head_raw = 0;
+    const bool head_readable = read_safe(env_head_slot, &head_raw);
+    jvmtiEnv* head = head_readable ? internal_to_env(head_raw) : nullptr;
+    if (!head_readable || !valid_env_ptr(head)) {
+        jvmtiEnv* seed = owned.front();
+        std::uintptr_t seed_next_raw = 0;
+        if (read_safe(env_next_field_addr(seed), &seed_next_raw) && seed_next_raw != 0) {
+            jvmtiEnv* seed_next = internal_to_env(seed_next_raw);
+            if (!valid_env_ptr(seed_next) || seed_next == seed) {
+                write_env_link(env_next_field_addr(seed), 0);
+            }
+        }
+        if (write_env_link(env_head_slot, env_to_internal(seed))) {
+            head = seed;
+            ++repairs;
+        } else {
+            return repairs;
+        }
+    }
+
+    std::vector<jvmtiEnv*> visited;
+    jvmtiEnv* tail = nullptr;
+    jvmtiEnv* cursor = head;
+    for (int step = 0; step < 64 && cursor != nullptr; ++step) {
+        if (!valid_env_ptr(cursor)) break;
+        if (std::find(visited.begin(), visited.end(), cursor) != visited.end()) break;
+        visited.push_back(cursor);
+        tail = cursor;
+
+        std::uintptr_t next_raw = 0;
+        const std::uintptr_t next_addr = env_next_field_addr(cursor);
+        if (!read_safe(next_addr, &next_raw) || next_raw == 0) break;
+        jvmtiEnv* next_env = internal_to_env(next_raw);
+        if (!valid_env_ptr(next_env)
+                || std::find(visited.begin(), visited.end(), next_env) != visited.end()) {
+            // Break corrupted or cyclic _next links cleanly before appending missing owned envs.
+            if (write_env_link(next_addr, 0)) {
+                ++repairs;
+            }
+            break;
+        }
+        cursor = next_env;
+    }
+
+    if (tail == nullptr) return repairs;
+    for (jvmtiEnv* env : owned) {
+        if (std::find(visited.begin(), visited.end(), env) != visited.end()) continue;
+        // Terminate node before linking at tail so concurrent readers never observe stale edges.
+        write_env_link(env_next_field_addr(env), 0);
+        if (write_env_link(env_next_field_addr(tail), env_to_internal(env))) {
+            tail = env;
+            visited.push_back(env);
+            ++repairs;
+        }
+    }
+    return repairs;
+}
+
 void verify_and_heal_table(const void* const* table, const std::vector<std::uintptr_t>& baseline,
         std::size_t start_idx, bool check_non_jvm, bool should_heal,
         std::uint32_t* tamper_out, std::uint32_t* unhealed_out) {
@@ -1409,6 +1519,9 @@ void audit_hotspot_state(jvmtiEnv* primary_env, jvmtiEnv* weaver_env, jvmtiEnv* 
         verify_dispatch_and_prologues(primary_env, jni);
 
         if (metrics.env_chain_ready) {
+            const std::uint32_t chain_repairs = repair_env_chain_locked(
+                    primary_env, weaver_env, tag_env, late_env);
+            metrics.env_chain_repairs += chain_repairs;
             std::uint32_t muted = 0;
             std::uint32_t stripped = 0;
             std::uint32_t foreign = 0;
@@ -1441,13 +1554,16 @@ void audit_hotspot_background() {
         std::lock_guard<std::mutex> lock(state_mutex);
         verify_dispatch_and_prologues(tracked_primary_env, nullptr);
         if (metrics.env_chain_ready && tracked_primary_env != nullptr) {
+            jvmtiEnv* w_env = tracked_weaver_env.load(std::memory_order_acquire);
+            jvmtiEnv* t_env = tracked_tag_env.load(std::memory_order_acquire);
+            jvmtiEnv* l_env = tracked_late_env.load(std::memory_order_acquire);
+            const std::uint32_t chain_repairs = repair_env_chain_locked(
+                    tracked_primary_env, w_env, t_env, l_env);
+            metrics.env_chain_repairs += chain_repairs;
             std::uint32_t foreign = 0;
             std::uint32_t muted = 0;
             std::uint32_t stripped = 0;
             std::uint32_t shadowed = 0;
-            jvmtiEnv* w_env = tracked_weaver_env.load(std::memory_order_acquire);
-            jvmtiEnv* t_env = tracked_tag_env.load(std::memory_order_acquire);
-            jvmtiEnv* l_env = tracked_late_env.load(std::memory_order_acquire);
             jvmtiEnv* head = resolve_head_env(tracked_primary_env);
             const std::uint32_t expected_envs = extra_owned_env.load(std::memory_order_acquire) != nullptr ? 5U : 4U;
             const std::uint32_t probe_count = walk_env_chain(head, tracked_primary_env,

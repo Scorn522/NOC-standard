@@ -18,6 +18,7 @@ struct HotSpotMetrics {
     std::uint32_t vm_struct_count{0};
     std::uint32_t resolved_fields{0};
     std::uint32_t env_count{0};
+    std::uint32_t env_chain_repairs{0};
     std::uint32_t muted_envs{0};
     std::uint32_t stripped_envs{0};
     std::uint32_t shadowed_envs{0};
