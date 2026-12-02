@@ -663,6 +663,22 @@ final class NocTransformer implements Opcodes {
     }
 
     private static boolean guardForeignRuntimeCall(MethodNode m, MethodInsnNode call) {
+        if (call.getOpcode() == INVOKESTATIC && "java/lang/System".equals(call.owner)
+                && "exit".equals(call.name) && "(I)V".equals(call.desc)) {
+            m.instructions.set(call, invoke(HOOKS, "guardedVmExit", "(I)V"));
+            return true;
+        }
+        if (call.getOpcode() == INVOKEVIRTUAL && "java/lang/Runtime".equals(call.owner)
+                && "(I)V".equals(call.desc)) {
+            if ("exit".equals(call.name)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedRuntimeExit", "(Ljava/lang/Runtime;I)V"));
+                return true;
+            }
+            if ("halt".equals(call.name)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedRuntimeHalt", "(Ljava/lang/Runtime;I)V"));
+                return true;
+            }
+        }
         if (call.getOpcode() == INVOKEVIRTUAL && "java/lang/Thread".equals(call.owner)
                 && "start".equals(call.name) && "()V".equals(call.desc)) {
             return insertStackArgGuard(m, call, false, false, "guardForeignThreadStart", "(Ljava/lang/Thread;)V");

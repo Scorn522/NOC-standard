@@ -201,7 +201,13 @@ public final class StandardPureJavaTest {
                     "scorn/noc/CombatHooks.unsafe_allocateInstance(Ljava/lang/Object;Ljava/lang/Class;)Ljava/lang/Object;"),
             virtualSpec("java/lang/invoke/MethodHandles$Lookup", "in",
                     "(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandles$Lookup;",
-                    "scorn/noc/CombatHooks.guardedLookupIn(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandles$Lookup;")
+                    "scorn/noc/CombatHooks.guardedLookupIn(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandles$Lookup;"),
+            staticSpec("java/lang/System", "exit", "(I)V",
+                    "scorn/noc/CombatHooks.guardedVmExit(I)V"),
+            virtualSpec("java/lang/Runtime", "exit", "(I)V",
+                    "scorn/noc/CombatHooks.guardedRuntimeExit(Ljava/lang/Runtime;I)V"),
+            virtualSpec("java/lang/Runtime", "halt", "(I)V",
+                    "scorn/noc/CombatHooks.guardedRuntimeHalt(Ljava/lang/Runtime;I)V")
     );
 
     public static void main(String[] args) throws Throwable {
@@ -1223,6 +1229,47 @@ public final class StandardPureJavaTest {
         check(instEx, "Unsafe.allocateInstance CombatHooks must throw InstantiationException");
         check(CombatHooks.unsafe_allocateInstance(u, primCls) != null,
                 "Unsafe.allocateInstance on benign class should succeed");
+
+        // 5. Foreign mod System.exit / Runtime.exit / Runtime.halt bytecode callsite interception
+        ClassWriter exitCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        exitCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/hostile/ExitRunner", null, "java/lang/Object", null);
+        for (String[] spec : new String[][]{
+                {"callSystemExit", "java/lang/System", "exit", "1"},
+                {"callRuntimeExit", "java/lang/Runtime", "exit", "0"},
+                {"callRuntimeHalt", "java/lang/Runtime", "halt", "0"}
+        }) {
+            MethodVisitor emv = exitCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, spec[0], "()V", null, null);
+            emv.visitCode();
+            if ("0".equals(spec[3])) {
+                emv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Runtime", "getRuntime", "()Ljava/lang/Runtime;", false);
+                emv.visitInsn(Opcodes.ICONST_0);
+                emv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, spec[1], spec[2], "(I)V", false);
+            } else {
+                emv.visitInsn(Opcodes.ICONST_0);
+                emv.visitMethodInsn(Opcodes.INVOKESTATIC, spec[1], spec[2], "(I)V", false);
+            }
+            emv.visitInsn(Opcodes.RETURN);
+            emv.visitMaxs(0, 0);
+            emv.visitEnd();
+        }
+        exitCw.visitEnd();
+        byte[] wovenExitBytes = transformViaNoc("com/example/hostile/ExitRunner", exitCw.toByteArray());
+        Class<?> exitCls = defineBytes("com.example.hostile.ExitRunner", wovenExitBytes);
+        for (String methodName : new String[]{"callSystemExit", "callRuntimeExit", "callRuntimeHalt"}) {
+            var targetMethod = exitCls.getMethod(methodName);
+            expectSecurityBlock(() -> {
+                try {
+                    targetMethod.invoke(null);
+                } catch (java.lang.reflect.InvocationTargetException e) {
+                    if (e.getCause() instanceof RuntimeException re) {
+                        throw re;
+                    }
+                    throw new AssertionError(e.getCause());
+                } catch (ReflectiveOperationException e) {
+                    throw new AssertionError(e);
+                }
+            }, "foreign mod " + methodName + " must throw SecurityException instead of terminating VM");
+        }
     }
 
     private static byte[] buildSimpleMethodClass(String name, String superName, String methodName, String desc) {

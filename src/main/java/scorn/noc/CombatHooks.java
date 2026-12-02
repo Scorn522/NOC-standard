@@ -2051,6 +2051,66 @@ public final class CombatHooks {
         f.setDouble(target, value);
     }
 
+    private static boolean isAuthorizedVmTerminationCaller(boolean allowMinecraft) {
+        return WALKER.walk(frames -> {
+            for (var it = frames.iterator(); it.hasNext(); ) {
+                var frame = it.next();
+                String cn = frame.getClassName();
+                if ("scorn.noc.CombatHooks".equals(cn)
+                        || cn.startsWith("java.")
+                        || cn.startsWith("javax.")
+                        || cn.startsWith("jdk.")
+                        || cn.startsWith("sun.")
+                        || cn.startsWith("com.sun.tools.attach.")) {
+                    continue;
+                }
+                if (StealthEscalation.isDisarmedClassFast(frame.getDeclaringClass())) {
+                    return false;
+                }
+                if (cn.startsWith("scorn.noc.")
+                        || cn.startsWith("cpw.mods.")
+                        || cn.startsWith("net.minecraftforge.fml.")
+                        || cn.startsWith("net.minecraftforge.server.ServerLifecycleHooks")) {
+                    return true;
+                }
+                if (allowMinecraft && ("net.minecraft.client.main.Main".equals(cn)
+                        || "net.minecraft.server.Main".equals(cn)
+                        || "net.minecraft.client.Minecraft".equals(cn))) {
+                    return true;
+                }
+                return false;
+            }
+            return false;
+        });
+    }
+
+    public static void guardedVmExit(int status) {
+        if (StealthEscalation.isCallerDisarmed() || !isAuthorizedVmTerminationCaller(true)) {
+            mark("stealth.vm_exit_blocked");
+            reportGuardTriggerIfCombat("vm.exit", false);
+            throw new SecurityException("Blocked unauthorized VM exit");
+        }
+        System.exit(status);
+    }
+
+    public static void guardedRuntimeExit(Runtime runtime, int status) {
+        if (StealthEscalation.isCallerDisarmed() || !isAuthorizedVmTerminationCaller(true)) {
+            mark("stealth.vm_exit_blocked");
+            reportGuardTriggerIfCombat("runtime.exit", false);
+            throw new SecurityException("Blocked unauthorized VM exit");
+        }
+        runtime.exit(status);
+    }
+
+    public static void guardedRuntimeHalt(Runtime runtime, int status) {
+        if (StealthEscalation.isCallerDisarmed() || !isAuthorizedVmTerminationCaller(false)) {
+            mark("stealth.vm_halt_blocked");
+            reportGuardTriggerIfCombat("runtime.halt", false);
+            throw new SecurityException("Blocked unauthorized VM halt");
+        }
+        runtime.halt(status);
+    }
+
     public static void guardForeignThreadStart(Thread thread) {
         if (StealthEscalation.isCallerDisarmed()) {
             mark("stealth.disarmed_thread_blocked");
