@@ -39,11 +39,14 @@ std::atomic<std::uint32_t> current_state_flags{0};
 std::atomic<std::uint64_t> frames_drawn{0};
 std::atomic<bool> hooks_installed{false};
 std::atomic<SwapBuffersFn> real_swap_buffers{nullptr};
+using WglMakeCurrentFn = BOOL(WINAPI*)(HDC, HGLRC);
+std::atomic<WglMakeCurrentFn> real_wgl_make_current{nullptr};
 std::atomic<ShowCursorFn> real_show_cursor{nullptr};
 std::atomic<ClipCursorFn> real_clip_cursor{nullptr};
 std::atomic<SetCursorFn> real_set_cursor{nullptr};
 HWND tracked_hwnd = nullptr;
 LONG_PTR baseline_wndproc = 0;
+std::atomic<HGLRC> tracked_hglrc{nullptr};
 
 using WglGetCurrentContextFn = void*(WINAPI*)();
 using GlGetIntegervFn = void(WINAPI*)(unsigned int, int*);
@@ -53,10 +56,12 @@ using GlIsEnabledFn = unsigned char(WINAPI*)(unsigned int);
 using GlEnableFn = void(WINAPI*)(unsigned int);
 using GlDisableFn = void(WINAPI*)(unsigned int);
 using GlScissorFn = void(WINAPI*)(int, int, int, int);
+using GlViewportFn = void(WINAPI*)(int, int, int, int);
 using GlColorMaskFn = void(WINAPI*)(unsigned char, unsigned char, unsigned char, unsigned char);
 using GlClearColorFn = void(WINAPI*)(float, float, float, float);
 using GlClearFn = void(WINAPI*)(unsigned int);
 using GlDrawBufferFn = void(WINAPI*)(unsigned int);
+using GlBindFramebufferFn = void(WINAPI*)(unsigned int, unsigned int);
 using WglGetProcAddressFn = PROC(WINAPI*)(LPCSTR);
 
 struct GlProcs {
@@ -70,10 +75,12 @@ struct GlProcs {
     GlEnableFn enable{nullptr};
     GlDisableFn disable{nullptr};
     GlScissorFn scissor{nullptr};
+    GlViewportFn viewport{nullptr};
     GlColorMaskFn color_mask{nullptr};
     GlClearColorFn clear_color{nullptr};
     GlClearFn clear{nullptr};
     GlDrawBufferFn draw_buffer{nullptr};
+    GlBindFramebufferFn bind_framebuffer{nullptr};
 };
 
 GlProcs& resolve_gl_procs() {
@@ -92,6 +99,7 @@ GlProcs& resolve_gl_procs() {
             procs.enable = reinterpret_cast<GlEnableFn>(GetProcAddress(gl, "glEnable"));
             procs.disable = reinterpret_cast<GlDisableFn>(GetProcAddress(gl, "glDisable"));
             procs.scissor = reinterpret_cast<GlScissorFn>(GetProcAddress(gl, "glScissor"));
+            procs.viewport = reinterpret_cast<GlViewportFn>(GetProcAddress(gl, "glViewport"));
             procs.color_mask = reinterpret_cast<GlColorMaskFn>(GetProcAddress(gl, "glColorMask"));
             procs.clear_color = reinterpret_cast<GlClearColorFn>(GetProcAddress(gl, "glClearColor"));
             procs.clear = reinterpret_cast<GlClearFn>(GetProcAddress(gl, "glClear"));
@@ -152,10 +160,32 @@ void draw_native_hud_reticle(std::uint32_t flags) {
     }
 }
 
-void enforce_active_gl_state_locked(std::uint32_t flags) {
+void enforce_active_gl_state_locked(std::uint32_t flags, HDC hdc) {
     if ((flags & 2U) == 0U) return;
     auto& gl = resolve_gl_procs();
     if (!gl.resolved || gl.current_context() == nullptr) return;
+    HWND dc_hwnd = hdc != nullptr ? WindowFromDC(hdc) : nullptr;
+    HWND main_hwnd = tracked_hwnd;
+    const bool main_window_dc = (main_hwnd == nullptr || dc_hwnd == nullptr || dc_hwnd == main_hwnd);
+    if (main_window_dc && gl.bind_framebuffer != nullptr) {
+        int draw_fbo = 0;
+        gl.get_integerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &draw_fbo);
+        if (draw_fbo != 0) {
+            gl.bind_framebuffer(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, 0);
+            iat_heals.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (main_window_dc && gl.viewport != nullptr && main_hwnd != nullptr && IsWindow(main_hwnd)) {
+        int vp[4]{};
+        RECT rc{};
+        gl.get_integerv(0x0BA2 /* GL_VIEWPORT */, vp);
+        if (GetClientRect(main_hwnd, &rc)
+                && (rc.right - rc.left) > 32 && (rc.bottom - rc.top) > 32
+                && (vp[2] <= 4 || vp[3] <= 4)) {
+            gl.viewport(0, 0, rc.right - rc.left, rc.bottom - rc.top);
+            iat_heals.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     unsigned char mask[4]{1, 1, 1, 1};
     gl.get_booleanv(0x0C23 /* GL_COLOR_WRITEMASK */, mask);
     if (mask[0] == 0U && mask[1] == 0U && mask[2] == 0U) {
@@ -266,11 +296,17 @@ void sample_icd_gl_prologues_locked() {
             "glMultiDrawElementsIndirect",
             "glDrawArraysIndirect",
             "glDrawElementsIndirect",
+            "glBindFramebuffer",
+            "glBlitFramebuffer",
+            "glDrawBuffers",
     };
     for (const char* proc_name : kIcdProcs) {
         PROC proc = gl.get_proc_address(proc_name);
         const auto addr = reinterpret_cast<std::uintptr_t>(proc);
         if (addr > 4ULL && addr != static_cast<std::uintptr_t>(-1)) {
+            if (gl.bind_framebuffer == nullptr && std::strcmp(proc_name, "glBindFramebuffer") == 0) {
+                gl.bind_framebuffer = reinterpret_cast<GlBindFramebufferFn>(proc);
+            }
             snapshot_prologue_addr_locked(reinterpret_cast<void*>(proc), nullptr);
         }
     }
@@ -395,6 +431,22 @@ HCURSOR WINAPI hooked_set_cursor(HCURSOR hCursor) {
     return orig != nullptr ? orig(hCursor) : nullptr;
 }
 
+BOOL WINAPI hooked_wgl_make_current(HDC hdc, HGLRC hglrc) {
+    WglMakeCurrentFn orig = real_wgl_make_current.load(std::memory_order_acquire);
+    if (orig == nullptr) {
+        HMODULE gl = GetModuleHandleA("opengl32.dll");
+        orig = gl != nullptr ? reinterpret_cast<WglMakeCurrentFn>(GetProcAddress(gl, "wglMakeCurrent")) : nullptr;
+    }
+    const BOOL ok = orig != nullptr ? orig(hdc, hglrc) : FALSE;
+    if (ok && hglrc != nullptr) {
+        HGLRC prev = tracked_hglrc.exchange(hglrc, std::memory_order_acq_rel);
+        if (prev != hglrc) {
+            icd_procs_sampled.store(false, std::memory_order_release);
+        }
+    }
+    return ok;
+}
+
 BOOL WINAPI hooked_swap_buffers(HDC hdc) {
     const std::uint64_t drawn = frames_drawn.fetch_add(1, std::memory_order_relaxed) + 1ULL;
     if (drawn == 1ULL || (drawn % 300ULL) == 0ULL) {
@@ -402,7 +454,7 @@ BOOL WINAPI hooked_swap_buffers(HDC hdc) {
     }
     const std::uint32_t flags = current_state_flags.load(std::memory_order_acquire);
     if (overlay_enabled.load(std::memory_order_acquire) && (flags & 2U) != 0U) {
-        enforce_active_gl_state_locked(flags);
+        enforce_active_gl_state_locked(flags, hdc);
     }
     if (overlay_enabled.load(std::memory_order_acquire) && (flags & 1U) != 0U) {
         draw_native_hud_reticle(flags);
@@ -454,6 +506,8 @@ void patch_module_iat(HMODULE mod) {
             if (is_gl_or_gdi && (std::strcmp(fn_name, "SwapBuffers") == 0
                     || std::strcmp(fn_name, "wglSwapBuffers") == 0)) {
                 hook_ptr = reinterpret_cast<void*>(&hooked_swap_buffers);
+            } else if (is_gl_or_gdi && std::strcmp(fn_name, "wglMakeCurrent") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_wgl_make_current);
             } else if (is_user32 && std::strcmp(fn_name, "ShowCursor") == 0) {
                 hook_ptr = reinterpret_cast<void*>(&hooked_show_cursor);
             } else if (is_user32 && std::strcmp(fn_name, "ClipCursor") == 0) {
@@ -480,6 +534,9 @@ void patch_module_iat(HMODULE mod) {
                 if (std::strcmp(fn_name, "SwapBuffers") == 0) {
                     SwapBuffersFn exp = nullptr;
                     real_swap_buffers.compare_exchange_strong(exp, reinterpret_cast<SwapBuffersFn>(orig_fn));
+                } else if (std::strcmp(fn_name, "wglMakeCurrent") == 0) {
+                    WglMakeCurrentFn exp = nullptr;
+                    real_wgl_make_current.compare_exchange_strong(exp, reinterpret_cast<WglMakeCurrentFn>(orig_fn));
                 } else if (std::strcmp(fn_name, "ShowCursor") == 0) {
                     ShowCursorFn exp = nullptr;
                     real_show_cursor.compare_exchange_strong(exp, reinterpret_cast<ShowCursorFn>(orig_fn));
