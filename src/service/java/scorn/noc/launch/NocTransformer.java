@@ -1514,6 +1514,19 @@ final class NocTransformer implements Opcodes {
         if (handleKeybinds != null) {
             appendCallBeforeReturns(handleKeybinds, HOOKS, "onClientKeybindActivity", "(Ljava/lang/Object;)V");
         }
+        MethodNode stop = optionalMethod(node, "stop", "m_91395_", "()V");
+        if (stop != null) {
+            guard(stop, null, "guardClientExternalShutdown", "()Z", RETURN);
+        }
+        String crashReportDesc = "(Lnet/minecraft/CrashReport;)V";
+        MethodNode delayCrash = optionalMethod(node, "delayCrash", "m_231412_", crashReportDesc);
+        if (delayCrash != null) {
+            guard(delayCrash, null, "guardClientExternalShutdown", "()Z", RETURN);
+        }
+        MethodNode delayCrashRaw = optionalMethod(node, "delayCrashRaw", "m_231439_", crashReportDesc);
+        if (delayCrashRaw != null) {
+            guard(delayCrashRaw, null, "guardClientExternalShutdown", "()Z", RETURN);
+        }
         wrapMainThreadExceptionShield(node, frame);
     }
 

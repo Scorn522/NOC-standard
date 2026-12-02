@@ -382,6 +382,10 @@ public final class StandardPureJavaTest {
         assertWoven("net/minecraft/world/entity/Entity", "moveTo", "(DDDFF)V", posHook);
         assertWoven("net/minecraft/world/entity/LivingEntity", "heal", "(F)V",
                 "scorn/noc/CombatHooks.guardHeal(Lnet/minecraft/world/entity/Entity;F)Z");
+        String shutdownHook = "scorn/noc/CombatHooks.guardClientExternalShutdown()Z";
+        assertWoven("net/minecraft/client/Minecraft", "stop", "()V", shutdownHook);
+        assertWoven("net/minecraft/client/Minecraft", "delayCrash", "(Lnet/minecraft/CrashReport;)V", shutdownHook);
+        assertWoven("net/minecraft/client/Minecraft", "delayCrashRaw", "(Lnet/minecraft/CrashReport;)V", shutdownHook);
     }
 
     private static void testLookupGuardsAndEventBusDisarm() throws Throwable {
