@@ -5,15 +5,14 @@ import cpw.mods.modlauncher.api.IModuleLayerManager;
 import cpw.mods.modlauncher.api.ITransformationService;
 import cpw.mods.modlauncher.api.ITransformer;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Field;
-import java.net.URI;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.net.URLConnection;
-import java.net.URLDecoder;
 import java.net.URLStreamHandler;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -188,34 +187,9 @@ public final class NocStandardService implements ITransformationService {
             if (cs == null || cs.getLocation() == null) {
                 return null;
             }
-            String raw = cs.getLocation().toString();
-            if (raw.startsWith("union:")) {
-                raw = raw.substring("union:".length());
-            } else if (raw.startsWith("jar:")) {
-                raw = raw.substring("jar:".length());
-            }
-            int bang = raw.indexOf("!/");
-            if (bang >= 0) {
-                raw = raw.substring(0, bang);
-            }
-            String decoded = URLDecoder.decode(raw, StandardCharsets.UTF_8);
-            int hash = decoded.lastIndexOf('#');
-            int slash = Math.max(decoded.lastIndexOf('/'), decoded.lastIndexOf('\\'));
-            if (hash > slash) {
-                decoded = decoded.substring(0, hash);
-            }
-            Path candidate;
-            if (decoded.startsWith("file:")) {
-                candidate = Path.of(URI.create(encodeFileUri(decoded)));
-            } else {
-                if (decoded.length() >= 3 && decoded.charAt(0) == '/'
-                        && Character.isLetter(decoded.charAt(1)) && decoded.charAt(2) == ':') {
-                    decoded = decoded.substring(1);
-                }
-                candidate = Path.of(decoded);
-            }
-            candidate = candidate.toAbsolutePath().normalize();
-            if (Files.isRegularFile(candidate)
+            Path candidate = parseCodeSourceLocation(cs.getLocation().toString());
+            if (candidate != null
+                    && Files.isRegularFile(candidate)
                     && candidate.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".jar")) {
                 return candidate;
             }
@@ -224,9 +198,75 @@ public final class NocStandardService implements ITransformationService {
         return null;
     }
 
-    private static String encodeFileUri(String decodedFileUri) {
-        String rest = decodedFileUri.substring("file:".length());
-        return "file:" + rest.replace(" ", "%20").replace("#", "%23");
+    static Path parseCodeSourceLocation(String rawLocation) {
+        if (rawLocation == null || rawLocation.isBlank()) {
+            return null;
+        }
+        String raw = rawLocation.trim();
+        while (true) {
+            if (raw.startsWith("union:")) {
+                raw = raw.substring("union:".length());
+            } else if (raw.startsWith("jar:")) {
+                raw = raw.substring("jar:".length());
+            } else {
+                break;
+            }
+        }
+        int bang = raw.indexOf("!/");
+        if (bang >= 0) {
+            raw = raw.substring(0, bang);
+        }
+        if (raw.startsWith("file:")) {
+            raw = raw.substring("file:".length());
+        }
+        while (raw.startsWith("///")) {
+            raw = raw.substring(1);
+        }
+        if (raw.length() >= 4 && raw.startsWith("//")
+                && Character.isLetter(raw.charAt(2)) && raw.charAt(3) == ':') {
+            raw = raw.substring(1);
+        }
+        String decoded = decodePercentUtf8(raw);
+        int hash = decoded.lastIndexOf('#');
+        int slash = Math.max(decoded.lastIndexOf('/'), decoded.lastIndexOf('\\'));
+        if (hash > slash && decoded.substring(0, hash).toLowerCase(Locale.ROOT).endsWith(".jar")) {
+            decoded = decoded.substring(0, hash);
+        }
+        if (decoded.length() >= 3 && decoded.charAt(0) == '/'
+                && Character.isLetter(decoded.charAt(1)) && decoded.charAt(2) == ':') {
+            decoded = decoded.substring(1);
+        }
+        return Path.of(decoded).toAbsolutePath().normalize();
+    }
+
+    private static String decodePercentUtf8(String value) {
+        if (value.indexOf('%') < 0) {
+            return value;
+        }
+        StringBuilder out = new StringBuilder(value.length());
+        ByteArrayOutputStream utf8Buf = new ByteArrayOutputStream(16);
+        int len = value.length();
+        for (int i = 0; i < len; i++) {
+            char ch = value.charAt(i);
+            if (ch == '%' && i + 2 < len) {
+                int hi = Character.digit(value.charAt(i + 1), 16);
+                int lo = Character.digit(value.charAt(i + 2), 16);
+                if (hi >= 0 && lo >= 0) {
+                    utf8Buf.write((hi << 4) | lo);
+                    i += 2;
+                    continue;
+                }
+            }
+            if (utf8Buf.size() > 0) {
+                out.append(utf8Buf.toString(StandardCharsets.UTF_8));
+                utf8Buf.reset();
+            }
+            out.append(ch);
+        }
+        if (utf8Buf.size() > 0) {
+            out.append(utf8Buf.toString(StandardCharsets.UTF_8));
+        }
+        return out.toString();
     }
 
     private static byte[] readOptionalServicePayload() {

@@ -2053,6 +2053,7 @@ public final class CombatHooks {
 
     private static boolean isAuthorizedVmTerminationCaller(boolean allowMinecraft) {
         return WALKER.walk(frames -> {
+            boolean sawAuthorized = false;
             for (var it = frames.iterator(); it.hasNext(); ) {
                 var frame = it.next();
                 String cn = frame.getClassName();
@@ -2067,20 +2068,35 @@ public final class CombatHooks {
                 if (StealthEscalation.isDisarmedClassFast(frame.getDeclaringClass())) {
                     return false;
                 }
-                if (cn.startsWith("scorn.noc.")
-                        || cn.startsWith("cpw.mods.")
-                        || cn.startsWith("net.minecraftforge.fml.")
-                        || cn.startsWith("net.minecraftforge.server.ServerLifecycleHooks")) {
-                    return true;
+                if (!sawAuthorized) {
+                    boolean authorized = cn.startsWith("scorn.noc.")
+                            || cn.startsWith("cpw.mods.")
+                            || cn.startsWith("net.minecraftforge.fml.")
+                            || cn.startsWith("net.minecraftforge.server.ServerLifecycleHooks")
+                            || (allowMinecraft && ("net.minecraft.client.main.Main".equals(cn)
+                                    || "net.minecraft.server.Main".equals(cn)
+                                    || "net.minecraft.client.Minecraft".equals(cn)));
+                    if (!authorized) {
+                        return false;
+                    }
+                    sawAuthorized = true;
+                    continue;
                 }
-                if (allowMinecraft && ("net.minecraft.client.main.Main".equals(cn)
-                        || "net.minecraft.server.Main".equals(cn)
-                        || "net.minecraft.client.Minecraft".equals(cn))) {
-                    return true;
+                if (!cn.startsWith("scorn.noc.")
+                        && !cn.startsWith("net.minecraft.")
+                        && !cn.startsWith("com.mojang.")
+                        && !cn.startsWith("net.minecraftforge.")
+                        && !cn.startsWith("cpw.mods.")
+                        && !cn.startsWith("org.lwjgl.")
+                        && !cn.startsWith("org.spongepowered.")
+                        && !cn.startsWith("io.netty.")
+                        && !cn.startsWith("com.google.")
+                        && !cn.startsWith("org.apache.")
+                        && !cn.startsWith("com.sun.")) {
+                    return false;
                 }
-                return false;
             }
-            return false;
+            return sawAuthorized;
         });
     }
 

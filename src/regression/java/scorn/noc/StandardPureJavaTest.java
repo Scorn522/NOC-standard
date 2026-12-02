@@ -225,6 +225,7 @@ public final class StandardPureJavaTest {
         testStartupRiskFeedbackAndClientManager();
         testExpandedHierarchyAndPrimitiveReflectGuards();
         testStandardNativeShield();
+        testBatchOneHardeningFixes();
         System.out.println("verifyStandard: ALL PASSED");
     }
 
@@ -1369,5 +1370,117 @@ public final class StandardPureJavaTest {
         check(!verifiedOk, "verifyStandardObjectKlass must report tamper and restore");
         check(holderDummy.getClass() == KlassDummyA.class, "object Klass* must snap back to KlassDummyA");
         check(StandardNativeShield.klassesRestored() == beforeRestores + 1, "klassRestores counter must increment");
+    }
+
+    private static void testBatchOneHardeningFixes() throws Throwable {
+        // 1. Parse Forge union:/jar:file: CodeSource locations containing [, ], %, spaces, and UTF-8
+        Class<?> svcCls = Class.forName("scorn.noc.launch.NocStandardService");
+        Method parseLoc = svcCls.getDeclaredMethod("parseCodeSourceLocation", String.class);
+        parseLoc.setAccessible(true);
+        java.nio.file.Path unionPath = (java.nio.file.Path) parseLoc.invoke(
+                null, "union:/D:/[1.20.1]整合包/100%测试/mods/noc-0.1.4-standard.jar%23152!/");
+        check(unionPath != null && "noc-0.1.4-standard.jar".equals(unionPath.getFileName().toString()),
+                "union location must resolve to jar file name, got: " + unionPath);
+        check(unionPath.toString().contains("[1.20.1]整合包") && unionPath.toString().contains("100%测试"),
+                "union location must preserve brackets, CJK, and literal %, got: " + unionPath);
+
+        java.nio.file.Path jarUriPath = (java.nio.file.Path) parseLoc.invoke(
+                null, "jar:file:/D:/%5B1.20.1%5D%20Pack/mods/noc%20test.jar!/foo/Bar.class");
+        java.nio.file.Path expectedJarUriPath = java.nio.file.Path.of("D:\\[1.20.1] Pack\\mods\\noc test.jar")
+                .toAbsolutePath().normalize();
+        check(expectedJarUriPath.equals(jarUriPath),
+                "encoded jar:file URI must decode cleanly, got: " + jarUriPath);
+
+        // 2. NocStandardPlugin op == 4 (1-element args), NativeBridge fallback, and op == 2 CoreIntegrity heal
+        Class<?> pluginCls = Class.forName("scorn.noc.launch.NocStandardPlugin");
+        Method rtOp = pluginCls.getDeclaredMethod(
+                "handleStandardRuntimeOp", java.lang.instrument.Instrumentation.class, Object[].class);
+        rtOp.setAccessible(true);
+        List<Class<?>> retransformed = new java.util.ArrayList<>();
+        java.lang.instrument.Instrumentation proxyInst = (java.lang.instrument.Instrumentation)
+                java.lang.reflect.Proxy.newProxyInstance(
+                        pluginCls.getClassLoader(),
+                        new Class<?>[]{java.lang.instrument.Instrumentation.class},
+                        (proxy, method, mArgs) -> switch (method.getName()) {
+                            case "isRetransformClassesSupported", "isModifiableClass", "removeTransformer" -> Boolean.TRUE;
+                            case "retransformClasses" -> {
+                                if (mArgs != null && mArgs.length == 1 && mArgs[0] instanceof Class<?>[] arr) {
+                                    java.util.Collections.addAll(retransformed, arr);
+                                }
+                                yield null;
+                            }
+                            default -> null;
+                        });
+        String reassertKey = "scorn.noc.launch.reassertFn";
+        Object prevReassert = System.getProperties().remove(reassertKey);
+        var rtOpsField = NativeBridge.class.getDeclaredField("standardRuntimeOps");
+        rtOpsField.setAccessible(true);
+        Object prevRtOps = rtOpsField.get(null);
+        try {
+            rtOpsField.set(null, null);
+            System.getProperties().put(reassertKey, (java.util.function.IntSupplier) () -> 77);
+            int op4Result = (Integer) rtOp.invoke(null, proxyInst, new Object[]{4});
+            check(op4Result == 77, "op==4 with 1-element args must invoke reassertFn, got: " + op4Result);
+            check(NativeBridge.reassertStandardLaunchOwnership() == 77,
+                    "reassertStandardLaunchOwnership must fall back to reassertFn when runtime ops is null");
+            rtOp.invoke(null, proxyInst, new Object[]{2, new Class<?>[]{CoreIntegrity.class}});
+            check(retransformed.contains(CoreIntegrity.class),
+                    "op==2 must allow CoreIntegrity.class for retransform healing");
+        } finally {
+            rtOpsField.set(null, prevRtOps);
+            if (prevReassert != null) System.getProperties().put(reassertKey, prevReassert);
+            else System.getProperties().remove(reassertKey);
+        }
+
+        // 3. Tightened isCleanPrologue rejection of ret / xor eax,eax;ret / mov eax;ret / mov+push+ret / backward EB
+        byte[][] dirtyPrologues = new byte[][]{
+                prologue16(0xC3),
+                prologue16(0x31, 0xC0, 0xC3),
+                prologue16(0x48, 0x31, 0xC0, 0xC3),
+                prologue16(0xB8, 0x00, 0x00, 0x00, 0x00, 0xC3),
+                prologue16(0x48, 0xB8, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0xC3),
+                prologue16(0xEB, 0xF9)
+        };
+        for (int i = 0; i < dirtyPrologues.length; i++) {
+            check(!StandardNativeShield.isCleanPrologue(dirtyPrologues[i], 0x2000L, 0x1000L, 0x5000L),
+                    "dirty prologue pattern #" + i + " must be rejected");
+        }
+
+        // 4. Core singleton pin preservation across > MAX_PINNED_OBJECTS transient allocations
+        Object singletonDummy = new KlassDummyA();
+        long klassA = StealthEscalation.readOopKlass(singletonDummy);
+        long klassB = StealthEscalation.readOopKlass(new KlassDummyB());
+        NativeBridge.pinStandardObjectKlass(singletonDummy, "minecraft");
+        Object[] holdRefs = new Object[140];
+        for (int i = 0; i < holdRefs.length; i++) {
+            holdRefs[i] = new KlassDummyA();
+            NativeBridge.pinStandardObjectKlass(holdRefs[i], "transient_obj");
+        }
+        check(StealthEscalation.writeOopKlass(singletonDummy, klassB),
+                "test setup writeOopKlass on singleton must succeed");
+        check(!NativeBridge.verifyStandardObjectKlass(singletonDummy, "minecraft"),
+                "core singleton pin must survive 140 transient pins and still catch tamper");
+        check(singletonDummy.getClass() == KlassDummyA.class && StealthEscalation.readOopKlass(singletonDummy) == klassA,
+                "core singleton Klass* must snap back to KlassDummyA");
+
+        // 5. directEnvSuspectMask -> StealthEscalation.isStartupEnvironmentElevated()
+        var envMaskField = StandardNativeShield.class.getDeclaredField("directEnvSuspectMask");
+        envMaskField.setAccessible(true);
+        int prevEnvMask = envMaskField.getInt(null);
+        try {
+            envMaskField.setInt(null, 1);
+            check(StealthEscalation.isStartupEnvironmentElevated(),
+                    "directEnvSuspectMask != 0 must elevate startup environment alertness");
+        } finally {
+            envMaskField.setInt(null, prevEnvMask);
+        }
+    }
+
+    private static byte[] prologue16(int... prefix) {
+        byte[] out = new byte[16];
+        for (int i = 0; i < prefix.length && i < out.length; i++) {
+            out[i] = (byte) prefix[i];
+        }
+        return out;
     }
 }

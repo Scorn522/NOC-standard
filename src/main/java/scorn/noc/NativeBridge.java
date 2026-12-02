@@ -700,9 +700,19 @@ final class NativeBridge {
 
     static int reassertStandardLaunchOwnership() {
         var ops = claimStandardRuntimeOps();
-        if (ops == null) return 0;
-        Integer res = ops.apply(new Object[]{4});
-        return res != null ? res.intValue() : 0;
+        if (ops != null) {
+            Integer res = ops.apply(new Object[]{4, null});
+            return res != null ? res.intValue() : 0;
+        }
+        Object fn = System.getProperties().get("scorn.noc.launch.reassertFn");
+        if (fn instanceof java.util.function.IntSupplier supplier) {
+            return supplier.getAsInt();
+        }
+        return 0;
+    }
+
+    static boolean hasStandardDirectEnvSuspect() {
+        return isStandardEdition() && StandardNativeShield.directEnvSuspectMask() != 0;
     }
 
     static void pinStandardObjectKlass(Object obj, String label) {

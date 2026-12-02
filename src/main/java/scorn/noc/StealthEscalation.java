@@ -243,6 +243,9 @@ final class StealthEscalation {
     private static volatile int lastObservedEnvs = 0;
 
     static boolean isStartupEnvironmentElevated() {
+        if (NativeBridge.hasStandardDirectEnvSuspect()) {
+            return true;
+        }
         Object raw = System.getProperties().get("scorn.noc.launch.startupAudit");
         return raw instanceof Map<?, ?> map && Boolean.TRUE.equals(map.get("elevated"));
     }

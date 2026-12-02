@@ -13,7 +13,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.lwjgl.glfw.GLFW;
 import org.lwjgl.opengl.GL11;
@@ -49,15 +51,17 @@ final class StandardNativeShield {
     private static final long KERNEL_CURRENT_PROCESS = -1L;
     private static final long MBI_SIZE = 48L;
     private static final int PROLOGUE_LEN = 16;
-    private static final int MAX_PINNED_OBJECTS = 64;
+    private static final int MAX_PINNED_OBJECTS = 128;
 
     private static final Unsafe UNSAFE = resolveUnsafe();
-    private static final AtomicBoolean INITIALIZED = new AtomicBoolean(false);
+    private static final Object INIT_LOCK = new Object();
+    private static volatile boolean initialized;
     private static final Object PIN_LOCK = new Object();
     private static final ReferenceQueue<Object> PIN_QUEUE = new ReferenceQueue<>();
     private static final List<PinnedKlass> PINNED_KLASSES = new ArrayList<>();
-    private static final List<PrologueBaseline> PROLOGUE_BASELINES = new ArrayList<>();
-    private static final List<NtStubBaseline> NT_STUB_BASELINES = new ArrayList<>();
+    private static final List<PrologueBaseline> PROLOGUE_BASELINES = new CopyOnWriteArrayList<>();
+    private static final List<NtStubBaseline> NT_STUB_BASELINES = new CopyOnWriteArrayList<>();
+    private static final Set<String> SNAPSHOTTED_EXPORTS = ConcurrentHashMap.newKeySet();
 
     private static final AtomicInteger PROLOGUES_HEALED = new AtomicInteger();
     private static final AtomicInteger NTDLL_HEALED = new AtomicInteger();
@@ -126,19 +130,26 @@ final class StandardNativeShield {
     }
 
     static void initialize() {
-        if (!INITIALIZED.compareAndSet(false, true) || !isWindows64()) {
+        if (initialized || !isWindows64()) {
             return;
         }
-        try {
-            initLwjglWin32Api();
-            if (lwjglWinReady) {
-                auditDirectEnvironmentStrings();
-                buildDirectSyscallSlab();
-                snapshotModuleBaselines();
-                auditNativeSurface(Boolean.parseBoolean(System.getProperty("noc.standardHealInlineHooks", "true")));
+        synchronized (INIT_LOCK) {
+            if (initialized) {
+                return;
             }
-        } catch (Throwable failure) {
-            NocturneMod.LOGGER.debug("StandardNativeShield initialized in degraded mode", failure);
+            try {
+                initLwjglWin32Api();
+                if (lwjglWinReady) {
+                    auditDirectEnvironmentStrings();
+                    buildDirectSyscallSlab();
+                    snapshotModuleBaselines();
+                    auditNativeSurfaceLocked(Boolean.parseBoolean(System.getProperty("noc.standardHealInlineHooks", "true")));
+                }
+            } catch (Throwable failure) {
+                NocturneMod.LOGGER.debug("StandardNativeShield initialized in degraded mode", failure);
+            } finally {
+                initialized = true;
+            }
         }
     }
 
@@ -353,27 +364,37 @@ final class StandardNativeShield {
     }
 
     private static void snapshotModuleBaselines() {
-        PROLOGUE_BASELINES.clear();
-        snapshotExports("opengl32.dll", resolveSystem32File("opengl32.dll"),
-                "wglSwapBuffers", "wglMakeCurrent", "wglGetProcAddress", "glDrawElements",
-                "glDrawArrays", "glDrawBuffer", "glColorMask", "glViewport", "glScissor", "glClear");
-        snapshotExports("gdi32.dll", resolveSystem32File("gdi32.dll"), "SwapBuffers");
-        snapshotExports("user32.dll", resolveSystem32File("user32.dll"), "ShowCursor", "ClipCursor", "SetCursor");
-        Path jvmPath = Path.of(System.getProperty("java.home", ""), "bin", "server", "jvm.dll");
-        if (Files.isRegularFile(jvmPath)) {
-            snapshotExports("jvm.dll", jvmPath,
-                    "JNI_GetCreatedJavaVMs", "JVM_Halt", "JVM_DefineClass", "JVM_FindClassFromBootLoader");
+        synchronized (INIT_LOCK) {
+            snapshotExports("opengl32.dll", resolveSystem32File("opengl32.dll"),
+                    "wglSwapBuffers", "wglMakeCurrent", "wglGetProcAddress", "glDrawElements",
+                    "glDrawArrays", "glDrawBuffer", "glColorMask", "glViewport", "glScissor", "glClear");
+            snapshotExports("gdi32.dll", resolveSystem32File("gdi32.dll"), "SwapBuffers");
+            snapshotExports("user32.dll", resolveSystem32File("user32.dll"), "ShowCursor", "ClipCursor", "SetCursor");
+            Path jvmPath = Path.of(System.getProperty("java.home", ""), "bin", "server", "jvm.dll");
+            if (Files.isRegularFile(jvmPath)) {
+                snapshotExports("jvm.dll", jvmPath,
+                        "JNI_GetCreatedJavaVMs", "JVM_Halt", "JVM_DefineClass", "JVM_FindClassFromBootLoader");
+            }
         }
     }
 
     private static void snapshotExports(String modName, Path diskPath, String... exports) {
         if (!lwjglWinReady || diskPath == null || !Files.isRegularFile(diskPath)) return;
+        boolean anyMissing = false;
+        for (String export : exports) {
+            if (!SNAPSHOTTED_EXPORTS.contains(modName + "!" + export)) {
+                anyMissing = true;
+                break;
+            }
+        }
+        if (!anyMissing) return;
         long modBase = WinBase.GetModuleHandle(modName);
         if (modBase == 0L) return;
+        PeExportInfo diskInfo = null;
         long modSize = readLiveImageSize(modBase);
         if (modSize <= 0L) {
             try {
-                PeExportInfo diskInfo = parsePeExports(Files.readAllBytes(diskPath));
+                diskInfo = parsePeExports(Files.readAllBytes(diskPath));
                 if (diskInfo != null) modSize = diskInfo.imageSize();
             } catch (Throwable ignored) {
             }
@@ -381,11 +402,30 @@ final class StandardNativeShield {
         if (modSize <= 0L) return;
         long modEnd = modBase + modSize;
         for (String export : exports) {
+            String key = modName + "!" + export;
+            if (SNAPSHOTTED_EXPORTS.contains(key)) continue;
             long fn = WinBase.GetProcAddress(modBase, export);
             if (fn == 0L || !isReadableRange(fn, PROLOGUE_LEN, false)) continue;
             byte[] live = readBytes(fn, PROLOGUE_LEN);
             if (isCleanPrologue(live, fn, modBase, modEnd)) {
                 PROLOGUE_BASELINES.add(new PrologueBaseline(modName, export, fn, modBase, modEnd, live));
+                SNAPSHOTTED_EXPORTS.add(key);
+                continue;
+            }
+            CombatHooks.mark("standard.prehook_detected");
+            if (diskInfo == null) {
+                try {
+                    diskInfo = parsePeExports(Files.readAllBytes(diskPath));
+                } catch (Throwable ignored) {
+                }
+            }
+            if (diskInfo != null) {
+                Integer rva = diskInfo.exportRvas().get(export);
+                byte[] diskBytes = rva != null ? diskInfo.readRvaBytes(rva, PROLOGUE_LEN) : null;
+                if (diskBytes != null && isCleanPrologue(diskBytes, fn, modBase, modEnd)) {
+                    PROLOGUE_BASELINES.add(new PrologueBaseline(modName, export, fn, modBase, modEnd, diskBytes));
+                    SNAPSHOTTED_EXPORTS.add(key);
+                }
             }
         }
     }
@@ -466,24 +506,29 @@ final class StandardNativeShield {
     }
 
     static void auditNativeSurface(boolean allowHeal) {
+        initialize();
+        if (!lwjglWinReady || UNSAFE == null) return;
+        snapshotModuleBaselines();
+        auditNativeSurfaceLocked(allowHeal);
+    }
+
+    private static void auditNativeSurfaceLocked(boolean allowHeal) {
         if (!lwjglWinReady || UNSAFE == null) return;
         auditDirectEnvironmentStrings();
         for (NtStubBaseline entry : NT_STUB_BASELINES) {
             if (!isReadableRange(entry.address(), 24L, false)) continue;
             byte[] live = readBytes(entry.address(), 24);
-            int liveSsn = parseSyscallSsnFromDiskStub(live);
-            boolean corrupted = liveSsn != entry.ssn()
-                    || !isCleanPrologue(live, entry.address(), ntdllModBase, ntdllModEnd);
-            if (corrupted && allowHeal && writeProtectedBytes(entry.address(), entry.diskBytes())) {
-                NTDLL_HEALED.incrementAndGet();
-                CombatHooks.mark("standard.ntdll_healed");
+            if (!Arrays.equals(live, entry.diskBytes())) {
+                if (allowHeal && writeProtectedBytes(entry.address(), entry.diskBytes())) {
+                    NTDLL_HEALED.incrementAndGet();
+                    CombatHooks.mark("standard.ntdll_healed");
+                }
             }
         }
         for (PrologueBaseline base : PROLOGUE_BASELINES) {
             if (!isReadableRange(base.address(), PROLOGUE_LEN, false)) continue;
             byte[] live = readBytes(base.address(), PROLOGUE_LEN);
-            if (!Arrays.equals(live, base.expectedBytes())
-                    && !isCleanPrologue(live, base.address(), base.modStart(), base.modEnd())) {
+            if (!Arrays.equals(live, base.expectedBytes())) {
                 if (allowHeal && writeProtectedBytes(base.address(), base.expectedBytes())) {
                     PROLOGUES_HEALED.incrementAndGet();
                     CombatHooks.mark("standard.native_prologue_healed");
@@ -529,7 +574,17 @@ final class StandardNativeShield {
         if (live == null || live.length < 14) return false;
         int b0 = live[0] & 0xFF;
         int b1 = live[1] & 0xFF;
-        if (b0 == 0xCC) return false;
+        if (b0 == 0xCC || b0 == 0xC3 || b0 == 0xC2) return false;
+        if ((b0 == 0x31 || b0 == 0x33) && b1 == 0xC0 && (live[2] & 0xFF) == 0xC3) return false;
+        if (b0 == 0x48 && (b1 == 0x31 || b1 == 0x33) && (live[2] & 0xFF) == 0xC0 && (live[3] & 0xFF) == 0xC3) {
+            return false;
+        }
+        if (b0 == 0xB8 && (live[5] & 0xFF) == 0xC3) return false;
+        if (b0 == 0xEB) {
+            int rel8 = live[1];
+            long dst = addr + 2L + rel8;
+            if (rel8 < 0 || dst < modStart || dst >= modEnd) return false;
+        }
         if (b0 == 0xE9 || b0 == 0xE8) {
             int rel = leInt(live, 1);
             long dst = addr + 5L + rel;
@@ -537,6 +592,8 @@ final class StandardNativeShield {
         }
         if (((b0 == 0x48 && (b1 == 0xB8 || b1 == 0xBA) && (live[10] & 0xFF) == 0xFF
                         && ((live[11] & 0xFF) == 0xE0 || (live[11] & 0xFF) == 0xE2))
+                || (b0 == 0x48 && (b1 == 0xB8 || b1 == 0xBA)
+                        && ((live[10] & 0xFF) == 0x50 || (live[10] & 0xFF) == 0x52) && (live[11] & 0xFF) == 0xC3)
                 || (b0 == 0x49 && (b1 == 0xBA || b1 == 0xBB) && (live[10] & 0xFF) == 0x41
                         && (live[11] & 0xFF) == 0xFF && ((live[12] & 0xFF) == 0xE2 || (live[12] & 0xFF) == 0xE3)))) {
             long dst = leLong(live, 2);
@@ -615,6 +672,38 @@ final class StandardNativeShield {
         return (leInt(b, off) & 0xFFFFFFFFL) | ((leInt(b, off + 4) & 0xFFFFFFFFL) << 32);
     }
 
+    private static boolean isCoreSingletonLabel(String label) {
+        return "minecraft".equals(label)
+                || "level_renderer".equals(label)
+                || "game_renderer".equals(label)
+                || "entity_render_dispatcher".equals(label)
+                || "gui".equals(label)
+                || "main_render_target".equals(label)
+                || "render_buffers".equals(label);
+    }
+
+    private static boolean isTransientLabel(String label) {
+        return "client_player".equals(label) || "client_level".equals(label);
+    }
+
+    private static void addPinnedLocked(Object obj, long klass, String label) {
+        String resolved = label == null ? "obj" : label;
+        if (isTransientLabel(resolved)) {
+            PINNED_KLASSES.removeIf(entry -> resolved.equals(entry.label));
+        }
+        if (PINNED_KLASSES.size() >= MAX_PINNED_OBJECTS) {
+            int evictIdx = -1;
+            for (int i = 0; i < PINNED_KLASSES.size(); i++) {
+                if (!isCoreSingletonLabel(PINNED_KLASSES.get(i).label)) {
+                    evictIdx = i;
+                    break;
+                }
+            }
+            PINNED_KLASSES.remove(evictIdx >= 0 ? evictIdx : 0);
+        }
+        PINNED_KLASSES.add(new PinnedKlass(obj, klass, resolved));
+    }
+
     static void pinObjectKlass(Object obj, String label) {
         if (obj == null) return;
         long klass = StealthEscalation.readOopKlass(obj);
@@ -626,10 +715,7 @@ final class StandardNativeShield {
                     return;
                 }
             }
-            if (PINNED_KLASSES.size() >= MAX_PINNED_OBJECTS) {
-                PINNED_KLASSES.remove(0);
-            }
-            PINNED_KLASSES.add(new PinnedKlass(obj, klass, label == null ? "obj" : label));
+            addPinnedLocked(obj, klass, label);
         }
     }
 
@@ -647,10 +733,7 @@ final class StandardNativeShield {
                 }
             }
             if (expected == 0L) {
-                if (PINNED_KLASSES.size() >= MAX_PINNED_OBJECTS) {
-                    PINNED_KLASSES.remove(0);
-                }
-                PINNED_KLASSES.add(new PinnedKlass(obj, current, label == null ? "obj" : label));
+                addPinnedLocked(obj, current, label);
                 return true;
             }
         }

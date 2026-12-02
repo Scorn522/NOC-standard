@@ -166,8 +166,18 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
     }
 
     private static int handleStandardRuntimeOp(Instrumentation inst, Object[] args) {
-        if (inst == null || args == null || args.length < 2 || !(args[0] instanceof Integer op)
+        if (inst == null || args == null || args.length < 1 || !(args[0] instanceof Integer op)
                 || !callerInNocturne()) {
+            return 0;
+        }
+        if (op == 4) {
+            Object fn = System.getProperties().get("scorn.noc.launch.reassertFn");
+            if (fn instanceof java.util.function.IntSupplier supplier) {
+                return supplier.getAsInt();
+            }
+            return 0;
+        }
+        if (args.length < 2) {
             return 0;
         }
         if (op == 3) {
@@ -238,7 +248,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             for (Class<?> c : candidates) {
                 if (c != null && !c.isHidden() && !c.isPrimitive() && !c.isArray()
                         && inst.isModifiableClass(c)
-                        && !c.getName().startsWith("scorn.noc.")) {
+                        && (!c.getName().startsWith("scorn.noc.") || "scorn.noc.CoreIntegrity".equals(c.getName()))) {
                     targets.add(c);
                 }
             }
@@ -276,13 +286,6 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             } finally {
                 inst.removeTransformer(oneShot);
             }
-        }
-        if (op == 4) {
-            Object fn = System.getProperties().get("scorn.noc.launch.reassertFn");
-            if (fn instanceof java.util.function.IntSupplier supplier) {
-                return supplier.getAsInt();
-            }
-            return 0;
         }
         return 0;
     }
