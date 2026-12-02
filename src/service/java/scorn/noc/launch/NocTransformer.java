@@ -824,10 +824,17 @@ final class NocTransformer implements Opcodes {
                 if (insn instanceof MethodInsnNode call) {
                     if (call.getOpcode() == INVOKEVIRTUAL
                             && ("sun/misc/Unsafe".equals(call.owner) || "jdk/internal/misc/Unsafe".equals(call.owner))) {
-                        String mappedDesc = matchUnsafeWrapperDesc(call.name, call.desc);
-                        if (mappedDesc != null) {
-                            m.instructions.set(insn, invoke(HOOKS, "unsafe_" + call.name, mappedDesc));
+                        if ("allocateInstance".equals(call.name)
+                                && "(Ljava/lang/Class;)Ljava/lang/Object;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "unsafe_allocateInstance",
+                                    "(Ljava/lang/Object;Ljava/lang/Class;)Ljava/lang/Object;"));
                             modified = true;
+                        } else {
+                            String mappedDesc = matchUnsafeWrapperDesc(call.name, call.desc);
+                            if (mappedDesc != null) {
+                                m.instructions.set(insn, invoke(HOOKS, "unsafe_" + call.name, mappedDesc));
+                                modified = true;
+                            }
                         }
                     } else if (call.getOpcode() == INVOKEVIRTUAL
                             && "java/lang/invoke/MethodHandles$Lookup".equals(call.owner)) {
@@ -911,12 +918,27 @@ final class NocTransformer implements Opcodes {
                             m.instructions.set(insn, invoke(HOOKS, "guardedUnreflectConstructor",
                                     "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Constructor;)Ljava/lang/invoke/MethodHandle;"));
                             modified = true;
+                        } else if ("in".equals(call.name)
+                                && "(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandles$Lookup;".equals(call.desc)) {
+                            m.instructions.set(insn, invoke(HOOKS, "guardedLookupIn",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandles$Lookup;"));
+                            modified = true;
                         }
                     } else if (call.getOpcode() == INVOKESTATIC
                             && "java/lang/invoke/MethodHandles".equals(call.owner)
                             && "privateLookupIn".equals(call.name)
                             && "(Ljava/lang/Class;Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/invoke/MethodHandles$Lookup;".equals(call.desc)) {
                         m.instructions.set(insn, invoke(HOOKS, "guardedPrivateLookupIn", call.desc));
+                        modified = true;
+                    } else if (call.getOpcode() == INVOKESTATIC
+                            && ("java/lang/reflect/AccessibleObject".equals(call.owner)
+                                    || "java/lang/reflect/Field".equals(call.owner)
+                                    || "java/lang/reflect/Method".equals(call.owner)
+                                    || "java/lang/reflect/Constructor".equals(call.owner))
+                            && "setAccessible".equals(call.name)
+                            && "([Ljava/lang/reflect/AccessibleObject;Z)V".equals(call.desc)) {
+                        m.instructions.set(insn, invoke(HOOKS, "guardedSetAccessibleBatch",
+                                "([Ljava/lang/reflect/AccessibleObject;Z)V"));
                         modified = true;
                     } else if (rewriteReflectMemberCall(m, insn, call)) {
                         modified = true;
