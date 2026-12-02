@@ -46,6 +46,7 @@ constexpr jint kOpArmOopKlassTrap = 124;
 constexpr jint kOpVerifyOffHeapInstance = 125;
 constexpr jint kOpSyncHolderMirror = 126;
 constexpr jint kOpRescueHolderMirror = 127;
+constexpr jint kOpRetransformCoreClasses = 128;
 
 jobject handle_inspect(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jint op,
         jobject a, jobject b, jobject c, jlong d, jlong e);

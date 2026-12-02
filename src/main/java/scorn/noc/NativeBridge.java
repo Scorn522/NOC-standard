@@ -681,9 +681,18 @@ final class NativeBridge {
 
     static int healStandardCoreClasses(Class<?>... targets) {
         var ops = claimStandardRuntimeOps();
-        if (ops == null || targets == null || targets.length == 0) return 0;
-        Integer res = ops.apply(new Object[]{2, targets});
-        return res != null ? res.intValue() : 0;
+        if (ops != null && targets != null && targets.length > 0) {
+            Integer res = ops.apply(new Object[]{2, targets});
+            return res != null ? res.intValue() : 0;
+        }
+        return healNoArgCoreClasses(targets);
+    }
+
+    static int healNoArgCoreClasses(Class<?>... targets) {
+        if (!isReady() || targets == null || targets.length == 0) {
+            return 0;
+        }
+        return (int) bridgeOperate(128, null, targets, null, 0L, 0L);
     }
 
     static Class<?>[] standardLoadedModClasses() {

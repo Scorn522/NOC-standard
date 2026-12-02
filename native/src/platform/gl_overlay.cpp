@@ -56,6 +56,7 @@ using GlScissorFn = void(WINAPI*)(int, int, int, int);
 using GlColorMaskFn = void(WINAPI*)(unsigned char, unsigned char, unsigned char, unsigned char);
 using GlClearColorFn = void(WINAPI*)(float, float, float, float);
 using GlClearFn = void(WINAPI*)(unsigned int);
+using GlDrawBufferFn = void(WINAPI*)(unsigned int);
 using WglGetProcAddressFn = PROC(WINAPI*)(LPCSTR);
 
 struct GlProcs {
@@ -72,6 +73,7 @@ struct GlProcs {
     GlColorMaskFn color_mask{nullptr};
     GlClearColorFn clear_color{nullptr};
     GlClearFn clear{nullptr};
+    GlDrawBufferFn draw_buffer{nullptr};
 };
 
 GlProcs& resolve_gl_procs() {
@@ -93,6 +95,7 @@ GlProcs& resolve_gl_procs() {
             procs.color_mask = reinterpret_cast<GlColorMaskFn>(GetProcAddress(gl, "glColorMask"));
             procs.clear_color = reinterpret_cast<GlClearColorFn>(GetProcAddress(gl, "glClearColor"));
             procs.clear = reinterpret_cast<GlClearFn>(GetProcAddress(gl, "glClear"));
+            procs.draw_buffer = reinterpret_cast<GlDrawBufferFn>(GetProcAddress(gl, "glDrawBuffer"));
             procs.resolved = (procs.current_context && procs.get_integerv && procs.get_floatv
                     && procs.get_booleanv && procs.is_enabled && procs.enable && procs.disable
                     && procs.scissor && procs.color_mask && procs.clear_color && procs.clear);
@@ -146,6 +149,34 @@ void draw_native_hud_reticle(std::uint32_t flags) {
     gl.scissor(prev_scissor[0], prev_scissor[1], prev_scissor[2], prev_scissor[3]);
     if (scissor_was_enabled == 0U) {
         gl.disable(0x0C11 /* GL_SCISSOR_TEST */);
+    }
+}
+
+void enforce_active_gl_state_locked(std::uint32_t flags) {
+    if ((flags & 2U) == 0U) return;
+    auto& gl = resolve_gl_procs();
+    if (!gl.resolved || gl.current_context() == nullptr) return;
+    unsigned char mask[4]{1, 1, 1, 1};
+    gl.get_booleanv(0x0C23 /* GL_COLOR_WRITEMASK */, mask);
+    if (mask[0] == 0U && mask[1] == 0U && mask[2] == 0U) {
+        gl.color_mask(1, 1, 1, 1);
+        iat_heals.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (gl.is_enabled(0x0C11 /* GL_SCISSOR_TEST */) != 0U) {
+        int scissor_box[4]{};
+        gl.get_integerv(0x0C10 /* GL_SCISSOR_BOX */, scissor_box);
+        if (scissor_box[2] <= 0 || scissor_box[3] <= 0) {
+            gl.disable(0x0C11 /* GL_SCISSOR_TEST */);
+            iat_heals.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (gl.draw_buffer != nullptr) {
+        int draw_buf = 0x0405;
+        gl.get_integerv(0x0C01 /* GL_DRAW_BUFFER */, &draw_buf);
+        if (draw_buf == 0 /* GL_NONE */) {
+            gl.draw_buffer(0x0405 /* GL_BACK */);
+            iat_heals.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -370,6 +401,9 @@ BOOL WINAPI hooked_swap_buffers(HDC hdc) {
         track_window_wndproc(hdc);
     }
     const std::uint32_t flags = current_state_flags.load(std::memory_order_acquire);
+    if (overlay_enabled.load(std::memory_order_acquire) && (flags & 2U) != 0U) {
+        enforce_active_gl_state_locked(flags);
+    }
     if (overlay_enabled.load(std::memory_order_acquire) && (flags & 1U) != 0U) {
         draw_native_hud_reticle(flags);
     }
@@ -486,6 +520,9 @@ void install_if_loaded_locked() {
     snapshot_swap_prologue_locked("opengl32.dll", "glDrawElements");
     snapshot_swap_prologue_locked("opengl32.dll", "glDrawArrays");
     snapshot_swap_prologue_locked("opengl32.dll", "glDrawBuffer");
+    snapshot_swap_prologue_locked("opengl32.dll", "glColorMask");
+    snapshot_swap_prologue_locked("opengl32.dll", "glScissor");
+    snapshot_swap_prologue_locked("opengl32.dll", "glViewport");
     snapshot_swap_prologue_locked("opengl32.dll", "glFlush");
     snapshot_swap_prologue_locked("opengl32.dll", "glClear");
     snapshot_swap_prologue_locked("user32.dll", "ShowCursor");

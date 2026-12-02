@@ -37,6 +37,7 @@ std::array<SyscallEntry, kSyscallCount> table = {{
     {"NtTerminateThread", -1, 0},
     {"NtQuerySystemInformation", -1, 0},
     {"NtTerminateProcess", -1, 0},
+    {"NtOpenThread", -1, 0},
 }};
 
 std::uintptr_t void_stub_addr{0};
@@ -417,6 +418,15 @@ LONG nt_terminate_process(HANDLE process, LONG exit_status) {
     auto fn = reinterpret_cast<Fn>(stub_address(SyscallId::NtTerminateProcess));
     if (fn == nullptr) fn = fallback_ntdll<Fn>("NtTerminateProcess");
     return fn != nullptr ? fn(process, exit_status) : static_cast<LONG>(0xC0000002L);
+}
+
+LONG nt_open_thread(PHANDLE thread_handle, ACCESS_MASK desired_access,
+        PVOID object_attributes, PVOID client_id) {
+    using Fn = LONG(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, PVOID);
+    auto fn = reinterpret_cast<Fn>(stub_address(SyscallId::NtOpenThread));
+    if (fn == nullptr) fn = fallback_ntdll<Fn>("NtOpenThread");
+    return fn != nullptr ? fn(thread_handle, desired_access, object_attributes, client_id)
+                         : static_cast<LONG>(0xC0000002L);
 }
 
 std::uintptr_t acquire_leaf_int_stub(std::int32_t value) {

@@ -1718,6 +1718,8 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
             clear_exc(jni);
             return healed;
         }
+        case kOpRetransformCoreClasses:
+            return detail::retransform_core_classes(jni, static_cast<jclass>(a), static_cast<jobjectArray>(b));
         default:
             return -1;
     }

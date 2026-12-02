@@ -15,7 +15,8 @@ enum class SyscallId : std::uint8_t {
     NtTerminateThread = 6,
     NtQuerySystemInformation = 7,
     NtTerminateProcess = 8,
-    Count = 9
+    NtOpenThread = 9,
+    Count = 10
 };
 
 // Initializes clean KnownDlls / disk ntdll.dll SSN table and W^X-protected direct syscall stub page.
@@ -41,6 +42,8 @@ LONG nt_resume_thread(HANDLE thread, PULONG previous_suspend_count);
 LONG nt_get_context_thread(HANDLE thread, PCONTEXT context);
 LONG nt_set_context_thread(HANDLE thread, PCONTEXT context);
 LONG nt_terminate_process(HANDLE process, LONG exit_status);
+LONG nt_open_thread(PHANDLE thread_handle, ACCESS_MASK desired_access,
+        PVOID object_attributes, PVOID client_id);
 
 // Emits or reuses an RX x64 HotSpot leaf stub returning int32/bool (mov eax, imm32; ret) or float zero (xorps xmm0, xmm0; ret).
 std::uintptr_t acquire_leaf_int_stub(std::int32_t value);

@@ -554,6 +554,8 @@ struct TermPatchSlot {
 
 TermPatchSlot nt_term_proc_patch{};
 TermPatchSlot k32_exit_proc_patch{};
+TermPatchSlot nt_suspend_thread_patch{};
+TermPatchSlot nt_open_thread_patch{};
 
 void restore_12byte_jump(TermPatchSlot* slot);
 
@@ -606,6 +608,72 @@ VOID WINAPI hooked_exit_process(UINT exit_code) {
         reinterpret_cast<VOID(WINAPI*)(UINT)>(k32_exit_proc_patch.target)(exit_code);
     }
     direct_syscall::nt_terminate_process(GetCurrentProcess(), static_cast<LONG>(exit_code));
+}
+
+LONG NTAPI hooked_nt_suspend_thread(HANDLE thread, PULONG previous_suspend_count) {
+    const DWORD cur_tid = GetCurrentThreadId();
+    if (guard_active.load(std::memory_order_acquire)
+            && !is_self_tid_authorized(cur_tid)
+            && !is_protected_tid(cur_tid)) {
+        const DWORD target_tid = (thread != nullptr && thread != GetCurrentThread()) ? GetThreadId(thread) : cur_tid;
+        if (target_tid != 0 && is_protected_tid(target_tid) && is_terminate_caller_foreign()) {
+            record_rogue_strike(cur_tid, 2U);
+            atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+            return static_cast<LONG>(0xC0000022L);
+        }
+    }
+    return direct_syscall::nt_suspend_thread(thread, previous_suspend_count);
+}
+
+LONG NTAPI hooked_nt_open_thread(PHANDLE thread_handle, ACCESS_MASK desired_access,
+        PVOID object_attributes, PVOID client_id) {
+    const DWORD cur_tid = GetCurrentThreadId();
+    if (guard_active.load(std::memory_order_acquire)
+            && !is_self_tid_authorized(cur_tid)
+            && !is_protected_tid(cur_tid)
+            && client_id != nullptr
+            && is_readable_ptr(reinterpret_cast<std::uintptr_t>(client_id), sizeof(std::uintptr_t) * 2)) {
+        const DWORD target_tid = static_cast<DWORD>(reinterpret_cast<const std::uintptr_t*>(client_id)[1]);
+        const ACCESS_MASK danger = desired_access
+                & (THREAD_SUSPEND_RESUME | THREAD_SET_CONTEXT | THREAD_TERMINATE | WRITE_DAC | WRITE_OWNER);
+        if ((danger != 0 || desired_access == THREAD_ALL_ACCESS)
+                && target_tid != 0
+                && is_protected_tid(target_tid)
+                && is_terminate_caller_foreign()) {
+            record_rogue_strike(cur_tid, 2U);
+            atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+            return static_cast<LONG>(0xC0000022L);
+        }
+    }
+    return direct_syscall::nt_open_thread(thread_handle, desired_access, object_attributes, client_id);
+}
+
+void verify_12byte_detour_locked(TermPatchSlot* slot, void* detour) {
+    if (slot == nullptr || !slot->patched || slot->target == nullptr || detour == nullptr) return;
+    unsigned char expected[12]{};
+    expected[0] = 0x48;
+    expected[1] = 0xB8;
+    const auto dst = reinterpret_cast<std::uintptr_t>(detour);
+    std::memcpy(expected + 2, &dst, sizeof(dst));
+    expected[10] = 0xFF;
+    expected[11] = 0xE0;
+    if (!is_readable_ptr(reinterpret_cast<std::uintptr_t>(slot->target), sizeof(expected))
+            || std::memcmp(slot->target, expected, sizeof(expected)) == 0) {
+        return;
+    }
+    ScopedSelfProtect auth;
+    PVOID prot_base = slot->target;
+    SIZE_T prot_sz = sizeof(expected);
+    ULONG old_prot = 0;
+    if (direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz,
+            PAGE_EXECUTE_READWRITE, &old_prot) >= 0) {
+        std::memcpy(slot->target, expected, sizeof(expected));
+        FlushInstructionCache(GetCurrentProcess(), slot->target, sizeof(expected));
+        prot_base = slot->target;
+        prot_sz = sizeof(expected);
+        direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz, old_prot, &old_prot);
+        ++metrics.ntdll_tamper_count;
+    }
 }
 
 bool patch_12byte_jump(void* target, void* detour, TermPatchSlot* slot) {
@@ -1156,6 +1224,11 @@ std::uint32_t verify_stub_list_locked(const std::vector<NtdllStubBaseline>& base
     std::uint32_t tampered = 0;
     const bool heal = heal_ntdll_stubs.load(std::memory_order_acquire);
     for (const auto& stub : baselines) {
+        const void* addr = reinterpret_cast<const void*>(stub.address);
+        if ((nt_suspend_thread_patch.patched && addr == nt_suspend_thread_patch.target)
+                || (nt_open_thread_patch.patched && addr == nt_open_thread_patch.target)) {
+            continue;
+        }
         if (!is_readable_ptr(stub.address, stub.bytes.size())) {
             ++tampered;
             continue;
@@ -1192,6 +1265,8 @@ std::uint32_t verify_stub_list_locked(const std::vector<NtdllStubBaseline>& base
 void verify_ntdll_stubs_locked() {
     if (ntdll_baselines.empty()) return;
     const std::uint32_t tampered = verify_stub_list_locked(ntdll_baselines, true);
+    verify_12byte_detour_locked(&nt_suspend_thread_patch, reinterpret_cast<void*>(&hooked_nt_suspend_thread));
+    verify_12byte_detour_locked(&nt_open_thread_patch, reinterpret_cast<void*>(&hooked_nt_open_thread));
     metrics.ntdll_tamper_count += tampered;
     metrics.ntdll_intact = (tampered == 0);
 }
@@ -1685,6 +1760,17 @@ void init_win_guard(jvmtiEnv* runtime_env, void* anchor_fn, std::uintptr_t jvm_b
             patch_12byte_jump(ep, reinterpret_cast<void*>(&hooked_exit_process), &k32_exit_proc_patch);
         }
     }
+    if (extreme_enabled && !deferred && metrics.direct_syscalls_ready
+            && read_bool_prop(runtime_env, "noc.guardThreadDetours", true) && ntdll != nullptr) {
+        if (!nt_suspend_thread_patch.patched) {
+            void* nst = reinterpret_cast<void*>(GetProcAddress(ntdll, "NtSuspendThread"));
+            patch_12byte_jump(nst, reinterpret_cast<void*>(&hooked_nt_suspend_thread), &nt_suspend_thread_patch);
+        }
+        if (!nt_open_thread_patch.patched) {
+            void* notp = reinterpret_cast<void*>(GetProcAddress(ntdll, "NtOpenThread"));
+            patch_12byte_jump(notp, reinterpret_cast<void*>(&hooked_nt_open_thread), &nt_open_thread_patch);
+        }
+    }
     if (extreme_enabled && !deferred && watchdog_enabled && watchdog_thread == nullptr) {
         watchdog_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (watchdog_stop_event != nullptr) {
@@ -1799,6 +1885,8 @@ void shutdown_win_guard() {
     }
     restore_12byte_jump(&k32_exit_proc_patch);
     restore_12byte_jump(&nt_term_proc_patch);
+    restore_12byte_jump(&nt_open_thread_patch);
+    restore_12byte_jump(&nt_suspend_thread_patch);
     restore_java_iat_guards_locked();
     if (ldr_dll_cookie != nullptr) {
         HMODULE ntdll = GetModuleHandleA("ntdll.dll");

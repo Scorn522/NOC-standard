@@ -6,6 +6,7 @@ namespace noc::detail {
 
 void refresh_runtime_query_hooks(JNIEnv* jni);
 void verify_and_heal_java_ports(JNIEnv* jni);
+jlong retransform_core_classes(JNIEnv* jni, jclass single_cls, jobjectArray class_array);
 jint JNICALL install_guard(JNIEnv* jni, jclass, jbyteArray canonical, jobjectArray hosts, jobjectArray baselines);
 jint JNICALL install_game_hooks(JNIEnv* jni, jclass, jobjectArray targets, jbyteArray game_bridge,
         jclass transformer, jobjectArray ports);

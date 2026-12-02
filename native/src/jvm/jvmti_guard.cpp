@@ -1811,6 +1811,56 @@ void audit_game_hooks_now(JNIEnv* jni) {
     refresh_runtime_query_hooks(jni);
 }
 
+jlong retransform_core_classes(JNIEnv* jni, jclass single_cls, jobjectArray class_array) {
+    if (jni == nullptr || runtime == nullptr) return 0;
+    if (install_late_guard() != JVMTI_ERROR_NONE) return 0;
+    jvmtiEnv* lg = late_guard.load(std::memory_order_acquire);
+    if (lg == nullptr) return 0;
+    std::vector<jclass> batch;
+    auto push_if_modifiable = [&](jclass cls) {
+        if (cls == nullptr) return;
+        jboolean modifiable = JNI_FALSE;
+        if (runtime->IsModifiableClass(cls, &modifiable) == JVMTI_ERROR_NONE && modifiable == JNI_TRUE) {
+            batch.push_back(cls);
+        }
+    };
+    if (single_cls != nullptr) {
+        push_if_modifiable(single_cls);
+    }
+    if (class_array != nullptr) {
+        const jsize len = jni->GetArrayLength(class_array);
+        for (jsize i = 0; i < len && batch.size() < 64; ++i) {
+            jobject elem = jni->GetObjectArrayElement(class_array, i);
+            if (jni->ExceptionCheck()) {
+                clear_jni_exception(jni);
+                break;
+            }
+            if (elem != nullptr) {
+                push_if_modifiable(static_cast<jclass>(elem));
+            }
+        }
+    }
+    if (batch.empty()) return 0;
+    jlong healed = 0;
+    if (lg->RetransformClasses(static_cast<jint>(batch.size()), batch.data()) == JVMTI_ERROR_NONE) {
+        healed = static_cast<jlong>(batch.size());
+    } else {
+        clear_jni_exception(jni);
+        for (jclass cls : batch) {
+            if (lg->RetransformClasses(1, &cls) == JVMTI_ERROR_NONE) {
+                ++healed;
+            } else {
+                clear_jni_exception(jni);
+            }
+        }
+    }
+    for (size_t i = (single_cls != nullptr ? 1 : 0); i < batch.size(); ++i) {
+        jni->DeleteLocalRef(batch[i]);
+    }
+    clear_jni_exception(jni);
+    return healed;
+}
+
 jlong JNICALL audit_endpoint(JNIEnv* jni, jclass, jclass host, jboolean retransform) {
     if (!owned_endpoint(jni, host) || !verify_methods(host)) return -1;
     if (retransform) {

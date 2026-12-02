@@ -2564,13 +2564,13 @@ final class StealthEscalation {
                 recordModsProvenanceFromFrames(offenders);
             }
         }
-        if ((lethalVector || attackerRisk >= 4) && !nativeReady && NativeBridge.isStandardAgentReady()) {
+        if ((lethalVector || attackerRisk >= 4) && (nativeReady || NativeBridge.isStandardAgentReady())) {
             long now = System.nanoTime();
             if (!CoreIntegrity.asmActive() || lastCoreHealNanos == Long.MIN_VALUE
                     || now - lastCoreHealNanos >= 1_000_000_000L) {
                 lastCoreHealNanos = now;
                 if (healStandardCoreTargets() > 0) {
-                    CombatHooks.mark("stealth.standard_core_healed");
+                    CombatHooks.mark(nativeReady ? "stealth.native_core_healed" : "stealth.standard_core_healed");
                 }
             }
         }
@@ -3269,6 +3269,14 @@ final class StealthEscalation {
             CombatHooks.mark("stealth.nmethod_healed");
         }
         NativeBridge.refreshHolderFieldWatch();
+        long coreIntervalNanos = vigilant ? 5_000_000_000L : 15_000_000_000L;
+        if (!CoreIntegrity.asmActive() || lastCoreHealNanos == Long.MIN_VALUE
+                || nowNanos - lastCoreHealNanos >= coreIntervalNanos) {
+            lastCoreHealNanos = nowNanos;
+            if (healStandardCoreTargets() > 0) {
+                CombatHooks.mark("stealth.native_core_healed");
+            }
+        }
 
         ByteBuffer buf = NativeBridge.sharedTelemetryBuffer();
         if (buf == null || buf.capacity() < 88) return;
