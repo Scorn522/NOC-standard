@@ -225,6 +225,7 @@ public final class StandardPureJavaTest {
         testStartupRiskFeedbackAndClientManager();
         testExpandedHierarchyAndPrimitiveReflectGuards();
         testNoArgKlassAndBridgeFacade();
+        testBatchTwoHardeningFixes();
         System.out.println("verifyStandard: ALL PASSED");
     }
 
@@ -393,6 +394,9 @@ public final class StandardPureJavaTest {
         assertWoven("net/minecraft/client/Minecraft", "stop", "()V", shutdownHook);
         assertWoven("net/minecraft/client/Minecraft", "delayCrash", "(Lnet/minecraft/CrashReport;)V", shutdownHook);
         assertWoven("net/minecraft/client/Minecraft", "delayCrashRaw", "(Lnet/minecraft/CrashReport;)V", shutdownHook);
+        assertWoven("net/minecraft/client/Minecraft", "crash", "(Lnet/minecraft/CrashReport;)V", shutdownHook);
+        assertWoven("net/minecraft/client/Minecraft", "destroy", "()V", shutdownHook);
+        assertWoven("net/minecraft/client/Minecraft", "close", "()V", shutdownHook);
     }
 
     private static void testLookupGuardsAndEventBusDisarm() throws Throwable {
@@ -539,7 +543,9 @@ public final class StandardPureJavaTest {
                         "(Ljava/lang/String;Ljava/lang/String;)V", "false"},
                 {"jdk/internal/loader/NativeLibraries", "unload",
                         "(Ljdk/internal/loader/NativeLibrary;)V", "false"},
-                {"java/lang/Thread", "stop", "()V", "false"}
+                {"java/lang/Thread", "stop", "()V", "false"},
+                {"java/lang/Shutdown", "exit", "(I)V", "true"},
+                {"java/lang/Shutdown", "halt", "(I)V", "true"}
         };
         for (String[] c : jdkCases) {
             byte[] src = buildMinimalAttachClass(c[0], c[1], c[2], Boolean.parseBoolean(c[3]));
@@ -1315,5 +1321,142 @@ public final class StandardPureJavaTest {
         check(NativeBridge.verifyStandardObjectKlass(a, "noarg_noop"), "NoArg facade verify must stay no-op");
         NativeBridge.guardStandardRenderState(0L);
         NativeBridge.auditStandardNativeSurface(false);
+    }
+
+    private static byte[] buildLwjglEscapeTestClass(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+
+        MethodVisitor mv1 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callWinBase", "()V", null, null);
+        mv1.visitCode();
+        mv1.visitLdcInsn("kernel32.dll");
+        mv1.visitMethodInsn(Opcodes.INVOKESTATIC, "org/lwjgl/system/windows/WinBase", "GetModuleHandle",
+                "(Ljava/lang/CharSequence;)J", false);
+        mv1.visitInsn(Opcodes.POP2);
+        mv1.visitInsn(Opcodes.RETURN);
+        mv1.visitMaxs(0, 0);
+        mv1.visitEnd();
+
+        MethodVisitor mv2 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callJni", "()V", null, null);
+        mv2.visitCode();
+        mv2.visitInsn(Opcodes.LCONST_0);
+        mv2.visitMethodInsn(Opcodes.INVOKESTATIC, "org/lwjgl/system/JNI", "invokeP", "(J)J", false);
+        mv2.visitInsn(Opcodes.POP2);
+        mv2.visitInsn(Opcodes.RETURN);
+        mv2.visitMaxs(0, 0);
+        mv2.visitEnd();
+
+        MethodVisitor mv3 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callMemoryWrite", "()V", null, null);
+        mv3.visitCode();
+        mv3.visitInsn(Opcodes.LCONST_0);
+        mv3.visitInsn(Opcodes.ICONST_0);
+        mv3.visitMethodInsn(Opcodes.INVOKESTATIC, "org/lwjgl/system/MemoryUtil", "memPutInt", "(JI)V", false);
+        mv3.visitInsn(Opcodes.RETURN);
+        mv3.visitMaxs(0, 0);
+        mv3.visitEnd();
+
+        MethodVisitor mv4 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callGlfwTerminate", "()V", null, null);
+        mv4.visitCode();
+        mv4.visitMethodInsn(Opcodes.INVOKESTATIC, "org/lwjgl/glfw/GLFW", "glfwTerminate", "()V", false);
+        mv4.visitInsn(Opcodes.RETURN);
+        mv4.visitMaxs(0, 0);
+        mv4.visitEnd();
+
+        MethodVisitor mv5 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callGlfwDestroy", "()V", null, null);
+        mv5.visitCode();
+        mv5.visitInsn(Opcodes.LCONST_1);
+        mv5.visitMethodInsn(Opcodes.INVOKESTATIC, "org/lwjgl/glfw/GLFW", "glfwDestroyWindow", "(J)V", false);
+        mv5.visitInsn(Opcodes.RETURN);
+        mv5.visitMaxs(0, 0);
+        mv5.visitEnd();
+
+        MethodVisitor mv6 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callGlfwHide", "()V", null, null);
+        mv6.visitCode();
+        mv6.visitInsn(Opcodes.LCONST_1);
+        mv6.visitMethodInsn(Opcodes.INVOKESTATIC, "org/lwjgl/glfw/GLFW", "glfwHideWindow", "(J)V", false);
+        mv6.visitInsn(Opcodes.RETURN);
+        mv6.visitMaxs(0, 0);
+        mv6.visitEnd();
+
+        MethodVisitor mv7 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callGlfwShouldClose", "()V", null, null);
+        mv7.visitCode();
+        mv7.visitInsn(Opcodes.LCONST_1);
+        mv7.visitInsn(Opcodes.ICONST_1);
+        mv7.visitMethodInsn(Opcodes.INVOKESTATIC, "org/lwjgl/glfw/GLFW", "glfwSetWindowShouldClose", "(JZ)V", false);
+        mv7.visitInsn(Opcodes.RETURN);
+        mv7.visitMaxs(0, 0);
+        mv7.visitEnd();
+
+        MethodVisitor mv8 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callGlfwOpacity", "()V", null, null);
+        mv8.visitCode();
+        mv8.visitInsn(Opcodes.LCONST_1);
+        mv8.visitInsn(Opcodes.FCONST_0);
+        mv8.visitMethodInsn(Opcodes.INVOKESTATIC, "org/lwjgl/glfw/GLFW", "glfwSetWindowOpacity", "(JF)V", false);
+        mv8.visitInsn(Opcodes.RETURN);
+        mv8.visitMaxs(0, 0);
+        mv8.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static void invokeStaticBlockCheck(Class<?> cls, String methodName) {
+        expectSecurityBlock(() -> {
+            try {
+                cls.getMethod(methodName).invoke(null);
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                if (e.getCause() instanceof RuntimeException re) {
+                    throw re;
+                }
+                throw new AssertionError(e.getCause());
+            } catch (ReflectiveOperationException e) {
+                throw new AssertionError(e);
+            }
+        }, cls.getName() + "." + methodName + " must throw SecurityException");
+    }
+
+    private static void testBatchTwoHardeningFixes() throws Throwable {
+        byte[] wovenLwjgl = transformViaNoc(
+                "com/example/hostile/LwjglEscapeRunner",
+                buildLwjglEscapeTestClass("com/example/hostile/LwjglEscapeRunner"));
+        check(collectCalls(wovenLwjgl, "callWinBase", "()V")
+                        .contains("scorn/noc/CombatHooks.guardLwjglNativeEscape(Ljava/lang/String;)V"),
+                "WinBase call must weave guardLwjglNativeEscape");
+        check(collectCalls(wovenLwjgl, "callJni", "()V")
+                        .contains("scorn/noc/CombatHooks.guardLwjglNativeEscape(Ljava/lang/String;)V"),
+                "JNI call must weave guardLwjglNativeEscape");
+        check(collectCalls(wovenLwjgl, "callMemoryWrite", "()V")
+                        .contains("scorn/noc/CombatHooks.guardLwjglMemoryWrite()V"),
+                "MemoryUtil raw write must weave guardLwjglMemoryWrite");
+        check(collectCalls(wovenLwjgl, "callGlfwTerminate", "()V")
+                        .contains("scorn/noc/CombatHooks.guardedGlfwTerminate()V"),
+                "glfwTerminate must rewrite to guardedGlfwTerminate");
+        check(collectCalls(wovenLwjgl, "callGlfwDestroy", "()V")
+                        .contains("scorn/noc/CombatHooks.guardedGlfwDestroyWindow(J)V"),
+                "glfwDestroyWindow must rewrite to guardedGlfwDestroyWindow");
+        check(collectCalls(wovenLwjgl, "callGlfwHide", "()V")
+                        .contains("scorn/noc/CombatHooks.guardedGlfwHideWindow(J)V"),
+                "glfwHideWindow must rewrite to guardedGlfwHideWindow");
+        check(collectCalls(wovenLwjgl, "callGlfwShouldClose", "()V")
+                        .contains("scorn/noc/CombatHooks.guardedGlfwSetWindowShouldClose(JZ)V"),
+                "glfwSetWindowShouldClose must rewrite to guardedGlfwSetWindowShouldClose");
+        check(collectCalls(wovenLwjgl, "callGlfwOpacity", "()V")
+                        .contains("scorn/noc/CombatHooks.guardedGlfwSetWindowOpacity(JF)V"),
+                "glfwSetWindowOpacity must rewrite to guardedGlfwSetWindowOpacity");
+
+        Class<?> lwjglCls = defineBytes("com.example.hostile.LwjglEscapeRunner", wovenLwjgl);
+        invokeStaticBlockCheck(lwjglCls, "callWinBase");
+        invokeStaticBlockCheck(lwjglCls, "callJni");
+        invokeStaticBlockCheck(lwjglCls, "callGlfwTerminate");
+
+        String disarmedInternal = "com/example/disarmedlwjgl/DisarmedRunner";
+        String disarmedName = "com.example.disarmedlwjgl.DisarmedRunner";
+        StealthEscalation.disarmEventBusAndMutePrefix(disarmedName);
+        byte[] wovenDisarmed = transformViaNoc(disarmedInternal, buildLwjglEscapeTestClass(disarmedInternal));
+        Class<?> disarmedCls = defineBytes(disarmedName, wovenDisarmed);
+        for (String m : new String[]{
+                "callMemoryWrite", "callGlfwDestroy", "callGlfwHide", "callGlfwShouldClose", "callGlfwOpacity"}) {
+            invokeStaticBlockCheck(disarmedCls, m);
+        }
     }
 }

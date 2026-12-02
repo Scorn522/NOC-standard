@@ -313,6 +313,7 @@ public final class ClientCombat {
                 ClientIsolation.ensureLevelRendererLocked(mc);
             }
             restoreHudAndEffect(mc);
+            guardClientRunningAndCrashState(mc);
             NativeBridge.guardStandardRenderState(mc.getWindow() != null ? mc.getWindow().getWindow() : 0L);
             boolean emergency = mc.player.dead || !mc.player.getClass().getName().startsWith("net.minecraft.")
                     || !Float.isFinite(mc.player.getHealth())
@@ -535,6 +536,7 @@ public final class ClientCombat {
         HolderArmor.healTickFast(mc.player);
         ClientIsolation.lockHolderVisuals(mc.player);
         ClientIsolation.ensureLevelRendererLocked(mc);
+        guardClientRunningAndCrashState(mc);
         NativeBridge.guardStandardRenderState(mc.getWindow() != null ? mc.getWindow().getWindow() : 0L);
         restoreHudAndEffect(mc);
         clearUnwantedScreenNow(mc);
@@ -592,9 +594,48 @@ public final class ClientCombat {
         return false;
     }
 
+    static boolean isMainMinecraftWindow(long window) {
+        if (window == 0L) return false;
+        try {
+            var mc = Minecraft.getInstance();
+            return mc != null && mc.getWindow() != null && mc.getWindow().getWindow() == window;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void guardClientRunningAndCrashState(Minecraft mc) {
+        if (mc == null) return;
+        var spServer = mc.getSingleplayerServer();
+        boolean serverStopping = HolderConnectionGuard.isStopping()
+                || (spServer != null && !spServer.isRunning());
+        long win = mc.getWindow() != null ? mc.getWindow().getWindow() : 0L;
+        boolean windowClosing = false;
+        if (win != 0L) {
+            try {
+                windowClosing = GLFW.glfwWindowShouldClose(win);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!mc.isRunning() && !serverStopping && !windowClosing && mc.screen == null) {
+            StealthEscalation.writeField(mc, "f_91019_", "running", Boolean.TRUE);
+            CombatHooks.mark("client.running_restored");
+            StealthEscalation.onHolderAttacked("client.running_cleared", 0.0D);
+        }
+        Object pendingCrash = StealthEscalation.readField(mc, "f_91020_", "delayedCrash");
+        if (pendingCrash != null && !serverStopping) {
+            String clsName = pendingCrash.getClass().getName();
+            if (!clsName.startsWith("net.minecraft.") || StealthEscalation.hasDisarmedPrefixes()) {
+                StealthEscalation.writeField(mc, "f_91020_", "delayedCrash", null);
+                CombatHooks.mark("client.delayed_crash_cleared");
+                StealthEscalation.onHolderAttacked("client.delayed_crash", 0.0D);
+            }
+        }
+    }
+
     static boolean shouldBlockExternalShutdown() {
         var mc = Minecraft.getInstance();
-        if (!holdingClient(mc) || isIntentionalClientDisconnect()) {
+        if (!holdingClient(mc)) {
             return false;
         }
         if (hasForeignCallerFrame(true)) {

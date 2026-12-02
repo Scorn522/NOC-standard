@@ -2127,6 +2127,82 @@ public final class CombatHooks {
         runtime.halt(status);
     }
 
+    public static void guardLwjglNativeEscape(String op) {
+        if (StealthEscalation.isCallerDisarmed() || !isAuthorizedVmTerminationCaller(false)) {
+            mark("stealth.lwjgl_native_blocked");
+            reportGuardTriggerIfCombat("lwjgl." + (op == null ? "native" : op), true);
+            throw new SecurityException("Blocked unauthorized LWJGL native call: " + op);
+        }
+    }
+
+    public static void guardLwjglMemoryWrite() {
+        if (StealthEscalation.isCallerDisarmed()) {
+            mark("stealth.lwjgl_memory_blocked");
+            reportGuardTriggerIfCombat("lwjgl.memory", false);
+            throw new SecurityException("Blocked disarmed LWJGL memory write");
+        }
+    }
+
+    private static boolean isProtectedMainWindow(long win) {
+        return win != 0L
+                && net.minecraftforge.fml.loading.FMLEnvironment.dist == net.minecraftforge.api.distmarker.Dist.CLIENT
+                && ClientCombat.isMainMinecraftWindow(win);
+    }
+
+    public static void guardedGlfwTerminate() {
+        if (StealthEscalation.isCallerDisarmed() || !isAuthorizedVmTerminationCaller(true)) {
+            mark("stealth.lwjgl_glfw_blocked");
+            reportGuardTriggerIfCombat("lwjgl.glfwTerminate", true);
+            throw new SecurityException("Blocked unauthorized GLFW terminate");
+        }
+        org.lwjgl.glfw.GLFW.glfwTerminate();
+    }
+
+    public static void guardedGlfwDestroyWindow(long window) {
+        if (StealthEscalation.isCallerDisarmed() || isProtectedMainWindow(window)) {
+            mark("stealth.lwjgl_glfw_blocked");
+            reportGuardTriggerIfCombat("lwjgl.glfwDestroyWindow", true);
+            throw new SecurityException("Blocked unauthorized GLFW destroyWindow");
+        }
+        org.lwjgl.glfw.GLFW.glfwDestroyWindow(window);
+    }
+
+    public static void guardedGlfwHideWindow(long window) {
+        if (StealthEscalation.isCallerDisarmed() || isProtectedMainWindow(window)) {
+            mark("stealth.lwjgl_glfw_blocked");
+            reportGuardTriggerIfCombat("lwjgl.glfwHideWindow", true);
+            throw new SecurityException("Blocked unauthorized GLFW hideWindow");
+        }
+        org.lwjgl.glfw.GLFW.glfwHideWindow(window);
+    }
+
+    public static void guardedGlfwIconifyWindow(long window) {
+        if (StealthEscalation.isCallerDisarmed() || isProtectedMainWindow(window)) {
+            mark("stealth.lwjgl_glfw_blocked");
+            reportGuardTriggerIfCombat("lwjgl.glfwIconifyWindow", false);
+            throw new SecurityException("Blocked unauthorized GLFW iconifyWindow");
+        }
+        org.lwjgl.glfw.GLFW.glfwIconifyWindow(window);
+    }
+
+    public static void guardedGlfwSetWindowShouldClose(long window, boolean value) {
+        if (StealthEscalation.isCallerDisarmed() || (value && isProtectedMainWindow(window))) {
+            mark("stealth.lwjgl_glfw_blocked");
+            reportGuardTriggerIfCombat("lwjgl.glfwSetWindowShouldClose", true);
+            throw new SecurityException("Blocked unauthorized GLFW setWindowShouldClose");
+        }
+        org.lwjgl.glfw.GLFW.glfwSetWindowShouldClose(window, value);
+    }
+
+    public static void guardedGlfwSetWindowOpacity(long window, float opacity) {
+        if (StealthEscalation.isCallerDisarmed() || (opacity < 0.25F && isProtectedMainWindow(window))) {
+            mark("stealth.lwjgl_glfw_blocked");
+            reportGuardTriggerIfCombat("lwjgl.glfwSetWindowOpacity", false);
+            throw new SecurityException("Blocked unauthorized GLFW setWindowOpacity");
+        }
+        org.lwjgl.glfw.GLFW.glfwSetWindowOpacity(window, opacity);
+    }
+
     public static void guardForeignThreadStart(Thread thread) {
         if (StealthEscalation.isCallerDisarmed()) {
             mark("stealth.disarmed_thread_blocked");
