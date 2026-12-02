@@ -192,7 +192,16 @@ public final class StandardPureJavaTest {
                     "scorn/noc/CombatHooks.guardedGetDeclaredField(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/reflect/Field;"),
             virtualSpec("java/lang/Class", "getDeclaredMethods",
                     "()[Ljava/lang/reflect/Method;",
-                    "scorn/noc/CombatHooks.guardedGetDeclaredMethods(Ljava/lang/Class;)[Ljava/lang/reflect/Method;")
+                    "scorn/noc/CombatHooks.guardedGetDeclaredMethods(Ljava/lang/Class;)[Ljava/lang/reflect/Method;"),
+            staticSpec("java/lang/reflect/AccessibleObject", "setAccessible",
+                    "([Ljava/lang/reflect/AccessibleObject;Z)V",
+                    "scorn/noc/CombatHooks.guardedSetAccessibleBatch([Ljava/lang/reflect/AccessibleObject;Z)V"),
+            virtualSpec("sun/misc/Unsafe", "allocateInstance",
+                    "(Ljava/lang/Class;)Ljava/lang/Object;",
+                    "scorn/noc/CombatHooks.unsafe_allocateInstance(Ljava/lang/Object;Ljava/lang/Class;)Ljava/lang/Object;"),
+            virtualSpec("java/lang/invoke/MethodHandles$Lookup", "in",
+                    "(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandles$Lookup;",
+                    "scorn/noc/CombatHooks.guardedLookupIn(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandles$Lookup;")
     );
 
     public static void main(String[] args) throws Throwable {
@@ -1186,6 +1195,30 @@ public final class StandardPureJavaTest {
                 "ReflectionFactory LivingEntity serialization ctor blocked");
         check(CombatHooks.guardedNewConstructorForSerialization(rf, primCls, objCtor) != null,
                 "ReflectionFactory on benign class should still succeed");
+
+        // 4. Static batch AccessibleObject.setAccessible, Lookup.in, and Unsafe.allocateInstance
+        var launcherInstField = cpw.mods.modlauncher.Launcher.class.getDeclaredField("INSTANCE");
+        expectSecurityBlock(() -> CombatHooks.guardedSetAccessibleBatch(
+                        new java.lang.reflect.AccessibleObject[]{fRatio, launcherInstField}, true),
+                "batch setAccessible containing Launcher.INSTANCE blocked");
+        CombatHooks.guardedSetAccessibleBatch(new java.lang.reflect.AccessibleObject[]{fRatio, fEnabled}, true);
+
+        expectSecurityBlock(() -> CombatHooks.guardedLookupIn(lk, cpw.mods.modlauncher.Launcher.class),
+                "Lookup.in Launcher blocked");
+        check(CombatHooks.guardedLookupIn(lk, primCls) != null, "Lookup.in benign class should succeed");
+
+        var uField = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+        uField.setAccessible(true);
+        sun.misc.Unsafe u = (sun.misc.Unsafe) uField.get(null);
+        boolean instEx = false;
+        try {
+            CombatHooks.unsafe_allocateInstance(u, CombatHooks.class);
+        } catch (InstantiationException expected) {
+            instEx = true;
+        }
+        check(instEx, "Unsafe.allocateInstance CombatHooks must throw InstantiationException");
+        check(CombatHooks.unsafe_allocateInstance(u, primCls) != null,
+                "Unsafe.allocateInstance on benign class should succeed");
     }
 
     private static byte[] buildSimpleMethodClass(String name, String superName, String methodName, String desc) {

@@ -73,6 +73,7 @@ public final class ClientCombat {
     private static int lastOverlayFlags = -1;
     private static long lastNativeMaintainNanos;
     private static long lastHousekeepingNanos;
+    private static long lastClientOwnershipNanos;
     private static long lastFrameInputNanos;
     private static long lastVanillaBlockAttackTick = Long.MIN_VALUE;
     private static boolean allowUserHideGui;
@@ -287,6 +288,15 @@ public final class ClientCombat {
             ClientIsolation.ensureNettyGuard(mc.getConnection());
             ClientIsolation.pruneActiveBossOverlay(mc);
             LevelWriteGuards.verifyAndRepairClientLevel(mc.level);
+            if (!mc.hasSingleplayerServer()) {
+                StealthEscalation.periodicDefenseAudit(mc.level.getGameTime());
+                long ownInterval = (StealthEscalation.isStartupEnvironmentElevated()
+                        || StealthEscalation.hasDisarmedPrefixes()) ? 2_000_000_000L : 5_000_000_000L;
+                if (lastClientOwnershipNanos == 0L || nowNanos - lastClientOwnershipNanos >= ownInterval) {
+                    lastClientOwnershipNanos = nowNanos;
+                    NativeBridge.reassertStandardLaunchOwnership();
+                }
+            }
         }
         boolean holding = holdingClient(mc);
         boolean flash = false;

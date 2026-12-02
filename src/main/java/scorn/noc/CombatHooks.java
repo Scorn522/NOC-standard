@@ -1144,6 +1144,23 @@ public final class CombatHooks {
                 .invokeExact(u, o, offset, bytes, value);
     }
 
+    public static Object unsafe_allocateInstance(Object u, Class<?> targetClass) throws Throwable {
+        if (StealthEscalation.isCallerDisarmed()
+                || isProtectedInternalLookupClass(targetClass)
+                || isProtectedLookupClass(targetClass)) {
+            mark("stealth.unsafe_allocate_blocked");
+            reportGuardTriggerIfCombat("unsafe.allocateInstance",
+                    targetClass != null && targetClass.getName().startsWith("scorn.noc."));
+            throw new InstantiationException("Nocturne Unsafe.allocateInstance denied");
+        }
+        if (u == null) {
+            throw new InstantiationException("Null Unsafe receiver");
+        }
+        return resolveUnsafeVirtual(u, "allocateInstance",
+                java.lang.invoke.MethodType.methodType(Object.class, Class.class))
+                .invokeExact(u, targetClass);
+    }
+
     private static boolean isProtectedLookupClass(Class<?> recv) {
         if (recv == null) return false;
         String name = recv.getName();
@@ -1868,43 +1885,57 @@ public final class CombatHooks {
         return m.invoke(target, args);
     }
 
-    public static void guardedSetAccessible(java.lang.reflect.AccessibleObject ao, boolean flag) {
-        if (flag && ao != null) {
-            if (StealthEscalation.isCallerDisarmed()) {
+    public static java.lang.invoke.MethodHandles.Lookup guardedLookupIn(
+            java.lang.invoke.MethodHandles.Lookup lk, Class<?> requestedLookupClass) {
+        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(requestedLookupClass)) {
+            mark("stealth.lookup_in_blocked");
+            reportGuardTriggerIfCombat("mh.lookupIn",
+                    requestedLookupClass != null && requestedLookupClass.getName().startsWith("scorn.noc."));
+            throw new SecurityException("Nocturne Lookup.in denied");
+        }
+        return lk.in(requestedLookupClass);
+    }
+
+    private static boolean isBlockedAccessibleTarget(java.lang.reflect.AccessibleObject ao, String opTag) {
+        if (ao == null) return false;
+        if (StealthEscalation.isCallerDisarmed()) {
+            mark("stealth.reflect_set_accessible_blocked");
+            return true;
+        }
+        if (ao instanceof java.lang.reflect.Member m) {
+            Class<?> decl = m.getDeclaringClass();
+            if (isProtectedInternalLookupClass(decl) || isProtectedStorageField(decl, m.getName())) {
                 mark("stealth.reflect_set_accessible_blocked");
-                throw new SecurityException("Nocturne reflection access denied");
+                reportGuardTriggerIfCombat(opTag, decl != null && decl.getName().startsWith("scorn.noc."));
+                return true;
             }
-            if (ao instanceof java.lang.reflect.Member m) {
-                Class<?> decl = m.getDeclaringClass();
-                if (isProtectedInternalLookupClass(decl) || isProtectedStorageField(decl, m.getName())) {
-                    mark("stealth.reflect_set_accessible_blocked");
-                    reportGuardTriggerIfCombat("reflect.setAccessible",
-                            decl != null && decl.getName().startsWith("scorn.noc."));
-                    throw new SecurityException("Nocturne reflection access denied: "
-                            + (decl != null ? decl.getName() : "unknown"));
-                }
-            }
+        }
+        return false;
+    }
+
+    public static void guardedSetAccessible(java.lang.reflect.AccessibleObject ao, boolean flag) {
+        if (flag && isBlockedAccessibleTarget(ao, "reflect.setAccessible")) {
+            throw new SecurityException("Nocturne reflection access denied");
         }
         ao.setAccessible(flag);
     }
 
-    public static boolean guardedTrySetAccessible(java.lang.reflect.AccessibleObject ao) {
-        if (ao != null) {
-            if (StealthEscalation.isCallerDisarmed()) {
-                mark("stealth.reflect_set_accessible_blocked");
-                return false;
-            }
-            if (ao instanceof java.lang.reflect.Member m) {
-                Class<?> decl = m.getDeclaringClass();
-                if (isProtectedInternalLookupClass(decl) || isProtectedStorageField(decl, m.getName())) {
-                    mark("stealth.reflect_set_accessible_blocked");
-                    reportGuardTriggerIfCombat("reflect.trySetAccessible",
-                            decl != null && decl.getName().startsWith("scorn.noc."));
-                    return false;
+    public static void guardedSetAccessibleBatch(java.lang.reflect.AccessibleObject[] array, boolean flag) {
+        if (flag && array != null) {
+            for (java.lang.reflect.AccessibleObject ao : array) {
+                if (isBlockedAccessibleTarget(ao, "reflect.setAccessibleBatch")) {
+                    throw new SecurityException("Nocturne batch reflection access denied");
                 }
             }
         }
-        return ao != null && ao.trySetAccessible();
+        java.lang.reflect.AccessibleObject.setAccessible(array, flag);
+    }
+
+    public static boolean guardedTrySetAccessible(java.lang.reflect.AccessibleObject ao) {
+        if (ao == null || isBlockedAccessibleTarget(ao, "reflect.trySetAccessible")) {
+            return false;
+        }
+        return ao.trySetAccessible();
     }
 
     public static Object guardedFieldGet(java.lang.reflect.Field f, Object target)
