@@ -1547,12 +1547,14 @@ bool ranges_overlap(std::uintptr_t a_lo, std::uintptr_t a_hi, std::uintptr_t b_l
 bool is_clone_scan_protect(DWORD protect) {
     if ((protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
     const DWORD base = protect & 0xff;
-    return base == PAGE_EXECUTE_READ
+    return base == PAGE_EXECUTE
+            || base == PAGE_EXECUTE_READ
             || base == PAGE_EXECUTE_READWRITE
             || base == PAGE_EXECUTE_WRITECOPY;
 }
 
 std::vector<std::uintptr_t> seen_clone_addrs;
+std::vector<std::uintptr_t> seen_private_pe_bases;
 std::uint64_t next_clone_scan_ms = 0;
 
 void scan_direct_env_block_locked() {
@@ -1620,6 +1622,7 @@ void scan_private_syscall_clones_locked(bool force) {
     const HANDLE self_proc = GetCurrentProcess();
 
     std::uintptr_t cursor = 0x10000ULL;
+    std::uintptr_t last_checked_alloc_base = 0;
     constexpr std::uintptr_t kUserLimit = 0x00007FFFFFFE0000ULL;
     MEMORY_BASIC_INFORMATION mbi{};
     while (cursor < kUserLimit && VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &mbi, sizeof(mbi)) != 0) {
@@ -1635,6 +1638,37 @@ void scan_private_syscall_clones_locked(bool force) {
         if (ranges_overlap(reg_base, reg_end, self_lo, self_hi)) continue;
         if (has_slab && ranges_overlap(reg_base, reg_end, slab_base, slab_hi)) continue;
 
+        const auto alloc_base = reinterpret_cast<std::uintptr_t>(mbi.AllocationBase);
+        if (alloc_base >= 0x10000ULL && alloc_base != last_checked_alloc_base) {
+            last_checked_alloc_base = alloc_base;
+            if (!ranges_overlap(alloc_base, alloc_base + 4096ULL, self_lo, self_hi)
+                    && (!has_slab || !ranges_overlap(alloc_base, alloc_base + 4096ULL, slab_base, slab_hi))
+                    && std::find(seen_private_pe_bases.begin(), seen_private_pe_bases.end(), alloc_base)
+                            == seen_private_pe_bases.end()) {
+                std::array<unsigned char, 1024> hdr_buf{};
+                SIZE_T hdr_read = 0;
+                if (ReadProcessMemory(self_proc, reinterpret_cast<LPCVOID>(alloc_base),
+                        hdr_buf.data(), hdr_buf.size(), &hdr_read)
+                        && hdr_read >= sizeof(IMAGE_DOS_HEADER)) {
+                    IMAGE_DOS_HEADER dos{};
+                    std::memcpy(&dos, hdr_buf.data(), sizeof(dos));
+                    if (dos.e_magic == IMAGE_DOS_SIGNATURE
+                            && dos.e_lfanew >= static_cast<LONG>(sizeof(IMAGE_DOS_HEADER))
+                            && static_cast<std::size_t>(dos.e_lfanew) + sizeof(IMAGE_NT_HEADERS64) <= hdr_read) {
+                        IMAGE_NT_HEADERS64 nt{};
+                        std::memcpy(&nt, hdr_buf.data() + dos.e_lfanew, sizeof(nt));
+                        if (nt.Signature == IMAGE_NT_SIGNATURE
+                                && nt.FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64) {
+                            if (seen_private_pe_bases.size() < 256) {
+                                seen_private_pe_bases.push_back(alloc_base);
+                            }
+                            ++metrics.private_pe_clone_count;
+                        }
+                    }
+                }
+            }
+        }
+
         for (std::uintptr_t off = reg_base; off < reg_end; off += kChunk) {
             const std::size_t remain = static_cast<std::size_t>(reg_end - off);
             const std::size_t payload = std::min<std::size_t>(remain, kChunk);
@@ -1646,20 +1680,31 @@ void scan_private_syscall_clones_locked(bool force) {
             }
             const std::size_t scan_end = std::min<std::size_t>(payload, bytes_read - 10);
             for (std::size_t i = 0; i < scan_end; ++i) {
-                if (buf[i] != 0x4C || buf[i + 1] != 0x8B || buf[i + 2] != 0xD1 || buf[i + 3] != 0xB8
-                        || buf[i + 6] != 0x00 || buf[i + 7] != 0x00) {
+                if (buf[i] != 0x4C || buf[i + 1] != 0x8B || buf[i + 2] != 0xD1) {
                     continue;
                 }
-                const std::uint16_t ssn = static_cast<std::uint16_t>(buf[i + 4])
-                        | (static_cast<std::uint16_t>(buf[i + 5]) << 8);
+                // Skip up to 8 bytes of NOP/operand-size alignment padding before `mov eax, imm32`.
+                std::size_t mov_idx = i + 3;
+                const std::size_t max_pad = std::min<std::size_t>(bytes_read, i + 11);
+                while (mov_idx < max_pad && (buf[mov_idx] == 0x90 || buf[mov_idx] == 0x66)) {
+                    ++mov_idx;
+                }
+                if (mov_idx + 8 > bytes_read || buf[mov_idx] != 0xB8
+                        || buf[mov_idx + 3] != 0x00 || buf[mov_idx + 4] != 0x00) {
+                    continue;
+                }
+                const std::uint16_t ssn = static_cast<std::uint16_t>(buf[mov_idx + 1])
+                        | (static_cast<std::uint16_t>(buf[mov_idx + 2]) << 8);
                 if (ssn >= 0x0600U) continue;
 
+                const std::size_t body = mov_idx + 5;
                 bool matched = false;
-                if (i + 11 <= bytes_read && buf[i + 8] == 0x0F && buf[i + 9] == 0x05 && buf[i + 10] == 0xC3) {
+                if (body + 3 <= bytes_read && buf[body] == 0x0F && buf[body + 1] == 0x05 && buf[body + 2] == 0xC3) {
                     matched = true;
-                } else if (i + 21 <= bytes_read && buf[i + 8] == 0xF6 && buf[i + 9] == 0x04 && buf[i + 10] == 0x25) {
-                    const std::size_t max_k = std::min<std::size_t>(bytes_read - 3, i + 28);
-                    for (std::size_t k = i + 14; k <= max_k; ++k) {
+                } else if (body + 13 <= bytes_read && buf[body] == 0xF6 && buf[body + 1] == 0x04
+                        && buf[body + 2] == 0x25) {
+                    const std::size_t max_k = std::min<std::size_t>(bytes_read - 3, body + 20);
+                    for (std::size_t k = body + 6; k <= max_k; ++k) {
                         if (buf[k] == 0x0F && buf[k + 1] == 0x05 && buf[k + 2] == 0xC3) {
                             matched = true;
                             break;
@@ -1697,7 +1742,7 @@ void scan_private_syscall_clones_locked(bool force) {
                         atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
-                i += 7;
+                i = mov_idx + 4;
             }
         }
     }

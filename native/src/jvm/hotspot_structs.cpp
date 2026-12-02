@@ -44,10 +44,19 @@ struct JvmDataSpan {
 std::vector<JvmDataPtrBaseline> baseline_jvm_data_ptrs;
 std::vector<JvmDataSpan> baseline_jvm_data_spans;
 std::atomic<bool> heal_inline_hooks{true};
+std::atomic<bool> owned_env_healing_active{true};
 std::atomic<jvmtiEnv*> extra_owned_env{nullptr};
 std::atomic<jvmtiEnv*> tracked_weaver_env{nullptr};
 std::atomic<jvmtiEnv*> tracked_tag_env{nullptr};
 std::atomic<jvmtiEnv*> tracked_late_env{nullptr};
+
+struct OwnedEnvExpectation {
+    jvmtiEnv* env{nullptr};
+    bool expect_cflh{false};
+    bool expect_retx{false};
+    bool expect_redef{false};
+};
+std::vector<OwnedEnvExpectation> owned_env_expectations;
 
 bool is_readable_range(std::uintptr_t address, std::size_t size);
 bool is_writable_range(std::uintptr_t address, std::size_t size);
@@ -959,6 +968,99 @@ bool has_env_bit(std::uintptr_t env_addr, std::int32_t off, std::uint64_t mask) 
     return read_safe(word_addr, &bits) && (bits & mask) != 0;
 }
 
+bool set_env_bit_locked(std::uintptr_t env_addr, std::int32_t off, std::uint64_t mask) {
+    if (off < 0 || mask == 0) return false;
+    const auto word_addr = static_cast<std::uintptr_t>(static_cast<std::intptr_t>(env_addr) + off);
+    std::uint64_t bits = 0;
+    if (!read_safe(word_addr, &bits)) return false;
+    if ((bits & mask) != 0) return true;
+    if ((word_addr & (sizeof(std::uint64_t) - 1U)) == 0 && is_writable_range(word_addr, sizeof(std::uint64_t))) {
+        InterlockedOr64(reinterpret_cast<LONGLONG volatile*>(word_addr), static_cast<LONGLONG>(mask));
+        return true;
+    }
+    const std::uint64_t updated = bits | mask;
+    return write_mem_safe(word_addr, &updated, sizeof(updated));
+}
+
+void ensure_owned_envs_integrity_locked(jvmtiEnv* primary_env, jvmtiEnv* weaver_env,
+        jvmtiEnv* tag_env, jvmtiEnv* late_env, bool allow_heal) {
+    if (!metrics.dispatch_ready || baseline_jvmti_table == nullptr) return;
+    std::vector<jvmtiEnv*> owned;
+    auto push_env = [&](jvmtiEnv* env) {
+        if (env == nullptr) return;
+        if (std::find(owned.begin(), owned.end(), env) == owned.end()) {
+            owned.push_back(env);
+        }
+    };
+    push_env(primary_env);
+    push_env(tracked_primary_env);
+    push_env(weaver_env);
+    push_env(tracked_weaver_env.load(std::memory_order_acquire));
+    push_env(tag_env);
+    push_env(tracked_tag_env.load(std::memory_order_acquire));
+    push_env(late_env);
+    push_env(tracked_late_env.load(std::memory_order_acquire));
+    push_env(extra_owned_env.load(std::memory_order_acquire));
+
+    const bool heal_bits = allow_heal && owned_env_healing_active.load(std::memory_order_acquire);
+    for (jvmtiEnv* env : owned) {
+        const auto addr = reinterpret_cast<std::uintptr_t>(env);
+        if (addr < 0x10000 || !is_readable_range(addr, sizeof(void*))) continue;
+
+        std::uintptr_t fn_tbl = 0;
+        if (read_safe(addr, &fn_tbl)
+                && fn_tbl != reinterpret_cast<std::uintptr_t>(baseline_jvmti_table)) {
+            ++metrics.jvmti_tamper_count;
+            if (allow_heal && is_writable_range(addr, sizeof(void*))) {
+                InterlockedExchangePointer(
+                        reinterpret_cast<PVOID volatile*>(env),
+                        const_cast<void*>(reinterpret_cast<const void*>(baseline_jvmti_table)));
+                if (reinterpret_cast<const void* const*>(env->functions) == baseline_jvmti_table) {
+                    ++metrics.owned_env_heals;
+                }
+            }
+        }
+
+        if (!metrics.env_chain_ready) continue;
+        OwnedEnvExpectation* exp = nullptr;
+        for (auto& slot : owned_env_expectations) {
+            if (slot.env == env) {
+                exp = &slot;
+                break;
+            }
+        }
+        if (exp == nullptr && owned_env_expectations.size() < 16) {
+            owned_env_expectations.push_back({env, false, false, false});
+            exp = &owned_env_expectations.back();
+        }
+        if (exp == nullptr) continue;
+
+        const bool has_cflh = has_env_bit(addr, metrics.env_cflh_offset, metrics.env_cflh_mask);
+        const bool has_retx = has_env_bit(addr, metrics.env_retx_offset, metrics.env_retx_mask);
+        const bool has_redef = has_env_bit(addr, metrics.env_redef_offset, metrics.env_redef_mask);
+        exp->expect_cflh = exp->expect_cflh || has_cflh;
+        exp->expect_retx = exp->expect_retx || has_retx;
+        exp->expect_redef = exp->expect_redef || has_redef;
+
+        if (!heal_bits) continue;
+        if (exp->expect_cflh && !has_cflh
+                && set_env_bit_locked(addr, metrics.env_cflh_offset, metrics.env_cflh_mask)) {
+            ++metrics.owned_env_heals;
+            ++metrics.jvmti_tamper_count;
+        }
+        if (exp->expect_retx && !has_retx
+                && set_env_bit_locked(addr, metrics.env_retx_offset, metrics.env_retx_mask)) {
+            ++metrics.owned_env_heals;
+            ++metrics.jvmti_tamper_count;
+        }
+        if (exp->expect_redef && !has_redef
+                && set_env_bit_locked(addr, metrics.env_redef_offset, metrics.env_redef_mask)) {
+            ++metrics.owned_env_heals;
+            ++metrics.jvmti_tamper_count;
+        }
+    }
+}
+
 jvmtiEnv* resolve_head_env(jvmtiEnv* fallback) {
     if (env_head_slot != 0) {
         std::uintptr_t raw = 0;
@@ -1517,6 +1619,8 @@ void audit_hotspot_state(jvmtiEnv* primary_env, jvmtiEnv* weaver_env, jvmtiEnv* 
     {
         std::lock_guard<std::mutex> lock(state_mutex);
         verify_dispatch_and_prologues(primary_env, jni);
+        const bool heal_owned = heal_inline_hooks.load(std::memory_order_acquire);
+        ensure_owned_envs_integrity_locked(primary_env, weaver_env, tag_env, late_env, heal_owned);
 
         if (metrics.env_chain_ready) {
             const std::uint32_t chain_repairs = repair_env_chain_locked(
@@ -1553,10 +1657,12 @@ void audit_hotspot_background() {
     {
         std::lock_guard<std::mutex> lock(state_mutex);
         verify_dispatch_and_prologues(tracked_primary_env, nullptr);
+        jvmtiEnv* w_env = tracked_weaver_env.load(std::memory_order_acquire);
+        jvmtiEnv* t_env = tracked_tag_env.load(std::memory_order_acquire);
+        jvmtiEnv* l_env = tracked_late_env.load(std::memory_order_acquire);
+        const bool heal_owned = heal_inline_hooks.load(std::memory_order_acquire);
+        ensure_owned_envs_integrity_locked(tracked_primary_env, w_env, t_env, l_env, heal_owned);
         if (metrics.env_chain_ready && tracked_primary_env != nullptr) {
-            jvmtiEnv* w_env = tracked_weaver_env.load(std::memory_order_acquire);
-            jvmtiEnv* t_env = tracked_tag_env.load(std::memory_order_acquire);
-            jvmtiEnv* l_env = tracked_late_env.load(std::memory_order_acquire);
             const std::uint32_t chain_repairs = repair_env_chain_locked(
                     tracked_primary_env, w_env, t_env, l_env);
             metrics.env_chain_repairs += chain_repairs;
@@ -2590,6 +2696,10 @@ void record_bp_hit() {
 
 void register_owned_env(jvmtiEnv* env) {
     extra_owned_env.store(env, std::memory_order_release);
+}
+
+void disable_owned_env_healing() {
+    owned_env_healing_active.store(false, std::memory_order_release);
 }
 
 std::uintptr_t resolve_method_ptr_from_id(jmethodID mid) {

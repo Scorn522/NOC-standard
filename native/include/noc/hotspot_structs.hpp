@@ -19,6 +19,7 @@ struct HotSpotMetrics {
     std::uint32_t resolved_fields{0};
     std::uint32_t env_count{0};
     std::uint32_t env_chain_repairs{0};
+    std::uint32_t owned_env_heals{0};
     std::uint32_t muted_envs{0};
     std::uint32_t stripped_envs{0};
     std::uint32_t shadowed_envs{0};
@@ -132,6 +133,9 @@ void record_bp_hit();
 
 // Registers an optional extra owned JVMTI environment so env-chain audits exclude it.
 void register_owned_env(jvmtiEnv* env);
+
+// Disables automatic re-assertion of owned JVMTI tables/bits prior to controlled relaunch/teardown.
+void disable_owned_env_healing();
 
 // Resolves HotSpot Method* from a JNI jmethodID (0 if unreadable).
 std::uintptr_t resolve_method_ptr_from_id(jmethodID mid);

@@ -1054,9 +1054,9 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
         std::fprintf(stdout,
                 "Nocturne late guard SERVICE=%zu baselineWrites=%u repairStatus=%d hiddenJNI=3/3"
                 " vmStructs=%u/%u dispatch=%s inline=%u(healed=%u) envs=%u muted=%u stripped=%u attach=%u portHeals=%u"
-                " diskRec=%u shadowHeals=%u hiddenUnflags=%u envRepairs=%u"
+                " diskRec=%u shadowHeals=%u hiddenUnflags=%u envRepairs=%u ownedHeals=%u"
                 " klassRestores=%u klassSwaps=%u vtable=%u vtHeals=%u bpHits=%u glHooks=%u(heals=%u)"
-                " text=%s ntdll=%s directSyscall=%u cloneStubs=%u(heals=%u) envAudit=0x%x/0x%x tacticalHits=%llu drHits=%llu blocked=%llu armedThreads=%u watchdog=%s\n",
+                " text=%s ntdll=%s directSyscall=%u cloneStubs=%u(heals=%u) privPE=%u envAudit=0x%x/0x%x tacticalHits=%llu drHits=%llu blocked=%llu armedThreads=%u watchdog=%s\n",
                 service_baselines.size(), service_replacements.load(), guard_error.load(),
                 hs_after_pin.resolved_fields, hs_after_pin.vm_struct_count,
                 hs_after_pin.dispatch_intact ? "intact" : "tampered",
@@ -1064,14 +1064,14 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
                 hs_after_pin.env_count, hs_after_pin.muted_envs, hs_after_pin.stripped_envs,
                 hs_after_pin.attach_detected ? 1U : 0U, port_field_heals.load(),
                 hs_after_pin.disk_recoveries, hs_after_pin.shadow_table_heals, hs_after_pin.hidden_unflags,
-                hs_after_pin.env_chain_repairs,
+                hs_after_pin.env_chain_repairs, hs_after_pin.owned_env_heals,
                 hs_after_pin.klass_restores, hs_after_pin.klass_swaps,
                 hs_after_pin.vtable_redirects, hs_after_pin.vtable_heals, hs_after_pin.bp_hits,
                 gl.module_hooks, gl.iat_heals,
                 wg_check.text_intact ? "intact" : "tampered",
                 wg_check.ntdll_intact ? "intact" : "tampered",
                 wg_check.direct_syscalls_ready ? 1U : 0U,
-                wg_check.clone_stub_count, wg_check.clone_stub_heals,
+                wg_check.clone_stub_count, wg_check.clone_stub_heals, wg_check.private_pe_clone_count,
                 wg_check.direct_env_var_mask, wg_check.direct_env_suspect_mask,
                 static_cast<unsigned long long>(wg_check.tactical_hits),
                 static_cast<unsigned long long>(wg_check.dr_hits),
@@ -1368,9 +1368,13 @@ jint JNICALL startup_anomaly_flags(JNIEnv*, jclass) {
     const auto hs = hotspot::snapshot_metrics();
     const auto wg = platform::snapshot_metrics();
     jint flags = 0;
-    if (hs.muted_envs > 0 || hs.stripped_envs > 0 || hs.attach_detected || hs.env_chain_repairs > 0) flags |= 1;
+    if (hs.muted_envs > 0 || hs.stripped_envs > 0 || hs.attach_detected
+            || hs.env_chain_repairs > 0 || hs.owned_env_heals > 0) {
+        flags |= 1;
+    }
     if (hs.inline_healed_count > 0 || hs.inline_tamper_count > 0 || !hs.inline_intact) flags |= 2;
-    if (wg.ntdll_healed_count > 0 || wg.ntdll_tamper_count > 0 || !wg.ntdll_intact || wg.clone_stub_count > 0) {
+    if (wg.ntdll_healed_count > 0 || wg.ntdll_tamper_count > 0 || !wg.ntdll_intact
+            || wg.clone_stub_count > 0 || wg.private_pe_clone_count > 0) {
         flags |= 4;
     }
     if (!hs.dispatch_intact || hs.jvmti_tamper_count > 0 || hs.jni_tamper_count > 0) flags |= 8;
@@ -1379,6 +1383,7 @@ jint JNICALL startup_anomaly_flags(JNIEnv*, jclass) {
 }
 
 void JNICALL shutdown_guard_for_relaunch(JNIEnv*, jclass) {
+    hotspot::disable_owned_env_healing();
     platform::shutdown_gl_overlay();
     platform::shutdown_win_guard();
     {

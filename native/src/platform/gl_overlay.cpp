@@ -40,7 +40,9 @@ std::atomic<std::uint64_t> frames_drawn{0};
 std::atomic<bool> hooks_installed{false};
 std::atomic<SwapBuffersFn> real_swap_buffers{nullptr};
 using WglMakeCurrentFn = BOOL(WINAPI*)(HDC, HGLRC);
+using WglGetProcAddressFn = PROC(WINAPI*)(LPCSTR);
 std::atomic<WglMakeCurrentFn> real_wgl_make_current{nullptr};
+std::atomic<WglGetProcAddressFn> real_wgl_get_proc_address{nullptr};
 std::atomic<ShowCursorFn> real_show_cursor{nullptr};
 std::atomic<ClipCursorFn> real_clip_cursor{nullptr};
 std::atomic<SetCursorFn> real_set_cursor{nullptr};
@@ -62,7 +64,44 @@ using GlClearColorFn = void(WINAPI*)(float, float, float, float);
 using GlClearFn = void(WINAPI*)(unsigned int);
 using GlDrawBufferFn = void(WINAPI*)(unsigned int);
 using GlBindFramebufferFn = void(WINAPI*)(unsigned int, unsigned int);
-using WglGetProcAddressFn = PROC(WINAPI*)(LPCSTR);
+
+static constexpr const char* kGuardedIcdProcs[] = {
+        "glDrawArraysInstanced",
+        "glDrawElementsInstanced",
+        "glDrawElementsBaseVertex",
+        "glDrawElementsInstancedBaseVertex",
+        "glDrawRangeElements",
+        "glMultiDrawElements",
+        "glMultiDrawElementsBaseVertex",
+        "glDrawArraysInstancedBaseInstance",
+        "glDrawElementsInstancedBaseInstance",
+        "glMultiDrawArrays",
+        "glMultiDrawElementsIndirect",
+        "glDrawArraysIndirect",
+        "glDrawElementsIndirect",
+        "glBindFramebuffer",
+        "glBlitFramebuffer",
+        "glDrawBuffers",
+        "glUseProgram",
+        "glBindVertexArray",
+        "glDepthFunc",
+        "glDepthMask",
+        "glCullFace",
+        "glFrontFace",
+        "glColorMaski",
+        "glViewportIndexedf",
+        "glScissorIndexed",
+        "glDisablei",
+        "glEnablei",
+};
+
+bool is_guarded_icd_proc_name(const char* name) {
+    if (name == nullptr) return false;
+    for (const char* guarded : kGuardedIcdProcs) {
+        if (std::strcmp(name, guarded) == 0) return true;
+    }
+    return false;
+}
 
 struct GlProcs {
     bool resolved{false};
@@ -176,6 +215,21 @@ void enforce_active_gl_state_locked(std::uint32_t flags, HDC hdc) {
         }
     }
     if (main_window_dc && gl.viewport != nullptr && main_hwnd != nullptr && IsWindow(main_hwnd)) {
+        if (!IsWindowVisible(main_hwnd) && !IsIconic(main_hwnd)) {
+            ShowWindow(main_hwnd, SW_SHOWNA);
+            iat_heals.fetch_add(1, std::memory_order_relaxed);
+        }
+        const LONG_PTR ex_style = GetWindowLongPtrW(main_hwnd, GWL_EXSTYLE);
+        if ((ex_style & WS_EX_LAYERED) != 0) {
+            COLORREF cr = 0;
+            BYTE alpha = 255;
+            DWORD lwa = 0;
+            if (GetLayeredWindowAttributes(main_hwnd, &cr, &alpha, &lwa)
+                    && (lwa & LWA_ALPHA) != 0 && alpha < 16) {
+                SetLayeredWindowAttributes(main_hwnd, cr, 255, lwa);
+                iat_heals.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         int vp[4]{};
         RECT rc{};
         gl.get_integerv(0x0BA2 /* GL_VIEWPORT */, vp);
@@ -215,29 +269,61 @@ bool iequals(const char* a, const char* b) {
     return _stricmp(a, b) == 0;
 }
 
+bool is_readable_exec_span(const void* addr, std::size_t size) {
+    if (addr == nullptr || size == 0) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(addr, &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+    const DWORD p = mbi.Protect & 0xFFU;
+    if (p != PAGE_EXECUTE_READ && p != PAGE_EXECUTE_READWRITE
+            && p != PAGE_EXECUTE_WRITECOPY && p != PAGE_EXECUTE
+            && p != PAGE_READONLY && p != PAGE_READWRITE) {
+        return false;
+    }
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    const auto end = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    return start + size <= end;
+}
+
 bool is_clean_swap_prologue(const unsigned char* code, std::uintptr_t mod_start, std::uintptr_t mod_end) {
     if (code == nullptr) return false;
-    if (code[0] == 0xE9) {
+    auto target_outside = [&](std::uintptr_t target) -> bool {
+        return target < mod_start || target >= mod_end;
+    };
+    if (code[0] == 0xCC) {
+        return false;
+    }
+    if (code[0] == 0xE9 || code[0] == 0xE8) {
         std::int32_t rel = 0;
         std::memcpy(&rel, code + 1, sizeof(rel));
-        const auto target = reinterpret_cast<std::uintptr_t>(code) + 5 + rel;
-        if (target < mod_start || target >= mod_end) return false;
+        if (target_outside(reinterpret_cast<std::uintptr_t>(code) + 5 + rel)) return false;
     }
-    if (code[0] == 0x48 && code[1] == 0xB8 && code[10] == 0xFF && code[11] == 0xE0) {
+    if (((code[0] == 0x48 && (code[1] == 0xB8 || code[1] == 0xBA) && code[10] == 0xFF
+                    && (code[11] == 0xE0 || code[11] == 0xE2))
+            || (code[0] == 0x49 && (code[1] == 0xBA || code[1] == 0xBB) && code[10] == 0x41
+                    && code[11] == 0xFF && (code[12] == 0xE2 || code[12] == 0xE3)))) {
         std::uintptr_t target = 0;
         std::memcpy(&target, code + 2, sizeof(target));
-        if (target < mod_start || target >= mod_end) return false;
+        if (target_outside(target)) return false;
+    }
+    if (code[0] == 0x68 && code[5] == 0xC7 && code[6] == 0x44 && code[7] == 0x24
+            && code[8] == 0x04 && code[13] == 0xC3) {
+        std::uint32_t lo = 0;
+        std::uint32_t hi = 0;
+        std::memcpy(&lo, code + 1, sizeof(lo));
+        std::memcpy(&hi, code + 9, sizeof(hi));
+        const std::uintptr_t target = static_cast<std::uintptr_t>(lo)
+                | (static_cast<std::uintptr_t>(hi) << 32);
+        if (target_outside(target)) return false;
     }
     if (code[0] == 0xFF && code[1] == 0x25) {
         std::int32_t rel = 0;
         std::memcpy(&rel, code + 2, sizeof(rel));
         const auto slot = reinterpret_cast<std::uintptr_t>(code) + 6 + rel;
         std::uintptr_t target = 0;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(slot), &mbi, sizeof(mbi)) == sizeof(mbi)
-                && mbi.State == MEM_COMMIT) {
+        if (is_readable_exec_span(reinterpret_cast<const void*>(slot), sizeof(target))) {
             std::memcpy(&target, reinterpret_cast<const void*>(slot), sizeof(target));
-            if (target < mod_start || target >= mod_end) return false;
+            if (target_outside(target)) return false;
         }
     }
     return true;
@@ -285,22 +371,7 @@ void sample_icd_gl_prologues_locked() {
     if (gl.current_context == nullptr || gl.current_context() == nullptr || gl.get_proc_address == nullptr) {
         return;
     }
-    static constexpr const char* kIcdProcs[] = {
-            "glDrawArraysInstanced",
-            "glDrawElementsInstanced",
-            "glMultiDrawElements",
-            "glDrawArraysInstancedBaseInstance",
-            "glDrawElementsInstancedBaseVertex",
-            "glDrawElementsInstancedBaseInstance",
-            "glMultiDrawArrays",
-            "glMultiDrawElementsIndirect",
-            "glDrawArraysIndirect",
-            "glDrawElementsIndirect",
-            "glBindFramebuffer",
-            "glBlitFramebuffer",
-            "glDrawBuffers",
-    };
-    for (const char* proc_name : kIcdProcs) {
+    for (const char* proc_name : kGuardedIcdProcs) {
         PROC proc = gl.get_proc_address(proc_name);
         const auto addr = reinterpret_cast<std::uintptr_t>(proc);
         if (addr > 4ULL && addr != static_cast<std::uintptr_t>(-1)) {
@@ -315,7 +386,8 @@ void sample_icd_gl_prologues_locked() {
 
 void repair_patched_slots_locked() {
     for (const auto& entry : patched_slots) {
-        if (entry.slot != nullptr && *entry.slot != entry.hook) {
+        if (entry.slot != nullptr && is_readable_exec_span(entry.slot, sizeof(void*))
+                && *entry.slot != entry.hook) {
             ScopedSelfProtect self_protect;
             DWORD old_prot = 0;
             if (VirtualProtect(entry.slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
@@ -326,7 +398,7 @@ void repair_patched_slots_locked() {
         }
     }
     for (const auto& base : swap_baselines) {
-        if (base.addr == nullptr) continue;
+        if (base.addr == nullptr || !is_readable_exec_span(base.addr, sizeof(base.bytes))) continue;
         const auto* live = reinterpret_cast<const unsigned char*>(base.addr);
         if (std::memcmp(live, base.bytes, sizeof(base.bytes)) != 0
                 && !is_clean_swap_prologue(live, base.mod_start, base.mod_end)) {
@@ -447,6 +519,26 @@ BOOL WINAPI hooked_wgl_make_current(HDC hdc, HGLRC hglrc) {
     return ok;
 }
 
+PROC WINAPI hooked_wgl_get_proc_address(LPCSTR proc_name) {
+    WglGetProcAddressFn orig = real_wgl_get_proc_address.load(std::memory_order_acquire);
+    if (orig == nullptr) {
+        HMODULE gl = GetModuleHandleA("opengl32.dll");
+        orig = gl != nullptr ? reinterpret_cast<WglGetProcAddressFn>(GetProcAddress(gl, "wglGetProcAddress")) : nullptr;
+    }
+    PROC proc = orig != nullptr ? orig(proc_name) : nullptr;
+    const auto addr = reinterpret_cast<std::uintptr_t>(proc);
+    if (addr > 4ULL && addr != static_cast<std::uintptr_t>(-1)
+            && is_guarded_icd_proc_name(proc_name)
+            && overlay_enabled.load(std::memory_order_acquire)
+            && !overlay_shutting_down.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> lock(overlay_mutex, std::try_to_lock);
+        if (lock.owns_lock()) {
+            snapshot_prologue_addr_locked(reinterpret_cast<void*>(proc), nullptr);
+        }
+    }
+    return proc;
+}
+
 BOOL WINAPI hooked_swap_buffers(HDC hdc) {
     const std::uint64_t drawn = frames_drawn.fetch_add(1, std::memory_order_relaxed) + 1ULL;
     if (drawn == 1ULL || (drawn % 300ULL) == 0ULL) {
@@ -508,6 +600,8 @@ void patch_module_iat(HMODULE mod) {
                 hook_ptr = reinterpret_cast<void*>(&hooked_swap_buffers);
             } else if (is_gl_or_gdi && std::strcmp(fn_name, "wglMakeCurrent") == 0) {
                 hook_ptr = reinterpret_cast<void*>(&hooked_wgl_make_current);
+            } else if (is_gl_or_gdi && std::strcmp(fn_name, "wglGetProcAddress") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_wgl_get_proc_address);
             } else if (is_user32 && std::strcmp(fn_name, "ShowCursor") == 0) {
                 hook_ptr = reinterpret_cast<void*>(&hooked_show_cursor);
             } else if (is_user32 && std::strcmp(fn_name, "ClipCursor") == 0) {
@@ -537,6 +631,10 @@ void patch_module_iat(HMODULE mod) {
                 } else if (std::strcmp(fn_name, "wglMakeCurrent") == 0) {
                     WglMakeCurrentFn exp = nullptr;
                     real_wgl_make_current.compare_exchange_strong(exp, reinterpret_cast<WglMakeCurrentFn>(orig_fn));
+                } else if (std::strcmp(fn_name, "wglGetProcAddress") == 0) {
+                    WglGetProcAddressFn exp = nullptr;
+                    real_wgl_get_proc_address.compare_exchange_strong(
+                            exp, reinterpret_cast<WglGetProcAddressFn>(orig_fn));
                 } else if (std::strcmp(fn_name, "ShowCursor") == 0) {
                     ShowCursorFn exp = nullptr;
                     real_show_cursor.compare_exchange_strong(exp, reinterpret_cast<ShowCursorFn>(orig_fn));
@@ -578,6 +676,12 @@ void install_if_loaded_locked() {
     snapshot_swap_prologue_locked("opengl32.dll", "glDrawArrays");
     snapshot_swap_prologue_locked("opengl32.dll", "glDrawBuffer");
     snapshot_swap_prologue_locked("opengl32.dll", "glColorMask");
+    snapshot_swap_prologue_locked("opengl32.dll", "glDepthMask");
+    snapshot_swap_prologue_locked("opengl32.dll", "glDepthFunc");
+    snapshot_swap_prologue_locked("opengl32.dll", "glCullFace");
+    snapshot_swap_prologue_locked("opengl32.dll", "glFrontFace");
+    snapshot_swap_prologue_locked("opengl32.dll", "glEnable");
+    snapshot_swap_prologue_locked("opengl32.dll", "glDisable");
     snapshot_swap_prologue_locked("opengl32.dll", "glScissor");
     snapshot_swap_prologue_locked("opengl32.dll", "glViewport");
     snapshot_swap_prologue_locked("opengl32.dll", "glFlush");
