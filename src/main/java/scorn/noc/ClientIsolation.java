@@ -561,7 +561,8 @@ final class ClientIsolation {
     }
 
     private static boolean isFriendlyRenderComponent(Object candidate) {
-        if (candidate == null || StealthEscalation.isDisarmedClassFast(candidate.getClass())) {
+        if (candidate == null || StealthEscalation.isDisarmedClassFast(candidate.getClass())
+                || StealthEscalation.isDisguisedFrameworkClass(candidate.getClass())) {
             return false;
         }
         String name = candidate.getClass().getName();

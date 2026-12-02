@@ -9,7 +9,9 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Handle;
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
@@ -19,6 +21,7 @@ import org.objectweb.asm.tree.IincInsnNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.IntInsnNode;
+import org.objectweb.asm.tree.InvokeDynamicInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
@@ -260,6 +263,21 @@ final class NocTransformer implements Opcodes {
                 changed |= downgradedAllSuper;
             }
         }
+        if (rewriting && name != null
+                && (name.startsWith("net/minecraft/") || name.startsWith("com/mojang/"))) {
+            Object rawDisarmed = System.getProperties().get("scorn.noc.disarmedInternalPrefixes");
+            if (rawDisarmed instanceof Set<?> rawSet && !rawSet.isEmpty()) {
+                java.util.HashSet<String> disarmed = new java.util.HashSet<>();
+                for (Object item : rawSet) {
+                    if (item instanceof String s && !s.isEmpty() && !s.startsWith("scorn/noc/")) {
+                        disarmed.add(s);
+                    }
+                }
+                if (!disarmed.isEmpty()) {
+                    changed |= stripDisarmedMixinHandlers(node, disarmed);
+                }
+            }
+        }
         if (changed && "net/minecraft/client/Minecraft".equals(name)) {
             MethodNode tick = method(node, "tick", "m_91398_", "()V");
             boolean mixin = false;
@@ -273,6 +291,102 @@ final class NocTransformer implements Opcodes {
             LOGGER.info("Nocturne client ASM phase={} mixinTickCall={}", rewriting ? "rewrite" : "load", mixin);
         }
         return changed;
+    }
+
+    static boolean stripDisarmedMixinHandlers(ClassNode node, Set<String> disarmedInternalPrefixes) {
+        if (node == null || node.name == null
+                || disarmedInternalPrefixes == null || disarmedInternalPrefixes.isEmpty()) {
+            return false;
+        }
+        if (!node.name.startsWith("net/minecraft/") && !node.name.startsWith("com/mojang/")) {
+            return false;
+        }
+        if (node.methods == null || node.methods.isEmpty()) {
+            return false;
+        }
+        boolean modified = false;
+        for (MethodNode m : node.methods) {
+            if (m == null || m.name == null || m.desc == null || m.instructions == null) {
+                continue;
+            }
+            if ("<init>".equals(m.name) || "<clinit>".equals(m.name)
+                    || (m.access & (ACC_ABSTRACT | ACC_NATIVE)) != 0
+                    || m.name.contains("noc$")) {
+                continue;
+            }
+            boolean isVoidHandler = (m.name.startsWith("handler$") || m.name.startsWith("mixin$"))
+                    && m.desc.endsWith(")V");
+            boolean isWrapCond = m.name.startsWith("wrapWithCondition$") && m.desc.endsWith(")Z");
+            if (!isVoidHandler && !isWrapCond) {
+                continue;
+            }
+            if (!referencesDisarmedPrefix(m, disarmedInternalPrefixes)) {
+                continue;
+            }
+            m.instructions.clear();
+            if (m.tryCatchBlocks != null) {
+                m.tryCatchBlocks.clear();
+            }
+            if (m.localVariables != null) {
+                m.localVariables.clear();
+            }
+            if (isVoidHandler) {
+                m.instructions.add(new InsnNode(RETURN));
+            } else {
+                m.instructions.add(new InsnNode(ICONST_1));
+                m.instructions.add(new InsnNode(IRETURN));
+            }
+            modified = true;
+        }
+        return modified;
+    }
+
+    private static boolean referencesDisarmedPrefix(MethodNode m, Set<String> prefixes) {
+        for (AbstractInsnNode insn : m.instructions) {
+            if (insn instanceof MethodInsnNode mi && matchesInternalPrefix(mi.owner, prefixes)) {
+                return true;
+            }
+            if (insn instanceof FieldInsnNode fi && matchesInternalPrefix(fi.owner, prefixes)) {
+                return true;
+            }
+            if (insn instanceof TypeInsnNode ti && matchesInternalPrefix(ti.desc, prefixes)) {
+                return true;
+            }
+            if (insn instanceof LdcInsnNode ldc && ldc.cst instanceof Type t
+                    && t.getSort() == Type.OBJECT && matchesInternalPrefix(t.getInternalName(), prefixes)) {
+                return true;
+            }
+            if (insn instanceof InvokeDynamicInsnNode indy) {
+                if (indy.bsm != null && matchesInternalPrefix(indy.bsm.getOwner(), prefixes)) {
+                    return true;
+                }
+                if (indy.bsmArgs != null) {
+                    for (Object arg : indy.bsmArgs) {
+                        if (arg instanceof Handle h && matchesInternalPrefix(h.getOwner(), prefixes)) {
+                            return true;
+                        }
+                        if (arg instanceof Type t && t.getSort() == Type.OBJECT
+                                && matchesInternalPrefix(t.getInternalName(), prefixes)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean matchesInternalPrefix(String internalName, Set<String> prefixes) {
+        if (internalName == null || internalName.isEmpty() || internalName.startsWith("scorn/noc/")) {
+            return false;
+        }
+        for (String prefix : prefixes) {
+            if (prefix != null && !prefix.isEmpty() && !prefix.startsWith("scorn/noc/")
+                    && internalName.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static final Map<String, Set<String>> CORE_RESTORE_METHODS = Map.of(
