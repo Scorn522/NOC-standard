@@ -1663,6 +1663,193 @@ public final class CombatHooks {
         return wrapGuardedEntityMethodHandle(decl, name, lk.unreflect(m));
     }
 
+    public static java.lang.invoke.MethodHandle guardedFindConstructor(
+            java.lang.invoke.MethodHandles.Lookup lk, Class<?> refc, java.lang.invoke.MethodType type)
+            throws NoSuchMethodException, IllegalAccessException {
+        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(refc)) {
+            mark("stealth.find_constructor_blocked");
+            reportGuardTriggerIfCombat("mh.findConstructor", refc != null && refc.getName().startsWith("scorn.noc."));
+            throw new IllegalAccessException("Nocturne findConstructor denied");
+        }
+        return lk.findConstructor(refc, type);
+    }
+
+    public static java.lang.invoke.MethodHandle guardedUnreflectConstructor(
+            java.lang.invoke.MethodHandles.Lookup lk, java.lang.reflect.Constructor<?> c)
+            throws IllegalAccessException {
+        Class<?> decl = c == null ? null : c.getDeclaringClass();
+        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(decl)) {
+            mark("stealth.unreflect_constructor_blocked");
+            reportGuardTriggerIfCombat("mh.unreflectConstructor",
+                    decl != null && decl.getName().startsWith("scorn.noc."));
+            throw new IllegalAccessException("Nocturne unreflectConstructor denied");
+        }
+        return lk.unreflectConstructor(c);
+    }
+
+    public static java.lang.invoke.MethodHandle guardedVarHandleToMethodHandle(
+            java.lang.invoke.VarHandle vh, java.lang.invoke.VarHandle.AccessMode mode) {
+        if (StealthEscalation.isCallerDisarmed()) {
+            mark("stealth.varhandle_mh_blocked");
+            throw new SecurityException("Blocked disarmed VarHandle.toMethodHandle");
+        }
+        return vh.toMethodHandle(mode);
+    }
+
+    public static void guardConstructorNewInstance(java.lang.reflect.Constructor<?> ctor) {
+        if (ctor == null) return;
+        Class<?> decl = ctor.getDeclaringClass();
+        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(decl)) {
+            mark("stealth.constructor_new_instance_blocked");
+            reportGuardTriggerIfCombat("reflect.newInstance",
+                    decl != null && decl.getName().startsWith("scorn.noc."));
+            throw new SecurityException("Nocturne Constructor.newInstance denied: "
+                    + (decl != null ? decl.getName() : "unknown"));
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static <T> java.lang.reflect.Constructor<T> guardedNewConstructorForSerialization(
+            Object rf, Class<T> targetClass, java.lang.reflect.Constructor<?> customCtor) {
+        if (StealthEscalation.isCallerDisarmed()
+                || isProtectedInternalLookupClass(targetClass)
+                || isProtectedLookupClass(targetClass)) {
+            mark("stealth.reflection_factory_blocked");
+            reportGuardTriggerIfCombat("reflect.factory",
+                    targetClass != null && targetClass.getName().startsWith("scorn.noc."));
+            throw new SecurityException("Nocturne ReflectionFactory denied");
+        }
+        if (rf instanceof sun.reflect.ReflectionFactory factory) {
+            return (java.lang.reflect.Constructor<T>) factory.newConstructorForSerialization(targetClass, customCtor);
+        }
+        try {
+            var m = rf.getClass().getMethod("newConstructorForSerialization",
+                    Class.class, java.lang.reflect.Constructor.class);
+            return (java.lang.reflect.Constructor<T>) m.invoke(rf, targetClass, customCtor);
+        } catch (Throwable t) {
+            throw new SecurityException("ReflectionFactory invocation blocked", t);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static <T> java.lang.reflect.Constructor<T> guardedNewConstructorForSerialization1(
+            Object rf, Class<T> targetClass) {
+        if (StealthEscalation.isCallerDisarmed()
+                || isProtectedInternalLookupClass(targetClass)
+                || isProtectedLookupClass(targetClass)) {
+            mark("stealth.reflection_factory_blocked");
+            reportGuardTriggerIfCombat("reflect.factory",
+                    targetClass != null && targetClass.getName().startsWith("scorn.noc."));
+            throw new SecurityException("Nocturne ReflectionFactory denied");
+        }
+        if (rf instanceof sun.reflect.ReflectionFactory factory) {
+            return (java.lang.reflect.Constructor<T>) factory.newConstructorForSerialization(targetClass);
+        }
+        try {
+            var m = rf.getClass().getMethod("newConstructorForSerialization", Class.class);
+            return (java.lang.reflect.Constructor<T>) m.invoke(rf, targetClass);
+        } catch (Throwable t) {
+            throw new SecurityException("ReflectionFactory invocation blocked", t);
+        }
+    }
+
+    private static <T extends java.lang.reflect.Member> T[] filterClassMembers(
+            Class<?> cls, T[] members, java.util.function.IntFunction<T[]> arrayFactory) {
+        if (cls == null || members == null) return members;
+        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(cls)) {
+            mark("stealth.class_metadata_hidden");
+            return arrayFactory.apply(0);
+        }
+        if (!cls.getName().startsWith("net.minecraft.")) {
+            return members;
+        }
+        java.util.List<T> filtered = null;
+        for (int i = 0; i < members.length; i++) {
+            T member = members[i];
+            String mName = member.getName();
+            if (mName.startsWith("noc$") || isProtectedStorageField(cls, mName)) {
+                if (filtered == null) {
+                    filtered = new java.util.ArrayList<>(members.length);
+                    for (int j = 0; j < i; j++) filtered.add(members[j]);
+                }
+            } else if (filtered != null) {
+                filtered.add(member);
+            }
+        }
+        return filtered != null ? filtered.toArray(arrayFactory.apply(0)) : members;
+    }
+
+    private static boolean shouldHideSingleMember(Class<?> cls, String memberName) {
+        if (cls == null) return false;
+        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(cls)) {
+            mark("stealth.class_metadata_hidden");
+            return true;
+        }
+        return memberName != null && cls.getName().startsWith("net.minecraft.")
+                && (memberName.startsWith("noc$") || isProtectedStorageField(cls, memberName));
+    }
+
+    public static java.lang.reflect.Field[] guardedGetDeclaredFields(Class<?> cls) {
+        return filterClassMembers(cls, cls.getDeclaredFields(), java.lang.reflect.Field[]::new);
+    }
+
+    public static java.lang.reflect.Field[] guardedGetFields(Class<?> cls) {
+        return filterClassMembers(cls, cls.getFields(), java.lang.reflect.Field[]::new);
+    }
+
+    public static java.lang.reflect.Field guardedGetDeclaredField(Class<?> cls, String name)
+            throws NoSuchFieldException {
+        if (shouldHideSingleMember(cls, name)) {
+            throw new NoSuchFieldException(name);
+        }
+        return cls.getDeclaredField(name);
+    }
+
+    public static java.lang.reflect.Field guardedGetField(Class<?> cls, String name)
+            throws NoSuchFieldException {
+        if (shouldHideSingleMember(cls, name)) {
+            throw new NoSuchFieldException(name);
+        }
+        return cls.getField(name);
+    }
+
+    public static java.lang.reflect.Method[] guardedGetDeclaredMethods(Class<?> cls) {
+        return filterClassMembers(cls, cls.getDeclaredMethods(), java.lang.reflect.Method[]::new);
+    }
+
+    public static java.lang.reflect.Method[] guardedGetMethods(Class<?> cls) {
+        return filterClassMembers(cls, cls.getMethods(), java.lang.reflect.Method[]::new);
+    }
+
+    public static java.lang.reflect.Method guardedGetDeclaredMethod(Class<?> cls, String name, Class<?>... params)
+            throws NoSuchMethodException {
+        if (shouldHideSingleMember(cls, name)) {
+            throw new NoSuchMethodException(name);
+        }
+        return cls.getDeclaredMethod(name, params);
+    }
+
+    public static java.lang.reflect.Method guardedGetMethod(Class<?> cls, String name, Class<?>... params)
+            throws NoSuchMethodException {
+        if (shouldHideSingleMember(cls, name)) {
+            throw new NoSuchMethodException(name);
+        }
+        return cls.getMethod(name, params);
+    }
+
+    public static java.lang.reflect.Constructor<?>[] guardedGetDeclaredConstructors(Class<?> cls) {
+        return filterClassMembers(cls, cls.getDeclaredConstructors(), java.lang.reflect.Constructor<?>[]::new);
+    }
+
+    public static <T> java.lang.reflect.Constructor<T> guardedGetDeclaredConstructor(
+            Class<T> cls, Class<?>... params) throws NoSuchMethodException {
+        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(cls)) {
+            mark("stealth.class_metadata_hidden");
+            throw new NoSuchMethodException("<init>");
+        }
+        return cls.getDeclaredConstructor(params);
+    }
+
     public static Object guardedMethodInvoke(
             java.lang.reflect.Method m, Object target, Object... args)
             throws IllegalAccessException, java.lang.reflect.InvocationTargetException {

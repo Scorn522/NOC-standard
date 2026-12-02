@@ -168,7 +168,31 @@ public final class StandardPureJavaTest {
                     "scorn/noc/CombatHooks.guardedUnreflect(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Method;)Ljava/lang/invoke/MethodHandle;"),
             virtualSpec("java/lang/reflect/Method", "invoke",
                     "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
-                    "scorn/noc/CombatHooks.guardedMethodInvoke(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;")
+                    "scorn/noc/CombatHooks.guardedMethodInvoke(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;"),
+            virtualSpec("java/lang/reflect/Constructor", "newInstance",
+                    "([Ljava/lang/Object;)Ljava/lang/Object;",
+                    "scorn/noc/CombatHooks.guardConstructorNewInstance(Ljava/lang/reflect/Constructor;)V"),
+            virtualSpec("java/lang/invoke/MethodHandles$Lookup", "findConstructor",
+                    "(Ljava/lang/Class;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                    "scorn/noc/CombatHooks.guardedFindConstructor(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;"),
+            virtualSpec("java/lang/invoke/MethodHandles$Lookup", "unreflectConstructor",
+                    "(Ljava/lang/reflect/Constructor;)Ljava/lang/invoke/MethodHandle;",
+                    "scorn/noc/CombatHooks.guardedUnreflectConstructor(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/reflect/Constructor;)Ljava/lang/invoke/MethodHandle;"),
+            virtualSpec("java/lang/invoke/VarHandle", "toMethodHandle",
+                    "(Ljava/lang/invoke/VarHandle$AccessMode;)Ljava/lang/invoke/MethodHandle;",
+                    "scorn/noc/CombatHooks.guardedVarHandleToMethodHandle(Ljava/lang/invoke/VarHandle;Ljava/lang/invoke/VarHandle$AccessMode;)Ljava/lang/invoke/MethodHandle;"),
+            virtualSpec("sun/reflect/ReflectionFactory", "newConstructorForSerialization",
+                    "(Ljava/lang/Class;Ljava/lang/reflect/Constructor;)Ljava/lang/reflect/Constructor;",
+                    "scorn/noc/CombatHooks.guardedNewConstructorForSerialization(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/reflect/Constructor;)Ljava/lang/reflect/Constructor;"),
+            virtualSpec("java/lang/Class", "getDeclaredFields",
+                    "()[Ljava/lang/reflect/Field;",
+                    "scorn/noc/CombatHooks.guardedGetDeclaredFields(Ljava/lang/Class;)[Ljava/lang/reflect/Field;"),
+            virtualSpec("java/lang/Class", "getDeclaredField",
+                    "(Ljava/lang/String;)Ljava/lang/reflect/Field;",
+                    "scorn/noc/CombatHooks.guardedGetDeclaredField(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/reflect/Field;"),
+            virtualSpec("java/lang/Class", "getDeclaredMethods",
+                    "()[Ljava/lang/reflect/Method;",
+                    "scorn/noc/CombatHooks.guardedGetDeclaredMethods(Ljava/lang/Class;)[Ljava/lang/reflect/Method;")
     );
 
     public static void main(String[] args) throws Throwable {
@@ -1127,6 +1151,41 @@ public final class StandardPureJavaTest {
         var screenWField = net.minecraft.client.gui.screens.Screen.class.getDeclaredField("minecraft");
         expectSecurityBlock(() -> CombatHooks.guardedSetAccessible(screenWField, true),
                 "setAccessible Screen.minecraft blocked");
+
+        // 3. ReflectionFactory, Constructor.newInstance, findConstructor, and Class metadata filtering
+        var launcherCls = cpw.mods.modlauncher.Launcher.class;
+        check(CombatHooks.guardedGetDeclaredFields(launcherCls).length == 0,
+                "Launcher declared fields should be hidden");
+        check(CombatHooks.guardedGetDeclaredMethods(CombatHooks.class).length == 0,
+                "CombatHooks declared methods should be hidden");
+        check(CombatHooks.guardedGetDeclaredConstructors(CombatHooks.class).length == 0,
+                "CombatHooks declared constructors should be hidden");
+        boolean missingFieldThrown = false;
+        try {
+            CombatHooks.guardedGetDeclaredField(
+                    net.minecraft.world.level.entity.PersistentEntitySectionManager.class, "entityGetter");
+        } catch (NoSuchFieldException expected) {
+            missingFieldThrown = true;
+        }
+        check(missingFieldThrown, "PersistentEntitySectionManager.entityGetter should be hidden from metadata query");
+        check(CombatHooks.guardedGetDeclaredField(benignConfigClass(), "label") != null,
+                "benign class getDeclaredField should succeed");
+
+        expectIllegalAccess(() -> CombatHooks.guardedFindConstructor(lk,
+                        cpw.mods.modlauncher.Launcher.class, java.lang.invoke.MethodType.methodType(void.class)),
+                "findConstructor Launcher blocked");
+        var launcherCtor = launcherCls.getDeclaredConstructor();
+        expectSecurityBlock(() -> CombatHooks.guardConstructorNewInstance(launcherCtor),
+                "Constructor.newInstance Launcher blocked");
+        CombatHooks.guardConstructorNewInstance(benignConfigClass().getConstructor());
+
+        sun.reflect.ReflectionFactory rf = sun.reflect.ReflectionFactory.getReflectionFactory();
+        var objCtor = Object.class.getDeclaredConstructor();
+        expectSecurityBlock(() -> CombatHooks.guardedNewConstructorForSerialization(
+                        rf, net.minecraft.world.entity.LivingEntity.class, objCtor),
+                "ReflectionFactory LivingEntity serialization ctor blocked");
+        check(CombatHooks.guardedNewConstructorForSerialization(rf, primCls, objCtor) != null,
+                "ReflectionFactory on benign class should still succeed");
     }
 
     private static byte[] buildSimpleMethodClass(String name, String superName, String methodName, String desc) {
