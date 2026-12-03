@@ -228,6 +228,7 @@ public final class StandardPureJavaTest {
         testBatchOneHardeningFixes();
         testBatchTwoHardeningFixes();
         testPureJavaDefenseUpgrades();
+        testRedTeamHardeningFixes();
         System.out.println("verifyStandard: ALL PASSED");
     }
 
@@ -1811,5 +1812,194 @@ public final class StandardPureJavaTest {
             check(fnGetVms != 0L && fnOnAttach != 0L,
                     "Channel 3 symbols JNI_GetCreatedJavaVMs / Agent_OnAttach must resolve on Windows x64");
         }
+    }
+
+    private static Class<?> defineBytesChildFirst(String name, byte[] bytes) {
+        try {
+            return new ClassLoader(StandardPureJavaTest.class.getClassLoader()) {
+                @Override
+                protected Class<?> loadClass(String n, boolean resolve) throws ClassNotFoundException {
+                    if (n.equals(name)) {
+                        Class<?> c = defineClass(n, bytes, 0, bytes.length);
+                        if (resolve) resolveClass(c);
+                        return c;
+                    }
+                    return super.loadClass(n, resolve);
+                }
+            }.loadClass(name);
+        } catch (ClassNotFoundException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static byte[] buildSpoofedDimensionClassBytes() {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/server/level/ServerPlayer",
+                null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "changeDimension",
+                "(Ljava/lang/reflect/Method;)Z", null, new String[]{"java/lang/Throwable"});
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitInsn(Opcodes.ACONST_NULL);
+        mv.visitInsn(Opcodes.ICONST_0);
+        mv.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/reflect/Method", "invoke",
+                "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", false);
+        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/Boolean");
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Boolean", "booleanValue", "()Z", false);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildSysPropAndCallerClassBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+
+        MethodVisitor mv1 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "setNocProp", "()V", null, null);
+        mv1.visitCode();
+        mv1.visitLdcInsn("noc.extremeNative");
+        mv1.visitLdcInsn("false");
+        mv1.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "setProperty",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", false);
+        mv1.visitInsn(Opcodes.POP);
+        mv1.visitInsn(Opcodes.RETURN);
+        mv1.visitMaxs(0, 0);
+        mv1.visitEnd();
+
+        MethodVisitor mv2 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "clearNocProp", "()V", null, null);
+        mv2.visitCode();
+        mv2.visitLdcInsn("scorn.noc.standard.agentReady");
+        mv2.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "clearProperty",
+                "(Ljava/lang/String;)Ljava/lang/String;", false);
+        mv2.visitInsn(Opcodes.POP);
+        mv2.visitInsn(Opcodes.RETURN);
+        mv2.visitMaxs(0, 0);
+        mv2.visitEnd();
+
+        MethodVisitor mv3 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "replaceProps", "()V", null, null);
+        mv3.visitCode();
+        mv3.visitTypeInsn(Opcodes.NEW, "java/util/Properties");
+        mv3.visitInsn(Opcodes.DUP);
+        mv3.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/Properties", "<init>", "()V", false);
+        mv3.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "setProperties",
+                "(Ljava/util/Properties;)V", false);
+        mv3.visitInsn(Opcodes.RETURN);
+        mv3.visitMaxs(0, 0);
+        mv3.visitEnd();
+
+        MethodVisitor mv4 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "setBenignProp", "()Ljava/lang/String;", null, null);
+        mv4.visitCode();
+        mv4.visitLdcInsn("example.benign.prop");
+        mv4.visitLdcInsn("ok");
+        mv4.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "setProperty",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", false);
+        mv4.visitInsn(Opcodes.ARETURN);
+        mv4.visitMaxs(0, 0);
+        mv4.visitEnd();
+
+        MethodVisitor mv5 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "invokeTarget", "(Ljava/lang/reflect/Method;)Ljava/lang/Object;",
+                null, new String[]{"java/lang/Throwable"});
+        mv5.visitCode();
+        mv5.visitVarInsn(Opcodes.ALOAD, 0);
+        mv5.visitInsn(Opcodes.ACONST_NULL);
+        mv5.visitInsn(Opcodes.ICONST_0);
+        mv5.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+        mv5.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/reflect/Method", "invoke",
+                "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", false);
+        mv5.visitInsn(Opcodes.ARETURN);
+        mv5.visitMaxs(0, 0);
+        mv5.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static void testRedTeamHardeningFixes() throws Throwable {
+        StealthEscalation.clearSessionState();
+        // 1. Spoofed ServerPlayer.changeDimension stack frame must be rejected by exact class identity check
+        Class<?> spoofedPlayer = defineBytesChildFirst("net.minecraft.server.level.ServerPlayer",
+                buildSpoofedDimensionClassBytes());
+        Method dimMethod = CombatKernel.class.getDeclaredMethod("inLegitimateDimensionChange");
+        dimMethod.setAccessible(true);
+        boolean spoofedAllowed = (boolean) spoofedPlayer.getMethod("changeDimension", Method.class)
+                .invoke(null, dimMethod);
+        check(!spoofedAllowed, "spoofed ServerPlayer.changeDimension must not bypass dimension check");
+
+        // 2. System.setProperty / clearProperty / setProperties lock + read-only disarmedInternalPrefixes + clearSessionState guard
+        byte[] wovenPropRunner = transformViaNoc("com/example/proptest/PropAndSessionAttacker",
+                buildSysPropAndCallerClassBytes("com/example/proptest/PropAndSessionAttacker"));
+        Class<?> propCls = defineBytes("com.example.proptest.PropAndSessionAttacker", wovenPropRunner);
+        invokeStaticBlockCheck(propCls, "setNocProp");
+        invokeStaticBlockCheck(propCls, "clearNocProp");
+        invokeStaticBlockCheck(propCls, "replaceProps");
+        try {
+            propCls.getMethod("setBenignProp").invoke(null);
+            check("ok".equals(System.getProperty("example.benign.prop")),
+                    "benign non-noc system property write must remain allowed");
+        } finally {
+            System.clearProperty("example.benign.prop");
+        }
+
+        StealthEscalation.disarmEventBusAndMutePrefix("com.example.disarmedprefix.FakeMod");
+        Object rawSet = System.getProperties().get("scorn.noc.disarmedInternalPrefixes");
+        check(rawSet instanceof Set<?>, "disarmedInternalPrefixes must be published as Set");
+        boolean rejectedMutation = false;
+        try {
+            @SuppressWarnings("unchecked")
+            Set<String> s = (Set<String>) rawSet;
+            s.add("com/example/injected/");
+        } catch (UnsupportedOperationException expected) {
+            rejectedMutation = true;
+        }
+        check(rejectedMutation, "disarmedInternalPrefixes property view must be unmodifiable");
+
+        Class<?> directSessionCls = defineBytes("com.example.directcaller.DirectSessionCaller",
+                buildSysPropAndCallerClassBytes("com/example/directcaller/DirectSessionCaller"));
+        Method clearMethod = StealthEscalation.class.getDeclaredMethod("clearSessionState");
+        clearMethod.setAccessible(true);
+        expectSecurityBlock(() -> {
+            try {
+                directSessionCls.getMethod("invokeTarget", Method.class).invoke(null, clearMethod);
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof java.lang.reflect.InvocationTargetException inner && inner.getCause() != null) {
+                    cause = inner.getCause();
+                }
+                if (cause instanceof RuntimeException re) throw re;
+                throw new AssertionError(cause);
+            } catch (Throwable t) {
+                throw new AssertionError(t);
+            }
+        }, "foreign caller invoking StealthEscalation.clearSessionState must throw SecurityException");
+
+        // 3. Heavy sweep budget & per-class cooldown + clean reset via internal clearSessionState()
+        StealthEscalation.clearSessionState();
+        check(StealthEscalation.tryAcquireHeavySweepBudget(StandardPureJavaTest.class),
+                "first heavy sweep budget acquire should succeed");
+        check(!StealthEscalation.tryAcquireHeavySweepBudget(StandardPureJavaTest.class),
+                "immediate repeat heavy sweep for same class should be throttled");
+        StealthEscalation.clearSessionState();
+
+        // 4. Foreign spawner attribution disarms offending caller on stack
+        Class<?> spawnerCls = defineBytes("com.example.spawner.RogueSpawner",
+                buildSysPropAndCallerClassBytes("com/example/spawner/RogueSpawner"));
+        Method spawnerAudit = StealthEscalation.class.getDeclaredMethod("disarmForeignSpawnerOnStack");
+        spawnerAudit.setAccessible(true);
+        Object disarmedOk = spawnerCls.getMethod("invokeTarget", Method.class).invoke(null, spawnerAudit);
+        check(Boolean.TRUE.equals(disarmedOk),
+                "disarmForeignSpawnerOnStack must identify and disarm foreign caller frame");
+        Method isDisarmedFn = StealthEscalation.class.getDeclaredMethod("isCallerDisarmed");
+        isDisarmedFn.setAccessible(true);
+        check(Boolean.TRUE.equals(spawnerCls.getMethod("invokeTarget", Method.class).invoke(null, isDisarmedFn)),
+                "spawner caller should now evaluate isCallerDisarmed() == true");
+        StealthEscalation.clearSessionState();
     }
 }

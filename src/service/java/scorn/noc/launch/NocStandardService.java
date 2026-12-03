@@ -127,9 +127,22 @@ public final class NocStandardService implements ITransformationService {
         }
     }
 
+    private static boolean isCmdlineDisableAttach() {
+        try {
+            for (String arg : java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments()) {
+                if ("-Dnoc.standard.noAttach=true".equalsIgnoreCase(arg)
+                        || "-Dnoc.standard.noAttach".equalsIgnoreCase(arg)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     @SuppressWarnings("unchecked")
     private static void ensureSelfAttached() {
-        if (attachAttempted || Boolean.getBoolean("noc.standard.noAttach")) {
+        if (attachAttempted || isCmdlineDisableAttach()) {
             return;
         }
         Path selfJar = resolveSelfJarPath();

@@ -777,10 +777,29 @@ final class NocTransformer implements Opcodes {
     }
 
     private static boolean guardForeignRuntimeCall(MethodNode m, MethodInsnNode call) {
-        if (call.getOpcode() == INVOKESTATIC && "java/lang/System".equals(call.owner)
-                && "exit".equals(call.name) && "(I)V".equals(call.desc)) {
-            m.instructions.set(call, invoke(HOOKS, "guardedVmExit", "(I)V"));
-            return true;
+        if (call.getOpcode() == INVOKESTATIC && "java/lang/System".equals(call.owner)) {
+            if ("exit".equals(call.name) && "(I)V".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedVmExit", "(I)V"));
+                return true;
+            }
+            if ("setProperty".equals(call.name)
+                    && "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedSystemSetProperty",
+                        "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"));
+                return true;
+            }
+            if ("clearProperty".equals(call.name)
+                    && "(Ljava/lang/String;)Ljava/lang/String;".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedSystemClearProperty",
+                        "(Ljava/lang/String;)Ljava/lang/String;"));
+                return true;
+            }
+            if ("setProperties".equals(call.name)
+                    && "(Ljava/util/Properties;)V".equals(call.desc)) {
+                m.instructions.set(call, invoke(HOOKS, "guardedSystemSetProperties",
+                        "(Ljava/util/Properties;)V"));
+                return true;
+            }
         }
         if (call.getOpcode() == INVOKEVIRTUAL && "java/lang/Runtime".equals(call.owner)
                 && "(I)V".equals(call.desc)) {

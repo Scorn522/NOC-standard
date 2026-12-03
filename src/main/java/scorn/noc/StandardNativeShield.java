@@ -865,8 +865,21 @@ final class StandardNativeShield {
         }
     }
 
+    private static boolean isCmdlineDisableAttach() {
+        try {
+            for (String arg : java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments()) {
+                if ("-Dnoc.standard.noAttach=true".equalsIgnoreCase(arg)
+                        || "-Dnoc.standard.noAttach".equalsIgnoreCase(arg)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     static boolean tryInProcessAgentAttach() {
-        if (!isWindows64() || Boolean.getBoolean("noc.standard.noAttach")) {
+        if (!isWindows64() || isCmdlineDisableAttach()) {
             return false;
         }
         if ("true".equals(System.getProperty("scorn.noc.standard.agentReady"))) {

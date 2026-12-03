@@ -27,6 +27,8 @@ final class CombatKernel {
     private static final int WATCH_TICKS = 120;
     private static final int MAX_WATCHED_PER_LEVEL = 512;
     private static final long RESPAWN_BLOCK_NANOS = 6_000_000_000L;
+    private static final StackWalker EXACT_WALKER =
+            StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
     private static final Map<ServerLevel, Map<UUID, Object[]>> WATCHES = new HashMap<>();
     private static final Map<ServerLevel, Map<UUID, WeakReference<Entity>>> INCOMPLETE_EXECUTIONS = new HashMap<>();
     private static final Map<ServerLevel, java.util.List<RespawnBlock>> RESPAWN_BLOCKS = new java.util.WeakHashMap<>();
@@ -147,7 +149,7 @@ final class CombatKernel {
             CombatHooks.forceZeroEntityHealthState(target, priorHealth);
         }
         boolean customNonVanilla = !(target instanceof Player)
-                && !target.getClass().getName().startsWith("net.minecraft.");
+                && !StealthEscalation.isTrustedVanillaClass(target.getClass());
         Entity.RemovalReason reason;
         boolean callbackCleared;
         EntitySlots.State residue;
@@ -199,7 +201,8 @@ final class CombatKernel {
                         residue = EntitySlots.read(level, target, id, uuid);
                         uuidPresent = level.getEntity(uuid) != null;
                         idStillPointsToTarget = level.getEntity(id) == target;
-                        if (customNonVanilla && NativeBridge.purgeOopReferences(target) > 0L) {
+                        if (customNonVanilla && StealthEscalation.tryAcquireHeavySweepBudget(target.getClass())
+                                && NativeBridge.purgeOopReferences(target) > 0L) {
                             CombatHooks.mark("stealth.oop_refs_purged");
                         }
                     }
@@ -252,11 +255,13 @@ final class CombatKernel {
         watch[11] = removedBossIds;
         if (customNonVanilla) {
             StealthEscalation.disarmAttachedControllers(target, hasNativeBridge);
-            recordRespawnBlock(level, target);
             if (anomalousTarget || resistedDiscard) {
                 StealthEscalation.purgeEntityFromStaticContainers(target);
                 StealthEscalation.neutralizeHostileEntityMachinery(level, target, hasNativeBridge);
             }
+        }
+        if (customNonVanilla || anomalousTarget || resistedDiscard) {
+            recordRespawnBlock(level, target);
         }
         watch[9] = Boolean.valueOf(customNonVanilla && (anomalousTarget || resistedDiscard));
         clearIncompleteExecution(level, uuid);
@@ -511,11 +516,13 @@ final class CombatKernel {
                 watch[6] = Boolean.TRUE;
                 StealthEscalation.scrubTargetPrivateFields(target);
                 if (NativeBridge.isStandardEdition()) {
-                    StealthEscalation.disarmEventBusAndMutePrefix(target.getClass().getName());
+                    StealthEscalation.disarmEventBusAndMutePrefix(target.getClass());
                 }
                 NativeBridge.shadowInstance(target);
                 neutralizeTargetNative(target, 1 | 2 | 4);
-                int swept = sweepHeapRefs(target, new Object[]{level, level.entityManager, WATCHES});
+                int swept = StealthEscalation.tryAcquireHeavySweepBudget(target.getClass())
+                        ? sweepHeapRefs(target, new Object[]{level, level.entityManager, WATCHES})
+                        : 0;
                 if (swept > 0) {
                     CombatHooks.mark("retirement.heap_sweep");
                     NocturneMod.LOGGER.warn("noc heap sweep uuid={} detachedRefs={}", uuid, swept);
@@ -1080,18 +1087,31 @@ final class CombatKernel {
         if (!(access instanceof Entity entity) || entity instanceof Player) {
             return false;
         }
+        if (StealthEscalation.isCallerDisarmed()) {
+            StealthEscalation.recordSuspiciousCaller(entity);
+            retire(entity);
+            CombatHooks.mark("attack.disarmed_spawner_blocked");
+            return true;
+        }
         UUID rawUuid = StealthEscalation.rawEntityUuid(entity);
         boolean recorded;
         if (entity.level() instanceof ServerLevel level) {
             recorded = level.getServer().isSameThread() && level.getServer().overworld() != null
                     && (ExecutedTargets.get(level).contains(entity.getUUID())
                             || (rawUuid != null && ExecutedTargets.get(level).contains(rawUuid)));
-            if (!recorded && !entity.getClass().getName().startsWith("net.minecraft.")
-                    && hitsRespawnBlock(level, entity)) {
-                StealthEscalation.recordSuspiciousCaller(entity);
-                retire(entity);
-                CombatHooks.mark("attack.respawn_window_blocked");
-                return true;
+            if (!recorded && hitsRespawnBlock(level, entity)) {
+                if (!StealthEscalation.isTrustedVanillaClass(entity.getClass())) {
+                    StealthEscalation.recordSuspiciousCaller(entity);
+                    retire(entity);
+                    CombatHooks.mark("attack.respawn_window_blocked");
+                    return true;
+                }
+                if (StealthEscalation.disarmForeignSpawnerOnStack()) {
+                    StealthEscalation.recordSuspiciousCaller(entity);
+                    retire(entity);
+                    CombatHooks.mark("attack.vanilla_shell_respawn_blocked");
+                    return true;
+                }
             }
         } else {
             recorded = ExecutedTargets.isCommitted(entity.getUUID())
@@ -1121,12 +1141,18 @@ final class CombatKernel {
         if (!guardIndexRemoval(access)) {
             return false;
         }
-        boolean onSectionMove = StackWalker.getInstance().walk(frames -> frames.limit(8).anyMatch(f -> {
-            String cls = f.getClassName();
+        boolean onSectionMove = EXACT_WALKER.walk(frames -> frames.limit(8).anyMatch(f -> {
+            Class<?> cls = f.getDeclaringClass();
+            if (cls == null || StealthEscalation.isDisarmedClassFast(cls)
+                    || StealthEscalation.isDisguisedFrameworkClass(cls)
+                    || !StealthEscalation.isTrustedVanillaClass(cls)) {
+                return false;
+            }
+            String name = cls.getName();
             String m = f.getMethodName();
-            return (cls.equals("net.minecraft.world.level.entity.PersistentEntitySectionManager$Callback")
-                    || cls.equals("net.minecraft.world.level.entity.TransientEntitySectionManager$Callback")
-                    || cls.equals("net.minecraft.client.multiplayer.ClientLevel$EntityCallbacks"))
+            return ("net.minecraft.world.level.entity.PersistentEntitySectionManager$Callback".equals(name)
+                    || "net.minecraft.world.level.entity.TransientEntitySectionManager$Callback".equals(name)
+                    || "net.minecraft.client.multiplayer.ClientLevel$EntityCallbacks".equals(name))
                     && ("onMove".equals(m) || "m_142044_".equals(m));
         }));
         if (onSectionMove) {
@@ -1148,14 +1174,27 @@ final class CombatKernel {
     }
 
     private static boolean inLegitimateDimensionChange() {
-        return StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> {
-            String cls = frame.getClassName();
-            String method = frame.getMethodName();
-            return ("net.minecraft.server.level.ServerPlayer".equals(cls)
-                    && ("changeDimension".equals(method) || "m_5489_".equals(method)))
-                    || ("net.minecraft.server.players.PlayerList".equals(cls)
-                    && ("respawn".equals(method) || "m_11236_".equals(method)));
-        }));
+        return EXACT_WALKER.walk(frames -> {
+            boolean matched = false;
+            for (var it = frames.iterator(); it.hasNext(); ) {
+                var frame = it.next();
+                Class<?> cls = frame.getDeclaringClass();
+                if (cls != null && (StealthEscalation.isDisarmedClassFast(cls)
+                        || StealthEscalation.isDisguisedFrameworkClass(cls))) {
+                    return false;
+                }
+                if (!matched && cls != null) {
+                    String method = frame.getMethodName();
+                    if ((cls == net.minecraft.server.level.ServerPlayer.class
+                                    && ("changeDimension".equals(method) || "m_5489_".equals(method)))
+                            || (cls == net.minecraft.server.players.PlayerList.class
+                                    && ("respawn".equals(method) || "m_11236_".equals(method)))) {
+                        matched = true;
+                    }
+                }
+            }
+            return matched;
+        });
     }
 
     public static boolean guardHealth(Entity entity, float value) {

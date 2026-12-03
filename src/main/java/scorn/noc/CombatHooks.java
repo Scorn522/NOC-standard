@@ -2111,6 +2111,34 @@ public final class CombatHooks {
         System.exit(status);
     }
 
+    private static boolean isProtectedNocPropertyKey(String key) {
+        return key != null && (key.startsWith("noc.") || key.startsWith("scorn.noc."));
+    }
+
+    public static String guardedSystemSetProperty(String key, String value) {
+        if (StealthEscalation.isCallerDisarmed() || isProtectedNocPropertyKey(key)) {
+            mark("stealth.sysprop_tamper_blocked");
+            reportGuardTriggerIfCombat("system.setProperty", isProtectedNocPropertyKey(key));
+            throw new SecurityException("Nocturne System.setProperty denied: " + key);
+        }
+        return System.setProperty(key, value);
+    }
+
+    public static String guardedSystemClearProperty(String key) {
+        if (StealthEscalation.isCallerDisarmed() || isProtectedNocPropertyKey(key)) {
+            mark("stealth.sysprop_tamper_blocked");
+            reportGuardTriggerIfCombat("system.clearProperty", isProtectedNocPropertyKey(key));
+            throw new SecurityException("Nocturne System.clearProperty denied: " + key);
+        }
+        return System.clearProperty(key);
+    }
+
+    public static void guardedSystemSetProperties(java.util.Properties props) {
+        mark("stealth.sysprop_tamper_blocked");
+        reportGuardTriggerIfCombat("system.setProperties", true);
+        throw new SecurityException("Nocturne System.setProperties denied");
+    }
+
     public static void guardedRuntimeExit(Runtime runtime, int status) {
         if (StealthEscalation.isCallerDisarmed() || !isAuthorizedVmTerminationCaller(true)) {
             mark("stealth.vm_exit_blocked");
