@@ -45,6 +45,11 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
     private static final Set<String> NEUTRALIZED_STANDARD_KEYS = ConcurrentHashMap.newKeySet();
     private static final StackWalker RT_BRIDGE_WALKER =
             StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+    private static final class RetransformCanary {}
+    private static final String CANARY_INTERNAL_NAME = RetransformCanary.class.getName().replace('.', '/');
+    private static final java.util.concurrent.atomic.AtomicLong CANARY_HITS =
+            new java.util.concurrent.atomic.AtomicLong();
+    private static volatile ClassFileTransformer canaryTransformer;
 
     @Override
     public boolean getAsBoolean() {
@@ -136,11 +141,29 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
         System.getProperties().put(postPropKey, postHook);
 
         inst.addTransformer(new NocStandardClassFileTransformer(pristineClasses, postPropKey), false);
+        ClassFileTransformer canary = new ClassFileTransformer() {
+            @Override
+            public byte[] transform(Module module, ClassLoader loader, String className,
+                                    Class<?> classBeingRedefined, ProtectionDomain protectionDomain,
+                                    byte[] classfileBuffer) {
+                if (CANARY_INTERNAL_NAME.equals(className)) {
+                    CANARY_HITS.incrementAndGet();
+                }
+                return null;
+            }
+        };
+        canaryTransformer = canary;
+        if (inst.isRetransformClassesSupported()) {
+            inst.addTransformer(canary, true);
+        }
         applyInitialJdkGuards(inst, postPropKey);
         Function<Object[], Integer> rtOps = args -> handleStandardRuntimeOp(inst, args);
         System.getProperties().put("scorn.noc.standard.rtBridge", rtOps);
         agentGuardsInstalled = true;
         System.setProperty("scorn.noc.standard.agentReady", "true");
+        if (!runRetransformCanary(inst)) {
+            LOGGER.warn("Nocturne Standard retransform canary check did not trigger on initial self-test");
+        }
         LOGGER.info("Nocturne Standard pure-Java instrumentation guards active");
         return true;
     }
@@ -230,6 +253,9 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                 return supplier.getAsInt();
             }
             return 0;
+        }
+        if (op == 5) {
+            return runRetransformCanary(inst) ? 1 : 0;
         }
         if (args.length < 2) {
             return 0;
@@ -342,6 +368,27 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             }
         }
         return 0;
+    }
+
+    private static boolean runRetransformCanary(Instrumentation inst) {
+        if (inst == null || !inst.isRetransformClassesSupported()) {
+            return false;
+        }
+        try {
+            long before = CANARY_HITS.get();
+            inst.retransformClasses(RetransformCanary.class);
+            if (CANARY_HITS.get() > before) {
+                return true;
+            }
+            ClassFileTransformer canary = canaryTransformer;
+            if (canary != null) {
+                inst.addTransformer(canary, true);
+                inst.retransformClasses(RetransformCanary.class);
+                return CANARY_HITS.get() > before;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private static boolean isProtectedJdkInternalName(String internalName) {

@@ -2000,6 +2000,33 @@ public final class StandardPureJavaTest {
         isDisarmedFn.setAccessible(true);
         check(Boolean.TRUE.equals(spawnerCls.getMethod("invokeTarget", Method.class).invoke(null, isDisarmedFn)),
                 "spawner caller should now evaluate isCallerDisarmed() == true");
+
+        // 5. ExecutedTargets native-mirror backfill internal guard + dual-anchor helper & canary
+        java.util.UUID mirrorUuid = java.util.UUID.randomUUID();
+        ExecutedTargets.restoreCommittedFromMirror(List.of(mirrorUuid));
+        check(ExecutedTargets.isCommitted(mirrorUuid),
+                "internal restoreCommittedFromMirror must populate COMMITTED_CACHE");
+        Method clearCommittedMethod = ExecutedTargets.class.getDeclaredMethod("clearCommitted");
+        clearCommittedMethod.setAccessible(true);
+        expectSecurityBlock(() -> {
+            try {
+                directSessionCls.getMethod("invokeTarget", Method.class).invoke(null, clearCommittedMethod);
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof java.lang.reflect.InvocationTargetException inner && inner.getCause() != null) {
+                    cause = inner.getCause();
+                }
+                if (cause instanceof RuntimeException re) throw re;
+                throw new AssertionError(cause);
+            } catch (Throwable t) {
+                throw new AssertionError(t);
+            }
+        }, "foreign caller invoking ExecutedTargets.clearCommitted must throw SecurityException");
+        ExecutedTargets.clearCommitted();
+        check(!ClientCombat.matchesDualAnchor(null, 1, mirrorUuid),
+                "matchesDualAnchor(null, ...) must return false");
+        check(NativeBridge.verifyRetransformCanary(),
+                "verifyRetransformCanary in headless pure-Java mode must remain non-failing");
         StealthEscalation.clearSessionState();
     }
 }

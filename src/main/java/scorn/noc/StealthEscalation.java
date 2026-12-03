@@ -2692,6 +2692,7 @@ final class StealthEscalation {
         NativeBridge.clearCflhMutePrefixes();
         lastAuditTick = Long.MIN_VALUE;
         lastObservedEnvs = 0;
+        NativeBridge.clearNativeStateMirror();
     }
 
     private static final ConcurrentHashMap<Class<?>, long[]> RAPID_CLASS_KILLS = new ConcurrentHashMap<>();
@@ -3156,7 +3157,9 @@ final class StealthEscalation {
             return;
         }
         if (DISARMED_INTERNAL_PREFIXES.size() < 256) {
-            DISARMED_INTERNAL_PREFIXES.add(internal);
+            if (DISARMED_INTERNAL_PREFIXES.add(internal)) {
+                NativeBridge.mirrorDisarmedPrefix(internal);
+            }
             System.getProperties().put(PROP_DISARMED_INTERNAL_PREFIXES, DISARMED_INTERNAL_PREFIXES_VIEW);
         }
     }
@@ -3589,6 +3592,49 @@ final class StealthEscalation {
         return NativeBridge.healStandardCoreClasses(targets.toArray(new Class<?>[0]));
     }
 
+    static void syncAndVerifyNativeStateMirror() {
+        if (!NativeBridge.isReady()) {
+            return;
+        }
+        long counts = NativeBridge.nativeMirrorCounts();
+        int nativeExec = (int) (counts >>> 32);
+        int nativeDisarmed = (int) (counts & 0xFFFFFFFFL);
+        if (nativeExec > ExecutedTargets.committedCount()) {
+            String[] rawUuids = NativeBridge.fetchNativeExecutedUuids();
+            if (rawUuids != null && rawUuids.length > 0) {
+                List<UUID> restored = new ArrayList<>(rawUuids.length);
+                for (String s : rawUuids) {
+                    if (s == null || s.isEmpty()) continue;
+                    try {
+                        restored.add(UUID.fromString(s));
+                    } catch (IllegalArgumentException ignored) {
+                    }
+                }
+                if (!restored.isEmpty()) {
+                    ExecutedTargets.restoreCommittedFromMirror(restored);
+                    CombatHooks.mark("stealth.native_state_restored");
+                }
+            }
+        }
+        if (nativeDisarmed > DISARMED_INTERNAL_PREFIXES.size()
+                || System.getProperties().get(PROP_DISARMED_INTERNAL_PREFIXES) != DISARMED_INTERNAL_PREFIXES_VIEW) {
+            String[] prefixes = NativeBridge.fetchNativeDisarmedPrefixes();
+            boolean changed = false;
+            if (prefixes != null) {
+                for (String prefix : prefixes) {
+                    if (prefix != null && !prefix.isEmpty() && DISARMED_INTERNAL_PREFIXES.size() < 256) {
+                        changed |= DISARMED_INTERNAL_PREFIXES.add(prefix);
+                    }
+                }
+            }
+            System.getProperties().put(PROP_DISARMED_INTERNAL_PREFIXES, DISARMED_INTERNAL_PREFIXES_VIEW);
+            if (changed) {
+                DISARMED_PREFIX_EPOCH.incrementAndGet();
+                CombatHooks.mark("stealth.native_state_restored");
+            }
+        }
+    }
+
     static void periodicDefenseAudit(long gameTime) {
         long nowNanos = System.nanoTime();
         boolean vigilant = isStartupEnvironmentElevated() || hasDisarmedPrefixes();
@@ -3610,11 +3656,20 @@ final class StealthEscalation {
                 if (healStandardCoreTargets() > 0) {
                     CombatHooks.mark("stealth.standard_core_healed");
                 }
+                NativeBridge.verifyRetransformCanary();
             }
             return;
         }
         lastAuditTick = nowNanos;
 
+        syncAndVerifyNativeStateMirror();
+        long canaryIntervalNanos = vigilant ? 5_000_000_000L : 10_000_000_000L;
+        if (lastCoreHealNanos == Long.MIN_VALUE || nowNanos - lastCoreHealNanos >= canaryIntervalNanos) {
+            lastCoreHealNanos = nowNanos;
+            if (!NativeBridge.verifyRetransformCanary()) {
+                CombatHooks.mark("stealth.retransform_canary_failed");
+            }
+        }
         pinCriticalDefenseMethods();
         if (NativeBridge.healPinnedMethods(false) > 0) {
             CombatHooks.mark("stealth.nmethod_healed");
