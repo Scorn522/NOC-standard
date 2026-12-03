@@ -1300,7 +1300,26 @@ public final class ClientCombat {
             REMOVED.add(message.uuid());
         }
         if (!matchedEntities.isEmpty()) {
+            boolean packetUuidCleared = false;
             for (Entity hit : matchedEntities) {
+                int hitRawId = StealthEscalation.rawEntityId(hit);
+                UUID hitRawUuid = StealthEscalation.rawEntityUuid(hit);
+                UUID hitVirtUuid = null;
+                try {
+                    hitVirtUuid = hit.getUUID();
+                } catch (Throwable ignored) {
+                }
+                UUID hitUuid = hitRawUuid != null ? hitRawUuid
+                        : (hitVirtUuid != null ? hitVirtUuid : message.uuid());
+                if (hitRawUuid != null && REMOVED.size() < 4096) {
+                    REMOVED.add(hitRawUuid);
+                }
+                if (hitVirtUuid != null && REMOVED.size() < 4096) {
+                    REMOVED.add(hitVirtUuid);
+                }
+                if (message.uuid().equals(hitRawUuid) || message.uuid().equals(hitVirtUuid)) {
+                    packetUuidCleared = true;
+                }
                 java.util.Set<UUID> clientBossIds = new java.util.LinkedHashSet<>();
                 java.util.Set<net.minecraft.world.BossEvent> clientBossEvents =
                         Collections.newSetFromMap(new java.util.IdentityHashMap<>());
@@ -1313,10 +1332,13 @@ public final class ClientCombat {
                 String extraType = hit.getType().getDescription() != null
                         ? hit.getType().getDescription().getString() : "";
                 if (!clientBossIds.isEmpty() || !extraCustom.isEmpty() || !extraType.isEmpty()) {
-                    ClientIsolation.recordRemovedTarget(StealthEscalation.rawEntityId(hit), message.uuid(),
+                    ClientIsolation.recordRemovedTarget(hitRawId, hitUuid,
                             extraCustom, extraType, new java.util.ArrayList<>(clientBossIds));
                 }
-                forceClearClientEntity(level, hit, StealthEscalation.rawEntityId(hit), message.uuid());
+                forceClearClientEntity(level, hit, hitRawId, hitUuid);
+            }
+            if (!packetUuidCleared) {
+                ClientIsolation.detachClientUuidOnly(level, message.uuid());
             }
         } else {
             ClientIsolation.detachClientUuidOnly(level, message.uuid());

@@ -53,7 +53,10 @@ final class StealthEscalation {
     private static final ConcurrentHashMap<Class<?>, Long> LAST_CLASS_SWEEP_NANOS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, Long> LAST_STATIC_PURGE_NANOS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, Long> LAST_RENDERER_SWEEP_NANOS = new ConcurrentHashMap<>();
-    private static volatile long lastGlobalHeavySweepNanos = Long.MIN_VALUE;
+    private static final java.util.concurrent.atomic.AtomicLong LAST_GLOBAL_HEAVY_SWEEP_NANOS =
+            new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);
+    private static final java.util.concurrent.atomic.AtomicLong LAST_GLOBAL_SUB_SWEEP_FALLBACK_NANOS =
+            new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);
     private static volatile long lastGhostScanNanos = Long.MIN_VALUE;
     private static volatile Level lastGhostScanLevel;
     private static volatile List<Entity> lastGhostScanResult = List.of();
@@ -920,6 +923,43 @@ final class StealthEscalation {
         }
     }
 
+    private static boolean tryAcquireAtomicWindow(java.util.concurrent.atomic.AtomicLong ref,
+                                                  long now, long cooldownNanos) {
+        while (true) {
+            long last = ref.get();
+            if (last != Long.MIN_VALUE && now - last < cooldownNanos) {
+                return false;
+            }
+            if (ref.compareAndSet(last, now)) {
+                return true;
+            }
+        }
+    }
+
+    private static boolean tryAcquireClassWindow(ConcurrentHashMap<Class<?>, Long> table,
+                                                 Class<?> cls, long now, long cooldownNanos,
+                                                 java.util.concurrent.atomic.AtomicLong overflowFallback) {
+        if (cls == null) {
+            return true;
+        }
+        if (!table.containsKey(cls) && table.size() >= 512) {
+            table.entrySet().removeIf(entry -> now - entry.getValue().longValue() >= cooldownNanos);
+            if (table.size() >= 512) {
+                return tryAcquireAtomicWindow(overflowFallback, now,
+                        Math.min(cooldownNanos, GLOBAL_HEAVY_SWEEP_COOLDOWN_NANOS));
+            }
+        }
+        boolean[] acquired = {false};
+        table.compute(cls, (ignored, prev) -> {
+            if (prev != null && now - prev.longValue() < cooldownNanos) {
+                return prev;
+            }
+            acquired[0] = true;
+            return Long.valueOf(now);
+        });
+        return acquired[0];
+    }
+
     static boolean tryAcquireHeavySweepBudget(Class<?> targetCls) {
         long now = System.nanoTime();
         if (targetCls != null) {
@@ -928,28 +968,18 @@ final class StealthEscalation {
                 return false;
             }
         }
-        long lastGlobal = lastGlobalHeavySweepNanos;
-        if (lastGlobal != Long.MIN_VALUE && now - lastGlobal < GLOBAL_HEAVY_SWEEP_COOLDOWN_NANOS) {
+        if (!tryAcquireAtomicWindow(LAST_GLOBAL_HEAVY_SWEEP_NANOS, now, GLOBAL_HEAVY_SWEEP_COOLDOWN_NANOS)) {
             return false;
         }
-        lastGlobalHeavySweepNanos = now;
-        if (targetCls != null && LAST_CLASS_SWEEP_NANOS.size() < 512) {
-            LAST_CLASS_SWEEP_NANOS.put(targetCls, Long.valueOf(now));
+        if (targetCls != null) {
+            return tryAcquireClassWindow(LAST_CLASS_SWEEP_NANOS, targetCls, now,
+                    PER_CLASS_SWEEP_COOLDOWN_NANOS, LAST_GLOBAL_HEAVY_SWEEP_NANOS);
         }
         return true;
     }
 
     static boolean tryAcquireSubSweepWindow(ConcurrentHashMap<Class<?>, Long> table, Class<?> cls, long cooldownNanos) {
-        if (cls == null) return true;
-        long now = System.nanoTime();
-        Long last = table.get(cls);
-        if (last != null && now - last.longValue() < cooldownNanos) {
-            return false;
-        }
-        if (table.size() < 512) {
-            table.put(cls, Long.valueOf(now));
-        }
-        return true;
+        return tryAcquireClassWindow(table, cls, System.nanoTime(), cooldownNanos, LAST_GLOBAL_SUB_SWEEP_FALLBACK_NANOS);
     }
 
     static void purgeEntityFromStaticContainers(Entity target) {
@@ -2684,7 +2714,8 @@ final class StealthEscalation {
         LAST_CLASS_SWEEP_NANOS.clear();
         LAST_STATIC_PURGE_NANOS.clear();
         LAST_RENDERER_SWEEP_NANOS.clear();
-        lastGlobalHeavySweepNanos = Long.MIN_VALUE;
+        LAST_GLOBAL_HEAVY_SWEEP_NANOS.set(Long.MIN_VALUE);
+        LAST_GLOBAL_SUB_SWEEP_FALLBACK_NANOS.set(Long.MIN_VALUE);
         lastGhostScanNanos = Long.MIN_VALUE;
         lastGhostScanLevel = null;
         lastGhostScanResult = List.of();
@@ -3592,6 +3623,29 @@ final class StealthEscalation {
         return NativeBridge.healStandardCoreClasses(targets.toArray(new Class<?>[0]));
     }
 
+    static long fnv1a64(String s) {
+        if (s == null) {
+            return 0L;
+        }
+        long h = 0xcbf29ce484222325L;
+        byte[] bytes = s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        for (byte b : bytes) {
+            h ^= (b & 0xffL);
+            h *= 0x100000001b3L;
+        }
+        return h;
+    }
+
+    static long disarmedPrefixesXorDigest() {
+        long digest = 0L;
+        for (String prefix : DISARMED_INTERNAL_PREFIXES) {
+            if (prefix != null && !prefix.isEmpty()) {
+                digest ^= fnv1a64(prefix);
+            }
+        }
+        return digest;
+    }
+
     static void syncAndVerifyNativeStateMirror() {
         if (!NativeBridge.isReady()) {
             return;
@@ -3599,25 +3653,32 @@ final class StealthEscalation {
         long counts = NativeBridge.nativeMirrorCounts();
         int nativeExec = (int) (counts >>> 32);
         int nativeDisarmed = (int) (counts & 0xFFFFFFFFL);
-        if (nativeExec > ExecutedTargets.committedCount()) {
+        boolean execMismatch = nativeExec > ExecutedTargets.committedCount()
+                || (nativeExec > 0 && NativeBridge.nativeExecutedDigest() != ExecutedTargets.committedXorDigest());
+        if (execMismatch) {
             String[] rawUuids = NativeBridge.fetchNativeExecutedUuids();
             if (rawUuids != null && rawUuids.length > 0) {
-                List<UUID> restored = new ArrayList<>(rawUuids.length);
+                List<UUID> missing = new ArrayList<>();
                 for (String s : rawUuids) {
                     if (s == null || s.isEmpty()) continue;
                     try {
-                        restored.add(UUID.fromString(s));
+                        UUID u = UUID.fromString(s);
+                        if (!ExecutedTargets.isCommitted(u)) {
+                            missing.add(u);
+                        }
                     } catch (IllegalArgumentException ignored) {
                     }
                 }
-                if (!restored.isEmpty()) {
-                    ExecutedTargets.restoreCommittedFromMirror(restored);
+                if (!missing.isEmpty()) {
+                    ExecutedTargets.restoreCommittedFromMirror(missing);
                     CombatHooks.mark("stealth.native_state_restored");
                 }
             }
         }
-        if (nativeDisarmed > DISARMED_INTERNAL_PREFIXES.size()
-                || System.getProperties().get(PROP_DISARMED_INTERNAL_PREFIXES) != DISARMED_INTERNAL_PREFIXES_VIEW) {
+        boolean disarmedMismatch = nativeDisarmed > DISARMED_INTERNAL_PREFIXES.size()
+                || (nativeDisarmed > 0 && NativeBridge.nativeDisarmedDigest() != disarmedPrefixesXorDigest())
+                || System.getProperties().get(PROP_DISARMED_INTERNAL_PREFIXES) != DISARMED_INTERNAL_PREFIXES_VIEW;
+        if (disarmedMismatch) {
             String[] prefixes = NativeBridge.fetchNativeDisarmedPrefixes();
             boolean changed = false;
             if (prefixes != null) {

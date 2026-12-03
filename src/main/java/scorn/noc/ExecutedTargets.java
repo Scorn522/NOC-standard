@@ -30,6 +30,16 @@ final class ExecutedTargets extends SavedData {
         return COMMITTED_CACHE.size();
     }
 
+    static long committedXorDigest() {
+        long digest = 0L;
+        for (UUID uuid : COMMITTED_CACHE) {
+            if (uuid != null) {
+                digest ^= StealthEscalation.fnv1a64(uuid.toString());
+            }
+        }
+        return digest;
+    }
+
     static void restoreCommittedFromMirror(java.util.Collection<UUID> uuids) {
         if (!StealthEscalation.isInternalNocturneCaller()) {
             CombatHooks.mark("stealth.session_clear_blocked");
