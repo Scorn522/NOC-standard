@@ -683,6 +683,14 @@ final class NativeBridge {
         return res instanceof String[] arr ? arr : new String[0];
     }
 
+    static long nativeExecutedDigest() {
+        return isReady() ? bridgeOperate(129, null, null, null, 6L, 0L) : 0L;
+    }
+
+    static long nativeDisarmedDigest() {
+        return isReady() ? bridgeOperate(129, null, null, null, 7L, 0L) : 0L;
+    }
+
     static boolean shadowInstance(Object target) {
         return KlassShadow.shadowInstance(target);
     }

@@ -50,6 +50,15 @@ std::mutex state_mirror_mutex;
 std::vector<std::string> mirrored_executed_uuids;
 std::vector<std::string> mirrored_disarmed_prefixes;
 
+std::uint64_t fnv1a_64_str(const std::string& s) {
+    std::uint64_t h = 0xcbf29ce484222325ULL;
+    for (unsigned char c : s) {
+        h ^= static_cast<std::uint64_t>(c);
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
 void clear_exc_local(JNIEnv* jni) {
     if (jni != nullptr && jni->ExceptionCheck()) {
         jni->ExceptionClear();
@@ -1802,6 +1811,15 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
                 mirrored_executed_uuids.clear();
                 mirrored_disarmed_prefixes.clear();
                 return 1;
+            }
+            if (d == 6 || d == 7) {
+                std::lock_guard<std::mutex> lock(state_mirror_mutex);
+                const auto& src = (d == 6) ? mirrored_executed_uuids : mirrored_disarmed_prefixes;
+                std::uint64_t digest = 0;
+                for (const auto& entry : src) {
+                    digest ^= fnv1a_64_str(entry);
+                }
+                return static_cast<jlong>(digest);
             }
             return 0;
         }

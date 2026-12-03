@@ -1844,6 +1844,38 @@ public final class StandardPureJavaTest {
                 "matchesDualAnchor(null, ...) must return false");
         check(NativeBridge.verifyRetransformCanary(),
                 "verifyRetransformCanary in headless pure-Java mode must remain non-failing");
+
+        // 6. Equal-count XOR digest detects A->B swap + full 512 cooldown table refreshes & evicts expired
+        java.util.UUID uuidA = java.util.UUID.randomUUID();
+        java.util.UUID uuidB = java.util.UUID.randomUUID();
+        ExecutedTargets.restoreCommittedFromMirror(List.of(uuidA));
+        long digestA = ExecutedTargets.committedXorDigest();
+        ExecutedTargets.clearCommitted();
+        ExecutedTargets.restoreCommittedFromMirror(List.of(uuidB));
+        long digestB = ExecutedTargets.committedXorDigest();
+        check(ExecutedTargets.committedCount() == 1 && digestA != digestB,
+                "committedXorDigest must distinguish equal-count swapped UUID sets");
+        ExecutedTargets.clearCommitted();
+
+        ConcurrentHashMap<Class<?>, Long> fullTable = new ConcurrentHashMap<>();
+        long expiredTs = System.nanoTime() - 10_000_000_000L;
+        fullTable.put(StandardPureJavaTest.class, Long.valueOf(expiredTs));
+        for (int i = 0; i < 511; i++) {
+            Class<?> dummyCls = defineBytes("com.example.cooldowntest.Dummy" + i,
+                    buildSysPropAndCallerClassBytes("com/example/cooldowntest/Dummy" + i));
+            fullTable.put(dummyCls, Long.valueOf(expiredTs));
+        }
+        check(fullTable.size() == 512, "precondition: cooldown table filled to 512");
+        check(StealthEscalation.tryAcquireSubSweepWindow(fullTable, StandardPureJavaTest.class, 5_000_000_000L),
+                "existing class in 512-entry table should still refresh when expired");
+        check(!StealthEscalation.tryAcquireSubSweepWindow(fullTable, StandardPureJavaTest.class, 5_000_000_000L),
+                "existing class in 512-entry table must enforce cooldown after refresh");
+        Class<?> newcomerCls = defineBytes("com.example.cooldowntest.Newcomer",
+                buildSysPropAndCallerClassBytes("com/example/cooldowntest/Newcomer"));
+        check(StealthEscalation.tryAcquireSubSweepWindow(fullTable, newcomerCls, 5_000_000_000L),
+                "expired entries should be evicted to admit newcomer class");
+        check(!StealthEscalation.tryAcquireSubSweepWindow(fullTable, newcomerCls, 5_000_000_000L),
+                "newly admitted class should now obey its per-class cooldown");
         StealthEscalation.clearSessionState();
     }
 }
