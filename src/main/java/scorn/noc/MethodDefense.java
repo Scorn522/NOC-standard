@@ -6,6 +6,8 @@ import java.lang.invoke.MethodType;
 import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 
@@ -16,6 +18,9 @@ final class MethodDefense {
     private static final Set<String> ALL_SUPER_TARGETS = claimTargetSet();
     private static final Function<byte[], byte[]> ALL_SUPER_TRANSFORM = claimAllSuperTransform();
     private static final BiFunction<String, ClassLoader, byte[]> REPLAY_CLEAN_FN = claimReplayFn();
+    private static final Function<Object[], byte[]> RESTORE_BASELINE_FN = claimRestoreBaselineFn();
+    private static final Predicate<Object[]> VALIDATE_SCHEMA_FN = claimValidateSchemaFn();
+    private static final Supplier<String> PATCH_LEDGER_SUMMARY_FN = claimPatchLedgerSummaryFn();
     private static volatile MethodHandle superDiscardHandle;
     private static volatile MethodHandle superSetRemovedHandle;
     private static volatile MethodHandle superSetHealthHandle;
@@ -39,6 +44,59 @@ final class MethodDefense {
     private static BiFunction<String, ClassLoader, byte[]> claimReplayFn() {
         Object val = System.getProperties().remove("scorn.noc.launch.replayFn");
         return val instanceof BiFunction<?, ?, ?> fn ? (BiFunction<String, ClassLoader, byte[]>) fn : null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Function<Object[], byte[]> claimRestoreBaselineFn() {
+        Object val = System.getProperties().remove("scorn.noc.launch.restoreBaselineFn");
+        return val instanceof Function<?, ?> fn ? (Function<Object[], byte[]>) fn : null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Predicate<Object[]> claimValidateSchemaFn() {
+        Object val = System.getProperties().remove("scorn.noc.launch.validateSchemaFn");
+        return val instanceof Predicate<?> pred ? (Predicate<Object[]>) pred : null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Supplier<String> claimPatchLedgerSummaryFn() {
+        Object val = System.getProperties().remove("scorn.noc.launch.patchLedgerSummaryFn");
+        return val instanceof Supplier<?> sup ? (Supplier<String>) sup : null;
+    }
+
+    static byte[] restoreAgainstBaseline(ClassLoader loader, byte[] runtimeBytes, byte[] baselineBytes) {
+        if (runtimeBytes == null || baselineBytes == null || RESTORE_BASELINE_FN == null) {
+            return runtimeBytes;
+        }
+        try {
+            byte[] out = RESTORE_BASELINE_FN.apply(new Object[]{loader, runtimeBytes, baselineBytes});
+            return out != null ? out : runtimeBytes;
+        } catch (Throwable ignored) {
+            return runtimeBytes;
+        }
+    }
+
+    static boolean validateSchema(byte[] original, byte[] transformed, String expectedInternalName) {
+        if (original == null || transformed == null || VALIDATE_SCHEMA_FN == null) {
+            return false;
+        }
+        try {
+            return VALIDATE_SCHEMA_FN.test(new Object[]{original, transformed, expectedInternalName});
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static String patchLedgerSummary() {
+        if (PATCH_LEDGER_SUMMARY_FN == null) {
+            return "unavailable";
+        }
+        try {
+            String summary = PATCH_LEDGER_SUMMARY_FN.get();
+            return summary != null ? summary : "unavailable";
+        } catch (Throwable ignored) {
+            return "unavailable";
+        }
     }
 
     static boolean markAllSuperTarget(Class<?> cls) {

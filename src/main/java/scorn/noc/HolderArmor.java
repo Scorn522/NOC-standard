@@ -509,6 +509,7 @@ final class HolderArmor {
             armDr3IfAvailable(serverPlayer, state);
         } else if (player.level() != null && player.level().isClientSide()) {
             enforceSlotAndStackLockClient(player, state);
+            AuthoritativeTopology.ensureClientHolderTopology(player.level(), player);
             armDr3IfAvailable(player, state);
         }
         captureFullInventorySnapshot(player, state);
@@ -620,6 +621,7 @@ final class HolderArmor {
         }
 
         restoreEntityCallbackIfCleared(player);
+        AuthoritativeTopology.ensureServerHolderTopology(level, player);
     }
 
     private static void armDr3IfAvailable(Player targetPlayer, ArmorState state) {

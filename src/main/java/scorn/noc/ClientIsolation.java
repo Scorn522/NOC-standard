@@ -276,6 +276,7 @@ final class ClientIsolation {
             }
         }
         sanitizeClientPartEntities(level, target);
+        AuthoritativeTopology.atomicPurgeClientTopology(level, target, id, uuid);
     }
 
     private static void sanitizeClientPartEntities(ClientLevel level, Entity target) {

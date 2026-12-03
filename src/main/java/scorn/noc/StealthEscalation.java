@@ -38,11 +38,14 @@ final class StealthEscalation {
     private static final Set<Class<?>> ANALYZED_CLASSES = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<Class<?>> SUSPICIOUS_CALLERS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<Thread> CAPTURED_ROGUE_THREADS = Collections.newSetFromMap(new ConcurrentHashMap<>());
-    private static final Set<String> DISARMED_EVENT_PREFIXES = Collections.newSetFromMap(new ConcurrentHashMap<>());
-    private static final Set<String> DISARMED_CULPRIT_CLASSES = Collections.newSetFromMap(new ConcurrentHashMap<>());
-    private static final Set<String> DISARMED_INTERNAL_PREFIXES = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final IsolatedStateVault.StringSetVault DISARMED_EVENT_PREFIXES =
+            new IsolatedStateVault.StringSetVault();
+    private static final IsolatedStateVault.StringSetVault DISARMED_CULPRIT_CLASSES =
+            new IsolatedStateVault.StringSetVault();
+    private static final IsolatedStateVault.StringSetVault DISARMED_INTERNAL_PREFIXES =
+            new IsolatedStateVault.StringSetVault();
     private static final Set<String> DISARMED_INTERNAL_PREFIXES_VIEW =
-            Collections.unmodifiableSet(DISARMED_INTERNAL_PREFIXES);
+            DISARMED_INTERNAL_PREFIXES.unmodifiableView();
     private static final String PROP_DISARMED_INTERNAL_PREFIXES = "scorn.noc.disarmedInternalPrefixes";
     private static final int MAX_BFS_VISITED_NODES = 2048;
     private static final long MAX_SWEEP_BUDGET_NANOS = 12_000_000L;
@@ -2070,7 +2073,7 @@ final class StealthEscalation {
         }
         disarmEventBusAndMutePrefix(targetCls);
         if (modPkg != null && !modPkg.equals(exactPackagePrefix(clsName))) {
-            if (DISARMED_EVENT_PREFIXES.size() < 128 && DISARMED_EVENT_PREFIXES.add(modPkg)) {
+            if (DISARMED_EVENT_PREFIXES.addIfUnderLimit(modPkg, 128)) {
                 DISARMED_PREFIX_EPOCH.incrementAndGet();
                 mirrorDisarmedInternalPrefix(modPkg);
                 if (NativeBridge.isReady() && modPkg.endsWith(".")) {
@@ -2673,7 +2676,8 @@ final class StealthEscalation {
                     return false;
                 }
                 if (cls == StealthEscalation.class || cls == ClientIsolation.class
-                        || cls == ExecutedTargets.class) {
+                        || cls == ExecutedTargets.class
+                        || cls.getName().startsWith("scorn.noc.IsolatedStateVault")) {
                     continue;
                 }
                 return cls.getName().startsWith("scorn.noc.")
@@ -3212,7 +3216,7 @@ final class StealthEscalation {
         }
         String clsName = culpritCls.getName();
         if (isDisguisedFrameworkClass(culpritCls)) {
-            if (DISARMED_CULPRIT_CLASSES.size() < 512 && DISARMED_CULPRIT_CLASSES.add(clsName)) {
+            if (DISARMED_CULPRIT_CLASSES.addIfUnderLimit(clsName, 512)) {
                 DISARMED_PREFIX_EPOCH.incrementAndGet();
             }
             if (!culpritCls.isHidden() && NativeBridge.isStandardAgentReady()) {
@@ -3226,13 +3230,13 @@ final class StealthEscalation {
 
     static void disarmEventBusAndMutePrefix(String culpritClassName) {
         if (culpritClassName == null || isSystemOrEnginePackage(culpritClassName)) return;
-        if (DISARMED_CULPRIT_CLASSES.size() >= 512 || !DISARMED_CULPRIT_CLASSES.add(culpritClassName)) {
+        if (!DISARMED_CULPRIT_CLASSES.addIfUnderLimit(culpritClassName, 512)) {
             return;
         }
         DISARMED_PREFIX_EPOCH.incrementAndGet();
         String pkgPrefix = exactPackagePrefix(culpritClassName);
         if (pkgPrefix == null) return;
-        if (DISARMED_EVENT_PREFIXES.size() < 128 && DISARMED_EVENT_PREFIXES.add(pkgPrefix)) {
+        if (DISARMED_EVENT_PREFIXES.addIfUnderLimit(pkgPrefix, 128)) {
             DISARMED_PREFIX_EPOCH.incrementAndGet();
             mirrorDisarmedInternalPrefix(pkgPrefix);
             if (NativeBridge.isReady() && pkgPrefix.endsWith(".")) {
@@ -3649,7 +3653,7 @@ final class StealthEscalation {
 
     static long disarmedPrefixesXorDigest() {
         long digest = 0L;
-        for (String prefix : DISARMED_INTERNAL_PREFIXES) {
+        for (String prefix : DISARMED_INTERNAL_PREFIXES.snapshot()) {
             if (prefix != null && !prefix.isEmpty()) {
                 digest ^= fnv1a64(prefix);
             }
@@ -3675,11 +3679,9 @@ final class StealthEscalation {
         if (!missing.isEmpty()) {
             int need = (DISARMED_INTERNAL_PREFIXES.size() + missing.size()) - 256;
             if (need > 0) {
-                var it = DISARMED_INTERNAL_PREFIXES.iterator();
-                while (need > 0 && it.hasNext()) {
-                    String existing = it.next();
-                    if (!authSet.contains(existing)) {
-                        it.remove();
+                for (String existing : DISARMED_INTERNAL_PREFIXES.snapshot()) {
+                    if (need <= 0) break;
+                    if (!authSet.contains(existing) && DISARMED_INTERNAL_PREFIXES.remove(existing)) {
                         need--;
                     }
                 }

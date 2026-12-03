@@ -8,6 +8,23 @@ import net.minecraftforge.fml.loading.FMLEnvironment;
 final class CoreIntegrity {
     private static final int ASM_CHALLENGE = 0x1205;
 
+    static final class SelfTestTarget {
+        private static volatile int probeCounter;
+
+        private SelfTestTarget() {}
+
+        static boolean verify() {
+            probeCounter = probeCounter + 1;
+            boolean asmExpected = NativeBridge.isReady() || NativeBridge.isStandardAgentReady();
+            boolean asmOk = asmExpected ? asmActive() : (asmMarker(ASM_CHALLENGE) == ASM_CHALLENGE || asmActive());
+            return asmOk && probeCounter > 0;
+        }
+
+        static String report() {
+            return "asm=" + asmActive() + ",probes=" + probeCounter;
+        }
+    }
+
     private CoreIntegrity() {}
 
     static int asmMarker(int challenge) {
@@ -41,8 +58,15 @@ final class CoreIntegrity {
 
         String report() {
             return summary() + "\ntelemetry=" + StealthEscalation.telemetrySummary()
+                    + "\nsubsystems=" + subsystemSummary()
                     + "\nmixins=" + mixins + "\nobserved=" + hooks;
         }
+    }
+
+    static String subsystemSummary() {
+        return "patchLedger=" + MethodDefense.patchLedgerSummary()
+                + " topologyRebuilds=" + AuthoritativeTopology.rebuildCount()
+                + " asmSelfTest=" + SelfTestTarget.verify();
     }
 
     static Snapshot snapshot() {
