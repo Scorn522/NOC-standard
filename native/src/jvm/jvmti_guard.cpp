@@ -2564,9 +2564,11 @@ void JNICALL guarded_jni_set_object_field(JNIEnv* env, jobject obj, jfieldID fie
         const jfieldID rr = cached_removal_reason_fid.load(std::memory_order_relaxed);
         const jfieldID ed = cached_entity_data_fid.load(std::memory_order_relaxed);
         const jfieldID cb = cached_level_callback_fid.load(std::memory_order_relaxed);
+        const jfieldID items = cached_items_by_id_fid.load(std::memory_order_relaxed);
         const bool dangerous = (rr != nullptr && fieldID == rr && val != nullptr)
                 || (ed != nullptr && fieldID == ed && val == nullptr)
-                || (cb != nullptr && fieldID == cb && val != nullptr);
+                || (cb != nullptr && fieldID == cb && val != nullptr)
+                || (items != nullptr && fieldID == items && val == nullptr);
         if (dangerous) {
             jlong t = 0;
             if (tag_env->GetTag(obj, &t) == JVMTI_ERROR_NONE && t == protected_holder_tag) {
@@ -3047,17 +3049,21 @@ bool arm_field_watch(JNIEnv* jni, jobject target_obj, jobject field_obj, jobject
     }
 
     jclass cls_gref = static_cast<jclass>(jni->NewGlobalRef(local_decl));
-    jni->DeleteLocalRef(local_decl);
     jobject target_gref = target_obj != nullptr ? jni->NewGlobalRef(target_obj) : nullptr;
     jobject exp_gref = expected_obj != nullptr ? jni->NewGlobalRef(expected_obj) : nullptr;
     clear_jni_exception(jni);
     if (cls_gref == nullptr || (target_obj != nullptr && target_gref == nullptr)
             || (expected_obj != nullptr && exp_gref == nullptr)) {
+        if (!already_watched) {
+            field_watch_env->ClearFieldModificationWatch(local_decl, fid);
+        }
+        jni->DeleteLocalRef(local_decl);
         if (cls_gref != nullptr) jni->DeleteGlobalRef(cls_gref);
         if (target_gref != nullptr) jni->DeleteGlobalRef(target_gref);
         if (exp_gref != nullptr) jni->DeleteGlobalRef(exp_gref);
         return false;
     }
+    jni->DeleteLocalRef(local_decl);
 
     field_watch_entries.push_back({cls_gref, fid, sig_type, target_gref, exp_gref, mode, expected_raw});
     if (!field_watch_event_on.load(std::memory_order_acquire)) {

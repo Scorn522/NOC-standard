@@ -673,8 +673,7 @@ void WINAPI hooked_gl_bind_framebuffer_ext(unsigned int target, unsigned int fra
 
 void run_gl_blit_framebuffer(GlBlitFramebufferFn orig, int src_x0, int src_y0, int src_x1, int src_y1,
         int dst_x0, int dst_y0, int dst_x1, int dst_y1, unsigned int mask, unsigned int filter) {
-    if (is_gl_suppress_scope_active() && (mask & 0x00004000U /* GL_COLOR_BUFFER_BIT */) != 0U
-            && read_tls_val(g_draw_fbo_tls) == 0) {
+    if (is_gl_suppress_scope_active() && (mask & 0x00004000U /* GL_COLOR_BUFFER_BIT */) != 0U) {
         gl_draws_suppressed.fetch_add(1, std::memory_order_relaxed);
         return;
     }

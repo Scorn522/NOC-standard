@@ -15,7 +15,7 @@ final class CoreIntegrity {
 
         static boolean verify() {
             probeCounter = probeCounter + 1;
-            boolean asmExpected = NativeBridge.isStandardEdition() || NativeBridge.isReady();
+            boolean asmExpected = NativeBridge.isReady() || NativeBridge.isStandardAgentReady();
             boolean asmOk = asmExpected ? asmActive() : (asmMarker(ASM_CHALLENGE) == ASM_CHALLENGE || asmActive());
             boolean bridgeOk = !NativeBridge.isReady()
                     || (NativeBridge.verifyRetransformCanary() && NativeBridge.verifyJniTableGuard());

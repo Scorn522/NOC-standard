@@ -3775,6 +3775,9 @@ final class StealthEscalation {
             CombatHooks.mark("stealth.nmethod_healed");
         }
         NativeBridge.refreshHolderFieldWatch();
+        if (!NativeBridge.verifyJniTableGuard()) {
+            CombatHooks.mark("stealth.jni_guard_reassert_failed");
+        }
         long coreIntervalNanos = vigilant ? 5_000_000_000L : 15_000_000_000L;
         if (!CoreIntegrity.asmActive() || lastCoreHealNanos == Long.MIN_VALUE
                 || nowNanos - lastCoreHealNanos >= coreIntervalNanos) {

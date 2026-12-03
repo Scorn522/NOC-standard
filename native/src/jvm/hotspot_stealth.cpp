@@ -1371,6 +1371,54 @@ void sync_shared_telemetry_snapshot() {
     ++blk->seq;  // even = consistent snapshot
 }
 
+jfieldID resolve_dual_cached_fid(JNIEnv* jni, std::atomic<jfieldID>& cache, jclass cls,
+        const char* srg, const char* off, const char* sig) {
+    jfieldID fid = cache.load(std::memory_order_acquire);
+    if (fid != nullptr) return fid;
+    if (jni == nullptr || cls == nullptr) return nullptr;
+    fid = jni->GetFieldID(cls, srg, sig);
+    if (fid == nullptr || jni->ExceptionCheck()) {
+        if (jni->ExceptionCheck()) jni->ExceptionClear();
+        fid = jni->GetFieldID(cls, off, sig);
+        if (jni->ExceptionCheck()) jni->ExceptionClear();
+    }
+    if (fid != nullptr) cache.store(fid, std::memory_order_release);
+    return fid;
+}
+
+void pre_resolve_holder_fids(JNIEnv* jni, jobject player, jobject entity_data) {
+    if (jni == nullptr) return;
+    if (player != nullptr) {
+        jclass p_cls = jni->GetObjectClass(player);
+        if (p_cls != nullptr) {
+            resolve_dual_cached_fid(jni, detail::cached_removal_reason_fid, p_cls,
+                    "f_146795_", "removalReason", "Lnet/minecraft/world/entity/Entity$RemovalReason;");
+            resolve_dual_cached_fid(jni, detail::cached_entity_data_fid, p_cls,
+                    "f_19804_", "entityData", "Lnet/minecraft/network/syncher/SynchedEntityData;");
+            resolve_dual_cached_fid(jni, detail::cached_level_callback_fid, p_cls,
+                    "f_146801_", "levelCallback", "Lnet/minecraft/world/level/entity/EntityInLevelCallback;");
+            jni->DeleteLocalRef(p_cls);
+        }
+    }
+    if (entity_data != nullptr) {
+        jclass ed_cls = jni->GetObjectClass(entity_data);
+        if (ed_cls != nullptr) {
+            resolve_dual_cached_fid(jni, detail::cached_items_by_id_fid, ed_cls,
+                    "f_135345_", "itemsById", "Lit/unimi/dsi/fastutil/ints/Int2ObjectMap;");
+            jni->DeleteLocalRef(ed_cls);
+        }
+    }
+    if (jni->ExceptionCheck()) jni->ExceptionClear();
+}
+
+void clear_holder_tag_if_owned(jvmtiEnv* tag_env, jobject ref) {
+    if (tag_env == nullptr || ref == nullptr) return;
+    jlong cur = 0;
+    if (tag_env->GetTag(ref, &cur) == JVMTI_ERROR_NONE && cur == detail::protected_holder_tag) {
+        tag_env->SetTag(ref, 0);
+    }
+}
+
 jobject handle_inspect(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jint op,
         jobject a, jobject b, jobject, jlong d, jlong) {
     (void)tag_env;
@@ -1598,16 +1646,9 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
             if (d == 2) {
                 std::lock_guard<std::mutex> lock(stealth_mutex);
                 for (auto& entry : holder_mirrors) {
-                    if (entry.player_ref != nullptr) {
-                        if (tag_env != nullptr) {
-                            jlong cur = 0;
-                            if (tag_env->GetTag(entry.player_ref, &cur) == JVMTI_ERROR_NONE
-                                    && cur == detail::protected_holder_tag) {
-                                tag_env->SetTag(entry.player_ref, 0);
-                            }
-                        }
-                        jni->DeleteGlobalRef(entry.player_ref);
-                    }
+                    clear_holder_tag_if_owned(tag_env, entry.player_ref);
+                    clear_holder_tag_if_owned(tag_env, entry.entity_data_ref);
+                    if (entry.player_ref != nullptr) jni->DeleteGlobalRef(entry.player_ref);
                     if (entry.inventory_ref != nullptr) jni->DeleteGlobalRef(entry.inventory_ref);
                     if (entry.entity_data_ref != nullptr) jni->DeleteGlobalRef(entry.entity_data_ref);
                 }
@@ -1632,16 +1673,9 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
                 std::lock_guard<std::mutex> lock(stealth_mutex);
                 for (auto it = holder_mirrors.begin(); it != holder_mirrors.end(); ++it) {
                     if (it->player_ref != nullptr && jni->IsSameObject(it->player_ref, a) == JNI_TRUE) {
-                        if (it->player_ref != nullptr) {
-                            if (tag_env != nullptr) {
-                                jlong cur = 0;
-                                if (tag_env->GetTag(it->player_ref, &cur) == JVMTI_ERROR_NONE
-                                        && cur == detail::protected_holder_tag) {
-                                    tag_env->SetTag(it->player_ref, 0);
-                                }
-                            }
-                            jni->DeleteGlobalRef(it->player_ref);
-                        }
+                        clear_holder_tag_if_owned(tag_env, it->player_ref);
+                        clear_holder_tag_if_owned(tag_env, it->entity_data_ref);
+                        if (it->player_ref != nullptr) jni->DeleteGlobalRef(it->player_ref);
                         if (it->inventory_ref != nullptr) jni->DeleteGlobalRef(it->inventory_ref);
                         if (it->entity_data_ref != nullptr) jni->DeleteGlobalRef(it->entity_data_ref);
                         holder_mirrors.erase(it);
@@ -1677,8 +1711,12 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
                 holder_mirrors.push_back(fresh);
                 target_entry = &holder_mirrors.back();
             }
+            pre_resolve_holder_fids(jni, a, c);
             if (tag_env != nullptr) {
                 tag_env->SetTag(a, detail::protected_holder_tag);
+                if (c != nullptr) {
+                    tag_env->SetTag(c, detail::protected_holder_tag);
+                }
             }
             detail::has_protected_holder.store(true, std::memory_order_release);
             if (b != nullptr && (target_entry->inventory_ref == nullptr
