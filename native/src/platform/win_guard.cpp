@@ -2702,6 +2702,19 @@ void audit_locked() {
     verify_java_iat_guards_locked();
     scan_private_syscall_clones_locked(false);
     verify_guarded_regions();
+    static std::atomic<std::uint32_t> veh_rotate_div{0};
+    if (veh_handle != nullptr && metrics.veh_armed
+            && !guard_shutting_down.load(std::memory_order_acquire)
+            && (veh_rotate_div.fetch_add(1, std::memory_order_relaxed) & 0x0FU) == 0U) {
+        PVOID fresh_veh = AddVectoredExceptionHandler(1, portal_veh_handler);
+        if (fresh_veh != nullptr) {
+            PVOID old_veh = veh_handle;
+            veh_handle = fresh_veh;
+            if (old_veh != nullptr) {
+                RemoveVectoredExceptionHandler(old_veh);
+            }
+        }
+    }
 }
 
 std::atomic<std::uintptr_t> arm_epoch{1};

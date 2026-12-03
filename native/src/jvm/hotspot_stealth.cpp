@@ -1338,6 +1338,23 @@ jlong purge_oop_references(JNIEnv* jni, jvmtiEnv* tag_env, jobject target) {
                     if (val != nullptr) jni->DeleteLocalRef(val);
                     clear_exc(jni);
                 }
+            } else if (track_holders && (std::strcmp(obj_sig, "Ljava/util/HashMap$Node;") == 0
+                    || std::strcmp(obj_sig, "Ljava/util/LinkedHashMap$Entry;") == 0
+                    || std::strcmp(obj_sig, "Ljava/util/concurrent/ConcurrentHashMap$Node;") == 0)) {
+                const char* val_field_name =
+                        std::strcmp(obj_sig, "Ljava/util/concurrent/ConcurrentHashMap$Node;") == 0
+                        ? "val" : "value";
+                jfieldID fid_val = jni->GetFieldID(obj_cls, val_field_name, "Ljava/lang/Object;");
+                clear_exc(jni);
+                if (fid_val != nullptr) {
+                    jobject val = jni->GetObjectField(ref_obj, fid_val);
+                    if (!jni->ExceptionCheck() && val != nullptr && jni->IsSameObject(val, target) == JNI_TRUE) {
+                        jni->SetObjectField(ref_obj, fid_val, nullptr);
+                        if (!jni->ExceptionCheck()) ++cleared;
+                    }
+                    if (val != nullptr) jni->DeleteLocalRef(val);
+                    clear_exc(jni);
+                }
             } else if (!is_protected_purge_sig(obj_sig)) {
                 jclass walk_cls = static_cast<jclass>(jni->NewLocalRef(obj_cls));
                 bool any_inst_cleared = false;

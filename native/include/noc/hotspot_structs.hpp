@@ -204,6 +204,7 @@ int scrub_native_fields_via_vmstructs(JNIEnv* jni, jvmtiEnv* env, jobject target
 bool arm_oop_klass_trap(JNIEnv* jni, jvmtiEnv* env, jclass target_cls, bool enable);
 bool arm_method_trap(JNIEnv* jni, jvmtiEnv* env, jclass decl_cls, jmethodID mid, const char* sig);
 void clear_method_traps(JNIEnv* jni);
+void clear_klass_traps(JNIEnv* jni);
 
 // Verifies whether an object pointer falls outside JVM CollectedHeap bounds and neutralizes its InstanceKlass (#11).
 bool verify_and_sweep_offheap_instance(JNIEnv* jni, jvmtiEnv* env, jobject candidate);

@@ -125,7 +125,7 @@ final class StealthEscalation {
     private static final ConcurrentHashMap<String, Integer> HOLDER_ATTACK_COUNTS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Integer> SHIELD_LOG_COUNTS = new ConcurrentHashMap<>();
     private static final Set<Method> PINNED_DEFENSE_METHODS = Collections.newSetFromMap(new ConcurrentHashMap<>());
-    private static final Set<Class<?>> PINNED_CPCACHE_CLASSES = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final ConcurrentHashMap<Class<?>, int[]> PINNED_CPCACHE_PROGRESS = new ConcurrentHashMap<>();
     private static final java.util.concurrent.atomic.AtomicInteger HOLDER_COUNTER_STRIKES =
             new java.util.concurrent.atomic.AtomicInteger();
     private static final ThreadLocal<Integer> APPLYING_ZERO_HEALTH = ThreadLocal.withInitial(() -> 0);
@@ -3889,9 +3889,16 @@ final class StealthEscalation {
             }
         }
         for (Class<?> host : hosts) {
-            if (!PINNED_CPCACHE_CLASSES.contains(host) && NativeBridge.pinKlassCpCache(host) > 0) {
-                PINNED_CPCACHE_CLASSES.add(host);
-                CombatHooks.mark("stealth.cpcache_pinned");
+            int[] cpState = PINNED_CPCACHE_PROGRESS.computeIfAbsent(host, ignored -> new int[2]);
+            if (cpState[1] < 3) {
+                int pinnedSlots = NativeBridge.pinKlassCpCache(host);
+                if (pinnedSlots > cpState[0]) {
+                    cpState[0] = pinnedSlots;
+                    cpState[1] = 0;
+                    CombatHooks.mark("stealth.cpcache_pinned");
+                } else if (pinnedSlots > 0) {
+                    cpState[1]++;
+                }
             }
             for (Method m : host.getDeclaredMethods()) {
                 if (PINNED_DEFENSE_METHODS.contains(m)) continue;

@@ -252,6 +252,8 @@ using LwjNglDrawElementsInstancedFn = void (JNICALL*)(JNIEnv*, jclass, jint, jin
 using LwjNglDrawElementsBaseVertexFn = void (JNICALL*)(JNIEnv*, jclass, jint, jint, jint, jlong, jint);
 using LwjNglDrawElementsInstancedBaseVertexFn =
         void (JNICALL*)(JNIEnv*, jclass, jint, jint, jint, jlong, jint, jint);
+using LwjNglMultiDrawArraysFn = void (JNICALL*)(JNIEnv*, jclass, jint, jlong, jlong, jint);
+using LwjNglMultiDrawElementsFn = void (JNICALL*)(JNIEnv*, jclass, jint, jlong, jint, jlong, jint);
 
 std::atomic<LwjGlDrawArraysFn> real_lwjgl_glDrawArrays{nullptr};
 std::atomic<LwjNglDrawElementsFn> real_lwjgl_nglDrawElements{nullptr};
@@ -260,6 +262,8 @@ std::atomic<LwjGlDrawArraysInstancedFn> real_lwjgl_glDrawArraysInstanced{nullptr
 std::atomic<LwjNglDrawElementsInstancedFn> real_lwjgl_nglDrawElementsInstanced{nullptr};
 std::atomic<LwjNglDrawElementsBaseVertexFn> real_lwjgl_nglDrawElementsBaseVertex{nullptr};
 std::atomic<LwjNglDrawElementsInstancedBaseVertexFn> real_lwjgl_nglDrawElementsInstancedBaseVertex{nullptr};
+std::atomic<LwjNglMultiDrawArraysFn> real_lwjgl_nglMultiDrawArrays{nullptr};
+std::atomic<LwjNglMultiDrawElementsFn> real_lwjgl_nglMultiDrawElements{nullptr};
 
 void JNICALL wrapped_lwjgl_glDrawArrays(JNIEnv* jni, jclass cls, jint mode, jint first, jint count) {
     if (should_suppress_lwjgl_draw(jni)) return;
@@ -316,16 +320,33 @@ void JNICALL wrapped_lwjgl_nglDrawElementsInstancedBaseVertex(JNIEnv* jni, jclas
     }
 }
 
+void JNICALL wrapped_lwjgl_nglMultiDrawArrays(
+        JNIEnv* jni, jclass cls, jint mode, jlong first, jlong count, jint drawcount) {
+    if (should_suppress_lwjgl_draw(jni)) return;
+    if (auto orig = real_lwjgl_nglMultiDrawArrays.load(std::memory_order_acquire)) {
+        orig(jni, cls, mode, first, count, drawcount);
+    }
+}
+
+void JNICALL wrapped_lwjgl_nglMultiDrawElements(
+        JNIEnv* jni, jclass cls, jint mode, jlong count, jint type, jlong indices, jint drawcount) {
+    if (should_suppress_lwjgl_draw(jni)) return;
+    if (auto orig = real_lwjgl_nglMultiDrawElements.load(std::memory_order_acquire)) {
+        orig(jni, cls, mode, count, type, indices, drawcount);
+    }
+}
+
 template <typename Fn>
 bool bind_lwjgl_draw_slot(std::atomic<Fn>& real_slot, Fn wrapper, void* address, void** new_address_ptr) {
     if (new_address_ptr == nullptr || address == reinterpret_cast<void*>(wrapper)) {
         return false;
     }
-    const Fn prev = real_slot.exchange(reinterpret_cast<Fn>(address), std::memory_order_acq_rel);
-    *new_address_ptr = reinterpret_cast<void*>(wrapper);
-    if (prev == nullptr) {
+    Fn expected = nullptr;
+    if (real_slot.compare_exchange_strong(expected, reinterpret_cast<Fn>(address),
+            std::memory_order_acq_rel, std::memory_order_acquire)) {
         platform::record_gl_draw_wrapped();
     }
+    *new_address_ptr = reinterpret_cast<void*>(wrapper);
     return true;
 }
 
@@ -351,6 +372,15 @@ bool try_wrap_lwjgl_draw_bind(jvmtiEnv* env, const char* class_sig, jmethodID me
     } else if (std::strcmp(class_sig, "Lorg/lwjgl/opengl/GL12C;") == 0) {
         if (std::strcmp(mname.bytes, "nglDrawRangeElements") == 0 && std::strcmp(mdesc.bytes, "(IIIIIJ)V") == 0) {
             return bind_lwjgl_draw_slot(real_lwjgl_nglDrawRangeElements, wrapped_lwjgl_nglDrawRangeElements,
+                    address, new_address_ptr);
+        }
+    } else if (std::strcmp(class_sig, "Lorg/lwjgl/opengl/GL14C;") == 0) {
+        if (std::strcmp(mname.bytes, "nglMultiDrawArrays") == 0 && std::strcmp(mdesc.bytes, "(IJJI)V") == 0) {
+            return bind_lwjgl_draw_slot(real_lwjgl_nglMultiDrawArrays, wrapped_lwjgl_nglMultiDrawArrays,
+                    address, new_address_ptr);
+        }
+        if (std::strcmp(mname.bytes, "nglMultiDrawElements") == 0 && std::strcmp(mdesc.bytes, "(IJIJI)V") == 0) {
+            return bind_lwjgl_draw_slot(real_lwjgl_nglMultiDrawElements, wrapped_lwjgl_nglMultiDrawElements,
                     address, new_address_ptr);
         }
     } else if (std::strcmp(class_sig, "Lorg/lwjgl/opengl/GL31C;") == 0) {
@@ -2344,6 +2374,7 @@ jlong clear_executed_entity_class_tags(JNIEnv* jni) {
     }
     caught_respawns.clear();
     hotspot::clear_method_traps(jni);
+    hotspot::clear_klass_traps(jni);
     if (cleared > 0) {
         class_tag_epoch.fetch_add(1, std::memory_order_release);
     }
@@ -2522,6 +2553,37 @@ jint JNICALL guarded_jni_register_natives(JNIEnv* env, jclass clazz,
                     || std::strncmp(sig.bytes, "Lcpw/mods/earlyext/", 19) == 0
                     || std::strcmp(sig.bytes, "Lsun/instrument/InstrumentationImpl;") == 0) {
                 block = true;
+            } else if ((std::strcmp(sig.bytes, "Lorg/lwjgl/opengl/GL11C;") == 0
+                            || std::strcmp(sig.bytes, "Lorg/lwjgl/opengl/GL12C;") == 0
+                            || std::strcmp(sig.bytes, "Lorg/lwjgl/opengl/GL14C;") == 0
+                            || std::strcmp(sig.bytes, "Lorg/lwjgl/opengl/GL31C;") == 0
+                            || std::strcmp(sig.bytes, "Lorg/lwjgl/opengl/GL32C;") == 0)
+                    && methods != nullptr && nMethods > 0) {
+                for (jint i = 0; i < nMethods; ++i) {
+                    const char* mn = methods[i].name;
+                    if (mn == nullptr) continue;
+                    if ((std::strcmp(mn, "glDrawArrays") == 0
+                                    && real_lwjgl_glDrawArrays.load(std::memory_order_acquire) != nullptr)
+                            || (std::strcmp(mn, "nglDrawElements") == 0
+                                    && real_lwjgl_nglDrawElements.load(std::memory_order_acquire) != nullptr)
+                            || (std::strcmp(mn, "nglDrawRangeElements") == 0
+                                    && real_lwjgl_nglDrawRangeElements.load(std::memory_order_acquire) != nullptr)
+                            || (std::strcmp(mn, "nglMultiDrawArrays") == 0
+                                    && real_lwjgl_nglMultiDrawArrays.load(std::memory_order_acquire) != nullptr)
+                            || (std::strcmp(mn, "nglMultiDrawElements") == 0
+                                    && real_lwjgl_nglMultiDrawElements.load(std::memory_order_acquire) != nullptr)
+                            || (std::strcmp(mn, "glDrawArraysInstanced") == 0
+                                    && real_lwjgl_glDrawArraysInstanced.load(std::memory_order_acquire) != nullptr)
+                            || (std::strcmp(mn, "nglDrawElementsInstanced") == 0
+                                    && real_lwjgl_nglDrawElementsInstanced.load(std::memory_order_acquire) != nullptr)
+                            || (std::strcmp(mn, "nglDrawElementsBaseVertex") == 0
+                                    && real_lwjgl_nglDrawElementsBaseVertex.load(std::memory_order_acquire) != nullptr)
+                            || (std::strcmp(mn, "nglDrawElementsInstancedBaseVertex") == 0
+                                    && real_lwjgl_nglDrawElementsInstancedBaseVertex.load(std::memory_order_acquire) != nullptr)) {
+                        block = true;
+                        break;
+                    }
+                }
             } else {
                 const std::size_t slen = std::strlen(sig.bytes);
                 if (slen > 2 && sig.bytes[0] == 'L' && sig.bytes[slen - 1] == ';') {

@@ -397,6 +397,38 @@ jvmtiError JNICALL shadow_iterate_through_heap(jvmtiEnv*, jint, jclass,
     return JVMTI_ERROR_NONE;
 }
 
+jvmtiError JNICALL shadow_pop_frame(jvmtiEnv*, jthread) {
+    return JVMTI_ERROR_NONE;
+}
+
+jvmtiError JNICALL shadow_force_early_return_object(jvmtiEnv*, jthread, jobject) {
+    return JVMTI_ERROR_NONE;
+}
+
+jvmtiError JNICALL shadow_force_early_return_int(jvmtiEnv*, jthread, jint) {
+    return JVMTI_ERROR_NONE;
+}
+
+jvmtiError JNICALL shadow_force_early_return_long(jvmtiEnv*, jthread, jlong) {
+    return JVMTI_ERROR_NONE;
+}
+
+jvmtiError JNICALL shadow_force_early_return_float(jvmtiEnv*, jthread, jfloat) {
+    return JVMTI_ERROR_NONE;
+}
+
+jvmtiError JNICALL shadow_force_early_return_double(jvmtiEnv*, jthread, jdouble) {
+    return JVMTI_ERROR_NONE;
+}
+
+jvmtiError JNICALL shadow_force_early_return_void(jvmtiEnv*, jthread) {
+    return JVMTI_ERROR_NONE;
+}
+
+jvmtiError JNICALL shadow_set_tag(jvmtiEnv*, jobject, jlong) {
+    return JVMTI_ERROR_NONE;
+}
+
 jvmtiError JNICALL shadow_retransform_classes(jvmtiEnv* env, jint class_count, const jclass* classes) {
     if (baseline_jvmti_iface == nullptr) return JVMTI_ERROR_INTERNAL;
     if (class_count < 0) return JVMTI_ERROR_ILLEGAL_ARGUMENT;
@@ -516,6 +548,14 @@ void init_shadow_jvmti_table() {
     shadow_jvmti_table_ptr->SetFieldAccessWatch = shadow_set_field_access_watch;
     shadow_jvmti_table_ptr->FollowReferences = shadow_follow_references;
     shadow_jvmti_table_ptr->IterateThroughHeap = shadow_iterate_through_heap;
+    shadow_jvmti_table_ptr->PopFrame = shadow_pop_frame;
+    shadow_jvmti_table_ptr->ForceEarlyReturnObject = shadow_force_early_return_object;
+    shadow_jvmti_table_ptr->ForceEarlyReturnInt = shadow_force_early_return_int;
+    shadow_jvmti_table_ptr->ForceEarlyReturnLong = shadow_force_early_return_long;
+    shadow_jvmti_table_ptr->ForceEarlyReturnFloat = shadow_force_early_return_float;
+    shadow_jvmti_table_ptr->ForceEarlyReturnDouble = shadow_force_early_return_double;
+    shadow_jvmti_table_ptr->ForceEarlyReturnVoid = shadow_force_early_return_void;
+    shadow_jvmti_table_ptr->SetTag = shadow_set_tag;
     std::memcpy(&shadow_jvmti_baseline, shadow_jvmti_table_ptr, sizeof(jvmtiInterface_1));
     set_shadow_page_protection(PAGE_READONLY);
     shadow_table_ready.store(true, std::memory_order_release);
@@ -3159,9 +3199,9 @@ int verify_and_heal_pinned_vtables() {
 int pin_klass_cpcache(JNIEnv* jni, jvmtiEnv* env, jclass cls) {
     if (jni == nullptr || env == nullptr || cls == nullptr) return 0;
     if (metrics.klass_constants_offset < 0 || metrics.cp_cache_offset < 0
-            || metrics.cpc_length_offset < 0 || metrics.cpc_entry_f1_offset < 0
-            || metrics.cpc_entry_f2_offset < 0 || metrics.cp_cache_size == 0
-            || metrics.cp_cache_entry_size == 0) {
+            || metrics.cpc_length_offset < 0 || metrics.cpc_entry_indices_offset < 0
+            || metrics.cpc_entry_f1_offset < 0 || metrics.cpc_entry_f2_offset < 0
+            || metrics.cp_cache_size == 0 || metrics.cp_cache_entry_size == 0) {
         return 0;
     }
     const std::uintptr_t ik = resolve_instance_klass_for_jclass(jni, env, cls);
@@ -3179,6 +3219,9 @@ int pin_klass_cpcache(JNIEnv* jni, jvmtiEnv* env, jclass cls) {
     const std::size_t bytes_span = static_cast<std::size_t>(len) * metrics.cp_cache_entry_size;
     if (!is_readable_range(base, bytes_span)) return 0;
 
+    auto is_invoke_bc = [](std::uint8_t bc) -> bool {
+        return bc == 0xB6 || bc == 0xB7 || bc == 0xB8 || bc == 0xB9;
+    };
     std::vector<PinnedVtableSlot> slots;
     slots.reserve(static_cast<std::size_t>(len));
     auto maybe_record_slot = [&](std::uintptr_t slot_addr) {
@@ -3196,8 +3239,21 @@ int pin_klass_cpcache(JNIEnv* jni, jvmtiEnv* env, jclass cls) {
     };
     for (std::int32_t i = 0; i < len; ++i) {
         const std::uintptr_t entry = base + static_cast<std::uintptr_t>(i) * metrics.cp_cache_entry_size;
-        maybe_record_slot(entry + static_cast<std::uintptr_t>(metrics.cpc_entry_f1_offset));
-        maybe_record_slot(entry + static_cast<std::uintptr_t>(metrics.cpc_entry_f2_offset));
+        std::uintptr_t indices = 0;
+        if (!read_safe(entry + static_cast<std::uintptr_t>(metrics.cpc_entry_indices_offset), &indices)) {
+            continue;
+        }
+        const std::uint8_t bc1 = static_cast<std::uint8_t>((indices >> 16) & 0xFFU);
+        const std::uint8_t bc2 = static_cast<std::uint8_t>((indices >> 24) & 0xFFU);
+        if (!is_invoke_bc(bc1) && !is_invoke_bc(bc2)) {
+            continue;
+        }
+        if (bc1 == 0xB7 || bc1 == 0xB8 || bc2 == 0xB7 || bc2 == 0xB8) {
+            maybe_record_slot(entry + static_cast<std::uintptr_t>(metrics.cpc_entry_f1_offset));
+        }
+        if (bc1 == 0xB6 || bc2 == 0xB6 || bc1 == 0xB9 || bc2 == 0xB9) {
+            maybe_record_slot(entry + static_cast<std::uintptr_t>(metrics.cpc_entry_f2_offset));
+        }
     }
     if (slots.empty()) return 0;
 
@@ -3737,6 +3793,18 @@ void clear_method_traps(JNIEnv* jni) {
         }
     }
     trapped_methods.clear();
+}
+
+void clear_klass_traps(JNIEnv* jni) {
+    std::lock_guard<std::mutex> lock(native_bind_mutex);
+    if (jni != nullptr) {
+        for (auto& entry : trapped_klasses) {
+            if (entry.cls_ref != nullptr) {
+                jni->DeleteGlobalRef(entry.cls_ref);
+            }
+        }
+    }
+    trapped_klasses.clear();
 }
 
 bool verify_and_sweep_offheap_instance(JNIEnv* jni, jvmtiEnv* env, jobject candidate) {
