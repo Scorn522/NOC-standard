@@ -152,7 +152,13 @@ final class NocTransformer implements Opcodes {
         // to avoid resolving game classes recursively from the JVM class-load callback.
         ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
         node.accept(writer);
-        return writer.toByteArray();
+        byte[] out = writer.toByteArray();
+        if (rewriting && !PatchLedger.validateSchema(source, out, name)) {
+            PatchLedger.recordSchemaRejected(name, "retransform");
+            return null;
+        }
+        PatchLedger.recordApplied(name, rewriting ? "retransform" : "load", source, out);
+        return out;
     }
 
     static byte[] guardEarlyClass(String name, byte[] source) {

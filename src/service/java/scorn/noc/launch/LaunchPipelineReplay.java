@@ -6,9 +6,13 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.CodeSource;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -16,18 +20,36 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Handle;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.FrameNode;
+import org.objectweb.asm.tree.IincInsnNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.IntInsnNode;
+import org.objectweb.asm.tree.InvokeDynamicInsnNode;
+import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.LabelNode;
+import org.objectweb.asm.tree.LdcInsnNode;
+import org.objectweb.asm.tree.LineNumberNode;
+import org.objectweb.asm.tree.LookupSwitchInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.MultiANewArrayInsnNode;
+import org.objectweb.asm.tree.TableSwitchInsnNode;
+import org.objectweb.asm.tree.TryCatchBlockNode;
+import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 /**
@@ -37,7 +59,7 @@ import org.objectweb.asm.tree.VarInsnNode;
  * - Rewrites persistent entity class methods to direct INVOKESPECIAL super delegates while
  *   keeping exact field/method schema compatible with JVMTI RetransformClasses/RedefineClasses.
  */
-final class LaunchPipelineReplay {
+public final class LaunchPipelineReplay {
     private static final List<String> CORE_PLUGIN_ORDER = List.of(
             "mixin",
             "accesstransformer",
@@ -75,7 +97,7 @@ final class LaunchPipelineReplay {
 
     private LaunchPipelineReplay() {}
 
-    static void publishHelpers() {
+    public static void publishHelpers() {
         if (published) return;
         published = true;
         var props = System.getProperties();
@@ -83,6 +105,15 @@ final class LaunchPipelineReplay {
         props.put("scorn.noc.launch.allSuperFn", (Function<byte[], byte[]>) LaunchPipelineReplay::allSuperDowngrade);
         props.put("scorn.noc.launch.replayFn",
                 (BiFunction<String, ClassLoader, byte[]>) LaunchPipelineReplay::replayCleanClass);
+        props.put("scorn.noc.launch.patchLedgerSummaryFn", (Supplier<String>) PatchLedger::summary);
+        props.put("scorn.noc.launch.restoreBaselineFn",
+                (Function<Object[], byte[]>) args -> args != null && args.length >= 3
+                        ? restoreAgainstBaseline((ClassLoader) args[0], (byte[]) args[1], (byte[]) args[2])
+                        : null);
+        props.put("scorn.noc.launch.validateSchemaFn",
+                (Predicate<Object[]>) args -> args != null && args.length >= 2
+                        && PatchLedger.validateSchema((byte[]) args[0], (byte[]) args[1],
+                                args.length >= 3 ? (String) args[2] : null));
     }
 
     static boolean isAllSuperTarget(String internalName) {
@@ -379,24 +410,40 @@ final class LaunchPipelineReplay {
         }
     }
 
-    static byte[] allSuperDowngrade(byte[] source) {
+    public static byte[] allSuperDowngrade(byte[] source) {
+        return allSuperDowngrade(source, Thread.currentThread().getContextClassLoader());
+    }
+
+    public static byte[] allSuperDowngrade(byte[] source, ClassLoader loader) {
         if (source == null || source.length < 16) return null;
         try {
             ClassReader reader = new ClassReader(source);
-            ClassNode node = new ClassNode();
-            reader.accept(node, 0);
-            if (!allSuperDowngrade(node)) {
+            ClassNode node = new ClassNode(Opcodes.ASM9);
+            reader.accept(node, ClassReader.EXPAND_FRAMES);
+            if (!allSuperDowngrade(node, loader)) {
                 return null;
             }
-            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+            ClassWriter writer = loader != null
+                    ? new LoaderAwareClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS, loader)
+                    : new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
             node.accept(writer);
-            return writer.toByteArray();
+            byte[] out = writer.toByteArray();
+            if (!PatchLedger.validateSchema(source, out, node.name)) {
+                PatchLedger.recordSchemaRejected(node.name, "all_super");
+                return null;
+            }
+            PatchLedger.recordApplied(node.name, "all_super", source, out);
+            return out;
         } catch (Throwable ignored) {
             return null;
         }
     }
 
     static boolean allSuperDowngrade(ClassNode node) {
+        return allSuperDowngrade(node, null);
+    }
+
+    static boolean allSuperDowngrade(ClassNode node, ClassLoader loader) {
         if (node == null || node.superName == null || "java/lang/Object".equals(node.superName)) {
             return false;
         }
@@ -406,24 +453,272 @@ final class LaunchPipelineReplay {
             if ("<init>".equals(m.name) || "<clinit>".equals(m.name)) continue;
             if (!ALL_SUPER_TARGET_METHODS.contains(m.name)) continue;
 
-            InsnList replacement = new InsnList();
-            replacement.add(new VarInsnNode(Opcodes.ALOAD, 0));
-            Type[] args = Type.getArgumentTypes(m.desc);
-            int local = 1;
-            for (Type arg : args) {
-                replacement.add(new VarInsnNode(arg.getOpcode(Opcodes.ILOAD), local));
-                local += arg.getSize();
-            }
-            replacement.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, node.superName, m.name, m.desc, false));
-            Type ret = Type.getReturnType(m.desc);
-            replacement.add(new InsnNode(ret.getOpcode(Opcodes.IRETURN)));
-
+            MethodNode delegate = loader != null ? inheritedDelegate(loader, node, m) : null;
+            InsnList replacement = delegate != null ? delegate.instructions : buildDirectSuperDelegate(node.superName, m, false);
             m.instructions.clear();
             if (m.tryCatchBlocks != null) m.tryCatchBlocks.clear();
-            if (m.localVariables != null) m.localVariables.clear();
+            m.localVariables = null;
+            m.visibleLocalVariableAnnotations = null;
+            m.invisibleLocalVariableAnnotations = null;
             m.instructions.add(replacement);
             modified = true;
         }
         return modified;
+    }
+
+    public static byte[] restoreAgainstBaseline(ClassLoader loader, byte[] runtimeBytes, byte[] baselineBytes) {
+        if (runtimeBytes == null || baselineBytes == null || runtimeBytes.length < 16 || baselineBytes.length < 16) {
+            return runtimeBytes;
+        }
+        try {
+            ClassNode runtimeNode = new ClassNode(Opcodes.ASM9);
+            new ClassReader(runtimeBytes).accept(runtimeNode, ClassReader.EXPAND_FRAMES);
+            ClassNode baselineNode = new ClassNode(Opcodes.ASM9);
+            new ClassReader(baselineBytes).accept(baselineNode, ClassReader.EXPAND_FRAMES);
+
+            Map<String, MethodNode> baseMethods = new HashMap<>();
+            if (baselineNode.methods != null) {
+                for (MethodNode bm : baselineNode.methods) {
+                    baseMethods.put(bm.name + bm.desc, bm);
+                }
+            }
+            boolean changed = false;
+            if (runtimeNode.methods != null) {
+                for (MethodNode method : runtimeNode.methods) {
+                    if ((method.access & (Opcodes.ACC_STATIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) continue;
+                    if ("<init>".equals(method.name) || "<clinit>".equals(method.name)) continue;
+                    MethodNode baseMethod = baseMethods.get(method.name + method.desc);
+                    if (baseMethod != null) {
+                        if (methodBodyDigest(baseMethod) != methodBodyDigest(method)) {
+                            copyMethodBody(baseMethod, method);
+                            changed = true;
+                        }
+                    } else {
+                        MethodNode delegate = inheritedDelegate(loader, runtimeNode, method);
+                        if (delegate != null) {
+                            method.instructions.clear();
+                            if (method.tryCatchBlocks != null) method.tryCatchBlocks.clear();
+                            method.localVariables = null;
+                            method.visibleLocalVariableAnnotations = null;
+                            method.invisibleLocalVariableAnnotations = null;
+                            method.instructions.add(delegate.instructions);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if (!changed) {
+                return runtimeBytes;
+            }
+            ClassWriter writer = new LoaderAwareClassWriter(
+                    ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS, loader);
+            runtimeNode.accept(writer);
+            byte[] restored = writer.toByteArray();
+            if (!PatchLedger.validateSchema(runtimeBytes, restored, runtimeNode.name)) {
+                PatchLedger.recordSchemaRejected(runtimeNode.name, "baseline_restore");
+                return runtimeBytes;
+            }
+            PatchLedger.recordRestored(runtimeNode.name, "baseline_restore", runtimeBytes, restored);
+            return restored;
+        } catch (Throwable ignored) {
+            return runtimeBytes;
+        }
+    }
+
+    private static InsnList buildDirectSuperDelegate(String ownerInternalName, MethodNode method, boolean isInterface) {
+        InsnList replacement = new InsnList();
+        replacement.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        int local = 1;
+        for (Type arg : Type.getArgumentTypes(method.desc)) {
+            replacement.add(new VarInsnNode(arg.getOpcode(Opcodes.ILOAD), local));
+            local += arg.getSize();
+        }
+        replacement.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, ownerInternalName, method.name, method.desc, isInterface));
+        replacement.add(new InsnNode(Type.getReturnType(method.desc).getOpcode(Opcodes.IRETURN)));
+        return replacement;
+    }
+
+    private static MethodNode inheritedDelegate(ClassLoader loader, ClassNode owner, MethodNode method) {
+        if (owner == null || method == null) return null;
+        String targetKey = method.name + method.desc;
+        ArrayDeque<String> pending = new ArrayDeque<>();
+        if (owner.superName != null) pending.add(owner.superName);
+        if (owner.interfaces != null) pending.addAll(owner.interfaces);
+        Set<String> visited = new HashSet<>();
+        while (!pending.isEmpty()) {
+            String name = pending.removeFirst();
+            if (name == null || !visited.add(name)) continue;
+            byte[] bytes = readClassBytes(loader, name);
+            if (bytes == null) continue;
+            ClassNode parent = new ClassNode(Opcodes.ASM9);
+            new ClassReader(bytes).accept(parent,
+                    ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+            boolean interfaceOwner = (parent.access & Opcodes.ACC_INTERFACE) != 0;
+            if (parent.methods != null) {
+                for (MethodNode candidate : parent.methods) {
+                    if (targetKey.equals(candidate.name + candidate.desc)
+                            && (candidate.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_STATIC | Opcodes.ACC_PRIVATE)) == 0) {
+                        MethodNode delegate = new MethodNode(Opcodes.ASM9, method.access, method.name, method.desc,
+                                method.signature, method.exceptions == null ? null : method.exceptions.toArray(String[]::new));
+                        delegate.instructions.add(buildDirectSuperDelegate(name, method, interfaceOwner));
+                        return delegate;
+                    }
+                }
+            }
+            if (parent.superName != null) pending.addLast(parent.superName);
+            if (parent.interfaces != null) pending.addAll(parent.interfaces);
+        }
+        return null;
+    }
+
+    private static byte[] readClassBytes(ClassLoader loader, String internalName) {
+        ClassLoader effective = loader != null ? loader : ClassLoader.getSystemClassLoader();
+        try (InputStream in = effective.getResourceAsStream(internalName + ".class")) {
+            if (in != null) return in.readAllBytes();
+        } catch (Throwable ignored) {
+        }
+        if (effective != ClassLoader.getSystemClassLoader()) {
+            try (InputStream in = ClassLoader.getSystemClassLoader().getResourceAsStream(internalName + ".class")) {
+                if (in != null) return in.readAllBytes();
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static void copyMethodBody(MethodNode source, MethodNode target) {
+        Map<LabelNode, LabelNode> labelMap = new IdentityHashMap<>();
+        if (source.instructions != null) {
+            for (AbstractInsnNode insn : source.instructions) {
+                if (insn instanceof LabelNode lbl) {
+                    labelMap.put(lbl, new LabelNode());
+                }
+            }
+        }
+        InsnList cloned = new InsnList();
+        if (source.instructions != null) {
+            for (AbstractInsnNode insn : source.instructions) {
+                cloned.add(insn.clone(labelMap));
+            }
+        }
+        target.instructions.clear();
+        target.instructions.add(cloned);
+        List<TryCatchBlockNode> clonedTc = new ArrayList<>();
+        if (source.tryCatchBlocks != null) {
+            for (TryCatchBlockNode tc : source.tryCatchBlocks) {
+                clonedTc.add(new TryCatchBlockNode(
+                        labelMap.getOrDefault(tc.start, tc.start),
+                        labelMap.getOrDefault(tc.end, tc.end),
+                        labelMap.getOrDefault(tc.handler, tc.handler),
+                        tc.type));
+            }
+        }
+        target.tryCatchBlocks = clonedTc;
+        target.localVariables = null;
+        target.visibleLocalVariableAnnotations = null;
+        target.invisibleLocalVariableAnnotations = null;
+    }
+
+    private static long methodBodyDigest(MethodNode method) {
+        if (method == null || method.instructions == null) return 0L;
+        Map<LabelNode, Integer> labels = new IdentityHashMap<>();
+        long h = 0xcbf29ce484222325L;
+        for (AbstractInsnNode insn : method.instructions) {
+            if (insn instanceof LineNumberNode || insn instanceof FrameNode) {
+                continue;
+            }
+            if (insn instanceof LabelNode lbl) {
+                int id = labels.computeIfAbsent(lbl, ignored -> labels.size() + 1);
+                h = mixHash(h, 0x100 + id);
+                continue;
+            }
+            h = mixHash(h, insn.getOpcode());
+            if (insn instanceof VarInsnNode v) {
+                h = mixHash(h, v.var);
+            } else if (insn instanceof IntInsnNode i) {
+                h = mixHash(h, i.operand);
+            } else if (insn instanceof TypeInsnNode t) {
+                h = mixString(h, t.desc);
+            } else if (insn instanceof FieldInsnNode f) {
+                h = mixString(h, f.owner);
+                h = mixString(h, f.name);
+                h = mixString(h, f.desc);
+            } else if (insn instanceof MethodInsnNode m) {
+                h = mixString(h, m.owner);
+                h = mixString(h, m.name);
+                h = mixString(h, m.desc);
+                h = mixHash(h, m.itf ? 1 : 0);
+            } else if (insn instanceof JumpInsnNode j) {
+                int id = labels.computeIfAbsent(j.label, ignored -> labels.size() + 1);
+                h = mixHash(h, id);
+            } else if (insn instanceof LdcInsnNode ldc) {
+                h = mixString(h, String.valueOf(ldc.cst));
+            } else if (insn instanceof IincInsnNode iinc) {
+                h = mixHash(h, iinc.var);
+                h = mixHash(h, iinc.incr);
+            } else if (insn instanceof TableSwitchInsnNode ts) {
+                h = mixHash(h, ts.min);
+                h = mixHash(h, ts.max);
+                h = mixHash(h, labels.computeIfAbsent(ts.dflt, ignored -> labels.size() + 1));
+                for (LabelNode l : ts.labels) {
+                    h = mixHash(h, labels.computeIfAbsent(l, ignored -> labels.size() + 1));
+                }
+            } else if (insn instanceof LookupSwitchInsnNode ls) {
+                h = mixHash(h, labels.computeIfAbsent(ls.dflt, ignored -> labels.size() + 1));
+                for (int k : ls.keys) h = mixHash(h, k);
+                for (LabelNode l : ls.labels) {
+                    h = mixHash(h, labels.computeIfAbsent(l, ignored -> labels.size() + 1));
+                }
+            } else if (insn instanceof MultiANewArrayInsnNode ma) {
+                h = mixString(h, ma.desc);
+                h = mixHash(h, ma.dims);
+            } else if (insn instanceof InvokeDynamicInsnNode indy) {
+                h = mixString(h, indy.name);
+                h = mixString(h, indy.desc);
+                Handle bsm = indy.bsm;
+                if (bsm != null) {
+                    h = mixString(h, bsm.getOwner());
+                    h = mixString(h, bsm.getName());
+                }
+            }
+        }
+        return h;
+    }
+
+    private static long mixHash(long h, int val) {
+        h ^= (val & 0xFFFFFFFFL);
+        return h * 0x100000001b3L;
+    }
+
+    private static long mixString(long h, String s) {
+        if (s == null) return h;
+        for (int i = 0; i < s.length(); i++) {
+            h ^= s.charAt(i);
+            h *= 0x100000001b3L;
+        }
+        return h;
+    }
+
+    private static final class LoaderAwareClassWriter extends ClassWriter {
+        private final ClassLoader loader;
+
+        LoaderAwareClassWriter(int flags, ClassLoader loader) {
+            super(flags);
+            this.loader = loader != null ? loader : LoaderAwareClassWriter.class.getClassLoader();
+        }
+
+        @Override
+        protected ClassLoader getClassLoader() {
+            return loader;
+        }
+
+        @Override
+        protected String getCommonSuperClass(String type1, String type2) {
+            try {
+                return super.getCommonSuperClass(type1, type2);
+            } catch (Throwable ignored) {
+                return "java/lang/Object";
+            }
+        }
     }
 }

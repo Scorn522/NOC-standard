@@ -2001,7 +2001,186 @@ public final class StandardPureJavaTest {
                         && subsystems.contains("glStages=0x"),
                 "subsystemSummary must report fieldWatch, guardedRegions, and glStages");
 
+        // 13. B1: PatchLedger, validateSchema, restoreAgainstBaseline INVOKESPECIAL & IsolatedStateVault
+        Class<?> replayCls = Class.forName("scorn.noc.launch.LaunchPipelineReplay");
+        replayCls.getMethod("publishHelpers").invoke(null);
+        Class<?> ledgerCls = Class.forName("scorn.noc.launch.PatchLedger");
+        String baseInternal = TestBaseProbe.class.getName().replace('.', '/');
+        String subInternal = "scorn/noc/DynamicProbeSub";
+        byte[] baselineSub = buildProbeSubclassBytes(subInternal, baseInternal, 42, false, false);
+        byte[] tamperedSub = buildProbeSubclassBytes(subInternal, baseInternal, 999, true, false);
+        byte[] driftedSub = buildProbeSubclassBytes(subInternal, baseInternal, 42, false, true);
+        check(MethodDefense.validateSchema(baselineSub, baselineSub, subInternal),
+                "PatchLedger.validateSchema must accept matching schema");
+        check(!MethodDefense.validateSchema(baselineSub, driftedSub, subInternal),
+                "PatchLedger.validateSchema must reject added field drift");
+        ledgerCls.getMethod("recordSchemaRejected", String.class, String.class)
+                .invoke(null, subInternal, "test_drift");
+        check(((Integer) ledgerCls.getMethod("schemaRejectedCount").invoke(null)).intValue() >= 1,
+                "PatchLedger.schemaRejectedCount must increment on rejected schema");
+        byte[] restoredSub = MethodDefense.restoreAgainstBaseline(
+                StandardPureJavaTest.class.getClassLoader(), tamperedSub, baselineSub);
+        check(MethodDefense.validateSchema(tamperedSub, restoredSub, subInternal),
+                "MethodDefense.validateSchema must pass for restored bytecode");
+        check(((Integer) ledgerCls.getMethod("restoredCount").invoke(null)).intValue() >= 1,
+                "PatchLedger.restoredCount must increment after baseline restoration");
+        check(MethodDefense.patchLedgerSummary().contains("restored="),
+                "MethodDefense.patchLedgerSummary must report ledger counters");
+        Class<?> restoredCls = new ClassLoader(StandardPureJavaTest.class.getClassLoader()) {
+            Class<?> define() {
+                return defineClass(subInternal.replace('/', '.'), restoredSub, 0, restoredSub.length);
+            }
+        }.define();
+        TestBaseProbe restoredInst = (TestBaseProbe) restoredCls.getDeclaredConstructor().newInstance();
+        check(restoredInst.value() == 42,
+                "Restored method must execute baseline return 42 instead of tampered 999");
+        check(restoredInst.hookTarget() == 11,
+                "Added override method must be delegated via INVOKESPECIAL to parent return 11");
+        IsolatedStateVault.RemovedUuidVault lruVault = new IsolatedStateVault.RemovedUuidVault(2);
+        java.util.UUID u1 = java.util.UUID.randomUUID();
+        java.util.UUID u2 = java.util.UUID.randomUUID();
+        java.util.UUID u3 = java.util.UUID.randomUUID();
+        lruVault.record(u1);
+        lruVault.record(u2);
+        lruVault.record(u3);
+        check(!lruVault.contains(u1) && lruVault.contains(u2) && lruVault.contains(u3) && lruVault.size() == 2,
+                "RemovedUuidVault must enforce bounded eviction");
+        lruVault.clear();
+        check(lruVault.size() == 0, "Internal caller must be allowed to clear RemovedUuidVault");
+
+        // 14. B2: AuthoritativeTopology atomic full-table rebuild over hostile collections
+        long rebuildBefore = AuthoritativeTopology.rebuildCount();
+        TopologyTestHolder holder = new TopologyTestHolder();
+        java.util.UUID targetUuid = java.util.UUID.randomUUID();
+        net.minecraft.world.level.entity.EntityAccess fakeEntity =
+                (net.minecraft.world.level.entity.EntityAccess) java.lang.reflect.Proxy.newProxyInstance(
+                        StandardPureJavaTest.class.getClassLoader(),
+                        new Class<?>[]{net.minecraft.world.level.entity.EntityAccess.class},
+                        (proxy, m, a) -> switch (m.getName()) {
+                            case "getId", "m_19879_" -> 77;
+                            case "getUUID", "m_20148_" -> targetUuid;
+                            case "equals" -> proxy == a[0];
+                            case "hashCode" -> System.identityHashCode(proxy);
+                            default -> null;
+                        });
+        Set<java.util.UUID> hostileUuids = new HostileUuidSet(targetUuid);
+        holder.knownUuids = hostileUuids;
+        check(AuthoritativeTopology.rebuildKnownUuids(holder, targetUuid, false),
+                "AuthoritativeTopology.rebuildKnownUuids must replace hostile UUID set");
+        check(holder.knownUuids.getClass() == HashSet.class && !holder.knownUuids.contains(targetUuid),
+                "Rebuilt knownUuids must be genuine HashSet without target UUID");
+
+        it.unimi.dsi.fastutil.ints.Int2ObjectMap<net.minecraft.world.level.entity.EntityAccess> hostileById =
+                new HostileIntMap(77, fakeEntity);
+        holder.byId = hostileById;
+        check(AuthoritativeTopology.rebuildIntLookupIfNeeded(holder, "byId", "byId", null, 77, fakeEntity, false),
+                "AuthoritativeTopology.rebuildIntLookupIfNeeded must replace hostile byId map");
+        check(holder.byId.getClass() == it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap.class
+                        && holder.byId.get(77) == null,
+                "Rebuilt byId must be genuine Int2ObjectLinkedOpenHashMap without target entity");
+
+        java.util.Map<java.util.UUID, net.minecraft.world.level.entity.EntityAccess> hostileByUuid =
+                new HostileUuidMap(targetUuid, fakeEntity);
+        holder.byUuid = hostileByUuid;
+        check(AuthoritativeTopology.rebuildUuidLookupIfNeeded(holder, "byUuid", "byUuid", null, targetUuid, fakeEntity, false),
+                "AuthoritativeTopology.rebuildUuidLookupIfNeeded must replace hostile byUuid map");
+        check(holder.byUuid.getClass() == java.util.HashMap.class && holder.byUuid.get(targetUuid) == null,
+                "Rebuilt byUuid must be genuine HashMap without target entity");
+        check(AuthoritativeTopology.rebuildCount() >= rebuildBefore + 3,
+                "AuthoritativeTopology.rebuildCount must advance across all 3 rebuilds");
+
+        String refreshedSubsystems = CoreIntegrity.subsystemSummary();
+        check(refreshedSubsystems.contains("patchLedger=") && refreshedSubsystems.contains("topologyRebuilds="),
+                "subsystemSummary must report patchLedger and topologyRebuilds telemetry");
+
         StealthEscalation.clearSessionState();
         check(!ClientCombat.suppressRender(null), "suppressRender(null) must safely return false");
+    }
+
+    public static class TestBaseProbe {
+        public TestBaseProbe() {}
+
+        public int value() {
+            return 7;
+        }
+
+        public int hookTarget() {
+            return 11;
+        }
+    }
+
+    private static final class TopologyTestHolder {
+        Set<java.util.UUID> knownUuids;
+        it.unimi.dsi.fastutil.ints.Int2ObjectMap<net.minecraft.world.level.entity.EntityAccess> byId;
+        java.util.Map<java.util.UUID, net.minecraft.world.level.entity.EntityAccess> byUuid;
+    }
+
+    private static final class HostileUuidSet extends HashSet<java.util.UUID> {
+        HostileUuidSet(java.util.UUID pinned) {
+            super.add(pinned);
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            return false;
+        }
+    }
+
+    private static final class HostileIntMap
+            extends it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<net.minecraft.world.level.entity.EntityAccess> {
+        HostileIntMap(int id, net.minecraft.world.level.entity.EntityAccess e) {
+            super.put(id, e);
+        }
+
+        @Override
+        public net.minecraft.world.level.entity.EntityAccess remove(int k) {
+            return null;
+        }
+    }
+
+    private static final class HostileUuidMap
+            extends java.util.HashMap<java.util.UUID, net.minecraft.world.level.entity.EntityAccess> {
+        HostileUuidMap(java.util.UUID u, net.minecraft.world.level.entity.EntityAccess e) {
+            super.put(u, e);
+        }
+
+        @Override
+        public net.minecraft.world.level.entity.EntityAccess remove(Object key) {
+            return null;
+        }
+    }
+
+    private static byte[] buildProbeSubclassBytes(String internalName, String superInternalName,
+            int returnVal, boolean includeHookOverride, boolean includeExtraField) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, superInternalName, null);
+        if (includeExtraField) {
+            cw.visitField(Opcodes.ACC_PUBLIC, "evilField", "I", null, null).visitEnd();
+        }
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, superInternalName, "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "value", "()I", null, null);
+        mv.visitCode();
+        mv.visitIntInsn(Opcodes.SIPUSH, returnVal);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+
+        if (includeHookOverride) {
+            MethodVisitor hv = cw.visitMethod(Opcodes.ACC_PUBLIC, "hookTarget", "()I", null, null);
+            hv.visitCode();
+            hv.visitIntInsn(Opcodes.SIPUSH, returnVal);
+            hv.visitInsn(Opcodes.IRETURN);
+            hv.visitMaxs(0, 0);
+            hv.visitEnd();
+        }
+        cw.visitEnd();
+        return cw.toByteArray();
     }
 }

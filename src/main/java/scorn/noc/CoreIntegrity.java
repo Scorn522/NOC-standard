@@ -78,6 +78,8 @@ final class CoreIntegrity {
                 + " fieldWatch=" + Long.toUnsignedString(NativeBridge.fieldWatchStats())
                 + " guardedRegions=" + Long.toUnsignedString(NativeBridge.guardedRegionStats())
                 + " glStages=0x" + Integer.toHexString(NativeBridge.glSwapStagesMask())
+                + " patchLedger=" + MethodDefense.patchLedgerSummary()
+                + " topologyRebuilds=" + AuthoritativeTopology.rebuildCount()
                 + " cflhCanary=" + NativeBridge.verifyRetransformCanary()
                 + " asmSelfTest=" + SelfTestTarget.verify();
     }

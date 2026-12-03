@@ -29,7 +29,8 @@ final class CombatKernel {
     private static final long RESPAWN_BLOCK_NANOS = 6_000_000_000L;
     private static final StackWalker EXACT_WALKER =
             StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
-    private static final Map<ServerLevel, Map<UUID, Object[]>> WATCHES = new HashMap<>();
+    private static final IsolatedStateVault.WatchMapVault<UUID, Object[]> WATCH_VAULT =
+            new IsolatedStateVault.WatchMapVault<>();
     private static final Map<ServerLevel, Map<UUID, WeakReference<Entity>>> INCOMPLETE_EXECUTIONS = new HashMap<>();
     private static final Map<ServerLevel, java.util.List<RespawnBlock>> RESPAWN_BLOCKS = new java.util.WeakHashMap<>();
     private static final Map<ServerLevel, Long> LAST_MAINTAINED_TICK = new HashMap<>();
@@ -115,8 +116,7 @@ final class CombatKernel {
             CombatHooks.mark("attack.reject_live_identity");
             return false;
         }
-        var watches = WATCHES.get(level);
-        if (watches != null && watches.size() >= MAX_WATCHED_PER_LEVEL) {
+        if (WATCH_VAULT.size(level) >= MAX_WATCHED_PER_LEVEL) {
             CombatHooks.mark("attack.reject_watch_capacity");
             return false;
         }
@@ -266,12 +266,7 @@ final class CombatKernel {
         watch[9] = Boolean.valueOf(customNonVanilla && (anomalousTarget || resistedDiscard));
         clearIncompleteExecution(level, uuid);
         history.record(uuid);
-        Map<UUID, Object[]> levelWatches = WATCHES.get(level);
-        if (levelWatches == null) {
-            levelWatches = new HashMap<>();
-            WATCHES.put(level, levelWatches);
-        }
-        levelWatches.put(uuid, watch);
+        WATCH_VAULT.put(level, uuid, watch);
         NocturneMod.LOGGER.info("noc execute dimension={} uuid={} id={} residue={}",
                 level.dimension().location(), uuid, id, residue);
         reconcile(level, watch, target, residue);
@@ -396,13 +391,8 @@ final class CombatKernel {
                 || level.getEntity(target.getUUID()) != target) {
             return;
         }
-        Map<UUID, Object[]> watches = WATCHES.get(level);
-        if (watches != null && watches.size() >= MAX_WATCHED_PER_LEVEL) {
+        if (WATCH_VAULT.size(level) >= MAX_WATCHED_PER_LEVEL) {
             return;
-        }
-        if (watches == null) {
-            watches = new HashMap<>();
-            WATCHES.put(level, watches);
         }
         int id = target.getId();
         UUID uuid = target.getUUID();
@@ -410,7 +400,7 @@ final class CombatKernel {
                 new WeakReference<>(target), Integer.valueOf(id), uuid,
                 Long.valueOf(level.getGameTime() + WATCH_TICKS), null, Boolean.FALSE, Boolean.FALSE
         };
-        watches.put(uuid, watch);
+        WATCH_VAULT.put(level, uuid, watch);
         retire(target);
         if (zeroHealth) {
             target.setHealth(0);
@@ -441,7 +431,7 @@ final class CombatKernel {
     }
 
     public static void unloadLevel(ServerLevel level) {
-        WATCHES.remove(level);
+        WATCH_VAULT.removeLevel(level);
         INCOMPLETE_EXECUTIONS.remove(level);
         LAST_MAINTAINED_TICK.remove(level);
     }
@@ -451,8 +441,7 @@ final class CombatKernel {
             repairWatched(level);
             LevelWriteGuards.install(level);
         }
-        var watches = WATCHES.get(level);
-        Object[] watch = watches == null ? null : watches.get(uuid);
+        Object[] watch = WATCH_VAULT.get(level, uuid);
         @SuppressWarnings("unchecked")
         Entity old = watch == null ? null : ((WeakReference<Entity>) watch[0]).get();
         Entity found = level.getEntity(uuid);
@@ -467,23 +456,18 @@ final class CombatKernel {
     private static void repairWatched(ServerLevel level) {
         if (!level.getServer().isSameThread()) return;
         LAST_MAINTAINED_TICK.put(level, Long.valueOf(level.getGameTime()));
-        var watches = WATCHES.get(level);
-        if (watches != null) {
-            Iterator<Object[]> iterator = watches.values().iterator();
-            while (iterator.hasNext()) {
-                Object[] watch = iterator.next();
+        if (WATCH_VAULT.hasLevel(level)) {
+            for (Map.Entry<UUID, Object[]> entry : WATCH_VAULT.snapshotEntries(level)) {
+                Object[] watch = entry.getValue();
                 @SuppressWarnings("unchecked")
                 Entity target = ((WeakReference<Entity>) watch[0]).get();
                 long until = ((Long) watch[3]).longValue();
                 if (target == null || level.getGameTime() > until) {
-                    iterator.remove();
+                    WATCH_VAULT.remove(level, entry.getKey());
                 } else {
                     reconcile(level, watch, target,
                             EntitySlots.read(level, target, ((Integer) watch[1]).intValue(), (UUID) watch[2]));
                 }
-            }
-            if (watches.isEmpty()) {
-                WATCHES.remove(level);
             }
         }
         CombatHooks.maintainZeroedHealth(level);
@@ -521,7 +505,7 @@ final class CombatKernel {
                 NativeBridge.shadowInstance(target);
                 neutralizeTargetNative(target, 1 | 2 | 4);
                 int swept = StealthEscalation.tryAcquireHeavySweepBudget(target.getClass())
-                        ? sweepHeapRefs(target, new Object[]{level, level.entityManager, WATCHES})
+                        ? sweepHeapRefs(target, new Object[]{level, level.entityManager, WATCH_VAULT.exclusionRoot()})
                         : 0;
                 if (swept > 0) {
                     CombatHooks.mark("retirement.heap_sweep");
@@ -968,6 +952,7 @@ final class CombatKernel {
                 level.navigatingMobs = cleanMobs;
             }
         }
+        AuthoritativeTopology.atomicPurgeServerTopology(level, target, id, uuid);
     }
 
     private static boolean removeSectionEntityExact(EntitySection<Entity> section, Entity target) {

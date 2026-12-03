@@ -425,6 +425,30 @@ final class LevelWriteGuards {
         return cur;
     }
 
+    static boolean isIntWrapper(Object candidate) {
+        return candidate instanceof IntIndex<?>;
+    }
+
+    static boolean isUuidWrapper(Object candidate) {
+        return candidate instanceof UuidIndex<?>;
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    static Object wrapLikePreviousInt(ServerLevel level, Object previousField, Int2ObjectMap clean) {
+        if (level != null && previousField instanceof IntIndex<?> prev) {
+            return new IntIndex<>(level, clean, (Function) prev.entity);
+        }
+        return clean;
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    static Object wrapLikePreviousUuid(ServerLevel level, Object previousField, Map clean) {
+        if (level != null && previousField instanceof UuidIndex<?>) {
+            return new UuidIndex<>(level, clean);
+        }
+        return clean;
+    }
+
     private static void requireThread(ServerLevel level) {
         if (!level.getServer().isSameThread()) throw new IllegalStateException("Entity index write off server thread");
     }

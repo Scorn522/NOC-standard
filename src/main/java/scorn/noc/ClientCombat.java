@@ -60,48 +60,24 @@ public final class ClientCombat {
     private static final KeyMapping TOGGLE_ERASE_KEY = new KeyMapping("key.noc.toggle_erase",
             InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_UNKNOWN, "key.categories.noc");
     private static final int MAX_REMOVED_UUIDS = 4096;
-    private static final Set<UUID> REMOVED = Collections.newSetFromMap(new ConcurrentHashMap<>());
-    private static final Object REMOVED_LOCK = new Object();
-    private static final java.util.LinkedHashSet<UUID> REMOVED_LRU = new java.util.LinkedHashSet<>();
+    private static final IsolatedStateVault.RemovedUuidVault REMOVED_VAULT =
+            new IsolatedStateVault.RemovedUuidVault(MAX_REMOVED_UUIDS);
     private static boolean glGateArmedSynced;
 
     static void recordRemovedUuid(UUID uuid) {
-        if (uuid == null) {
-            return;
-        }
-        synchronized (REMOVED_LOCK) {
-            REMOVED_LRU.remove(uuid);
-            REMOVED_LRU.add(uuid);
-            REMOVED.add(uuid);
-            while (REMOVED_LRU.size() > MAX_REMOVED_UUIDS) {
-                java.util.Iterator<UUID> it = REMOVED_LRU.iterator();
-                if (!it.hasNext()) {
-                    break;
-                }
-                UUID oldest = it.next();
-                it.remove();
-                REMOVED.remove(oldest);
-            }
-        }
+        REMOVED_VAULT.record(uuid);
     }
 
     static void clearRemovedUuids() {
-        synchronized (REMOVED_LOCK) {
-            REMOVED_LRU.clear();
-            REMOVED.clear();
-        }
+        REMOVED_VAULT.clear();
     }
 
     static int removedSetSizeForTest() {
-        synchronized (REMOVED_LOCK) {
-            return REMOVED.size();
-        }
+        return REMOVED_VAULT.size();
     }
 
     static int removedLruSizeForTest() {
-        synchronized (REMOVED_LOCK) {
-            return REMOVED_LRU.size();
-        }
+        return REMOVED_VAULT.lruSize();
     }
     private static final java.util.Map<String, Long> SUPPRESSED_ANOMALOUS_TYPES = new ConcurrentHashMap<>();
     private static final long ANOMALOUS_RENDER_SUPPRESS_NANOS = 8_000_000_000L;
@@ -1172,7 +1148,7 @@ public final class ClientCombat {
     }
 
     public static boolean isRemovedUuid(UUID uuid) {
-        return uuid != null && REMOVED.contains(uuid);
+        return REMOVED_VAULT.contains(uuid);
     }
 
     public static boolean shouldBlockBossPacket(Object packet) {
@@ -1188,7 +1164,7 @@ public final class ClientCombat {
     }
 
     public static Iterable<Entity> filterClientEntities(Iterable<Entity> entities) {
-        if (entities == null || REMOVED.isEmpty()) {
+        if (entities == null || REMOVED_VAULT.size() == 0) {
             return entities;
         }
         return Iterables.filter(entities, entity -> !suppressRender(entity));
@@ -1249,11 +1225,11 @@ public final class ClientCombat {
         int detached = 0;
         if (StealthEscalation.readField(disp, "f_114362_", "renderers") instanceof java.util.Map<?, ?> renderersMap) {
             detached += StealthEscalation.sweepRendererMapCaches(
-                    renderersMap, found, found, uuid, modPkg, mc, disp, mc.level, REMOVED);
+                    renderersMap, found, found, uuid, modPkg, mc, disp, mc.level, REMOVED_VAULT.exclusionRoot());
         }
         if (StealthEscalation.readField(disp, "f_114363_", "playerRenderers") instanceof java.util.Map<?, ?> playerMap) {
             detached += StealthEscalation.sweepRendererMapCaches(
-                    playerMap, found, found, uuid, modPkg, mc, disp, mc.level, REMOVED);
+                    playerMap, found, found, uuid, modPkg, mc, disp, mc.level, REMOVED_VAULT.exclusionRoot());
         }
         if (detached > 0) {
             CombatHooks.mark("client.renderer_refs_purged");
@@ -1296,7 +1272,7 @@ public final class ClientCombat {
             sweepClientEntityRendererCaches(found, uuid);
             if ((NativeBridge.isReady() || NativeBridge.isStandardEdition())
                     && StealthEscalation.tryAcquireHeavySweepBudget(found.getClass())) {
-                if (NativeBridge.sweepHeapRefs(found, new Object[]{level, REMOVED}) > 0) {
+                if (NativeBridge.sweepHeapRefs(found, new Object[]{level, REMOVED_VAULT.exclusionRoot()}) > 0) {
                     CombatHooks.mark("client.heap_refs_purged");
                 }
                 if (NativeBridge.isReady() && NativeBridge.purgeOopReferences(found) > 0L) {
@@ -1541,8 +1517,8 @@ public final class ClientCombat {
             return true;
         }
         UUID rawUuid = StealthEscalation.rawEntityUuid(entity);
-        return !REMOVED.isEmpty() && levelMatches
-                && (REMOVED.contains(entity.getUUID()) || (rawUuid != null && REMOVED.contains(rawUuid)));
+        return REMOVED_VAULT.size() > 0 && levelMatches
+                && (REMOVED_VAULT.contains(entity.getUUID()) || (rawUuid != null && REMOVED_VAULT.contains(rawUuid)));
     }
 
     private static void updateLevel(ClientLevel level) {
