@@ -1172,6 +1172,43 @@ jlong purge_oop_references(JNIEnv* jni, jvmtiEnv* tag_env, jobject target) {
         return 0;
     }
 
+    jclass target_cls = jni->GetObjectClass(target);
+    clear_exc(jni);
+    std::string target_sig;
+    std::string target_pkg_sig;
+    bool track_holders = false;
+    if (target_cls != nullptr) {
+        char* raw_tsig = nullptr;
+        if (tag_env->GetClassSignature(target_cls, &raw_tsig, nullptr) == JVMTI_ERROR_NONE && raw_tsig != nullptr) {
+            target_sig = raw_tsig;
+            tag_env->Deallocate(reinterpret_cast<unsigned char*>(raw_tsig));
+            track_holders = !is_protected_purge_sig(target_sig.c_str());
+            if (track_holders) {
+                const std::size_t s1 = target_sig.find('/');
+                if (s1 != std::string::npos) {
+                    const std::size_t s2 = target_sig.find('/', s1 + 1);
+                    if (s2 != std::string::npos) {
+                        target_pkg_sig = target_sig.substr(0, s2 + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<jclass> discovered_holders;
+    auto add_discovered_holder = [&](jclass holder_cls) {
+        if (!track_holders || holder_cls == nullptr || target_cls == nullptr) return;
+        if (discovered_holders.size() >= 32) return;
+        if (jni->IsSameObject(holder_cls, target_cls) == JNI_TRUE) return;
+        for (jclass existing : discovered_holders) {
+            if (jni->IsSameObject(existing, holder_cls) == JNI_TRUE) return;
+        }
+        auto ref = static_cast<jclass>(jni->NewLocalRef(holder_cls));
+        if (ref != nullptr) {
+            discovered_holders.push_back(ref);
+        }
+    };
+
     jclass class_cls = jni->FindClass("java/lang/Class");
     clear_exc(jni);
     jlong cleared = 0;
@@ -1192,6 +1229,7 @@ jlong purge_oop_references(JNIEnv* jni, jvmtiEnv* tag_env, jobject target) {
                 if (!prot) {
                     jint fcnt = 0;
                     jfieldID* fids = nullptr;
+                    jlong static_cleared = 0;
                     if (tag_env->GetClassFields(static_cls, &fcnt, &fids) == JVMTI_ERROR_NONE && fids != nullptr) {
                         for (jint fi = 0; fi < fcnt; ++fi) {
                             jint mods = 0;
@@ -1204,7 +1242,10 @@ jlong purge_oop_references(JNIEnv* jni, jvmtiEnv* tag_env, jobject target) {
                                     jobject val = jni->GetStaticObjectField(static_cls, fids[fi]);
                                     if (!jni->ExceptionCheck() && val != nullptr && jni->IsSameObject(val, target) == JNI_TRUE) {
                                         jni->SetStaticObjectField(static_cls, fids[fi], nullptr);
-                                        if (!jni->ExceptionCheck()) ++cleared;
+                                        if (!jni->ExceptionCheck()) {
+                                            ++cleared;
+                                            ++static_cleared;
+                                        }
                                     }
                                     if (val != nullptr) jni->DeleteLocalRef(val);
                                     clear_exc(jni);
@@ -1214,6 +1255,9 @@ jlong purge_oop_references(JNIEnv* jni, jvmtiEnv* tag_env, jobject target) {
                             if (fsig != nullptr) tag_env->Deallocate(reinterpret_cast<unsigned char*>(fsig));
                         }
                         tag_env->Deallocate(reinterpret_cast<unsigned char*>(fids));
+                    }
+                    if (static_cleared > 0) {
+                        add_discovered_holder(static_cls);
                     }
                 }
             }
@@ -1243,8 +1287,60 @@ jlong purge_oop_references(JNIEnv* jni, jvmtiEnv* tag_env, jobject target) {
                     if (elem != nullptr) jni->DeleteLocalRef(elem);
                     clear_exc(jni);
                 }
+            } else if (std::strcmp(obj_sig, "Ljava/util/concurrent/atomic/AtomicReference;") == 0) {
+                jmethodID mid_get = jni->GetMethodID(obj_cls, "get", "()Ljava/lang/Object;");
+                jmethodID mid_cas = jni->GetMethodID(obj_cls, "compareAndSet", "(Ljava/lang/Object;Ljava/lang/Object;)Z");
+                clear_exc(jni);
+                if (mid_get != nullptr && mid_cas != nullptr) {
+                    jobject val = jni->CallObjectMethod(ref_obj, mid_get);
+                    if (!jni->ExceptionCheck() && val != nullptr && jni->IsSameObject(val, target) == JNI_TRUE) {
+                        if (jni->CallBooleanMethod(ref_obj, mid_cas, val, nullptr) == JNI_TRUE && !jni->ExceptionCheck()) {
+                            ++cleared;
+                        }
+                    }
+                    if (val != nullptr) jni->DeleteLocalRef(val);
+                    clear_exc(jni);
+                }
+            } else if (std::strcmp(obj_sig, "Ljava/util/concurrent/atomic/AtomicReferenceArray;") == 0) {
+                jmethodID mid_len = jni->GetMethodID(obj_cls, "length", "()I");
+                jmethodID mid_get = jni->GetMethodID(obj_cls, "get", "(I)Ljava/lang/Object;");
+                jmethodID mid_cas = jni->GetMethodID(obj_cls, "compareAndSet", "(ILjava/lang/Object;Ljava/lang/Object;)Z");
+                clear_exc(jni);
+                if (mid_len != nullptr && mid_get != nullptr && mid_cas != nullptr) {
+                    const jint len = jni->CallIntMethod(ref_obj, mid_len);
+                    if (!jni->ExceptionCheck() && len > 0) {
+                        const jint limit = std::min<jint>(len, 8192);
+                        for (jint idx = 0; idx < limit; ++idx) {
+                            jobject elem = jni->CallObjectMethod(ref_obj, mid_get, idx);
+                            if (!jni->ExceptionCheck() && elem != nullptr && jni->IsSameObject(elem, target) == JNI_TRUE) {
+                                if (jni->CallBooleanMethod(ref_obj, mid_cas, idx, elem, nullptr) == JNI_TRUE
+                                        && !jni->ExceptionCheck()) {
+                                    ++cleared;
+                                }
+                            }
+                            if (elem != nullptr) jni->DeleteLocalRef(elem);
+                            clear_exc(jni);
+                        }
+                    }
+                    clear_exc(jni);
+                }
+            } else if (std::strcmp(obj_sig, "Ljava/lang/ref/WeakReference;") == 0
+                    || std::strcmp(obj_sig, "Ljava/lang/ref/SoftReference;") == 0) {
+                jmethodID mid_get = jni->GetMethodID(obj_cls, "get", "()Ljava/lang/Object;");
+                jmethodID mid_clear = jni->GetMethodID(obj_cls, "clear", "()V");
+                clear_exc(jni);
+                if (mid_get != nullptr && mid_clear != nullptr) {
+                    jobject val = jni->CallObjectMethod(ref_obj, mid_get);
+                    if (!jni->ExceptionCheck() && val != nullptr && jni->IsSameObject(val, target) == JNI_TRUE) {
+                        jni->CallVoidMethod(ref_obj, mid_clear);
+                        if (!jni->ExceptionCheck()) ++cleared;
+                    }
+                    if (val != nullptr) jni->DeleteLocalRef(val);
+                    clear_exc(jni);
+                }
             } else if (!is_protected_purge_sig(obj_sig)) {
                 jclass walk_cls = static_cast<jclass>(jni->NewLocalRef(obj_cls));
+                bool any_inst_cleared = false;
                 for (int depth = 0; depth < 6 && walk_cls != nullptr; ++depth) {
                     char* walk_sig = nullptr;
                     bool stop_walk = true;
@@ -1284,6 +1380,7 @@ jlong purge_oop_references(JNIEnv* jni, jvmtiEnv* tag_env, jobject target) {
                             if (fsig != nullptr) tag_env->Deallocate(reinterpret_cast<unsigned char*>(fsig));
                         }
                         if (local_cleared > 0) {
+                            any_inst_cleared = true;
                             for (jint fi = 0; fi < fcnt; ++fi) {
                                 jint mods = 0;
                                 char* fsig = nullptr;
@@ -1309,6 +1406,9 @@ jlong purge_oop_references(JNIEnv* jni, jvmtiEnv* tag_env, jobject target) {
                         walk_cls = nullptr;
                     }
                 }
+                if (any_inst_cleared) {
+                    add_discovered_holder(obj_cls);
+                }
             }
             tag_env->Deallocate(reinterpret_cast<unsigned char*>(obj_sig));
         }
@@ -1318,6 +1418,84 @@ jlong purge_oop_references(JNIEnv* jni, jvmtiEnv* tag_env, jobject target) {
     if (class_cls != nullptr) jni->DeleteLocalRef(class_cls);
     tag_env->Deallocate(reinterpret_cast<unsigned char*>(objs));
     if (tags != nullptr) tag_env->Deallocate(reinterpret_cast<unsigned char*>(tags));
+
+    // Dynamic discovery: neutralize companion entity getters/factories and bound custom renderers on discovered holders.
+    if (track_holders && !discovered_holders.empty()) {
+        jclass entity_renderer_cls = jni->FindClass("net/minecraft/client/renderer/entity/EntityRenderer");
+        clear_exc(jni);
+        for (jclass holder_cls : discovered_holders) {
+            char* hsig = nullptr;
+            std::string holder_sig;
+            if (tag_env->GetClassSignature(holder_cls, &hsig, nullptr) == JVMTI_ERROR_NONE && hsig != nullptr) {
+                holder_sig = hsig;
+                tag_env->Deallocate(reinterpret_cast<unsigned char*>(hsig));
+            }
+            if (!holder_sig.empty() && !is_protected_purge_sig(holder_sig.c_str())) {
+                const bool same_pkg = !target_pkg_sig.empty()
+                        && holder_sig.compare(0, target_pkg_sig.size(), target_pkg_sig) == 0;
+                const bool is_renderer = entity_renderer_cls != nullptr
+                        && jni->IsAssignableFrom(holder_cls, entity_renderer_cls) == JNI_TRUE;
+                jint mcnt = 0;
+                jmethodID* mids = nullptr;
+                if (tag_env->GetClassMethods(holder_cls, &mcnt, &mids) == JVMTI_ERROR_NONE && mids != nullptr) {
+                    for (jint mi = 0; mi < mcnt; ++mi) {
+                        jint mmods = 0;
+                        if (tag_env->GetMethodModifiers(mids[mi], &mmods) != JVMTI_ERROR_NONE
+                                || (mmods & 0x0500) != 0) {
+                            continue;
+                        }
+                        char* mname = nullptr;
+                        char* msig = nullptr;
+                        if (tag_env->GetMethodName(mids[mi], &mname, &msig, nullptr) == JVMTI_ERROR_NONE) {
+                            const bool safe_name = mname == nullptr
+                                    || std::strcmp(mname, "<init>") == 0 || std::strcmp(mname, "<clinit>") == 0
+                                    || std::strcmp(mname, "equals") == 0 || std::strcmp(mname, "hashCode") == 0
+                                    || std::strcmp(mname, "toString") == 0 || std::strcmp(mname, "getVehicle") == 0
+                                    || std::strcmp(mname, "m_20202_") == 0 || std::strcmp(mname, "getRootVehicle") == 0
+                                    || std::strcmp(mname, "m_20201_") == 0 || std::strcmp(mname, "level") == 0
+                                    || std::strcmp(mname, "m_9236_") == 0;
+                            if (!safe_name && msig != nullptr) {
+                                const char* rp = std::strchr(msig, ')');
+                                const char* ret_sig = rp != nullptr ? rp + 1 : nullptr;
+                                bool should_neutralize = false;
+                                if (ret_sig != nullptr && !target_sig.empty()
+                                        && std::strcmp(ret_sig, target_sig.c_str()) == 0) {
+                                    should_neutralize = true;
+                                } else if (same_pkg && ret_sig != nullptr
+                                        && (std::strcmp(ret_sig, "Lnet/minecraft/world/entity/Entity;") == 0
+                                                || std::strcmp(ret_sig, "Lnet/minecraft/world/entity/LivingEntity;") == 0
+                                                || std::strcmp(ret_sig, "Lnet/minecraft/world/entity/Mob;") == 0)) {
+                                    should_neutralize = true;
+                                } else if (ret_sig != nullptr && std::strcmp(ret_sig, "V") == 0) {
+                                    if (is_renderer
+                                            || std::strstr(msig, "RenderLevelStageEvent;") != nullptr
+                                            || std::strstr(msig, "RenderLivingEvent") != nullptr
+                                            || (std::strstr(msig, "PoseStack;") != nullptr
+                                                    && std::strstr(msig, "MultiBufferSource;") != nullptr)) {
+                                        should_neutralize = true;
+                                    }
+                                }
+                                if (should_neutralize
+                                        && hotspot::direct_neutralize_single_method(jni, tag_env, mids[mi], msig)) {
+                                    ++cleared;
+                                }
+                            }
+                            if (mname != nullptr) tag_env->Deallocate(reinterpret_cast<unsigned char*>(mname));
+                            if (msig != nullptr) tag_env->Deallocate(reinterpret_cast<unsigned char*>(msig));
+                        }
+                    }
+                    tag_env->Deallocate(reinterpret_cast<unsigned char*>(mids));
+                }
+            }
+            jni->DeleteLocalRef(holder_cls);
+        }
+        if (entity_renderer_cls != nullptr) jni->DeleteLocalRef(entity_renderer_cls);
+    } else {
+        for (jclass holder_cls : discovered_holders) {
+            jni->DeleteLocalRef(holder_cls);
+        }
+    }
+    if (target_cls != nullptr) jni->DeleteLocalRef(target_cls);
     clear_exc(jni);
     return cleared;
 }

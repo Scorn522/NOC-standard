@@ -395,22 +395,101 @@ final class NocTransformer implements Opcodes {
         return false;
     }
 
-    private static final Map<String, Set<String>> CORE_RESTORE_METHODS = Map.of(
-            "net/minecraft/client/Minecraft", Set.of(
+    private static final Map<String, Set<String>> CORE_RESTORE_METHODS = Map.ofEntries(
+            Map.entry("net/minecraft/client/Minecraft", Set.of(
                     "tick", "m_91398_", "runTick", "m_91383_",
                     "setScreen", "m_91152_", "forceSetScreen", "m_91346_",
                     "setOverlay", "m_91150_", "handleKeybinds", "m_91279_",
-                    "startAttack", "m_202354_"),
-            "net/minecraft/world/entity/LivingEntity", Set.of(
+                    "startAttack", "m_202354_")),
+            Map.entry("net/minecraft/world/entity/Entity", Set.of(
+                    "getId", "m_19879_", "getUUID", "m_20148_",
+                    "isRemoved", "m_213877_", "isAlive", "m_6084_",
+                    "setRemoved", "m_142467_", "tick", "m_8119_")),
+            Map.entry("net/minecraft/world/entity/LivingEntity", Set.of(
                     "getHealth", "m_21223_", "setHealth", "m_21153_",
                     "isAlive", "m_6084_", "isDeadOrDying", "m_21224_",
-                    "hurt", "m_6469_", "actuallyHurt", "m_6475_", "die", "m_6667_"),
-            "net/minecraft/server/level/ServerPlayer", Set.of(
+                    "hurt", "m_6469_", "actuallyHurt", "m_6475_", "die", "m_6667_")),
+            Map.entry("net/minecraft/server/level/ServerPlayer", Set.of(
                     "tick", "m_8119_", "doTick", "m_9240_",
-                    "hurt", "m_6469_", "die", "m_6667_", "setHealth", "m_21153_"),
-            "net/minecraft/server/level/ServerLevel", Set.of(
-                    "tick", "m_8793_", "getEntities", "m_142646_", "getEntity", "m_8791_")
+                    "hurt", "m_6469_", "die", "m_6667_", "setHealth", "m_21153_")),
+            Map.entry("net/minecraft/server/level/ServerLevel", Set.of(
+                    "tick", "m_8793_", "getEntities", "m_142646_", "getEntity", "m_8791_")),
+            Map.entry("net/minecraft/client/multiplayer/ClientLevel", Set.of(
+                    "tickEntities", "m_104805_", "entitiesForRendering", "m_104735_", "getEntity", "m_6815_")),
+            Map.entry("net/minecraft/client/renderer/LevelRenderer", Set.of(
+                    "renderLevel", "m_109599_", "renderEntity", "m_109517_")),
+            Map.entry("net/minecraft/client/renderer/GameRenderer", Set.of(
+                    "render", "m_109093_", "renderLevel", "m_109089_", "pick", "m_109087_")),
+            Map.entry("net/minecraft/client/renderer/entity/EntityRenderDispatcher", Set.of(
+                    "render", "m_114384_", "shouldRender", "m_114397_", "getRenderer", "m_114382_")),
+            Map.entry("net/minecraft/client/renderer/entity/LivingEntityRenderer", Set.of(
+                    "render", "m_7392_")),
+            Map.entry("net/minecraft/client/gui/Gui", Set.of(
+                    "render", "m_280652_", "renderHearts", "m_168688_"))
     );
+
+    private static int countEffectiveOpcodes(MethodNode m) {
+        if (m == null || m.instructions == null) return 0;
+        int n = 0;
+        for (AbstractInsnNode insn : m.instructions) {
+            if (insn.getOpcode() >= 0) n++;
+        }
+        return n;
+    }
+
+    private static boolean isProtectedRewriteOwner(String ownerInternal) {
+        return ownerInternal == null || ownerInternal.isEmpty()
+                || ownerInternal.startsWith("java/") || ownerInternal.startsWith("javax/")
+                || ownerInternal.startsWith("jdk/") || ownerInternal.startsWith("sun/")
+                || ownerInternal.startsWith("com/sun/")
+                || ownerInternal.startsWith("net/minecraft/") || ownerInternal.startsWith("net/minecraftforge/")
+                || ownerInternal.startsWith("com/mojang/") || ownerInternal.startsWith("scorn/noc/")
+                || ownerInternal.startsWith("cpw/mods/") || ownerInternal.startsWith("net/minecrell/")
+                || ownerInternal.startsWith("org/apache/") || ownerInternal.startsWith("org/slf4j/")
+                || ownerInternal.startsWith("org/spongepowered/") || ownerInternal.startsWith("org/lwjgl/")
+                || ownerInternal.startsWith("org/objectweb/") || ownerInternal.startsWith("org/junit/")
+                || ownerInternal.startsWith("org/openjdk/")
+                || ownerInternal.startsWith("com/google/") || ownerInternal.startsWith("io/netty/")
+                || ownerInternal.startsWith("it/unimi/");
+    }
+
+    private static boolean hasForeignCallSiteReplacement(MethodNode target, MethodNode original) {
+        if (target == null || original == null || target.instructions == null) return false;
+        int targetOps = countEffectiveOpcodes(target);
+        int origOps = countEffectiveOpcodes(original);
+        if (targetOps > 10 || origOps <= targetOps) return false;
+        java.util.HashSet<String> origCalls = new java.util.HashSet<>();
+        if (original.instructions != null) {
+            for (AbstractInsnNode insn : original.instructions) {
+                if (insn instanceof MethodInsnNode mi) {
+                    origCalls.add(mi.owner + "#" + mi.name + mi.desc);
+                }
+            }
+        }
+        for (AbstractInsnNode insn : target.instructions) {
+            if (insn instanceof MethodInsnNode mi && !isProtectedRewriteOwner(mi.owner)) {
+                String sig = mi.owner + "#" + mi.name + mi.desc;
+                if (!origCalls.contains(sig)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static Set<String> readDisarmedInternalPrefixes() {
+        Object rawDisarmed = System.getProperties().get("scorn.noc.disarmedInternalPrefixes");
+        if (!(rawDisarmed instanceof Set<?> rawSet) || rawSet.isEmpty()) {
+            return Collections.emptySet();
+        }
+        java.util.HashSet<String> disarmed = new java.util.HashSet<>();
+        for (Object item : rawSet) {
+            if (item instanceof String s && !s.isEmpty() && !s.startsWith("scorn/noc/")) {
+                disarmed.add(s);
+            }
+        }
+        return disarmed;
+    }
 
     private static void restoreStubbedCoreBodies(ClassNode node, byte[] firstLoad, Set<String> targetMethods) {
         if (targetMethods == null || targetMethods.isEmpty()) return;
@@ -421,6 +500,7 @@ final class NocTransformer implements Opcodes {
         ClassNode baseline = new ClassNode();
         new ClassReader(firstLoad).accept(baseline, 0);
         ClassLoader loader = Thread.currentThread().getContextClassLoader();
+        Set<String> disarmedPrefixes = readDisarmedInternalPrefixes();
         for (MethodNode target : node.methods) {
             if (!targetMethods.contains(target.name)) continue;
             MethodNode original = optionalMethod(baseline, target.name, target.name, target.desc);
@@ -443,7 +523,11 @@ final class NocTransformer implements Opcodes {
                 stubbedConstRet = second != null && (second.getOpcode() == IRETURN
                         || second.getOpcode() == FRETURN || second.getOpcode() == ARETURN);
             }
-            if (!stubbedVoid && !stubbedConstRet) continue;
+            boolean disarmedRef = !disarmedPrefixes.isEmpty()
+                    && referencesDisarmedPrefix(target, disarmedPrefixes)
+                    && !referencesDisarmedPrefix(original, disarmedPrefixes);
+            boolean foreignRedirect = hasForeignCallSiteReplacement(target, original);
+            if (!stubbedVoid && !stubbedConstRet && !disarmedRef && !foreignRedirect) continue;
             target.instructions = original.instructions;
             target.tryCatchBlocks = original.tryCatchBlocks;
             target.localVariables = original.localVariables;
@@ -451,8 +535,70 @@ final class NocTransformer implements Opcodes {
             target.invisibleLocalVariableAnnotations = original.invisibleLocalVariableAnnotations;
             target.maxLocals = original.maxLocals;
             target.maxStack = original.maxStack;
-            PatchLedger.recordRestored(node.name, "core_stub_restore", null, null);
+            String ledgerTag = disarmedRef ? "core_callsite_restore"
+                    : (foreignRedirect ? "core_redirect_restore" : "core_stub_restore");
+            PatchLedger.recordRestored(node.name, ledgerTag, null, null);
         }
+    }
+
+    public static byte[] rewriteCallerCallSites(byte[] bytes, String targetOwnerInternal,
+            String targetName, String targetDesc) {
+        if (bytes == null || bytes.length < 16 || targetOwnerInternal == null || targetName == null
+                || "<init>".equals(targetName) || "<clinit>".equals(targetName)) {
+            return null;
+        }
+        ClassReader reader = new ClassReader(bytes);
+        ClassNode node = new ClassNode(ASM9);
+        reader.accept(node, 0);
+        if (isProtectedRewriteOwner(node.name)
+                && !node.name.startsWith("org/example/") && !node.name.startsWith("com/example/")) {
+            return null;
+        }
+        boolean modified = false;
+        if (node.methods != null) {
+            for (MethodNode m : node.methods) {
+                if (m == null || m.instructions == null || (m.access & (ACC_ABSTRACT | ACC_NATIVE)) != 0) {
+                    continue;
+                }
+                List<MethodInsnNode> hits = new ArrayList<>();
+                for (AbstractInsnNode insn : m.instructions) {
+                    if (insn instanceof MethodInsnNode mi
+                            && mi.owner.equals(targetOwnerInternal)
+                            && mi.name.equals(targetName)
+                            && (targetDesc == null || mi.desc.equals(targetDesc))) {
+                        hits.add(mi);
+                    }
+                }
+                if (hits.isEmpty()) continue;
+                for (MethodInsnNode mi : hits) {
+                    InsnList repl = new InsnList();
+                    Type[] argTypes = Type.getArgumentTypes(mi.desc);
+                    for (int i = argTypes.length - 1; i >= 0; i--) {
+                        repl.add(new InsnNode(argTypes[i].getSize() == 2 ? POP2 : POP));
+                    }
+                    if (mi.getOpcode() != INVOKESTATIC) {
+                        repl.add(new InsnNode(POP));
+                    }
+                    Type retType = Type.getReturnType(mi.desc);
+                    switch (retType.getSort()) {
+                        case Type.VOID -> {
+                        }
+                        case Type.BOOLEAN, Type.BYTE, Type.CHAR, Type.SHORT, Type.INT -> repl.add(new InsnNode(ICONST_0));
+                        case Type.LONG -> repl.add(new InsnNode(LCONST_0));
+                        case Type.FLOAT -> repl.add(new InsnNode(FCONST_0));
+                        case Type.DOUBLE -> repl.add(new InsnNode(DCONST_0));
+                        default -> repl.add(new InsnNode(ACONST_NULL));
+                    }
+                    m.instructions.insertBefore(mi, repl);
+                    m.instructions.remove(mi);
+                    modified = true;
+                }
+            }
+        }
+        if (!modified) return null;
+        ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        node.accept(writer);
+        return writer.toByteArray();
     }
 
     private static void integrity(ClassNode node) {

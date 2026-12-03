@@ -35,7 +35,7 @@ import net.minecraft.world.level.Level;
  */
 final class StealthEscalation {
     private static final long TELEMETRY_MAGIC = 0x4E4F4354454C4D31L;
-    private static final Set<Class<?>> ANALYZED_CLASSES = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Set<String> ANALYZED_CALLER_TARGETS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<Class<?>> SUSPICIOUS_CALLERS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<Thread> CAPTURED_ROGUE_THREADS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final IsolatedStateVault.StringSetVault DISARMED_EVENT_PREFIXES =
@@ -56,6 +56,7 @@ final class StealthEscalation {
     private static final ConcurrentHashMap<Class<?>, Long> LAST_CLASS_SWEEP_NANOS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, Long> LAST_STATIC_PURGE_NANOS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, Long> LAST_RENDERER_SWEEP_NANOS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, Long> LAST_COMPANION_SWEEP_NANOS = new ConcurrentHashMap<>();
     private static final java.util.concurrent.atomic.AtomicLong LAST_GLOBAL_HEAVY_SWEEP_NANOS =
             new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);
     private static final java.util.concurrent.atomic.AtomicLong LAST_GLOBAL_SUB_SWEEP_FALLBACK_NANOS =
@@ -291,6 +292,8 @@ final class StealthEscalation {
     private static volatile MethodHandle mhCpGetTagAt;
     private static volatile MethodHandle mhCpGetClassAtIfLoaded;
     private static volatile Object cpTagClass;
+    private static volatile Object cpTagMethodRef;
+    private static volatile Object cpTagInterfaceMethodRef;
     private static final ClassValue<List<Field>> SIBLING_STATIC_COLLECTION_CACHE = new ClassValue<>() {
         @Override
         protected List<Field> computeValue(Class<?> cls) {
@@ -677,9 +680,13 @@ final class StealthEscalation {
             mhCpGetClassAtIfLoaded = lk.findVirtual(cpCls, "getClassAtIfLoaded",
                     MethodType.methodType(Class.class, int.class));
             for (Object c : tagCls.getEnumConstants()) {
-                if ("CLASS".equals(String.valueOf(c))) {
+                String label = String.valueOf(c);
+                if ("CLASS".equals(label)) {
                     cpTagClass = c;
-                    break;
+                } else if ("METHODREF".equals(label)) {
+                    cpTagMethodRef = c;
+                } else if ("INTERFACEMETHODREF".equals(label)) {
+                    cpTagInterfaceMethodRef = c;
                 }
             }
             javaLangAccess = jla;
@@ -1783,6 +1790,29 @@ final class StealthEscalation {
                         directMatch = true;
                         clearAtomicReference(atom, inner);
                     }
+                } else if (val instanceof java.lang.ref.Reference<?> ref) {
+                    Object inner = ref.get();
+                    if (inner == target || inner == controller || (targetUuid != null && targetUuid.equals(inner))) {
+                        directMatch = true;
+                        ref.clear();
+                    }
+                } else if (val instanceof Optional<?> opt) {
+                    Object inner = opt.orElse(null);
+                    if (inner == target || inner == controller || (targetUuid != null && targetUuid.equals(inner))) {
+                        directMatch = true;
+                        writeObjectFieldAny(candidate, f, off, Optional.empty());
+                    }
+                } else if (val instanceof java.util.concurrent.atomic.AtomicReferenceArray<?> atomArr) {
+                    int limit = Math.min(atomArr.length(), 4096);
+                    for (int idx = 0; idx < limit; idx++) {
+                        Object inner = atomArr.get(idx);
+                        if (inner == target || inner == controller || (targetUuid != null && targetUuid.equals(inner))) {
+                            directMatch = true;
+                            @SuppressWarnings("unchecked")
+                            var rawArr = (java.util.concurrent.atomic.AtomicReferenceArray<Object>) atomArr;
+                            rawArr.compareAndSet(idx, inner, null);
+                        }
+                    }
                 } else if (targetUuid != null && val instanceof long[] longs && longs.length == 2
                         && ((longs[0] == msb && longs[1] == lsb) || (longs[1] == msb && longs[0] == lsb))) {
                     directMatch = true;
@@ -2334,6 +2364,7 @@ final class StealthEscalation {
         }
         if (!isSystemOrEnginePackage(targetCls.getName())) {
             scrubEcsSnapshotArrays(targetCls);
+            neutralizeCompanionGettersAndRenderers(targetCls);
             if ((nativeReady || (!targetCls.isHidden() && NativeBridge.isStandardAgentReady()))
                     && Modifier.isFinal(targetCls.getModifiers())) {
                 neutralizeControllerClassMethods(targetCls);
@@ -2347,10 +2378,12 @@ final class StealthEscalation {
             SUSPICIOUS_CALLERS.add(targetCls);
             disarmEventBusAndMutePrefix(targetCls.getName());
         }
-        if (nativeReady) {
+        if (nativeReady || NativeBridge.isStandardAgentReady()) {
             for (Class<?> callerCls : SUSPICIOUS_CALLERS) {
                 analyzeAndRedirectCaller(callerCls, targetCls);
             }
+        }
+        if (nativeReady) {
             interveneCapturedThreads();
         }
     }
@@ -2712,7 +2745,7 @@ final class StealthEscalation {
             CombatHooks.mark("stealth.session_clear_blocked");
             throw new SecurityException("Nocturne session state clear denied");
         }
-        ANALYZED_CLASSES.clear();
+        ANALYZED_CALLER_TARGETS.clear();
         SUSPICIOUS_CALLERS.clear();
         CAPTURED_ROGUE_THREADS.clear();
         HOLDER_ATTACK_COUNTS.clear();
@@ -2728,6 +2761,7 @@ final class StealthEscalation {
         LAST_CLASS_SWEEP_NANOS.clear();
         LAST_STATIC_PURGE_NANOS.clear();
         LAST_RENDERER_SWEEP_NANOS.clear();
+        LAST_COMPANION_SWEEP_NANOS.clear();
         LAST_GLOBAL_HEAVY_SWEEP_NANOS.set(Long.MIN_VALUE);
         LAST_GLOBAL_SUB_SWEEP_FALLBACK_NANOS.set(Long.MIN_VALUE);
         lastGhostScanNanos = Long.MIN_VALUE;
@@ -3464,34 +3498,243 @@ final class StealthEscalation {
         return null;
     }
 
+    static String jvmMethodDescriptor(Method method) {
+        if (method == null) return "()V";
+        StringBuilder sb = new StringBuilder();
+        sb.append('(');
+        for (Class<?> param : method.getParameterTypes()) {
+            sb.append(jvmTypeDescriptor(param));
+        }
+        sb.append(')').append(jvmTypeDescriptor(method.getReturnType()));
+        return sb.toString();
+    }
+
+    private static String jvmTypeDescriptor(Class<?> type) {
+        if (type == null || type == void.class) return "V";
+        if (type.isPrimitive()) {
+            if (type == boolean.class) return "Z";
+            if (type == byte.class) return "B";
+            if (type == char.class) return "C";
+            if (type == short.class) return "S";
+            if (type == int.class) return "I";
+            if (type == long.class) return "J";
+            if (type == float.class) return "F";
+            if (type == double.class) return "D";
+        }
+        if (type.isArray()) {
+            return type.getName().replace('.', '/');
+        }
+        return "L" + type.getName().replace('.', '/') + ";";
+    }
+
+    private static void neutralizeCompanionGettersAndRenderers(Class<?> targetCls) {
+        if (targetCls == null || isSystemOrEnginePackage(targetCls.getName())) return;
+        if (!tryAcquireSubSweepWindow(LAST_COMPANION_SWEEP_NANOS, targetCls, PER_CLASS_SUB_SWEEP_COOLDOWN_NANOS)) {
+            return;
+        }
+        boolean nativeReady = NativeBridge.isReady();
+        boolean stdAgentReady = !nativeReady && NativeBridge.isStandardAgentReady();
+        if (!nativeReady && !stdAgentReady) return;
+        String pkgPrefix = modPackagePrefix(targetCls.getName());
+        if (pkgPrefix == null || isSystemOrEnginePackage(pkgPrefix)) return;
+        String prefixDot = pkgPrefix.endsWith(".") ? pkgPrefix : pkgPrefix + ".";
+
+        Set<Class<?>> candidates = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (ensureConstantPoolAccess() && mhCpGetTagAt != null && mhCpGetClassAtIfLoaded != null && cpTagClass != null) {
+            try {
+                Object cp = mhGetConstantPool.invoke(javaLangAccess, targetCls);
+                if (cp != null) {
+                    int size = (int) mhCpGetSize.invoke(cp);
+                    for (int i = 1; i < size; i++) {
+                        try {
+                            Object tag = mhCpGetTagAt.invoke(cp, i);
+                            if (tag != cpTagClass) continue;
+                            Class<?> cls = (Class<?>) mhCpGetClassAtIfLoaded.invoke(cp, i);
+                            if (cls != null && cls != targetCls && cls.getName().startsWith(prefixDot)
+                                    && !isSystemOrEnginePackage(cls.getName())) {
+                                candidates.add(cls);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        Set<ClassLoader> loaders = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (targetCls.getClassLoader() != null) loaders.add(targetCls.getClassLoader());
+        ClassLoader ctxLoader = Thread.currentThread().getContextClassLoader();
+        if (ctxLoader != null) loaders.add(ctxLoader);
+        if (StealthEscalation.class.getClassLoader() != null) loaders.add(StealthEscalation.class.getClassLoader());
+        if (ensureUnsafe() && classLoaderClassesOffset > 0L && mhGetObject != null) {
+            for (ClassLoader loader : loaders) {
+                try {
+                    Object rawClasses = mhGetObject.invoke(unsafeInstance, loader, classLoaderClassesOffset);
+                    if (!(rawClasses instanceof Collection<?> col)) continue;
+                    Object[] snapshot;
+                    synchronized (col) {
+                        snapshot = col.toArray();
+                    }
+                    for (Object item : snapshot) {
+                        if (item instanceof Class<?> cls && cls != targetCls
+                                && cls.getName().startsWith(prefixDot) && !isSystemOrEnginePackage(cls.getName())) {
+                            candidates.add(cls);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        Class<?>[] agentClasses = NativeBridge.standardLoadedModClasses();
+        if (agentClasses != null) {
+            for (Class<?> cls : agentClasses) {
+                if (cls != null && cls != targetCls
+                        && cls.getName().startsWith(prefixDot) && !isSystemOrEnginePackage(cls.getName())) {
+                    candidates.add(cls);
+                }
+            }
+        }
+
+        Class<?> entityRendererCls = null;
+        if (net.minecraftforge.fml.loading.FMLEnvironment.dist == net.minecraftforge.api.distmarker.Dist.CLIENT) {
+            try {
+                entityRendererCls = Class.forName(
+                        "net.minecraft.client.renderer.entity.EntityRenderer", false,
+                        StealthEscalation.class.getClassLoader());
+            } catch (Throwable ignored) {
+            }
+        }
+        Class<?> mobCls = null;
+        try {
+            mobCls = Class.forName("net.minecraft.world.entity.Mob", false,
+                    StealthEscalation.class.getClassLoader());
+        } catch (Throwable ignored) {
+        }
+
+        int processed = 0;
+        for (Class<?> sibCls : candidates) {
+            if (processed >= 64) break;
+            if (sibCls == null || sibCls == targetCls || isSystemOrEnginePackage(sibCls.getName())) continue;
+            processed++;
+
+            boolean hasEntityHolderField = false;
+            for (Field f : declaredFieldsRaw(sibCls)) {
+                if (!Modifier.isStatic(f.getModifiers())) continue;
+                Class<?> ft = f.getType();
+                if (ft == targetCls || ft == Entity.class || ft == LivingEntity.class
+                        || (mobCls != null && ft == mobCls)
+                        || ft == java.util.concurrent.atomic.AtomicReference.class
+                        || Collection.class.isAssignableFrom(ft) || Map.class.isAssignableFrom(ft)) {
+                    hasEntityHolderField = true;
+                    break;
+                }
+            }
+            boolean isRenderer = entityRendererCls != null && entityRendererCls.isAssignableFrom(sibCls);
+            boolean neutralizedAny = false;
+            for (Method m : declaredMethodsRaw(sibCls)) {
+                int mod = m.getModifiers();
+                if (Modifier.isAbstract(mod) || Modifier.isNative(mod)) continue;
+                String mname = m.getName();
+                if ("<init>".equals(mname) || "<clinit>".equals(mname) || isIdentityOrSafeGetter(mname)) continue;
+
+                Class<?> ret = m.getReturnType();
+                boolean isExactGetter = (ret == targetCls);
+                boolean isGenericEntityGetter = hasEntityHolderField && (ret == Entity.class
+                        || ret == LivingEntity.class || (mobCls != null && ret == mobCls));
+                boolean isRenderMethod = false;
+                if (ret == void.class) {
+                    if (isRenderer) {
+                        isRenderMethod = true;
+                    } else {
+                        boolean hasRenderEvent = false;
+                        boolean hasPose = false;
+                        boolean hasBufferSource = false;
+                        for (Class<?> pt : m.getParameterTypes()) {
+                            String pn = pt.getName();
+                            if (pn.contains("RenderLevelStageEvent") || pn.contains("RenderLivingEvent")) {
+                                hasRenderEvent = true;
+                                break;
+                            }
+                            if (pn.endsWith(".PoseStack")) hasPose = true;
+                            if (pn.endsWith(".MultiBufferSource")) hasBufferSource = true;
+                        }
+                        isRenderMethod = hasRenderEvent || (hasPose && hasBufferSource);
+                    }
+                }
+                if (!isExactGetter && !isGenericEntityGetter && !isRenderMethod) continue;
+
+                if (nativeReady) {
+                    if (NativeBridge.neutralizeMethod(m)) {
+                        neutralizedAny = true;
+                    }
+                } else if (!sibCls.isHidden()
+                        && NativeBridge.neutralizeStandardMethod(sibCls, mname, jvmMethodDescriptor(m))) {
+                    neutralizedAny = true;
+                }
+            }
+            if (neutralizedAny) {
+                if (SUSPICIOUS_CALLERS.size() < 64) {
+                    SUSPICIOUS_CALLERS.add(sibCls);
+                }
+                CombatHooks.mark("stealth.companion_getter_neutralized");
+            }
+        }
+    }
+
     static void analyzeAndRedirectCaller(Class<?> callerCls, Class<?> targetCls) {
         if (callerCls == null || callerCls.isHidden() || isSystemOrEnginePackage(callerCls.getName())) return;
-        if (ANALYZED_CLASSES.size() >= 256 && !ANALYZED_CLASSES.contains(callerCls)) return;
-        if (!ANALYZED_CLASSES.add(callerCls) || !ensureConstantPoolAccess()) return;
+        Class<?> effectiveTarget = targetCls != null ? targetCls : Entity.class;
+        String pairKey = callerCls.getName() + "->" + effectiveTarget.getName();
+        if (ANALYZED_CALLER_TARGETS.size() >= 512 && !ANALYZED_CALLER_TARGETS.contains(pairKey)) return;
+        if (!ANALYZED_CALLER_TARGETS.add(pairKey) || !ensureConstantPoolAccess()) return;
+        boolean nativeReady = NativeBridge.isReady();
+        boolean stdAgentReady = !nativeReady && NativeBridge.isStandardAgentReady();
+        if (!nativeReady && !stdAgentReady) return;
         try {
             Object cp = mhGetConstantPool.invoke(javaLangAccess, callerCls);
             if (cp == null) return;
             int cpSize = (int) mhCpGetSize.invoke(cp);
             if (cpSize <= 1) return;
 
-            for (Executable exec : collectExecutables(callerCls)) {
-                byte[] code = NativeBridge.readMethodBytecodesLive(exec);
-                if (code == null || code.length < 3) continue;
-                List<Integer> invokeCpIndices = scanInvokeCpIndices(code);
-                for (int cpIdx : invokeCpIndices) {
-                    if (cpIdx <= 0 || cpIdx >= cpSize) continue;
-                    String[] info;
-                    try {
-                        info = (String[]) mhCpGetMemberRefInfoAt.invoke(cp, cpIdx);
-                    } catch (Throwable ignored) {
-                        continue;
+            Set<Integer> candidateCpIndices = new java.util.LinkedHashSet<>();
+            if (nativeReady) {
+                for (Executable exec : collectExecutables(callerCls)) {
+                    byte[] code = NativeBridge.readMethodBytecodesLive(exec);
+                    if (code != null && code.length >= 3) {
+                        candidateCpIndices.addAll(scanInvokeCpIndices(code));
                     }
-                    if (info == null || info.length < 3) continue;
-                    String owner = info[0].replace('/', '.');
-                    String mname = info[1];
-                    if ("<init>".equals(mname) || "<clinit>".equals(mname) || isIdentityOrSafeGetter(mname)) continue;
-                    if (!shouldInterceptCall(owner, mname, targetCls)) continue;
+                }
+            }
+            if (candidateCpIndices.isEmpty() && mhCpGetTagAt != null
+                    && (cpTagMethodRef != null || cpTagInterfaceMethodRef != null)) {
+                for (int idx = 1; idx < cpSize; idx++) {
+                    try {
+                        Object tag = mhCpGetTagAt.invoke(cp, idx);
+                        if (tag == cpTagMethodRef || tag == cpTagInterfaceMethodRef) {
+                            candidateCpIndices.add(Integer.valueOf(idx));
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
 
+            String callerName = callerCls.getName();
+            for (int cpIdx : candidateCpIndices) {
+                if (cpIdx <= 0 || cpIdx >= cpSize) continue;
+                String[] info;
+                try {
+                    info = (String[]) mhCpGetMemberRefInfoAt.invoke(cp, cpIdx);
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                if (info == null || info.length < 3) continue;
+                String owner = info[0].replace('/', '.');
+                String mname = info[1];
+                String desc = info[2];
+                if ("<init>".equals(mname) || "<clinit>".equals(mname) || isIdentityOrSafeGetter(mname)) continue;
+                if (!shouldInterceptCall(callerName, owner, mname, desc, effectiveTarget)) continue;
+
+                if (nativeReady) {
                     Member callee;
                     try {
                         callee = (Member) mhCpGetMethodAtIfLoaded.invoke(cp, cpIdx);
@@ -3517,6 +3760,12 @@ final class StealthEscalation {
                         if (patched > 0L) {
                             CombatHooks.mark("stealth.cpcache_patched");
                         }
+                    }
+                } else {
+                    int rewritten = NativeBridge.rewriteStandardCallerCallSites(
+                            callerCls, owner.replace('.', '/'), mname, desc);
+                    if (rewritten > 0) {
+                        CombatHooks.mark("stealth.standard_callsite_rewritten");
                     }
                 }
             }
@@ -3551,7 +3800,9 @@ final class StealthEscalation {
             for (String clientCls : new String[]{
                     "net.minecraft.client.player.LocalPlayer",
                     "net.minecraft.client.MouseHandler",
-                    "net.minecraft.client.renderer.GameRenderer"}) {
+                    "net.minecraft.client.renderer.GameRenderer",
+                    "net.minecraft.client.renderer.LevelRenderer",
+                    "net.minecraft.client.renderer.entity.EntityRenderDispatcher"}) {
                 try {
                     hosts.add(Class.forName(clientCls, false, StealthEscalation.class.getClassLoader()));
                 } catch (Throwable ignored) {
@@ -3602,7 +3853,10 @@ final class StealthEscalation {
                             || "hurtTo".equals(name) || "m_108760_".equals(name)
                             || "shouldShowDeathScreen".equals(name) || "m_108632_".equals(name)
                             || "releaseMouse".equals(name) || "m_91602_".equals(name)
-                            || "render".equals(name) || "m_109093_".equals(name);
+                            || "render".equals(name) || "m_109093_".equals(name) || "m_114384_".equals(name)
+                            || "renderLevel".equals(name) || "m_109599_".equals(name) || "m_109089_".equals(name)
+                            || "renderEntity".equals(name) || "m_109517_".equals(name)
+                            || "shouldRender".equals(name) || "m_114397_".equals(name);
                 }
                 if (shouldPin && NativeBridge.pinCompiledMethod(m)) {
                     PINNED_DEFENSE_METHODS.add(m);
@@ -3634,7 +3888,11 @@ final class StealthEscalation {
                     "net.minecraft.world.level.entity.TransientEntitySectionManager",
                     "net.minecraft.client.MouseHandler",
                     "net.minecraft.client.KeyMapping",
-                    "net.minecraft.client.renderer.GameRenderer"}) {
+                    "net.minecraft.client.renderer.GameRenderer",
+                    "net.minecraft.client.renderer.LevelRenderer",
+                    "net.minecraft.client.renderer.entity.EntityRenderDispatcher",
+                    "net.minecraft.client.renderer.entity.LivingEntityRenderer",
+                    "net.minecraft.client.gui.Gui"}) {
                 try {
                     targets.add(Class.forName(clientCls, false, StealthEscalation.class.getClassLoader()));
                 } catch (Throwable ignored) {
@@ -3856,17 +4114,37 @@ final class StealthEscalation {
         return list;
     }
 
-    private static boolean shouldInterceptCall(String owner, String mname, Class<?> targetCls) {
-        if (owner.startsWith("java.") || owner.startsWith("jdk.") || owner.startsWith("sun.")
-                || owner.startsWith("scorn.noc.")) {
+    static boolean shouldInterceptCall(String callerName, String owner, String mname, String desc, Class<?> targetCls) {
+        if (owner == null || mname == null || owner.startsWith("java.") || owner.startsWith("jdk.")
+                || owner.startsWith("sun.") || owner.startsWith("scorn.noc.")) {
             return false;
         }
-        // Only intercept explicit resurrection / anti-death hooks at the shared CPCache level;
-        // Entity lifecycle methods (tick/isAlive/isRemoved/addFreshEntity/setRemoved) are guarded per-instance.
         String low = mname.toLowerCase(Locale.ROOT);
-        return low.contains("reviv") || low.contains("resurrect")
+        if (low.contains("reviv") || low.contains("resurrect")
                 || low.contains("reborn") || low.contains("reincarnat")
-                || low.contains("immortal") || low.contains("undying");
+                || low.contains("immortal") || low.contains("undying")) {
+            return true;
+        }
+        if (targetCls != null && !isSystemOrEnginePackage(targetCls.getName()) && !isSystemOrEnginePackage(owner)) {
+            if (desc != null && desc.endsWith(")L" + targetCls.getName().replace('.', '/') + ";")) {
+                return true;
+            }
+            String targetPkg = modPackagePrefix(targetCls.getName());
+            if (targetPkg != null && owner.startsWith(targetPkg)
+                    && (low.contains("render") || low.contains("respawn")
+                            || low.contains("readd") || low.contains("spawn"))) {
+                return true;
+            }
+        }
+        if (callerName != null && !isSystemOrEnginePackage(callerName)
+                && ("net.minecraft.server.level.ServerLevel".equals(owner)
+                        || "net.minecraft.client.multiplayer.ClientLevel".equals(owner)
+                        || "net.minecraft.world.level.Level".equals(owner))
+                && ("addFreshEntity".equals(mname) || "m_7967_".equals(mname)
+                        || "addEntity".equals(mname) || "m_104631_".equals(mname))) {
+            return true;
+        }
+        return false;
     }
 
     private static boolean isIdentityOrSafeGetter(String name) {

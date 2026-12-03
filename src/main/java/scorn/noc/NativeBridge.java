@@ -895,4 +895,8 @@ final class NativeBridge {
     static void auditStandardNativeSurface(boolean allowHeal) {
         // Standard-only; NoArg audits ntdll/syscalls/env in win_guard.cpp & direct_syscall.cpp.
     }
+
+    static int rewriteStandardCallerCallSites(Class<?> callerCls, String ownerInternal, String name, String desc) {
+        return 0;
+    }
 }

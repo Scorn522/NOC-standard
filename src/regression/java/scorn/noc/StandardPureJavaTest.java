@@ -228,6 +228,7 @@ public final class StandardPureJavaTest {
         testBatchTwoHardeningFixes();
         testPureJavaDefenseUpgrades();
         testRedTeamHardeningFixes();
+        testRound4OffenseDefenseUpgrades();
         System.out.println("verifyStandard: ALL PASSED");
     }
 
@@ -2182,5 +2183,263 @@ public final class StandardPureJavaTest {
         }
         cw.visitEnd();
         return cw.toByteArray();
+    }
+
+    private static void testRound4OffenseDefenseUpgrades() throws Throwable {
+        // 1. Verify NocTransformer.rewriteCallerCallSites strips static + virtual invokes with wide args cleanly.
+        ClassWriter targetCw = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
+        String targetInternal = "com/example/r4/TargetApi";
+        targetCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, targetInternal, null, "java/lang/Object", null);
+        targetCw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "CALLS", "I", null, 0).visitEnd();
+        MethodVisitor tInit = targetCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        tInit.visitCode();
+        tInit.visitVarInsn(Opcodes.ALOAD, 0);
+        tInit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        tInit.visitInsn(Opcodes.RETURN);
+        tInit.visitMaxs(0, 0);
+        tInit.visitEnd();
+
+        MethodVisitor mStaticInt = targetCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "secretInt", "(DJ)I", null, null);
+        mStaticInt.visitCode();
+        mStaticInt.visitFieldInsn(Opcodes.GETSTATIC, targetInternal, "CALLS", "I");
+        mStaticInt.visitInsn(Opcodes.ICONST_1);
+        mStaticInt.visitInsn(Opcodes.IADD);
+        mStaticInt.visitFieldInsn(Opcodes.PUTSTATIC, targetInternal, "CALLS", "I");
+        mStaticInt.visitIntInsn(Opcodes.BIPUSH, 42);
+        mStaticInt.visitInsn(Opcodes.IRETURN);
+        mStaticInt.visitMaxs(0, 0);
+        mStaticInt.visitEnd();
+
+        MethodVisitor mVirtLong = targetCw.visitMethod(Opcodes.ACC_PUBLIC, "virtLong", "(I)J", null, null);
+        mVirtLong.visitCode();
+        mVirtLong.visitFieldInsn(Opcodes.GETSTATIC, targetInternal, "CALLS", "I");
+        mVirtLong.visitInsn(Opcodes.ICONST_1);
+        mVirtLong.visitInsn(Opcodes.IADD);
+        mVirtLong.visitFieldInsn(Opcodes.PUTSTATIC, targetInternal, "CALLS", "I");
+        mVirtLong.visitLdcInsn(99L);
+        mVirtLong.visitInsn(Opcodes.LRETURN);
+        mVirtLong.visitMaxs(0, 0);
+        mVirtLong.visitEnd();
+
+        MethodVisitor mVirtStr = targetCw.visitMethod(Opcodes.ACC_PUBLIC, "virtStr", "()Ljava/lang/String;", null, null);
+        mVirtStr.visitCode();
+        mVirtStr.visitFieldInsn(Opcodes.GETSTATIC, targetInternal, "CALLS", "I");
+        mVirtStr.visitInsn(Opcodes.ICONST_1);
+        mVirtStr.visitInsn(Opcodes.IADD);
+        mVirtStr.visitFieldInsn(Opcodes.PUTSTATIC, targetInternal, "CALLS", "I");
+        mVirtStr.visitLdcInsn("ok");
+        mVirtStr.visitInsn(Opcodes.ARETURN);
+        mVirtStr.visitMaxs(0, 0);
+        mVirtStr.visitEnd();
+
+        MethodVisitor mVirtVoid = targetCw.visitMethod(Opcodes.ACC_PUBLIC, "virtVoid", "(F)V", null, null);
+        mVirtVoid.visitCode();
+        mVirtVoid.visitFieldInsn(Opcodes.GETSTATIC, targetInternal, "CALLS", "I");
+        mVirtVoid.visitInsn(Opcodes.ICONST_1);
+        mVirtVoid.visitInsn(Opcodes.IADD);
+        mVirtVoid.visitFieldInsn(Opcodes.PUTSTATIC, targetInternal, "CALLS", "I");
+        mVirtVoid.visitInsn(Opcodes.RETURN);
+        mVirtVoid.visitMaxs(0, 0);
+        mVirtVoid.visitEnd();
+        targetCw.visitEnd();
+
+        ClassWriter callerCw = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
+        String callerInternal = "com/example/r4/CallerProbe";
+        callerCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, callerInternal, null, "java/lang/Object", null);
+        MethodVisitor cInit = callerCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        cInit.visitCode();
+        cInit.visitVarInsn(Opcodes.ALOAD, 0);
+        cInit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        cInit.visitInsn(Opcodes.RETURN);
+        cInit.visitMaxs(0, 0);
+        cInit.visitEnd();
+
+        MethodVisitor runInt = callerCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "runInt", "()I", null, null);
+        runInt.visitCode();
+        runInt.visitInsn(Opcodes.DCONST_1);
+        runInt.visitInsn(Opcodes.LCONST_1);
+        runInt.visitMethodInsn(Opcodes.INVOKESTATIC, targetInternal, "secretInt", "(DJ)I", false);
+        runInt.visitInsn(Opcodes.IRETURN);
+        runInt.visitMaxs(0, 0);
+        runInt.visitEnd();
+
+        MethodVisitor runLong = callerCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "runLong", "()J", null, null);
+        runLong.visitCode();
+        runLong.visitTypeInsn(Opcodes.NEW, targetInternal);
+        runLong.visitInsn(Opcodes.DUP);
+        runLong.visitMethodInsn(Opcodes.INVOKESPECIAL, targetInternal, "<init>", "()V", false);
+        runLong.visitIntInsn(Opcodes.BIPUSH, 7);
+        runLong.visitMethodInsn(Opcodes.INVOKEVIRTUAL, targetInternal, "virtLong", "(I)J", false);
+        runLong.visitInsn(Opcodes.LRETURN);
+        runLong.visitMaxs(0, 0);
+        runLong.visitEnd();
+
+        MethodVisitor runStr = callerCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "runStr", "()Ljava/lang/String;", null, null);
+        runStr.visitCode();
+        runStr.visitTypeInsn(Opcodes.NEW, targetInternal);
+        runStr.visitInsn(Opcodes.DUP);
+        runStr.visitMethodInsn(Opcodes.INVOKESPECIAL, targetInternal, "<init>", "()V", false);
+        runStr.visitMethodInsn(Opcodes.INVOKEVIRTUAL, targetInternal, "virtStr", "()Ljava/lang/String;", false);
+        runStr.visitInsn(Opcodes.ARETURN);
+        runStr.visitMaxs(0, 0);
+        runStr.visitEnd();
+
+        MethodVisitor runVoid = callerCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "runVoid", "()V", null, null);
+        runVoid.visitCode();
+        runVoid.visitTypeInsn(Opcodes.NEW, targetInternal);
+        runVoid.visitInsn(Opcodes.DUP);
+        runVoid.visitMethodInsn(Opcodes.INVOKESPECIAL, targetInternal, "<init>", "()V", false);
+        runVoid.visitInsn(Opcodes.FCONST_1);
+        runVoid.visitMethodInsn(Opcodes.INVOKEVIRTUAL, targetInternal, "virtVoid", "(F)V", false);
+        runVoid.visitInsn(Opcodes.RETURN);
+        runVoid.visitMaxs(0, 0);
+        runVoid.visitEnd();
+        callerCw.visitEnd();
+
+        byte[] rewrittenCaller = (byte[]) invokeTransformer("rewriteCallerCallSites",
+                new Class<?>[]{byte[].class, String.class, String.class, String.class},
+                callerCw.toByteArray(), targetInternal, "secretInt", "(DJ)I");
+        check(rewrittenCaller != null, "rewriteCallerCallSites must rewrite static int call");
+        rewrittenCaller = (byte[]) invokeTransformer("rewriteCallerCallSites",
+                new Class<?>[]{byte[].class, String.class, String.class, String.class},
+                rewrittenCaller, targetInternal, "virtLong", "(I)J");
+        check(rewrittenCaller != null, "rewriteCallerCallSites must rewrite virtual long call");
+        rewrittenCaller = (byte[]) invokeTransformer("rewriteCallerCallSites",
+                new Class<?>[]{byte[].class, String.class, String.class, String.class},
+                rewrittenCaller, targetInternal, "virtStr", "()Ljava/lang/String;");
+        check(rewrittenCaller != null, "rewriteCallerCallSites must rewrite virtual String call");
+        rewrittenCaller = (byte[]) invokeTransformer("rewriteCallerCallSites",
+                new Class<?>[]{byte[].class, String.class, String.class, String.class},
+                rewrittenCaller, targetInternal, "virtVoid", "(F)V");
+        check(rewrittenCaller != null, "rewriteCallerCallSites must rewrite virtual void call");
+
+        final byte[] finalTargetBytes = targetCw.toByteArray();
+        final byte[] finalCallerBytes = rewrittenCaller;
+        ClassLoader memLoader = new ClassLoader(StandardPureJavaTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if ("com.example.r4.TargetApi".equals(name)) {
+                    return defineClass(name, finalTargetBytes, 0, finalTargetBytes.length);
+                }
+                if ("com.example.r4.CallerProbe".equals(name)) {
+                    return defineClass(name, finalCallerBytes, 0, finalCallerBytes.length);
+                }
+                return super.findClass(name);
+            }
+        };
+        Class<?> targetCls = Class.forName("com.example.r4.TargetApi", true, memLoader);
+        Class<?> callerCls = Class.forName("com.example.r4.CallerProbe", true, memLoader);
+        check(((Integer) callerCls.getMethod("runInt").invoke(null)).intValue() == 0,
+                "rewritten secretInt call must return 0");
+        check(((Long) callerCls.getMethod("runLong").invoke(null)).longValue() == 0L,
+                "rewritten virtLong call must return 0L");
+        check(callerCls.getMethod("runStr").invoke(null) == null,
+                "rewritten virtStr call must return null");
+        callerCls.getMethod("runVoid").invoke(null);
+        check(targetCls.getField("CALLS").getInt(null) == 0,
+                "rewritten caller must never invoke TargetApi methods");
+
+        // Protected vanilla/self owner refusal check
+        ClassWriter protCw = new ClassWriter(0);
+        protCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/client/Minecraft", null, "java/lang/Object", null);
+        protCw.visitEnd();
+        Object refused = invokeTransformer("rewriteCallerCallSites",
+                new Class<?>[]{byte[].class, String.class, String.class, String.class},
+                protCw.toByteArray(), targetInternal, "secretInt", "(DJ)I");
+        check(refused == null, "rewriteCallerCallSites must refuse protected net/minecraft/* classes");
+
+        // 2. Verify restoreStubbedCoreBodies restores callsite-redirected LevelRenderer and Gui bodies
+        ClassWriter baseRenderCw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        baseRenderCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/client/renderer/LevelRenderer", null, "java/lang/Object", null);
+        MethodVisitor br = baseRenderCw.visitMethod(Opcodes.ACC_PUBLIC, "renderLevel", "(I)V", null, null);
+        br.visitCode();
+        for (int k = 0; k < 10; k++) {
+            br.visitInsn(Opcodes.NOP);
+        }
+        br.visitMethodInsn(Opcodes.INVOKESTATIC, "com/example/CleanRenderMarker", "ran", "()V", false);
+        br.visitInsn(Opcodes.RETURN);
+        br.visitMaxs(0, 2);
+        br.visitEnd();
+        baseRenderCw.visitEnd();
+
+        ClassWriter hackedRenderCw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        hackedRenderCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/client/renderer/LevelRenderer", null, "java/lang/Object", null);
+        MethodVisitor hr = hackedRenderCw.visitMethod(Opcodes.ACC_PUBLIC, "renderLevel", "(I)V", null, null);
+        hr.visitCode();
+        hr.visitVarInsn(Opcodes.ILOAD, 1);
+        hr.visitMethodInsn(Opcodes.INVOKESTATIC, "com/example/hostile/RenderHijack", "instead", "(I)V", false);
+        hr.visitInsn(Opcodes.RETURN);
+        hr.visitMaxs(0, 2);
+        hr.visitEnd();
+        hackedRenderCw.visitEnd();
+
+        byte[] restoredRender = (byte[]) invokeTransformer("transform",
+                new Class<?>[]{String.class, byte[].class, boolean.class, byte[].class},
+                "net/minecraft/client/renderer/LevelRenderer", hackedRenderCw.toByteArray(), Boolean.TRUE, baseRenderCw.toByteArray());
+        Set<String> restoredRenderCalls = collectCalls(restoredRender, "renderLevel", "(I)V");
+        check(restoredRenderCalls.contains("com/example/CleanRenderMarker.ran()V"),
+                "callsite-redirected LevelRenderer.renderLevel must be restored from clean baseline: " + restoredRenderCalls);
+
+        // Verify disarmedInternalPrefixes triggers restoreStubbedCoreBodies even on larger callsite rewrites
+        @SuppressWarnings("unchecked")
+        Set<String> prevDisarmed = (Set<String>) System.getProperties().get("scorn.noc.disarmedInternalPrefixes");
+        try {
+            System.getProperties().put("scorn.noc.disarmedInternalPrefixes", Set.of("com/example/evilmod/"));
+            ClassWriter baseGuiCw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+            baseGuiCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/client/gui/Gui", null, "java/lang/Object", null);
+            MethodVisitor bg = baseGuiCw.visitMethod(Opcodes.ACC_PUBLIC, "render", "(I)V", null, null);
+            bg.visitCode();
+            bg.visitMethodInsn(Opcodes.INVOKESTATIC, "com/example/CleanGuiMarker", "draw", "()V", false);
+            bg.visitInsn(Opcodes.RETURN);
+            bg.visitMaxs(0, 2);
+            bg.visitEnd();
+            baseGuiCw.visitEnd();
+
+            ClassWriter hackedGuiCw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+            hackedGuiCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/client/gui/Gui", null, "java/lang/Object", null);
+            MethodVisitor hg = hackedGuiCw.visitMethod(Opcodes.ACC_PUBLIC, "render", "(I)V", null, null);
+            hg.visitCode();
+            for (int k = 0; k < 12; k++) {
+                hg.visitInsn(Opcodes.NOP);
+            }
+            hg.visitMethodInsn(Opcodes.INVOKESTATIC, "com/example/evilmod/GuiHook", "hijack", "()V", false);
+            hg.visitInsn(Opcodes.RETURN);
+            hg.visitMaxs(0, 2);
+            hg.visitEnd();
+            hackedGuiCw.visitEnd();
+
+            byte[] restoredGui = (byte[]) invokeTransformer("transform",
+                    new Class<?>[]{String.class, byte[].class, boolean.class, byte[].class},
+                    "net/minecraft/client/gui/Gui", hackedGuiCw.toByteArray(), Boolean.TRUE, baseGuiCw.toByteArray());
+            Set<String> restoredGuiCalls = collectCalls(restoredGui, "render", "(I)V");
+            check(restoredGuiCalls.contains("com/example/CleanGuiMarker.draw()V"),
+                    "Gui.render referencing disarmed prefix must be restored from clean baseline: " + restoredGuiCalls);
+        } finally {
+            if (prevDisarmed != null) {
+                System.getProperties().put("scorn.noc.disarmedInternalPrefixes", prevDisarmed);
+            } else {
+                System.getProperties().remove("scorn.noc.disarmedInternalPrefixes");
+            }
+        }
+
+        // 3. Verify StealthEscalation.jvmMethodDescriptor and StealthEscalation.shouldInterceptCall
+        Method descProbe = StandardPureJavaTest.class.getDeclaredMethod("collectCalls", byte[].class, String.class, String.class);
+        check("([BLjava/lang/String;Ljava/lang/String;)Ljava/util/Set;".equals(StealthEscalation.jvmMethodDescriptor(descProbe)),
+                "jvmMethodDescriptor must produce exact JVM descriptor");
+        check(StealthEscalation.shouldInterceptCall("com.example.mod.Tick", "com.example.mod.Helper", "m_a",
+                        "()Lcom/example/r4/TargetApi;", targetCls),
+                "shouldInterceptCall must match obfuscated getter returning third-party targetCls");
+        check(StealthEscalation.shouldInterceptCall("com.example.mod.Tick", "com.example.r4.Renderer", "renderCustom",
+                        "()V", targetCls),
+                "shouldInterceptCall must match same-package render helper call");
+        check(StealthEscalation.shouldInterceptCall("com.example.mod.Tick", "net.minecraft.server.level.ServerLevel",
+                        "addFreshEntity", "(Lnet/minecraft/world/entity/Entity;)Z", null),
+                "third-party caller invoking ServerLevel.addFreshEntity must be interceptable");
+        check(!StealthEscalation.shouldInterceptCall("net.minecraft.server.level.ServerLevel",
+                        "net.minecraft.world.entity.LivingEntity", "getHealth", "()F", null),
+                "vanilla caller invoking LivingEntity.getHealth must never be intercepted");
+        check(!StealthEscalation.shouldInterceptCall("com.example.mod.Tick",
+                        "scorn.noc.CombatHooks", "anything", "()V", null),
+                "scorn.noc.* must never be intercepted");
     }
 }

@@ -471,7 +471,7 @@ public final class ClientCombat {
         }
         if (NativeBridge.isReady()) {
             boolean wantGate = StealthEscalation.hasDisarmedPrefixes();
-            if (wantGate != glGateArmedSynced) {
+            if (wantGate != glGateArmedSynced || (wantGate && !NativeBridge.isGlRenderGateArmed())) {
                 glGateArmedSynced = wantGate;
                 NativeBridge.setGlRenderGateArmed(wantGate);
             }
