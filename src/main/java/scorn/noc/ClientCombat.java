@@ -59,7 +59,49 @@ public final class ClientCombat {
             InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_UNKNOWN, "key.categories.noc");
     private static final KeyMapping TOGGLE_ERASE_KEY = new KeyMapping("key.noc.toggle_erase",
             InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_UNKNOWN, "key.categories.noc");
+    private static final int MAX_REMOVED_UUIDS = 4096;
     private static final Set<UUID> REMOVED = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Object REMOVED_LOCK = new Object();
+    private static final java.util.LinkedHashSet<UUID> REMOVED_LRU = new java.util.LinkedHashSet<>();
+
+    static void recordRemovedUuid(UUID uuid) {
+        if (uuid == null) {
+            return;
+        }
+        synchronized (REMOVED_LOCK) {
+            REMOVED_LRU.remove(uuid);
+            REMOVED_LRU.add(uuid);
+            REMOVED.add(uuid);
+            while (REMOVED_LRU.size() > MAX_REMOVED_UUIDS) {
+                java.util.Iterator<UUID> it = REMOVED_LRU.iterator();
+                if (!it.hasNext()) {
+                    break;
+                }
+                UUID oldest = it.next();
+                it.remove();
+                REMOVED.remove(oldest);
+            }
+        }
+    }
+
+    static void clearRemovedUuids() {
+        synchronized (REMOVED_LOCK) {
+            REMOVED_LRU.clear();
+            REMOVED.clear();
+        }
+    }
+
+    static int removedSetSizeForTest() {
+        synchronized (REMOVED_LOCK) {
+            return REMOVED.size();
+        }
+    }
+
+    static int removedLruSizeForTest() {
+        synchronized (REMOVED_LOCK) {
+            return REMOVED_LRU.size();
+        }
+    }
     private static final java.util.Map<String, Long> SUPPRESSED_ANOMALOUS_TYPES = new ConcurrentHashMap<>();
     private static final long ANOMALOUS_RENDER_SUPPRESS_NANOS = 8_000_000_000L;
     private static ClientLevel currentLevel;
@@ -1161,9 +1203,7 @@ public final class ClientCombat {
             }
             String label = leftover.getName() != null ? leftover.getName().getString() : "";
             ClientIsolation.recordRemovedTarget(rawId, uuid, label);
-            if (uuid != null && REMOVED.size() < 4096) {
-                REMOVED.add(uuid);
-            }
+            recordRemovedUuid(uuid);
             forceClearClientEntity(level, leftover, rawId, uuid);
         }
         ClientIsolation.pruneActiveBossOverlay(mc);
@@ -1296,8 +1336,8 @@ public final class ClientCombat {
                 }
             }
         }
-        if (!(byId instanceof Player) && REMOVED.size() < 4096) {
-            REMOVED.add(message.uuid());
+        if (!(byId instanceof Player)) {
+            recordRemovedUuid(message.uuid());
         }
         if (!matchedEntities.isEmpty()) {
             boolean packetUuidCleared = false;
@@ -1311,12 +1351,8 @@ public final class ClientCombat {
                 }
                 UUID hitUuid = hitRawUuid != null ? hitRawUuid
                         : (hitVirtUuid != null ? hitVirtUuid : message.uuid());
-                if (hitRawUuid != null && REMOVED.size() < 4096) {
-                    REMOVED.add(hitRawUuid);
-                }
-                if (hitVirtUuid != null && REMOVED.size() < 4096) {
-                    REMOVED.add(hitVirtUuid);
-                }
+                recordRemovedUuid(hitRawUuid);
+                recordRemovedUuid(hitVirtUuid);
                 if (message.uuid().equals(hitRawUuid) || message.uuid().equals(hitVirtUuid)) {
                     packetUuidCleared = true;
                 }
@@ -1413,9 +1449,7 @@ public final class ClientCombat {
         for (Entity candidate : matches) {
             UUID rawUuid = StealthEscalation.rawEntityUuid(candidate);
             if (rawUuid == null) rawUuid = candidate.getUUID();
-            if (rawUuid != null && REMOVED.size() < 4096) {
-                REMOVED.add(rawUuid);
-            }
+            recordRemovedUuid(rawUuid);
             forceClearClientEntity(level, candidate, StealthEscalation.rawEntityId(candidate), rawUuid);
         }
     }
@@ -1439,9 +1473,7 @@ public final class ClientCombat {
         for (Entity candidate : matches) {
             UUID rawUuid = StealthEscalation.rawEntityUuid(candidate);
             if (rawUuid == null) rawUuid = candidate.getUUID();
-            if (rawUuid != null && REMOVED.size() < 4096) {
-                REMOVED.add(rawUuid);
-            }
+            recordRemovedUuid(rawUuid);
             forceClearClientEntity(mc.level, candidate, StealthEscalation.rawEntityId(candidate), rawUuid);
         }
     }
@@ -1482,7 +1514,7 @@ public final class ClientCombat {
             currentLevel = level;
             allowUserHideGui = false;
             lastLegitimateScreen = null;
-            REMOVED.clear();
+            clearRemovedUuids();
             SUPPRESSED_ANOMALOUS_TYPES.clear();
             ClientIsolation.clearSessionState();
         }

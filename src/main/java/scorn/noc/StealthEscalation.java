@@ -945,6 +945,9 @@ final class StealthEscalation {
         if (!table.containsKey(cls) && table.size() >= 512) {
             table.entrySet().removeIf(entry -> now - entry.getValue().longValue() >= cooldownNanos);
             if (table.size() >= 512) {
+                if (overflowFallback == null) {
+                    return true;
+                }
                 return tryAcquireAtomicWindow(overflowFallback, now,
                         Math.min(cooldownNanos, GLOBAL_HEAVY_SWEEP_COOLDOWN_NANOS));
             }
@@ -960,6 +963,10 @@ final class StealthEscalation {
         return acquired[0];
     }
 
+    static ConcurrentHashMap<Class<?>, Long> heavySweepTableForTest() {
+        return LAST_CLASS_SWEEP_NANOS;
+    }
+
     static boolean tryAcquireHeavySweepBudget(Class<?> targetCls) {
         long now = System.nanoTime();
         if (targetCls != null) {
@@ -973,7 +980,7 @@ final class StealthEscalation {
         }
         if (targetCls != null) {
             return tryAcquireClassWindow(LAST_CLASS_SWEEP_NANOS, targetCls, now,
-                    PER_CLASS_SWEEP_COOLDOWN_NANOS, LAST_GLOBAL_HEAVY_SWEEP_NANOS);
+                    PER_CLASS_SWEEP_COOLDOWN_NANOS, null);
         }
         return true;
     }
@@ -3168,6 +3175,10 @@ final class StealthEscalation {
         return DISARMED_PREFIX_EPOCH.get();
     }
 
+    static void mirrorDisarmedInternalPrefixForTest(String pkgPrefix) {
+        mirrorDisarmedInternalPrefix(pkgPrefix);
+    }
+
     private static void mirrorDisarmedInternalPrefix(String pkgPrefix) {
         if (pkgPrefix == null || pkgPrefix.isEmpty()) {
             return;
@@ -3646,6 +3657,44 @@ final class StealthEscalation {
         return digest;
     }
 
+    static boolean restoreDisarmedPrefixesFromMirror(String[] authoritativePrefixes) {
+        if (authoritativePrefixes == null || authoritativePrefixes.length == 0) {
+            System.getProperties().put(PROP_DISARMED_INTERNAL_PREFIXES, DISARMED_INTERNAL_PREFIXES_VIEW);
+            return false;
+        }
+        Set<String> authSet = new java.util.HashSet<>(authoritativePrefixes.length * 2);
+        List<String> missing = new ArrayList<>();
+        for (String prefix : authoritativePrefixes) {
+            if (prefix == null || prefix.isEmpty()) continue;
+            authSet.add(prefix);
+            if (!DISARMED_INTERNAL_PREFIXES.contains(prefix)) {
+                missing.add(prefix);
+            }
+        }
+        boolean changed = false;
+        if (!missing.isEmpty()) {
+            int need = (DISARMED_INTERNAL_PREFIXES.size() + missing.size()) - 256;
+            if (need > 0) {
+                var it = DISARMED_INTERNAL_PREFIXES.iterator();
+                while (need > 0 && it.hasNext()) {
+                    String existing = it.next();
+                    if (!authSet.contains(existing)) {
+                        it.remove();
+                        need--;
+                    }
+                }
+            }
+            for (String prefix : missing) {
+                changed |= DISARMED_INTERNAL_PREFIXES.add(prefix);
+            }
+        }
+        System.getProperties().put(PROP_DISARMED_INTERNAL_PREFIXES, DISARMED_INTERNAL_PREFIXES_VIEW);
+        if (changed) {
+            DISARMED_PREFIX_EPOCH.incrementAndGet();
+        }
+        return changed;
+    }
+
     static void syncAndVerifyNativeStateMirror() {
         if (!NativeBridge.isReady()) {
             return;
@@ -3679,18 +3728,7 @@ final class StealthEscalation {
                 || (nativeDisarmed > 0 && NativeBridge.nativeDisarmedDigest() != disarmedPrefixesXorDigest())
                 || System.getProperties().get(PROP_DISARMED_INTERNAL_PREFIXES) != DISARMED_INTERNAL_PREFIXES_VIEW;
         if (disarmedMismatch) {
-            String[] prefixes = NativeBridge.fetchNativeDisarmedPrefixes();
-            boolean changed = false;
-            if (prefixes != null) {
-                for (String prefix : prefixes) {
-                    if (prefix != null && !prefix.isEmpty() && DISARMED_INTERNAL_PREFIXES.size() < 256) {
-                        changed |= DISARMED_INTERNAL_PREFIXES.add(prefix);
-                    }
-                }
-            }
-            System.getProperties().put(PROP_DISARMED_INTERNAL_PREFIXES, DISARMED_INTERNAL_PREFIXES_VIEW);
-            if (changed) {
-                DISARMED_PREFIX_EPOCH.incrementAndGet();
+            if (restoreDisarmedPrefixesFromMirror(NativeBridge.fetchNativeDisarmedPrefixes())) {
                 CombatHooks.mark("stealth.native_state_restored");
             }
         }
