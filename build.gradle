@@ -19,9 +19,6 @@ java.toolchain.languageVersion = JavaLanguageVersion.of(17)
 
 sourceSets {
     service
-    serviceRt {
-        java.srcDir(layout.buildDirectory.dir('generated/service-rt/java'))
-    }
     regression {
         compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
         runtimeClasspath += sourceSets.main.output + sourceSets.main.runtimeClasspath
@@ -62,13 +59,6 @@ dependencies {
     serviceCompileOnly 'org.ow2.asm:asm-tree:9.9.1'
     serviceRuntimeOnly 'org.ow2.asm:asm:9.9.1'
     serviceCompileOnly 'org.slf4j:slf4j-api:2.0.1'
-    serviceRtCompileOnly('net.minecraftforge:fmlloader:1.20.1-47.4.23') { transitive = false }
-    serviceRtCompileOnly('net.minecraftforge:forgespi:7.0.1') { transitive = false }
-    serviceRtCompileOnly('cpw.mods:modlauncher:10.0.9') { transitive = false }
-    serviceRtCompileOnly('net.sf.jopt-simple:jopt-simple:5.0.4') { transitive = false }
-    serviceRtCompileOnly('cpw.mods:securejarhandler:2.1.10') { transitive = false }
-    serviceRtCompileOnly 'org.ow2.asm:asm-tree:9.9.1'
-    serviceRtCompileOnly 'org.slf4j:slf4j-api:2.0.1'
 }
 
 tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }

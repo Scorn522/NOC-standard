@@ -174,7 +174,7 @@ public final class EarlyBridge {
             }
             String[] protectedNames = new String[]{"EarlyBridge", "EarlyBridge$Endpoint", "NocTransformer",
                     "NocTransformer$SafeClassWriter", "LaunchPipelineReplay", "NocModLocator",
-                    "NocWindowProvider", "LaunchPipelineGuard",
+                    "LaunchPipelineGuard",
                     "LaunchPipelineGuard$IsolatedLaunchPlugin", "NativeEndpoint", "NocMemoryFs",
                     "NocMemoryFs$Provider", "NocMemoryFs$MemPath",
                     "NocMemoryFs$MemAttrs", "NocMemoryFs$MemChannel",
