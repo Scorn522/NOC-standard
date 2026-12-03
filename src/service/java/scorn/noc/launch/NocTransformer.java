@@ -420,8 +420,18 @@ final class NocTransformer implements Opcodes {
         if (firstLoad == null || firstLoad.length < 16) return;
         ClassNode baseline = new ClassNode();
         new ClassReader(firstLoad).accept(baseline, 0);
+        ClassLoader loader = Thread.currentThread().getContextClassLoader();
         for (MethodNode target : node.methods) {
             if (!targetMethods.contains(target.name)) continue;
+            MethodNode original = optionalMethod(baseline, target.name, target.name, target.desc);
+            if (original == null) {
+                if ((target.access & (ACC_STATIC | ACC_ABSTRACT | ACC_NATIVE)) == 0
+                        && !"<init>".equals(target.name) && !"<clinit>".equals(target.name)
+                        && !target.name.startsWith("noc$")) {
+                    LaunchPipelineReplay.delegateToInheritedSuper(node, target, loader);
+                }
+                continue;
+            }
             AbstractInsnNode first = opcode(target.instructions.getFirst(), true);
             if (first == null) continue;
             boolean stubbedVoid = first.getOpcode() == RETURN;
@@ -434,8 +444,6 @@ final class NocTransformer implements Opcodes {
                         || second.getOpcode() == FRETURN || second.getOpcode() == ARETURN);
             }
             if (!stubbedVoid && !stubbedConstRet) continue;
-            MethodNode original = optionalMethod(baseline, target.name, target.name, target.desc);
-            if (original == null) continue;
             target.instructions = original.instructions;
             target.tryCatchBlocks = original.tryCatchBlocks;
             target.localVariables = original.localVariables;
@@ -443,6 +451,7 @@ final class NocTransformer implements Opcodes {
             target.invisibleLocalVariableAnnotations = original.invisibleLocalVariableAnnotations;
             target.maxLocals = original.maxLocals;
             target.maxStack = original.maxStack;
+            PatchLedger.recordRestored(node.name, "core_stub_restore", null, null);
         }
     }
 

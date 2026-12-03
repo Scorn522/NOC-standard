@@ -466,6 +466,26 @@ public final class LaunchPipelineReplay {
         return modified;
     }
 
+    static boolean delegateToInheritedSuper(ClassNode owner, MethodNode target, ClassLoader loader) {
+        if (owner == null || target == null) return false;
+        if ((target.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE | Opcodes.ACC_STATIC)) != 0) return false;
+        if ("<init>".equals(target.name) || "<clinit>".equals(target.name) || target.name.startsWith("noc$")) {
+            return false;
+        }
+        MethodNode delegate = inheritedDelegate(loader, owner, target);
+        if (delegate == null) {
+            return false;
+        }
+        target.instructions.clear();
+        if (target.tryCatchBlocks != null) target.tryCatchBlocks.clear();
+        target.localVariables = null;
+        target.visibleLocalVariableAnnotations = null;
+        target.invisibleLocalVariableAnnotations = null;
+        target.instructions.add(delegate.instructions);
+        PatchLedger.recordRestored(owner.name, "injected_override_delegate", null, null);
+        return true;
+    }
+
     public static byte[] restoreAgainstBaseline(ClassLoader loader, byte[] runtimeBytes, byte[] baselineBytes) {
         if (runtimeBytes == null || baselineBytes == null || runtimeBytes.length < 16 || baselineBytes.length < 16) {
             return runtimeBytes;
