@@ -1277,43 +1277,47 @@ public final class ClientCombat {
             ClientIsolation.recordRemovedTarget(message.id(), message.uuid(), message.label(),
                     fallbackLabel, bossIds);
         }
-        Entity found = level.getEntity(message.id());
-        if (found == null || (!message.uuid().equals(StealthEscalation.rawEntityUuid(found))
-                && !message.uuid().equals(found.getUUID()))) {
+        Entity byId = level.getEntity(message.id());
+        java.util.List<Entity> matchedEntities = new java.util.ArrayList<>(4);
+        java.util.Set<Entity> seenMatched = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        if (matchesDualAnchor(byId, message.id(), message.uuid()) && seenMatched.add(byId)) {
+            matchedEntities.add(byId);
+        }
+        boolean bothAnchorsMatched = byId != null && !(byId instanceof Player)
+                && (message.uuid().equals(StealthEscalation.rawEntityUuid(byId))
+                        || message.uuid().equals(byId.getUUID()));
+        if (!bothAnchorsMatched || message.anomalous()) {
             for (Entity candidate : Aim.rawLevelEntities(level)) {
-                if (candidate != null && !(candidate instanceof Player)
-                        && (StealthEscalation.rawEntityId(candidate) == message.id()
-                                || message.uuid().equals(StealthEscalation.rawEntityUuid(candidate))
-                                || message.uuid().equals(candidate.getUUID()))) {
-                    found = candidate;
-                    break;
+                if (matchesDualAnchor(candidate, message.id(), message.uuid()) && seenMatched.add(candidate)) {
+                    matchedEntities.add(candidate);
+                    if (matchedEntities.size() >= 32) {
+                        break;
+                    }
                 }
             }
         }
-        boolean matched = found != null && !(found instanceof Player)
-                && (StealthEscalation.rawEntityId(found) == message.id()
-                        || message.uuid().equals(StealthEscalation.rawEntityUuid(found))
-                        || message.uuid().equals(found.getUUID()));
-        if (!(found instanceof Player) && REMOVED.size() < 4096) {
+        if (!(byId instanceof Player) && REMOVED.size() < 4096) {
             REMOVED.add(message.uuid());
         }
-        if (matched) {
-            java.util.Set<UUID> clientBossIds = new java.util.LinkedHashSet<>();
-            java.util.Set<net.minecraft.world.BossEvent> clientBossEvents =
-                    Collections.newSetFromMap(new java.util.IdentityHashMap<>());
-            CombatKernel.collectBossEventsFromObject(found, 0, clientBossIds, clientBossEvents,
-                    new java.util.IdentityHashMap<>());
-            for (net.minecraft.world.BossEvent boss : clientBossEvents) {
-                CombatHooks.retireBossEvent(boss);
+        if (!matchedEntities.isEmpty()) {
+            for (Entity hit : matchedEntities) {
+                java.util.Set<UUID> clientBossIds = new java.util.LinkedHashSet<>();
+                java.util.Set<net.minecraft.world.BossEvent> clientBossEvents =
+                        Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+                CombatKernel.collectBossEventsFromObject(hit, 0, clientBossIds, clientBossEvents,
+                        new java.util.IdentityHashMap<>());
+                for (net.minecraft.world.BossEvent boss : clientBossEvents) {
+                    CombatHooks.retireBossEvent(boss);
+                }
+                String extraCustom = hit.getCustomName() != null ? hit.getCustomName().getString() : "";
+                String extraType = hit.getType().getDescription() != null
+                        ? hit.getType().getDescription().getString() : "";
+                if (!clientBossIds.isEmpty() || !extraCustom.isEmpty() || !extraType.isEmpty()) {
+                    ClientIsolation.recordRemovedTarget(StealthEscalation.rawEntityId(hit), message.uuid(),
+                            extraCustom, extraType, new java.util.ArrayList<>(clientBossIds));
+                }
+                forceClearClientEntity(level, hit, StealthEscalation.rawEntityId(hit), message.uuid());
             }
-            String extraCustom = found.getCustomName() != null ? found.getCustomName().getString() : "";
-            String extraType = found.getType().getDescription() != null
-                    ? found.getType().getDescription().getString() : "";
-            if (!clientBossIds.isEmpty() || !extraCustom.isEmpty() || !extraType.isEmpty()) {
-                ClientIsolation.recordRemovedTarget(StealthEscalation.rawEntityId(found), message.uuid(),
-                        extraCustom, extraType, new java.util.ArrayList<>(clientBossIds));
-            }
-            forceClearClientEntity(level, found, StealthEscalation.rawEntityId(found), message.uuid());
         } else {
             ClientIsolation.detachClientUuidOnly(level, message.uuid());
         }
@@ -1323,6 +1327,16 @@ public final class ClientCombat {
             sweepClientAnomalousType(level, message.typeKey());
         }
         ClientIsolation.pruneActiveBossOverlay(mc);
+    }
+
+    static boolean matchesDualAnchor(Entity candidate, int msgId, UUID msgUuid) {
+        if (candidate == null || candidate instanceof Player) {
+            return false;
+        }
+        return StealthEscalation.rawEntityId(candidate) == msgId
+                || candidate.getId() == msgId
+                || (msgUuid != null && (msgUuid.equals(StealthEscalation.rawEntityUuid(candidate))
+                        || msgUuid.equals(candidate.getUUID())));
     }
 
     private static String entityTypeKey(Entity entity) {

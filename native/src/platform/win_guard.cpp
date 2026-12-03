@@ -10,6 +10,7 @@
 #include <cwchar>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <windows.h>
 #include <bcrypt.h>
@@ -44,6 +45,24 @@ BackgroundAuditCallback registered_bg_cb = nullptr;
 jvmtiEnv* saved_runtime_env = nullptr;
 PVOID ldr_dll_cookie = nullptr;
 std::atomic<bool> deferred_win_guard_override{false};
+
+using JvmtiFnTablePtr = decltype(static_cast<jvmtiEnv*>(nullptr)->functions);
+
+struct JvmtiTableSnapshot {
+    bool ready{false};
+    jvmtiEnv* env{nullptr};
+    JvmtiFnTablePtr table_ptr{nullptr};
+    void* fn_retransform{nullptr};
+    void* fn_redefine{nullptr};
+    void* fn_set_callbacks{nullptr};
+    void* fn_set_notif{nullptr};
+    void* fn_follow_refs{nullptr};
+    void* fn_get_loaded{nullptr};
+    void* fn_set_tag{nullptr};
+    void* fn_get_tag{nullptr};
+};
+
+JvmtiTableSnapshot jvmti_table_snap{};
 
 struct ForeignModSlot {
     std::atomic<std::uintptr_t> base{0};
@@ -2406,6 +2425,89 @@ void heal_code_extents_locked() {
     }
 }
 
+bool write_protected_ptr_slot(void* slot_addr, const void* value) {
+    if (slot_addr == nullptr) return false;
+    ScopedSelfProtect auth;
+    PVOID prot_base = slot_addr;
+    SIZE_T prot_sz = sizeof(void*);
+    if (direct_syscall::ready()) {
+        ULONG old_prot = 0;
+        if (direct_syscall::nt_protect_virtual_memory(
+                GetCurrentProcess(), &prot_base, &prot_sz, PAGE_READWRITE, &old_prot) >= 0) {
+            *reinterpret_cast<const void**>(slot_addr) = value;
+            prot_base = slot_addr;
+            prot_sz = sizeof(void*);
+            ULONG dummy = 0;
+            direct_syscall::nt_protect_virtual_memory(
+                    GetCurrentProcess(), &prot_base, &prot_sz, old_prot, &dummy);
+            return true;
+        }
+    }
+    DWORD old_win_prot = 0;
+    if (VirtualProtect(slot_addr, sizeof(void*), PAGE_READWRITE, &old_win_prot) != FALSE) {
+        *reinterpret_cast<const void**>(slot_addr) = value;
+        DWORD dummy = 0;
+        VirtualProtect(slot_addr, sizeof(void*), old_win_prot, &dummy);
+        return true;
+    }
+    return false;
+}
+
+void capture_jvmti_table_locked(jvmtiEnv* env) {
+    if (env == nullptr || env->functions == nullptr || jvmti_table_snap.ready) return;
+    JvmtiFnTablePtr tbl = env->functions;
+    jvmti_table_snap.env = env;
+    jvmti_table_snap.table_ptr = tbl;
+    jvmti_table_snap.fn_retransform = reinterpret_cast<void*>(tbl->RetransformClasses);
+    jvmti_table_snap.fn_redefine = reinterpret_cast<void*>(tbl->RedefineClasses);
+    jvmti_table_snap.fn_set_callbacks = reinterpret_cast<void*>(tbl->SetEventCallbacks);
+    jvmti_table_snap.fn_set_notif = reinterpret_cast<void*>(tbl->SetEventNotificationMode);
+    jvmti_table_snap.fn_follow_refs = reinterpret_cast<void*>(tbl->FollowReferences);
+    jvmti_table_snap.fn_get_loaded = reinterpret_cast<void*>(tbl->GetLoadedClasses);
+    jvmti_table_snap.fn_set_tag = reinterpret_cast<void*>(tbl->SetTag);
+    jvmti_table_snap.fn_get_tag = reinterpret_cast<void*>(tbl->GetTag);
+    jvmti_table_snap.ready = true;
+}
+
+bool heal_jvmti_table_locked() {
+    if (!jvmti_table_snap.ready || jvmti_table_snap.env == nullptr || jvmti_table_snap.table_ptr == nullptr) {
+        return true;
+    }
+    bool ok = true;
+    if (jvmti_table_snap.env->functions != jvmti_table_snap.table_ptr) {
+        if (write_protected_ptr_slot(
+                const_cast<void*>(reinterpret_cast<const void*>(&jvmti_table_snap.env->functions)),
+                jvmti_table_snap.table_ptr)) {
+            ++metrics.jvmti_table_healed_count;
+            atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            ok = false;
+        }
+    }
+    auto* mut_tbl = const_cast<std::remove_const_t<std::remove_pointer_t<JvmtiFnTablePtr>>*>(
+            jvmti_table_snap.table_ptr);
+    auto check_slot = [&](auto& member_slot, void* expected) {
+        if (expected == nullptr) return;
+        if (reinterpret_cast<void*>(member_slot) != expected) {
+            if (write_protected_ptr_slot(&member_slot, expected)) {
+                ++metrics.jvmti_table_healed_count;
+                atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                ok = false;
+            }
+        }
+    };
+    check_slot(mut_tbl->RetransformClasses, jvmti_table_snap.fn_retransform);
+    check_slot(mut_tbl->RedefineClasses, jvmti_table_snap.fn_redefine);
+    check_slot(mut_tbl->SetEventCallbacks, jvmti_table_snap.fn_set_callbacks);
+    check_slot(mut_tbl->SetEventNotificationMode, jvmti_table_snap.fn_set_notif);
+    check_slot(mut_tbl->FollowReferences, jvmti_table_snap.fn_follow_refs);
+    check_slot(mut_tbl->GetLoadedClasses, jvmti_table_snap.fn_get_loaded);
+    check_slot(mut_tbl->SetTag, jvmti_table_snap.fn_set_tag);
+    check_slot(mut_tbl->GetTag, jvmti_table_snap.fn_get_tag);
+    return ok && jvmti_table_snap.env->functions == jvmti_table_snap.table_ptr;
+}
+
 void audit_locked() {
     if (metrics.text_baseline_ready) {
         bool regions_ok = false;
@@ -2421,6 +2523,7 @@ void audit_locked() {
         }
         metrics.text_intact = match;
     }
+    heal_jvmti_table_locked();
     verify_ntdll_stubs_locked();
     verify_win32_thread_stubs_locked();
     verify_java_iat_guards_locked();
@@ -2556,6 +2659,7 @@ void init_win_guard(jvmtiEnv* runtime_env, void* anchor_fn, std::uintptr_t jvm_b
         std::lock_guard<std::mutex> lock(guard_mutex);
         saved_runtime_env = runtime_env;
         registered_bg_cb = bg_audit_cb;
+        capture_jvmti_table_locked(runtime_env);
     if (!metrics.text_baseline_ready && anchor_fn != nullptr) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(anchor_fn, &mbi, sizeof(mbi)) != 0 && mbi.AllocationBase != nullptr) {
@@ -3232,6 +3336,11 @@ std::uint32_t freeze_foreign_module_threads(std::uintptr_t offending_code_addr) 
     }
     CloseHandle(snap);
     return frozen;
+}
+
+bool audit_jvmti_table_now() {
+    std::lock_guard<std::mutex> lock(guard_mutex);
+    return heal_jvmti_table_locked();
 }
 
 WinGuardMetrics snapshot_metrics() {

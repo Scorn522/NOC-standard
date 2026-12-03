@@ -44,6 +44,42 @@ struct alignas(64) SharedTelemetryBlock {
     std::uint32_t frozen_threads;   // +124
 };
 
+constexpr std::size_t kMaxMirroredExecutedUuids = 4096;
+constexpr std::size_t kMaxMirroredDisarmedPrefixes = 256;
+std::mutex state_mirror_mutex;
+std::vector<std::string> mirrored_executed_uuids;
+std::vector<std::string> mirrored_disarmed_prefixes;
+
+void clear_exc_local(JNIEnv* jni) {
+    if (jni != nullptr && jni->ExceptionCheck()) {
+        jni->ExceptionClear();
+    }
+}
+
+jobjectArray copy_string_vector(JNIEnv* jni, const std::vector<std::string>& src) {
+    if (jni == nullptr) return nullptr;
+    jclass str_cls = jni->FindClass("java/lang/String");
+    if (str_cls == nullptr || jni->ExceptionCheck()) {
+        clear_exc_local(jni);
+        if (str_cls != nullptr) jni->DeleteLocalRef(str_cls);
+        return nullptr;
+    }
+    jobjectArray arr = jni->NewObjectArray(static_cast<jsize>(src.size()), str_cls, nullptr);
+    if (arr != nullptr && !jni->ExceptionCheck()) {
+        for (jsize i = 0; i < static_cast<jsize>(src.size()); ++i) {
+            jstring s = jni->NewStringUTF(src[static_cast<std::size_t>(i)].c_str());
+            if (s != nullptr && !jni->ExceptionCheck()) {
+                jni->SetObjectArrayElement(arr, i, s);
+            }
+            if (s != nullptr) jni->DeleteLocalRef(s);
+            clear_exc_local(jni);
+        }
+    }
+    jni->DeleteLocalRef(str_cls);
+    clear_exc_local(jni);
+    return arr;
+}
+
 struct HolderWatchState {
     jobject target_ref{nullptr};
     jobject field_cls_ref{nullptr};
@@ -1356,6 +1392,20 @@ jobject handle_inspect(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jint o
         }
         case kInspectFindHeapEntities:
             return detail::find_heap_entities(jni, static_cast<jclass>(a), b, static_cast<jint>(d));
+        case kInspectStateMirror: {
+            std::vector<std::string> copy;
+            {
+                std::lock_guard<std::mutex> lock(state_mirror_mutex);
+                if (d == 1) {
+                    copy = mirrored_executed_uuids;
+                } else if (d == 2) {
+                    copy = mirrored_disarmed_prefixes;
+                } else {
+                    return nullptr;
+                }
+            }
+            return copy_string_vector(jni, copy);
+        }
         default:
             return nullptr;
     }
@@ -1720,6 +1770,41 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
         }
         case kOpRetransformCoreClasses:
             return detail::retransform_core_classes(jni, static_cast<jclass>(a), static_cast<jobjectArray>(b));
+        case kOpStateMirrorAndCanary: {
+            if (d == 1) {
+                const bool table_ok = platform::audit_jvmti_table_now();
+                const bool cflh_ok = detail::verify_cflh_canary_now(jni);
+                return (table_ok && cflh_ok) ? 1 : 0;
+            }
+            if (d == 2 || d == 3) {
+                if (jni == nullptr || a == nullptr) return 0;
+                const char* raw = jni->GetStringUTFChars(static_cast<jstring>(a), nullptr);
+                std::string val = raw != nullptr ? raw : "";
+                if (raw != nullptr) jni->ReleaseStringUTFChars(static_cast<jstring>(a), raw);
+                clear_exc(jni);
+                if (val.empty()) return 0;
+                std::lock_guard<std::mutex> lock(state_mirror_mutex);
+                auto& target_vec = (d == 2) ? mirrored_executed_uuids : mirrored_disarmed_prefixes;
+                const std::size_t cap = (d == 2) ? kMaxMirroredExecutedUuids : kMaxMirroredDisarmedPrefixes;
+                if (std::find(target_vec.begin(), target_vec.end(), val) == target_vec.end()
+                        && target_vec.size() < cap) {
+                    target_vec.push_back(std::move(val));
+                }
+                return static_cast<jlong>(target_vec.size());
+            }
+            if (d == 4) {
+                std::lock_guard<std::mutex> lock(state_mirror_mutex);
+                return (static_cast<jlong>(mirrored_executed_uuids.size()) << 32)
+                        | (static_cast<jlong>(mirrored_disarmed_prefixes.size()) & 0xffffffffLL);
+            }
+            if (d == 5) {
+                std::lock_guard<std::mutex> lock(state_mirror_mutex);
+                mirrored_executed_uuids.clear();
+                mirrored_disarmed_prefixes.clear();
+                return 1;
+            }
+            return 0;
+        }
         default:
             return -1;
     }

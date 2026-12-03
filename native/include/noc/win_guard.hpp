@@ -39,6 +39,7 @@ struct WinGuardMetrics {
     std::uint32_t direct_env_suspect_mask{0};
     std::uint32_t blocked_dll_loads{0};
     std::uint32_t blocked_injections{0};
+    std::uint32_t jvmti_table_healed_count{0};
 };
 
 // Marks the current thread as authorized for noc_core's own self-healing or DR arming syscalls.
@@ -58,6 +59,9 @@ void init_win_guard(jvmtiEnv* runtime_env, void* anchor_fn, std::uintptr_t jvm_b
 
 // Re-verifies executable pages and ntdll syscall stubs, and arms current thread if needed.
 void audit_win_guard();
+
+// Verifies and heals the captured jvmtiEnv function table immediately.
+bool audit_jvmti_table_now();
 
 // Arms hardware debug breakpoints on the current thread (used from JVMTI ThreadStart & ports).
 void arm_current_thread();

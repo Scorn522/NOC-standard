@@ -19,5 +19,6 @@ void JNICALL shutdown_guard_for_relaunch(JNIEnv* jni, jclass);
 void JNICALL release_deferred_win_guard(JNIEnv* jni, jclass);
 jlong register_cflh_mute_prefix(const char* internal_prefix);
 void clear_cflh_mute_prefixes();
+bool verify_cflh_canary_now(JNIEnv* jni);
 
 }  // namespace noc::detail

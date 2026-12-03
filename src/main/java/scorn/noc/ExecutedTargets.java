@@ -26,6 +26,25 @@ final class ExecutedTargets extends SavedData {
         return uuid != null && COMMITTED_CACHE.contains(uuid);
     }
 
+    static int committedCount() {
+        return COMMITTED_CACHE.size();
+    }
+
+    static void restoreCommittedFromMirror(java.util.Collection<UUID> uuids) {
+        if (!StealthEscalation.isInternalNocturneCaller()) {
+            CombatHooks.mark("stealth.session_clear_blocked");
+            throw new SecurityException("Nocturne executed cache restore denied");
+        }
+        if (uuids == null || uuids.isEmpty()) {
+            return;
+        }
+        for (UUID uuid : uuids) {
+            if (uuid != null) {
+                COMMITTED_CACHE.add(uuid);
+            }
+        }
+    }
+
     static void clearCommitted() {
         if (!StealthEscalation.isInternalNocturneCaller()) {
             CombatHooks.mark("stealth.session_clear_blocked");
@@ -41,6 +60,7 @@ final class ExecutedTargets extends SavedData {
                 UUID uuid = NbtUtils.loadUUID(entry);
                 result.entries.add(uuid);
                 COMMITTED_CACHE.add(uuid);
+                NativeBridge.mirrorExecutedUuid(uuid);
             }
         }
         return result;
@@ -53,6 +73,7 @@ final class ExecutedTargets extends SavedData {
     void record(UUID uuid) {
         if (entries.add(uuid)) {
             COMMITTED_CACHE.add(uuid);
+            NativeBridge.mirrorExecutedUuid(uuid);
             setDirty();
         }
     }

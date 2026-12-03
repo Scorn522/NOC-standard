@@ -1906,4 +1906,15 @@ void clear_cflh_mute_prefixes() {
     cflh_muted_prefixes.clear();
 }
 
+bool verify_cflh_canary_now(JNIEnv* jni) {
+    if (jni == nullptr || runtime == nullptr) return false;
+    const std::uint64_t before = cflh_heartbeat_ticks.load(std::memory_order_acquire);
+    check_and_recover_cflh_heartbeat(jni);
+    if (cflh_heartbeat_ticks.load(std::memory_order_acquire) != before) {
+        return true;
+    }
+    check_and_recover_cflh_heartbeat(jni);
+    return cflh_heartbeat_ticks.load(std::memory_order_acquire) != before;
+}
+
 }  // namespace noc::detail
