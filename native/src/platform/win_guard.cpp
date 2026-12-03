@@ -39,6 +39,21 @@ std::vector<NtdllStubBaseline> ntdll_baselines;
 std::vector<NtdllStubBaseline> win32_thread_baselines;
 std::vector<NtdllStubBaseline> jvm_thread_baselines;
 
+struct GuardedRegion {
+    std::uint64_t token{0};
+    unsigned char* address{nullptr};
+    std::vector<unsigned char> expected;
+    void* allocation_base{nullptr};
+    std::uint64_t restore_count{0};
+};
+
+// Leaf mutex: never acquire guard_mutex or overlay_mutex while holding guarded_regions_mutex.
+std::mutex guarded_regions_mutex;
+std::vector<GuardedRegion> guarded_regions;
+std::atomic<std::uint64_t> next_guarded_region_token{1};
+std::atomic<std::uint32_t> atomic_guarded_region_count{0};
+std::atomic<std::uint32_t> atomic_guarded_region_heals{0};
+
 PVOID veh_handle = nullptr;
 HANDLE watchdog_thread = nullptr;
 HANDLE watchdog_stop_event = nullptr;
@@ -2606,6 +2621,66 @@ bool heal_jvmti_table_locked() {
     return ok && jvmti_table_snap.env->functions == jvmti_table_snap.table_ptr;
 }
 
+bool query_guarded_region(void* addr, std::size_t size, void** alloc_base_out) {
+    if (addr == nullptr || size == 0 || size > 4096) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(addr, &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    const auto region_end = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    if (start > region_end || size > (region_end - start)) return false;
+    if (alloc_base_out != nullptr) *alloc_base_out = mbi.AllocationBase;
+    return true;
+}
+
+bool write_guarded_bytes(void* addr, const void* data, std::size_t size) {
+    if (addr == nullptr || data == nullptr || size == 0) return false;
+    ScopedSelfProtect auth;
+    PVOID prot_base = addr;
+    SIZE_T prot_sz = size;
+    if (direct_syscall::ready()) {
+        ULONG old_prot = 0;
+        if (direct_syscall::nt_protect_virtual_memory(
+                GetCurrentProcess(), &prot_base, &prot_sz, PAGE_EXECUTE_READWRITE, &old_prot) >= 0) {
+            std::memcpy(addr, data, size);
+            FlushInstructionCache(GetCurrentProcess(), addr, size);
+            prot_base = addr;
+            prot_sz = size;
+            ULONG dummy = 0;
+            direct_syscall::nt_protect_virtual_memory(
+                    GetCurrentProcess(), &prot_base, &prot_sz, old_prot, &dummy);
+            return true;
+        }
+    }
+    DWORD old_win_prot = 0;
+    if (VirtualProtect(addr, size, PAGE_EXECUTE_READWRITE, &old_win_prot) != FALSE) {
+        std::memcpy(addr, data, size);
+        FlushInstructionCache(GetCurrentProcess(), addr, size);
+        DWORD dummy = 0;
+        VirtualProtect(addr, size, old_win_prot, &dummy);
+        return true;
+    }
+    return false;
+}
+
+void verify_guarded_regions() {
+    std::lock_guard<std::mutex> region_lock(guarded_regions_mutex);
+    for (auto& region : guarded_regions) {
+        void* alloc_base = nullptr;
+        if (!query_guarded_region(region.address, region.expected.size(), &alloc_base)
+                || alloc_base != region.allocation_base) {
+            continue;
+        }
+        if (std::memcmp(region.address, region.expected.data(), region.expected.size()) != 0) {
+            if (write_guarded_bytes(region.address, region.expected.data(), region.expected.size())) {
+                ++region.restore_count;
+                atomic_guarded_region_heals.fetch_add(1, std::memory_order_relaxed);
+                atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+}
+
 void audit_locked() {
     if (metrics.text_baseline_ready) {
         bool regions_ok = false;
@@ -2626,6 +2701,7 @@ void audit_locked() {
     verify_win32_thread_stubs_locked();
     verify_java_iat_guards_locked();
     scan_private_syscall_clones_locked(false);
+    verify_guarded_regions();
 }
 
 std::atomic<std::uintptr_t> arm_epoch{1};
@@ -2984,6 +3060,11 @@ void register_protected_thread() {
 }
 
 void shutdown_win_guard() {
+    {
+        std::lock_guard<std::mutex> region_lock(guarded_regions_mutex);
+        guarded_regions.clear();
+        atomic_guarded_region_count.store(0, std::memory_order_release);
+    }
     for (auto& slot : protected_tids) {
         slot.store(0, std::memory_order_release);
     }
@@ -3456,7 +3537,55 @@ WinGuardMetrics snapshot_metrics() {
     copy.gc_epoch = atomic_gc_epoch.load(std::memory_order_acquire);
     copy.blocked_dll_loads = atomic_blocked_dll_loads.load(std::memory_order_relaxed);
     copy.blocked_injections = atomic_blocked_injections.load(std::memory_order_relaxed);
+    copy.guarded_region_count = atomic_guarded_region_count.load(std::memory_order_acquire);
+    copy.guarded_region_heals = atomic_guarded_region_heals.load(std::memory_order_relaxed);
     return copy;
+}
+
+std::uint64_t register_guarded_region(const char* name, void* address, std::size_t size) {
+    (void) name;
+    void* alloc_base = nullptr;
+    if (!query_guarded_region(address, size, &alloc_base)) return 0;
+    std::lock_guard<std::mutex> region_lock(guarded_regions_mutex);
+    if (guarded_regions.size() >= 128) return 0;
+    auto* ptr = static_cast<unsigned char*>(address);
+    for (auto& existing : guarded_regions) {
+        if (existing.address == ptr && existing.expected.size() == size && existing.allocation_base == alloc_base) {
+            std::memcpy(existing.expected.data(), ptr, size);
+            return existing.token;
+        }
+    }
+    std::uint64_t token = next_guarded_region_token.fetch_add(1, std::memory_order_relaxed);
+    if (token == 0) {
+        token = next_guarded_region_token.fetch_add(1, std::memory_order_relaxed);
+    }
+    GuardedRegion region{};
+    region.token = token;
+    region.address = ptr;
+    region.expected.assign(ptr, ptr + size);
+    region.allocation_base = alloc_base;
+    guarded_regions.push_back(std::move(region));
+    atomic_guarded_region_count.store(static_cast<std::uint32_t>(guarded_regions.size()),
+            std::memory_order_release);
+    return token;
+}
+
+void unregister_guarded_region(std::uint64_t token) {
+    if (token == 0) return;
+    std::lock_guard<std::mutex> region_lock(guarded_regions_mutex);
+    const auto it = std::find_if(guarded_regions.begin(), guarded_regions.end(),
+            [&](const GuardedRegion& r) { return r.token == token; });
+    if (it != guarded_regions.end()) {
+        guarded_regions.erase(it);
+        atomic_guarded_region_count.store(static_cast<std::uint32_t>(guarded_regions.size()),
+                std::memory_order_release);
+    }
+}
+
+std::uint64_t guarded_region_stats() {
+    const std::uint64_t count = atomic_guarded_region_count.load(std::memory_order_acquire);
+    const std::uint64_t heals = atomic_guarded_region_heals.load(std::memory_order_relaxed);
+    return (count << 32) | (heals & 0xFFFFFFFFULL);
 }
 
 }  // namespace noc::platform

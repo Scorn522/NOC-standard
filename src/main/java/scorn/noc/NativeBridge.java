@@ -725,6 +725,40 @@ final class NativeBridge {
         return isReady() ? bridgeOperate(132, null, null, null, 2L, 0L) : 0L;
     }
 
+    static boolean armFieldWatch(Object target, java.lang.reflect.Field field, Object expectedObj,
+            int mode, long expectedRaw) {
+        if (!isReady() || field == null || mode < 0 || mode > 2) {
+            return false;
+        }
+        return bridgeOperate(133, target, field, expectedObj, mode + 1L, expectedRaw) > 0L;
+    }
+
+    static int disarmFieldWatchesForTarget(Object target) {
+        return isReady() ? (int) bridgeOperate(133, target, null, null, 7L, 0L) : 0;
+    }
+
+    static void clearFieldWatches() {
+        if (isReady()) {
+            bridgeOperate(133, null, null, null, 4L, 0L);
+        }
+    }
+
+    static int auditFieldWatches() {
+        return isReady() ? (int) bridgeOperate(133, null, null, null, 5L, 0L) : 0;
+    }
+
+    static long fieldWatchStats() {
+        return isReady() ? bridgeOperate(133, null, null, null, 6L, 0L) : 0L;
+    }
+
+    static long guardedRegionStats() {
+        return isReady() ? bridgeOperate(134, null, null, null, 1L, 0L) : 0L;
+    }
+
+    static int glSwapStagesMask() {
+        return isReady() ? (int) bridgeOperate(134, null, null, null, 2L, 0L) : 0;
+    }
+
     static boolean tagExecutedEntityClass(Class<?> cls) {
         return isReady() && cls != null && bridgeOperate(131, cls, null, null, 1L, 0L) > 0L;
     }

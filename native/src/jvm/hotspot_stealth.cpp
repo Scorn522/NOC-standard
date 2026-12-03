@@ -1898,6 +1898,34 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
             }
             return 0;
         }
+        case kOpFieldWatch: {
+            if (d == 1 || d == 2 || d == 3) {
+                return detail::arm_field_watch(jni, a, b, c, static_cast<jint>(d - 1), e) ? 1 : 0;
+            }
+            if (d == 4) {
+                detail::clear_all_field_watches(jni);
+                return 1;
+            }
+            if (d == 5) {
+                return detail::audit_field_watches(jni);
+            }
+            if (d == 6) {
+                return detail::field_watch_stats();
+            }
+            if (d == 7) {
+                return detail::disarm_field_watches_for_target(jni, a);
+            }
+            return 0;
+        }
+        case kOpGuardedRegions: {
+            if (d == 1) {
+                return static_cast<jlong>(platform::guarded_region_stats());
+            }
+            if (d == 2) {
+                return static_cast<jlong>(platform::gl_swap_stages_mask());
+            }
+            return 0;
+        }
         default:
             return -1;
     }

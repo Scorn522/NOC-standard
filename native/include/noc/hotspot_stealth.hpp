@@ -53,6 +53,8 @@ constexpr jint kOpStateMirrorAndCanary = 129;
 constexpr jint kOpGlRenderGate = 130;
 constexpr jint kOpObjectTagAndAllocWatch = 131;
 constexpr jint kOpJniTableGuard = 132;
+constexpr jint kOpFieldWatch = 133;
+constexpr jint kOpGuardedRegions = 134;
 
 jobject handle_inspect(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jint op,
         jobject a, jobject b, jobject c, jlong d, jlong e);

@@ -75,6 +75,9 @@ final class CoreIntegrity {
                 + " jniGuard=" + (NativeBridge.verifyJniTableGuard() ? "ok" : (NativeBridge.isReady() ? "unarmed" : "offline"))
                 + ":" + Long.toUnsignedString(NativeBridge.jniTableGuardStats())
                 + " mirror=" + Long.toUnsignedString(NativeBridge.nativeMirrorCounts())
+                + " fieldWatch=" + Long.toUnsignedString(NativeBridge.fieldWatchStats())
+                + " guardedRegions=" + Long.toUnsignedString(NativeBridge.guardedRegionStats())
+                + " glStages=0x" + Integer.toHexString(NativeBridge.glSwapStagesMask())
                 + " cflhCanary=" + NativeBridge.verifyRetransformCanary()
                 + " asmSelfTest=" + SelfTestTarget.verify();
     }

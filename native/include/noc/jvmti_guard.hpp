@@ -38,4 +38,11 @@ bool install_or_reassert_jni_table_guard(JNIEnv* jni = nullptr);
 void shutdown_jni_table_guard(JNIEnv* jni = nullptr);
 jlong jni_table_guard_stats();
 
+bool arm_field_watch(JNIEnv* jni, jobject target_obj, jobject field_obj, jobject expected_obj,
+        jint mode, jlong expected_raw);
+jint disarm_field_watches_for_target(JNIEnv* jni, jobject target_obj);
+void clear_all_field_watches(JNIEnv* jni);
+jint audit_field_watches(JNIEnv* jni);
+jlong field_watch_stats();
+
 }  // namespace noc::detail

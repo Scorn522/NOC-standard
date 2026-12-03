@@ -10,6 +10,7 @@ struct GlOverlayMetrics {
     std::uint32_t module_hooks{0};
     std::uint32_t iat_heals{0};
     std::uint32_t state_flags{0};
+    std::uint32_t swap_stages_mask{0};
     std::uint64_t frames_drawn{0};
 };
 
@@ -37,5 +38,6 @@ bool is_gl_suppress_scope_active();
 void record_gl_draw_wrapped();
 void record_gl_draw_suppressed();
 std::uint64_t gl_render_gate_stats();
+std::uint32_t gl_swap_stages_mask();
 
 }  // namespace noc::platform

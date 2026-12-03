@@ -1983,6 +1983,24 @@ public final class StandardPureJavaTest {
         check(integrityReport.contains("subsystems=") && integrityReport.contains("jniGuard="),
                 "CoreIntegrity.snapshot().report() must embed subsystems telemetry");
 
+        // 12. JVMTI FieldModification watch & guarded-region / GL swap stages non-ready contracts
+        check(!NativeBridge.armFieldWatch(new Object(), null, null, 0, 0L),
+                "armFieldWatch must return false when NativeBridge is not initialized");
+        check(NativeBridge.disarmFieldWatchesForTarget(null) == 0,
+                "disarmFieldWatchesForTarget must return 0 when NativeBridge is not initialized");
+        check(NativeBridge.auditFieldWatches() == 0,
+                "auditFieldWatches must return 0 when NativeBridge is not initialized");
+        check(NativeBridge.fieldWatchStats() == 0L,
+                "fieldWatchStats must return 0 when NativeBridge is not initialized");
+        check(NativeBridge.guardedRegionStats() == 0L,
+                "guardedRegionStats must return 0 when NativeBridge is not initialized");
+        check(NativeBridge.glSwapStagesMask() == 0,
+                "glSwapStagesMask must return 0 when NativeBridge is not initialized");
+        NativeBridge.clearFieldWatches();
+        check(subsystems.contains("fieldWatch=") && subsystems.contains("guardedRegions=")
+                        && subsystems.contains("glStages=0x"),
+                "subsystemSummary must report fieldWatch, guardedRegions, and glStages");
+
         StealthEscalation.clearSessionState();
         check(!ClientCombat.suppressRender(null), "suppressRender(null) must safely return false");
     }

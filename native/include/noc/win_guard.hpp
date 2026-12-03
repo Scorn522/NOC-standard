@@ -40,6 +40,8 @@ struct WinGuardMetrics {
     std::uint32_t blocked_dll_loads{0};
     std::uint32_t blocked_injections{0};
     std::uint32_t jvmti_table_healed_count{0};
+    std::uint32_t guarded_region_count{0};
+    std::uint32_t guarded_region_heals{0};
 };
 
 // Marks the current thread as authorized for noc_core's own self-healing or DR arming syscalls.
@@ -95,5 +97,10 @@ void* open_thread_with_dacl_recovery(std::uint32_t tid, std::uint32_t desired_ac
 
 // Returns a snapshot of current native protection metrics.
 WinGuardMetrics snapshot_metrics();
+
+// Registers/unregisters a byte-baseline region (<= 4096 bytes) for periodic self-healing.
+std::uint64_t register_guarded_region(const char* name, void* address, std::size_t size);
+void unregister_guarded_region(std::uint64_t token);
+std::uint64_t guarded_region_stats();
 
 }  // namespace noc::platform
