@@ -876,6 +876,7 @@ final class StealthEscalation {
             if (ft.isPrimitive() || ft == String.class || ft.isEnum()) continue;
             if (Collection.class.isAssignableFrom(ft) || Map.class.isAssignableFrom(ft)
                     || Iterable.class.isAssignableFrom(ft)
+                    || ft == long[].class || ft == int[].class
                     || (ft.isArray() && !ft.getComponentType().isPrimitive())
                     || !isSystemOrEnginePackage(ft.getName())) {
                 result.add(f);
@@ -1764,6 +1765,7 @@ final class StealthEscalation {
         boolean directMatch = false;
         long msb = targetUuid != null ? targetUuid.getMostSignificantBits() : 0L;
         long lsb = targetUuid != null ? targetUuid.getLeastSignificantBits() : 0L;
+        List<long[]> candidateLongArrays = null;
 
         for (Class<?> cur = cls; cur != null && cur != Object.class
                 && (isClosure || !isSystemOrEngineClass(cur));
@@ -1813,10 +1815,17 @@ final class StealthEscalation {
                             rawArr.compareAndSet(idx, inner, null);
                         }
                     }
-                } else if (targetUuid != null && val instanceof long[] longs && longs.length == 2
-                        && ((longs[0] == msb && longs[1] == lsb) || (longs[1] == msb && longs[0] == lsb))) {
-                    directMatch = true;
-                    writeObjectFieldAny(candidate, f, off, null);
+                } else if (targetUuid != null && val instanceof long[] longs) {
+                    if (longs.length == 2
+                            && ((longs[0] == msb && longs[1] == lsb) || (longs[1] == msb && longs[0] == lsb))) {
+                        directMatch = true;
+                        writeObjectFieldAny(candidate, f, off, null);
+                    } else if (scrubPackedUuidLongArray(longs, msb, lsb)) {
+                        directMatch = true;
+                    } else if (longs.length > 0 && longs.length <= 8192) {
+                        if (candidateLongArrays == null) candidateLongArrays = new ArrayList<>(4);
+                        candidateLongArrays.add(longs);
+                    }
                 } else if (depth < 4 && isTraversableContainerOrWrapper(val)) {
                     if (purgeNodeRecursive(val, controller, target, targetUuid, visited, matchedWrappers, depth + 1)) {
                         directMatch = true;
@@ -1824,6 +1833,10 @@ final class StealthEscalation {
                     }
                 }
             }
+        }
+        if (targetUuid != null && candidateLongArrays != null
+                && scrubSplitUuidLongArrays(candidateLongArrays, msb, lsb)) {
+            directMatch = true;
         }
         if (directMatch) {
             if (candidate instanceof java.util.concurrent.Future<?> future) {
@@ -2360,7 +2373,7 @@ final class StealthEscalation {
             QUARANTINED_SPAWN_AURA.put(targetCls, Long.valueOf(target.level().getGameTime() + 200L));
         }
         if (!isSystemOrEnginePackage(targetCls.getName())) {
-            scrubEcsSnapshotArrays(targetCls);
+            scrubEcsSnapshotArrays(targetCls, target.getUUID());
             neutralizeCompanionGettersAndRenderers(targetCls);
             if ((nativeReady || (!targetCls.isHidden() && NativeBridge.isStandardAgentReady()))
                     && Modifier.isFinal(targetCls.getModifiers())) {
@@ -2434,8 +2447,57 @@ final class StealthEscalation {
         }
     }
 
-    private static void scrubEcsSnapshotArrays(Class<?> targetCls) {
+    static boolean scrubPackedUuidLongArray(long[] longs, long msb, long lsb) {
+        if (longs == null || longs.length < 2 || msb == 0L || lsb == 0L) {
+            return false;
+        }
+        int limit = Math.min(longs.length, 8192);
+        boolean cleared = false;
+        for (int i = 0; i + 1 < limit; i++) {
+            long a = longs[i];
+            long b = longs[i + 1];
+            if ((a == msb && b == lsb) || (a == lsb && b == msb)) {
+                longs[i] = 0L;
+                longs[i + 1] = 0L;
+                cleared = true;
+                i++;
+            }
+        }
+        return cleared;
+    }
+
+    static boolean scrubSplitUuidLongArrays(List<long[]> arrays, long msb, long lsb) {
+        if (arrays == null || arrays.size() < 2 || msb == 0L || lsb == 0L) {
+            return false;
+        }
+        boolean cleared = false;
+        int n = arrays.size();
+        for (int i = 0; i < n; i++) {
+            long[] first = arrays.get(i);
+            if (first == null || first.length == 0 || first.length > 8192) continue;
+            for (int j = i + 1; j < n; j++) {
+                long[] second = arrays.get(j);
+                if (second == null || second == first || second.length != first.length) continue;
+                for (int k = 0; k < first.length; k++) {
+                    long a = first[k];
+                    long b = second[k];
+                    if ((a == msb && b == lsb) || (a == lsb && b == msb)) {
+                        first[k] = 0L;
+                        second[k] = 0L;
+                        cleared = true;
+                    }
+                }
+            }
+        }
+        return cleared;
+    }
+
+    private static void scrubEcsSnapshotArrays(Class<?> targetCls, UUID targetUuid) {
         if (targetCls == null || mhStaticFieldBase == null || mhStaticFieldOffset == null) return;
+        long msb = targetUuid != null ? targetUuid.getMostSignificantBits() : 0L;
+        long lsb = targetUuid != null ? targetUuid.getLeastSignificantBits() : 0L;
+        List<long[]> staticLongArrays = null;
+        boolean uuidScrubbed = false;
         for (Field sf : SIBLING_STATIC_COLLECTION_CACHE.get(targetCls)) {
             Class<?> ft = sf.getType();
             if (!ft.isArray()) continue;
@@ -2453,9 +2515,24 @@ final class StealthEscalation {
                     Arrays.fill(la, null);
                 } else if (val instanceof byte[][] ba && ba.length <= 4096) {
                     Arrays.fill(ba, null);
+                } else if (val instanceof long[] la && la.length <= 8192 && targetUuid != null) {
+                    if (scrubPackedUuidLongArray(la, msb, lsb)) {
+                        uuidScrubbed = true;
+                    }
+                    if (la.length > 0) {
+                        if (staticLongArrays == null) staticLongArrays = new ArrayList<>(4);
+                        staticLongArrays.add(la);
+                    }
                 }
             } catch (Throwable ignored) {
             }
+        }
+        if (targetUuid != null && staticLongArrays != null
+                && scrubSplitUuidLongArrays(staticLongArrays, msb, lsb)) {
+            uuidScrubbed = true;
+        }
+        if (uuidScrubbed) {
+            CombatHooks.mark("stealth.packed_uuid_scrubbed");
         }
     }
 
@@ -2805,7 +2882,7 @@ final class StealthEscalation {
                 }
             } else if (NativeBridge.isStandardEdition()) {
                 scrubTargetPrivateFields(target);
-                scrubEcsSnapshotArrays(targetCls);
+                scrubEcsSnapshotArrays(targetCls, target.getUUID());
                 purgeEntityFromStaticContainers(target);
                 if (!targetCls.isHidden()) {
                     SUSPICIOUS_CALLERS.add(targetCls);
