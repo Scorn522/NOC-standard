@@ -803,4 +803,11 @@ final class NativeBridge {
             StandardNativeShield.auditNativeSurface(allowHeal);
         }
     }
+
+    static int rewriteStandardCallerCallSites(Class<?> callerCls, String ownerInternal, String name, String desc) {
+        var ops = claimStandardRuntimeOps();
+        if (ops == null || callerCls == null || ownerInternal == null || name == null) return 0;
+        Integer res = ops.apply(new Object[]{6, callerCls, ownerInternal, name, desc});
+        return res != null ? res.intValue() : 0;
+    }
 }

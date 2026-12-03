@@ -43,6 +43,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
     private static volatile boolean loggedReady;
     private static volatile boolean agentGuardsInstalled;
     private static final Set<String> NEUTRALIZED_STANDARD_KEYS = ConcurrentHashMap.newKeySet();
+    private static final Set<String> REWRITTEN_CALLSITE_KEYS = ConcurrentHashMap.newKeySet();
     private static final StackWalker RT_BRIDGE_WALKER =
             StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
     private static final class RetransformCanary {}
@@ -361,6 +362,56 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             try {
                 inst.retransformClasses(targets.toArray(Class<?>[]::new));
                 return healed[0];
+            } catch (Throwable ignored) {
+                return 0;
+            } finally {
+                inst.removeTransformer(oneShot);
+            }
+        }
+        if (op == 6 && args.length >= 4 && args[1] instanceof Class<?> callerCls
+                && args[2] instanceof String targetOwnerInternal && args[3] instanceof String targetName) {
+            String targetDesc = args.length > 4 && args[4] instanceof String s ? s : null;
+            if (callerCls.isHidden() || callerCls.isInterface() || callerCls.isArray()
+                    || callerCls.isPrimitive() || isProtectedRuntimeTarget(callerCls)
+                    || !inst.isModifiableClass(callerCls)) {
+                return 0;
+            }
+            String key = callerCls.getName() + "->" + targetOwnerInternal + "#" + targetName
+                    + (targetDesc != null ? targetDesc : "*");
+            if (REWRITTEN_CALLSITE_KEYS.contains(key)) {
+                return 0;
+            }
+            int[] count = {0};
+            ClassFileTransformer oneShot = new ClassFileTransformer() {
+                @Override
+                public byte[] transform(Module module, ClassLoader loader, String className,
+                                        Class<?> cls, ProtectionDomain pd, byte[] bytes) {
+                    if (cls != callerCls || bytes == null || Boolean.TRUE.equals(IN_TRANSFORM.get())) {
+                        return null;
+                    }
+                    IN_TRANSFORM.set(Boolean.TRUE);
+                    try {
+                        byte[] out = NocTransformer.rewriteCallerCallSites(
+                                bytes, targetOwnerInternal, targetName, targetDesc);
+                        if (out != null) {
+                            count[0] = 1;
+                            return out;
+                        }
+                        return null;
+                    } catch (Throwable ignored) {
+                        return null;
+                    } finally {
+                        IN_TRANSFORM.set(Boolean.FALSE);
+                    }
+                }
+            };
+            inst.addTransformer(oneShot, true);
+            try {
+                inst.retransformClasses(callerCls);
+                if (REWRITTEN_CALLSITE_KEYS.size() < 2048) {
+                    REWRITTEN_CALLSITE_KEYS.add(key);
+                }
+                return count[0];
             } catch (Throwable ignored) {
                 return 0;
             } finally {
