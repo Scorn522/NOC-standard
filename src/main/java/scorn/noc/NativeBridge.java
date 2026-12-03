@@ -646,28 +646,28 @@ final class NativeBridge {
             }
             return true;
         }
-        return !isReady() || bridgeOperate(128, null, null, null, 1L, 0L) > 0L;
+        return !isReady() || bridgeOperate(129, null, null, null, 1L, 0L) > 0L;
     }
 
     static void mirrorExecutedUuid(java.util.UUID uuid) {
         if (isReady() && uuid != null) {
-            bridgeOperate(128, uuid.toString(), null, null, 2L, 0L);
+            bridgeOperate(129, uuid.toString(), null, null, 2L, 0L);
         }
     }
 
     static void mirrorDisarmedPrefix(String internalPrefix) {
         if (isReady() && internalPrefix != null && !internalPrefix.isEmpty()) {
-            bridgeOperate(128, internalPrefix, null, null, 3L, 0L);
+            bridgeOperate(129, internalPrefix, null, null, 3L, 0L);
         }
     }
 
     static long nativeMirrorCounts() {
-        return isReady() ? bridgeOperate(128, null, null, null, 4L, 0L) : 0L;
+        return isReady() ? bridgeOperate(129, null, null, null, 4L, 0L) : 0L;
     }
 
     static void clearNativeStateMirror() {
         if (isReady()) {
-            bridgeOperate(128, null, null, null, 5L, 0L);
+            bridgeOperate(129, null, null, null, 5L, 0L);
         }
     }
 
@@ -675,7 +675,7 @@ final class NativeBridge {
         if (!isReady()) {
             return new String[0];
         }
-        Object res = bridgeInspect(129, null, null, null, 1L, 0L);
+        Object res = bridgeInspect(11, null, null, null, 1L, 0L);
         return res instanceof String[] arr ? arr : new String[0];
     }
 
@@ -683,7 +683,7 @@ final class NativeBridge {
         if (!isReady()) {
             return new String[0];
         }
-        Object res = bridgeInspect(129, null, null, null, 2L, 0L);
+        Object res = bridgeInspect(11, null, null, null, 2L, 0L);
         return res instanceof String[] arr ? arr : new String[0];
     }
 
