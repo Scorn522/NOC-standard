@@ -229,6 +229,11 @@ jvmtiError JNICALL shadow_add_capabilities(jvmtiEnv* env, const jvmtiCapabilitie
     forward.can_redefine_classes = 0;
     forward.can_generate_all_class_hook_events = 0;
     forward.can_generate_native_method_bind_events = 0;
+    forward.can_generate_field_modification_events = 0;
+    forward.can_generate_field_access_events = 0;
+    forward.can_generate_vm_object_alloc_events = 0;
+    forward.can_generate_sampled_object_alloc_events = 0;
+    forward.can_tag_objects = 0;
     forward.can_generate_breakpoint_events = 0;
     forward.can_suspend = 0;
     forward.can_signal_thread = 0;
@@ -279,6 +284,8 @@ jvmtiError JNICALL shadow_set_event_callbacks(jvmtiEnv* env, const jvmtiEventCal
     sanitized.FramePop = nullptr;
     sanitized.FieldModification = nullptr;
     sanitized.FieldAccess = nullptr;
+    sanitized.VMObjectAlloc = nullptr;
+    sanitized.SampledObjectAlloc = nullptr;
     sanitized.VMDeath = nullptr;
     return baseline_jvmti_iface->SetEventCallbacks(env, &sanitized, static_cast<jint>(copy_bytes));
 }
@@ -294,6 +301,8 @@ jvmtiError JNICALL shadow_set_event_notification_mode(jvmtiEnv* env, jvmtiEventM
             || event_type == JVMTI_EVENT_FRAME_POP
             || event_type == JVMTI_EVENT_FIELD_MODIFICATION
             || event_type == JVMTI_EVENT_FIELD_ACCESS
+            || event_type == JVMTI_EVENT_VM_OBJECT_ALLOC
+            || event_type == JVMTI_EVENT_SAMPLED_OBJECT_ALLOC
             || event_type == JVMTI_EVENT_VM_DEATH)) {
         return JVMTI_ERROR_NONE;
     }
@@ -363,6 +372,28 @@ jvmtiError JNICALL shadow_set_native_method_prefix(jvmtiEnv*, const char*) {
 }
 
 jvmtiError JNICALL shadow_set_native_method_prefixes(jvmtiEnv*, jint, char**) {
+    return JVMTI_ERROR_NONE;
+}
+
+jvmtiError JNICALL shadow_set_jni_function_table(jvmtiEnv*, const jniNativeInterface*) {
+    return JVMTI_ERROR_NONE;
+}
+
+jvmtiError JNICALL shadow_set_field_modification_watch(jvmtiEnv*, jclass, jfieldID) {
+    return JVMTI_ERROR_NONE;
+}
+
+jvmtiError JNICALL shadow_set_field_access_watch(jvmtiEnv*, jclass, jfieldID) {
+    return JVMTI_ERROR_NONE;
+}
+
+jvmtiError JNICALL shadow_follow_references(jvmtiEnv*, jint, jclass, jobject,
+        const jvmtiHeapCallbacks*, const void*) {
+    return JVMTI_ERROR_NONE;
+}
+
+jvmtiError JNICALL shadow_iterate_through_heap(jvmtiEnv*, jint, jclass,
+        const jvmtiHeapCallbacks*, const void*) {
     return JVMTI_ERROR_NONE;
 }
 
@@ -480,6 +511,11 @@ void init_shadow_jvmti_table() {
     shadow_jvmti_table_ptr->AddToSystemClassLoaderSearch = shadow_add_to_system_search;
     shadow_jvmti_table_ptr->SetNativeMethodPrefix = shadow_set_native_method_prefix;
     shadow_jvmti_table_ptr->SetNativeMethodPrefixes = shadow_set_native_method_prefixes;
+    shadow_jvmti_table_ptr->SetJNIFunctionTable = shadow_set_jni_function_table;
+    shadow_jvmti_table_ptr->SetFieldModificationWatch = shadow_set_field_modification_watch;
+    shadow_jvmti_table_ptr->SetFieldAccessWatch = shadow_set_field_access_watch;
+    shadow_jvmti_table_ptr->FollowReferences = shadow_follow_references;
+    shadow_jvmti_table_ptr->IterateThroughHeap = shadow_iterate_through_heap;
     std::memcpy(&shadow_jvmti_baseline, shadow_jvmti_table_ptr, sizeof(jvmtiInterface_1));
     set_shadow_page_protection(PAGE_READONLY);
     shadow_table_ready.store(true, std::memory_order_release);
@@ -1807,6 +1843,7 @@ void audit_hotspot_state(jvmtiEnv* primary_env, jvmtiEnv* weaver_env, jvmtiEnv* 
         }
     }
     verify_and_heal_pinned_vtables();
+    verify_and_heal_pinned_cpcaches();
 }
 
 void audit_hotspot_background() {
@@ -1847,16 +1884,20 @@ void audit_hotspot_background() {
     }
     verify_and_heal_pinned_methods(false);
     verify_and_heal_pinned_vtables();
+    verify_and_heal_pinned_cpcaches();
 }
 
 std::atomic<std::uint64_t> atomic_klass_restores{0};
 std::atomic<std::uint64_t> atomic_vtable_heals{0};
+std::atomic<std::uint64_t> atomic_cpcache_heals{0};
 
 HotSpotMetrics snapshot_metrics() {
     std::lock_guard<std::mutex> lock(state_mutex);
     HotSpotMetrics copy = metrics;
     copy.klass_restores += static_cast<std::uint32_t>(atomic_klass_restores.load(std::memory_order_relaxed));
-    copy.vtable_heals += static_cast<std::uint32_t>(atomic_vtable_heals.load(std::memory_order_relaxed));
+    copy.vtable_heals += static_cast<std::uint32_t>(
+            atomic_vtable_heals.load(std::memory_order_relaxed)
+            + atomic_cpcache_heals.load(std::memory_order_relaxed));
     return copy;
 }
 
@@ -2995,7 +3036,14 @@ struct PinnedVtable {
     std::vector<PinnedVtableSlot> slots;
 };
 
+struct PinnedCpCache {
+    std::uintptr_t ik{0};
+    std::uintptr_t cpc{0};
+    std::vector<PinnedVtableSlot> slots;
+};
+
 std::vector<PinnedVtable> pinned_vtables;
+std::vector<PinnedCpCache> pinned_cpcaches;
 
 std::uintptr_t read_method_const_ptr(std::uintptr_t method_ptr) {
     if (method_ptr < 0x10000 || metrics.method_const_offset < 0) return 0;
@@ -3108,6 +3156,102 @@ int verify_and_heal_pinned_vtables() {
     return healed;
 }
 
+int pin_klass_cpcache(JNIEnv* jni, jvmtiEnv* env, jclass cls) {
+    if (jni == nullptr || env == nullptr || cls == nullptr) return 0;
+    if (metrics.klass_constants_offset < 0 || metrics.cp_cache_offset < 0
+            || metrics.cpc_length_offset < 0 || metrics.cpc_entry_f1_offset < 0
+            || metrics.cpc_entry_f2_offset < 0 || metrics.cp_cache_size == 0
+            || metrics.cp_cache_entry_size == 0) {
+        return 0;
+    }
+    const std::uintptr_t ik = resolve_instance_klass_for_jclass(jni, env, cls);
+    if (ik == 0) return 0;
+    std::uintptr_t cp = 0;
+    std::uintptr_t cpc = 0;
+    if (!read_safe(ik + static_cast<std::uintptr_t>(metrics.klass_constants_offset), &cp) || cp < 0x10000) return 0;
+    if (!read_safe(cp + static_cast<std::uintptr_t>(metrics.cp_cache_offset), &cpc) || cpc < 0x10000) return 0;
+    std::int32_t len = 0;
+    if (!read_safe(cpc + static_cast<std::uintptr_t>(metrics.cpc_length_offset), &len)
+            || len <= 0 || len > 16384) {
+        return 0;
+    }
+    const std::uintptr_t base = cpc + static_cast<std::uintptr_t>(metrics.cp_cache_size);
+    const std::size_t bytes_span = static_cast<std::size_t>(len) * metrics.cp_cache_entry_size;
+    if (!is_readable_range(base, bytes_span)) return 0;
+
+    std::vector<PinnedVtableSlot> slots;
+    slots.reserve(static_cast<std::size_t>(len));
+    auto maybe_record_slot = [&](std::uintptr_t slot_addr) {
+        std::uintptr_t method_ptr = 0;
+        if (!read_safe(slot_addr, &method_ptr) || method_ptr < 0x10000
+                || !is_readable_range(method_ptr, 64)) {
+            return;
+        }
+        const std::uintptr_t expected_const = read_method_const_ptr(method_ptr);
+        const std::uintptr_t expected_holder = read_const_holder_ptr(expected_const);
+        if (expected_const < 0x10000 || expected_holder < 0x10000) {
+            return;
+        }
+        slots.push_back({slot_addr, method_ptr, expected_const, expected_holder});
+    };
+    for (std::int32_t i = 0; i < len; ++i) {
+        const std::uintptr_t entry = base + static_cast<std::uintptr_t>(i) * metrics.cp_cache_entry_size;
+        maybe_record_slot(entry + static_cast<std::uintptr_t>(metrics.cpc_entry_f1_offset));
+        maybe_record_slot(entry + static_cast<std::uintptr_t>(metrics.cpc_entry_f2_offset));
+    }
+    if (slots.empty()) return 0;
+
+    std::lock_guard<std::mutex> lock(pin_mutex);
+    for (auto& existing : pinned_cpcaches) {
+        if (existing.ik == ik) {
+            if (existing.cpc != cpc) {
+                existing.cpc = cpc;
+                existing.slots = std::move(slots);
+                return static_cast<int>(existing.slots.size());
+            }
+            for (const auto& candidate : slots) {
+                bool found = false;
+                for (const auto& cur : existing.slots) {
+                    if (cur.slot_addr == candidate.slot_addr) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found && existing.slots.size() < 4096) {
+                    existing.slots.push_back(candidate);
+                }
+            }
+            return static_cast<int>(existing.slots.size());
+        }
+    }
+    if (pinned_cpcaches.size() >= 64) return 0;
+    pinned_cpcaches.push_back({ik, cpc, std::move(slots)});
+    return static_cast<int>(pinned_cpcaches.back().slots.size());
+}
+
+int verify_and_heal_pinned_cpcaches() {
+    std::lock_guard<std::mutex> lock(pin_mutex);
+    int healed = 0;
+    for (const auto& pc : pinned_cpcaches) {
+        if (!is_readable_range(pc.ik, 64) || !is_readable_range(pc.cpc, 16)) continue;
+        for (const auto& slot : pc.slots) {
+            std::uintptr_t cur = 0;
+            if (!read_safe(slot.slot_addr, &cur) || cur == slot.expected_method) continue;
+            if (!is_pinned_method_live(slot)
+                    || !is_writable_range(slot.slot_addr, sizeof(void*))) {
+                continue;
+            }
+            InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(slot.slot_addr),
+                    reinterpret_cast<PVOID>(slot.expected_method));
+            ++healed;
+        }
+    }
+    if (healed > 0) {
+        atomic_cpcache_heals.fetch_add(static_cast<std::uint64_t>(healed), std::memory_order_relaxed);
+    }
+    return healed;
+}
+
 std::uintptr_t resolve_oop_field_addr(JNIEnv*, jobject obj, jfieldID fid) {
     if (is_zgc_active() || obj == nullptr || fid == nullptr) return 0;
     std::uintptr_t oop = 0;
@@ -3199,9 +3343,16 @@ struct TrappedKlassEntry {
     jclass cls_ref{nullptr};
 };
 
+struct TrappedMethodEntry {
+    jclass decl_cls_ref{nullptr};
+    jmethodID mid{nullptr};
+    std::string sig;
+};
+
 std::mutex native_bind_mutex;
 std::vector<RecordedNativeBind> recorded_native_binds;
 std::vector<TrappedKlassEntry> trapped_klasses;
+std::vector<TrappedMethodEntry> trapped_methods;
 
 void ascii_lower_copy(const char* src, char* dst, std::size_t cap) {
     if (cap == 0) return;
@@ -3522,12 +3673,26 @@ bool arm_oop_klass_trap(JNIEnv* jni, jvmtiEnv* env, jclass target_cls, bool enab
 void reinforce_trapped_klasses(JNIEnv* jni, jvmtiEnv* active) {
     if (jni == nullptr || active == nullptr) return;
     std::vector<jclass> locals;
+    struct PendingMethodTrap {
+        jclass cls{nullptr};
+        jmethodID mid{nullptr};
+        std::string sig;
+    };
+    std::vector<PendingMethodTrap> method_locals;
     {
         std::lock_guard<std::mutex> lock(native_bind_mutex);
-        if (trapped_klasses.empty()) return;
+        if (trapped_klasses.empty() && trapped_methods.empty()) return;
         for (const auto& entry : trapped_klasses) {
             if (entry.cls_ref != nullptr) {
                 locals.push_back(static_cast<jclass>(jni->NewLocalRef(entry.cls_ref)));
+            }
+        }
+        for (const auto& m_entry : trapped_methods) {
+            if (m_entry.decl_cls_ref != nullptr && m_entry.mid != nullptr) {
+                auto cref = static_cast<jclass>(jni->NewLocalRef(m_entry.decl_cls_ref));
+                if (cref != nullptr) {
+                    method_locals.push_back({cref, m_entry.mid, m_entry.sig});
+                }
             }
         }
     }
@@ -3537,6 +3702,41 @@ void reinforce_trapped_klasses(JNIEnv* jni, jvmtiEnv* active) {
             jni->DeleteLocalRef(c);
         }
     }
+    for (const auto& pm : method_locals) {
+        direct_neutralize_single_method(jni, active, pm.mid, pm.sig.empty() ? nullptr : pm.sig.c_str());
+        jni->DeleteLocalRef(pm.cls);
+    }
+}
+
+bool arm_method_trap(JNIEnv* jni, jvmtiEnv* env, jclass decl_cls, jmethodID mid, const char* sig) {
+    if (jni == nullptr || env == nullptr || decl_cls == nullptr || mid == nullptr) return false;
+    {
+        std::lock_guard<std::mutex> lock(native_bind_mutex);
+        for (const auto& existing : trapped_methods) {
+            if (existing.mid == mid) {
+                return true;
+            }
+        }
+        if (trapped_methods.size() >= 128) return false;
+        auto gref = static_cast<jclass>(jni->NewGlobalRef(decl_cls));
+        if (gref == nullptr) return false;
+        trapped_methods.push_back({gref, mid, sig != nullptr && *sig != '\0' ? std::string(sig) : std::string("()V")});
+    }
+    direct_neutralize_single_method(jni, env, mid, sig);
+    lock_method_metaspace(mid, true);
+    return true;
+}
+
+void clear_method_traps(JNIEnv* jni) {
+    std::lock_guard<std::mutex> lock(native_bind_mutex);
+    if (jni != nullptr) {
+        for (auto& entry : trapped_methods) {
+            if (entry.decl_cls_ref != nullptr) {
+                jni->DeleteGlobalRef(entry.decl_cls_ref);
+            }
+        }
+    }
+    trapped_methods.clear();
 }
 
 bool verify_and_sweep_offheap_instance(JNIEnv* jni, jvmtiEnv* env, jobject candidate) {

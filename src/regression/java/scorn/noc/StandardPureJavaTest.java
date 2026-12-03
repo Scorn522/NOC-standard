@@ -229,6 +229,7 @@ public final class StandardPureJavaTest {
         testPureJavaDefenseUpgrades();
         testRedTeamHardeningFixes();
         testRound4OffenseDefenseUpgrades();
+        testRound5SymmetryUpgrades();
         System.out.println("verifyStandard: ALL PASSED");
     }
 
@@ -2441,5 +2442,45 @@ public final class StandardPureJavaTest {
         check(!StealthEscalation.shouldInterceptCall("com.example.mod.Tick",
                         "scorn.noc.CombatHooks", "anything", "()V", null),
                 "scorn.noc.* must never be intercepted");
+    }
+
+    private static void testRound5SymmetryUpgrades() {
+        long msb = 0x1122334455667788L;
+        long lsb = 0x99AABBCCDDEEFF00L;
+        long keepMsb = 0xCAFEBABECAFED00DL;
+        long keepLsb = 0x123456789ABCDEF0L;
+
+        // 1. Packed single long[] UUID clearing (normal and swapped order), leaving lone MSB/LSB untouched
+        long[] packed = new long[16];
+        packed[0] = keepMsb;
+        packed[1] = keepLsb;
+        packed[4] = msb;
+        packed[5] = lsb;
+        packed[8] = msb; // lone MSB without matching LSB must survive
+        packed[10] = lsb;
+        packed[11] = msb; // swapped (lsb, msb) order
+        check(StealthEscalation.scrubPackedUuidLongArray(packed, msb, lsb),
+                "scrubPackedUuidLongArray must clear adjacent (msb, lsb) and (lsb, msb) pairs");
+        check(packed[0] == keepMsb && packed[1] == keepLsb, "unrelated UUID slots must remain intact");
+        check(packed[4] == 0L && packed[5] == 0L && packed[10] == 0L && packed[11] == 0L,
+                "matched packed UUID pairs must be zeroed");
+        check(packed[8] == msb, "lone half-UUID slot must not be false-positived");
+        check(!StealthEscalation.scrubPackedUuidLongArray(packed, msb, lsb),
+                "second pass on cleared array must return false");
+
+        // 2. Parallel split long[] arrays (like IsolatedStateVault / bit-packed buckets)
+        long[] highArr = new long[]{keepMsb, msb, 0L, keepMsb};
+        long[] lowArr = new long[]{keepLsb, lsb, keepLsb, 0L};
+        check(StealthEscalation.scrubSplitUuidLongArrays(List.of(highArr, lowArr), msb, lsb),
+                "scrubSplitUuidLongArrays must clear matched split index");
+        check(highArr[1] == 0L && lowArr[1] == 0L, "matched split index must be zeroed");
+        check(highArr[0] == keepMsb && lowArr[0] == keepLsb && highArr[3] == keepMsb,
+                "unmatched split indices must remain intact");
+
+        // 3. Zero-guard safety
+        check(!StealthEscalation.scrubPackedUuidLongArray(packed, 0L, lsb),
+                "zero MSB must safely abort packed scrub");
+        check(!StealthEscalation.scrubSplitUuidLongArrays(List.of(highArr, lowArr), msb, 0L),
+                "zero LSB must safely abort split scrub");
     }
 }

@@ -1477,6 +1477,7 @@ jlong purge_oop_references(JNIEnv* jni, jvmtiEnv* tag_env, jobject target) {
                                 }
                                 if (should_neutralize
                                         && hotspot::direct_neutralize_single_method(jni, tag_env, mids[mi], msig)) {
+                                    hotspot::arm_method_trap(jni, tag_env, holder_cls, mids[mi], msig);
                                     ++cleared;
                                 }
                             }
@@ -1729,7 +1730,8 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
             return mid != nullptr ? static_cast<jlong>(hotspot::pin_compiled_method(jni, mid)) : -9;
         }
         case kOpHealPinnedMethods:
-            return static_cast<jlong>(hotspot::verify_and_heal_pinned_methods(d != 0));
+            return static_cast<jlong>(hotspot::verify_and_heal_pinned_methods(d != 0)
+                    + hotspot::verify_and_heal_pinned_cpcaches());
         case kOpArmHolderFieldWatch:
             return arm_or_refresh_holder_field_watch(jni, a, b, c, d, e);
         case kOpManageCflhMute: {
@@ -2139,6 +2141,15 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
             }
             if (d == 2) {
                 return static_cast<jlong>(platform::gl_swap_stages_mask());
+            }
+            return 0;
+        }
+        case kOpPinKlassCpCache: {
+            if (d == 1) {
+                return static_cast<jlong>(hotspot::pin_klass_cpcache(jni, runtime, static_cast<jclass>(a)));
+            }
+            if (d == 2) {
+                return static_cast<jlong>(hotspot::verify_and_heal_pinned_cpcaches());
             }
             return 0;
         }

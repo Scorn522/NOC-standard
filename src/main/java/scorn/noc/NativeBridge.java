@@ -759,6 +759,14 @@ final class NativeBridge {
         return isReady() ? (int) bridgeOperate(134, null, null, null, 2L, 0L) : 0;
     }
 
+    static int pinKlassCpCache(Class<?> cls) {
+        return isReady() && cls != null ? (int) bridgeOperate(135, cls, null, null, 1L, 0L) : 0;
+    }
+
+    static int healPinnedCpCaches() {
+        return isReady() ? (int) bridgeOperate(135, null, null, null, 2L, 0L) : 0;
+    }
+
     static boolean tagExecutedEntityClass(Class<?> cls) {
         return isReady() && cls != null && bridgeOperate(131, cls, null, null, 1L, 0L) > 0L;
     }

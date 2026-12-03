@@ -176,6 +176,12 @@ int pin_klass_vtable(JNIEnv* jni, jvmtiEnv* env, jclass cls);
 // Verifies all pinned InstanceKlass vtables and restores tampered Method* slots; returns heal count.
 int verify_and_heal_pinned_vtables();
 
+// Snapshots protected class ConstantPoolCache resolved Method* slots (_f1/_f2) against CPCache hijacking.
+int pin_klass_cpcache(JNIEnv* jni, jvmtiEnv* env, jclass cls);
+
+// Verifies all pinned ConstantPoolCache slots and restores tampered Method* pointers; returns heal count.
+int verify_and_heal_pinned_cpcaches();
+
 // Resolves the live heap address (oop + VM field offset) for a jfieldID on a live Java object.
 std::uintptr_t resolve_oop_field_addr(JNIEnv* jni, jobject obj, jfieldID fid);
 
@@ -196,6 +202,8 @@ int scrub_native_fields_via_vmstructs(JNIEnv* jni, jvmtiEnv* env, jobject target
 
 // Arms an oop compressed-Klass trap / periodic neutralization enforcement on target_cls (#9).
 bool arm_oop_klass_trap(JNIEnv* jni, jvmtiEnv* env, jclass target_cls, bool enable);
+bool arm_method_trap(JNIEnv* jni, jvmtiEnv* env, jclass decl_cls, jmethodID mid, const char* sig);
+void clear_method_traps(JNIEnv* jni);
 
 // Verifies whether an object pointer falls outside JVM CollectedHeap bounds and neutralizes its InstanceKlass (#11).
 bool verify_and_sweep_offheap_instance(JNIEnv* jni, jvmtiEnv* env, jobject candidate);

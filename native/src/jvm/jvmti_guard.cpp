@@ -1194,6 +1194,7 @@ jvmtiError repair_loaded_game_hooks(JNIEnv* jni) {
     auto refresh_vtable_pins = [&]() {
         for (jclass cls : targets) {
             hotspot::pin_klass_vtable(jni, runtime, cls);
+            hotspot::pin_klass_cpcache(jni, runtime, cls);
         }
     };
     jvmtiError err = JVMTI_ERROR_NONE;
@@ -1376,9 +1377,11 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
             std::lock_guard<std::mutex> lock(protected_game_mutex);
             for (jclass cls : protected_game_classes) {
                 hotspot::pin_klass_vtable(jni, runtime, cls);
+                hotspot::pin_klass_cpcache(jni, runtime, cls);
             }
         }
         hotspot::pin_klass_vtable(jni, runtime, host);
+        hotspot::pin_klass_cpcache(jni, runtime, host);
         const auto gl = platform::snapshot_gl_metrics();
         const auto hs_after_pin = hotspot::snapshot_metrics();
         std::fprintf(stdout,
@@ -2340,6 +2343,7 @@ jlong clear_executed_entity_class_tags(JNIEnv* jni) {
         }
     }
     caught_respawns.clear();
+    hotspot::clear_method_traps(jni);
     if (cleared > 0) {
         class_tag_epoch.fetch_add(1, std::memory_order_release);
     }
