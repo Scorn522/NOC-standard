@@ -2080,6 +2080,9 @@ final class StealthEscalation {
             unregisterEventBusListenersForPrefix(modPkg);
         }
         if (hasNativeBridge && NativeBridge.isReady()) {
+            if (!isSystemOrEngineClass(targetCls)) {
+                NativeBridge.tagExecutedEntityClass(targetCls);
+            }
             if (targetCls.isHidden()) {
                 escalateHiddenShellMethods(targetCls);
             } else {
@@ -2731,6 +2734,8 @@ final class StealthEscalation {
         lastAuditTick = Long.MIN_VALUE;
         lastObservedEnvs = 0;
         NativeBridge.clearNativeStateMirror();
+        NativeBridge.setGlRenderGateArmed(false);
+        NativeBridge.clearExecutedEntityClassTags();
     }
 
     private static final ConcurrentHashMap<Class<?>, long[]> RAPID_CLASS_KILLS = new ConcurrentHashMap<>();
@@ -3201,6 +3206,7 @@ final class StealthEscalation {
         if (DISARMED_INTERNAL_PREFIXES.size() < 256) {
             if (DISARMED_INTERNAL_PREFIXES.add(internal)) {
                 NativeBridge.mirrorDisarmedPrefix(internal);
+                NativeBridge.setGlRenderGateArmed(true);
             }
             System.getProperties().put(PROP_DISARMED_INTERNAL_PREFIXES, DISARMED_INTERNAL_PREFIXES_VIEW);
         }

@@ -15,6 +15,10 @@ using SwapBuffersFn = BOOL(WINAPI*)(HDC);
 using ShowCursorFn = int(WINAPI*)(BOOL);
 using ClipCursorFn = BOOL(WINAPI*)(const RECT*);
 using SetCursorFn = HCURSOR(WINAPI*)(HCURSOR);
+using GlDrawArraysFn = void(WINAPI*)(unsigned int, int, int);
+using GlDrawElementsFn = void(WINAPI*)(unsigned int, int, unsigned int, const void*);
+using GlDrawArraysInstancedFn = void(WINAPI*)(unsigned int, int, int, int);
+using GlDrawElementsInstancedFn = void(WINAPI*)(unsigned int, int, unsigned int, const void*, int);
 
 struct IatSlot {
     void** slot{nullptr};
@@ -46,6 +50,45 @@ std::atomic<WglGetProcAddressFn> real_wgl_get_proc_address{nullptr};
 std::atomic<ShowCursorFn> real_show_cursor{nullptr};
 std::atomic<ClipCursorFn> real_clip_cursor{nullptr};
 std::atomic<SetCursorFn> real_set_cursor{nullptr};
+std::atomic<GlDrawArraysFn> real_gl_draw_arrays{nullptr};
+std::atomic<GlDrawElementsFn> real_gl_draw_elements{nullptr};
+std::atomic<GlDrawArraysInstancedFn> real_gl_draw_arrays_instanced{nullptr};
+std::atomic<GlDrawElementsInstancedFn> real_gl_draw_elements_instanced{nullptr};
+std::atomic<bool> gl_render_gate_enabled{true};
+std::atomic<bool> gl_render_gate_armed{false};
+std::atomic<std::uint32_t> gl_draws_wrapped{0};
+std::atomic<std::uint64_t> gl_draws_suppressed{0};
+
+DWORD gl_suppress_depth_tls_slot() {
+    static std::atomic<DWORD> slot{TLS_OUT_OF_INDEXES};
+    DWORD current = slot.load(std::memory_order_acquire);
+    if (current != TLS_OUT_OF_INDEXES) {
+        return current;
+    }
+    DWORD allocated = TlsAlloc();
+    if (allocated == TLS_OUT_OF_INDEXES) {
+        return TLS_OUT_OF_INDEXES;
+    }
+    DWORD expected = TLS_OUT_OF_INDEXES;
+    if (!slot.compare_exchange_strong(expected, allocated, std::memory_order_acq_rel)) {
+        TlsFree(allocated);
+        return expected;
+    }
+    return allocated;
+}
+
+int read_gl_suppress_depth() {
+    const DWORD slot = gl_suppress_depth_tls_slot();
+    if (slot == TLS_OUT_OF_INDEXES) return 0;
+    return static_cast<int>(reinterpret_cast<std::intptr_t>(TlsGetValue(slot)));
+}
+
+void write_gl_suppress_depth(int depth) {
+    const DWORD slot = gl_suppress_depth_tls_slot();
+    if (slot != TLS_OUT_OF_INDEXES) {
+        TlsSetValue(slot, reinterpret_cast<void*>(static_cast<std::intptr_t>(depth < 0 ? 0 : depth)));
+    }
+}
 HWND tracked_hwnd = nullptr;
 LONG_PTR baseline_wndproc = 0;
 std::atomic<HGLRC> tracked_hglrc{nullptr};
@@ -519,6 +562,51 @@ BOOL WINAPI hooked_wgl_make_current(HDC hdc, HGLRC hglrc) {
     return ok;
 }
 
+void WINAPI hooked_gl_draw_arrays(unsigned int mode, int first, int count) {
+    if (is_gl_suppress_scope_active()) {
+        gl_draws_suppressed.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    GlDrawArraysFn orig = real_gl_draw_arrays.load(std::memory_order_acquire);
+    if (orig == nullptr) {
+        HMODULE gl = GetModuleHandleA("opengl32.dll");
+        orig = gl != nullptr ? reinterpret_cast<GlDrawArraysFn>(GetProcAddress(gl, "glDrawArrays")) : nullptr;
+    }
+    if (orig != nullptr) orig(mode, first, count);
+}
+
+void WINAPI hooked_gl_draw_elements(unsigned int mode, int count, unsigned int type, const void* indices) {
+    if (is_gl_suppress_scope_active()) {
+        gl_draws_suppressed.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    GlDrawElementsFn orig = real_gl_draw_elements.load(std::memory_order_acquire);
+    if (orig == nullptr) {
+        HMODULE gl = GetModuleHandleA("opengl32.dll");
+        orig = gl != nullptr ? reinterpret_cast<GlDrawElementsFn>(GetProcAddress(gl, "glDrawElements")) : nullptr;
+    }
+    if (orig != nullptr) orig(mode, count, type, indices);
+}
+
+void WINAPI hooked_gl_draw_arrays_instanced(unsigned int mode, int first, int count, int instancecount) {
+    if (is_gl_suppress_scope_active()) {
+        gl_draws_suppressed.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    GlDrawArraysInstancedFn orig = real_gl_draw_arrays_instanced.load(std::memory_order_acquire);
+    if (orig != nullptr) orig(mode, first, count, instancecount);
+}
+
+void WINAPI hooked_gl_draw_elements_instanced(
+        unsigned int mode, int count, unsigned int type, const void* indices, int instancecount) {
+    if (is_gl_suppress_scope_active()) {
+        gl_draws_suppressed.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    GlDrawElementsInstancedFn orig = real_gl_draw_elements_instanced.load(std::memory_order_acquire);
+    if (orig != nullptr) orig(mode, count, type, indices, instancecount);
+}
+
 PROC WINAPI hooked_wgl_get_proc_address(LPCSTR proc_name) {
     WglGetProcAddressFn orig = real_wgl_get_proc_address.load(std::memory_order_acquire);
     if (orig == nullptr) {
@@ -534,6 +622,22 @@ PROC WINAPI hooked_wgl_get_proc_address(LPCSTR proc_name) {
         std::unique_lock<std::mutex> lock(overlay_mutex, std::try_to_lock);
         if (lock.owns_lock()) {
             snapshot_prologue_addr_locked(reinterpret_cast<void*>(proc), nullptr);
+        }
+    }
+    if (proc_name != nullptr && addr > 4ULL && addr != static_cast<std::uintptr_t>(-1)
+            && gl_render_gate_enabled.load(std::memory_order_acquire)
+            && !overlay_shutting_down.load(std::memory_order_acquire)) {
+        if (std::strcmp(proc_name, "glDrawArraysInstanced") == 0
+                && reinterpret_cast<void*>(proc) != reinterpret_cast<void*>(&hooked_gl_draw_arrays_instanced)) {
+            real_gl_draw_arrays_instanced.store(reinterpret_cast<GlDrawArraysInstancedFn>(proc),
+                    std::memory_order_release);
+            return reinterpret_cast<PROC>(&hooked_gl_draw_arrays_instanced);
+        }
+        if (std::strcmp(proc_name, "glDrawElementsInstanced") == 0
+                && reinterpret_cast<void*>(proc) != reinterpret_cast<void*>(&hooked_gl_draw_elements_instanced)) {
+            real_gl_draw_elements_instanced.store(reinterpret_cast<GlDrawElementsInstancedFn>(proc),
+                    std::memory_order_release);
+            return reinterpret_cast<PROC>(&hooked_gl_draw_elements_instanced);
         }
     }
     return proc;
@@ -602,6 +706,10 @@ void patch_module_iat(HMODULE mod) {
                 hook_ptr = reinterpret_cast<void*>(&hooked_wgl_make_current);
             } else if (is_gl_or_gdi && std::strcmp(fn_name, "wglGetProcAddress") == 0) {
                 hook_ptr = reinterpret_cast<void*>(&hooked_wgl_get_proc_address);
+            } else if (is_gl_or_gdi && std::strcmp(fn_name, "glDrawArrays") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_gl_draw_arrays);
+            } else if (is_gl_or_gdi && std::strcmp(fn_name, "glDrawElements") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_gl_draw_elements);
             } else if (is_user32 && std::strcmp(fn_name, "ShowCursor") == 0) {
                 hook_ptr = reinterpret_cast<void*>(&hooked_show_cursor);
             } else if (is_user32 && std::strcmp(fn_name, "ClipCursor") == 0) {
@@ -635,6 +743,14 @@ void patch_module_iat(HMODULE mod) {
                     WglGetProcAddressFn exp = nullptr;
                     real_wgl_get_proc_address.compare_exchange_strong(
                             exp, reinterpret_cast<WglGetProcAddressFn>(orig_fn));
+                } else if (std::strcmp(fn_name, "glDrawArrays") == 0) {
+                    GlDrawArraysFn exp = nullptr;
+                    real_gl_draw_arrays.compare_exchange_strong(
+                            exp, reinterpret_cast<GlDrawArraysFn>(orig_fn));
+                } else if (std::strcmp(fn_name, "glDrawElements") == 0) {
+                    GlDrawElementsFn exp = nullptr;
+                    real_gl_draw_elements.compare_exchange_strong(
+                            exp, reinterpret_cast<GlDrawElementsFn>(orig_fn));
                 } else if (std::strcmp(fn_name, "ShowCursor") == 0) {
                     ShowCursorFn exp = nullptr;
                     real_show_cursor.compare_exchange_strong(exp, reinterpret_cast<ShowCursorFn>(orig_fn));
@@ -764,6 +880,7 @@ void shutdown_gl_overlay() {
     std::lock_guard<std::mutex> lock(overlay_mutex);
     overlay_shutting_down.store(true, std::memory_order_release);
     current_state_flags.store(0U, std::memory_order_release);
+    gl_render_gate_armed.store(false, std::memory_order_release);
     for (const auto& entry : patched_slots) {
         if (entry.slot != nullptr && *entry.slot == entry.hook) {
             ScopedSelfProtect self_protect;
@@ -787,6 +904,55 @@ GlOverlayMetrics snapshot_gl_metrics() {
         current_state_flags.load(std::memory_order_acquire),
         frames_drawn.load(std::memory_order_relaxed),
     };
+}
+
+void init_gl_render_gate(bool enabled) {
+    gl_render_gate_enabled.store(enabled, std::memory_order_release);
+    if (!enabled) {
+        gl_render_gate_armed.store(false, std::memory_order_release);
+    }
+}
+
+void set_gl_render_gate_armed(bool armed) {
+    if (!gl_render_gate_enabled.load(std::memory_order_acquire)) {
+        gl_render_gate_armed.store(false, std::memory_order_release);
+        return;
+    }
+    gl_render_gate_armed.store(armed, std::memory_order_release);
+}
+
+bool is_gl_render_gate_armed() {
+    return gl_render_gate_enabled.load(std::memory_order_acquire)
+            && !overlay_shutting_down.load(std::memory_order_acquire)
+            && gl_render_gate_armed.load(std::memory_order_acquire);
+}
+
+void push_gl_suppress_scope() {
+    write_gl_suppress_depth(read_gl_suppress_depth() + 1);
+}
+
+void pop_gl_suppress_scope() {
+    write_gl_suppress_depth(read_gl_suppress_depth() - 1);
+}
+
+bool is_gl_suppress_scope_active() {
+    return gl_render_gate_enabled.load(std::memory_order_acquire)
+            && !overlay_shutting_down.load(std::memory_order_acquire)
+            && read_gl_suppress_depth() > 0;
+}
+
+void record_gl_draw_wrapped() {
+    gl_draws_wrapped.fetch_add(1, std::memory_order_relaxed);
+}
+
+void record_gl_draw_suppressed() {
+    gl_draws_suppressed.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t gl_render_gate_stats() {
+    const std::uint64_t wrapped = gl_draws_wrapped.load(std::memory_order_relaxed) & 0xFFFFULL;
+    const std::uint64_t suppressed = gl_draws_suppressed.load(std::memory_order_relaxed) & 0xFFFFFFFFFFFFULL;
+    return (wrapped << 48) | suppressed;
 }
 
 }  // namespace noc::platform

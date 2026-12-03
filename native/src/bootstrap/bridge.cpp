@@ -216,7 +216,8 @@ jint init_noc_core(JavaVM* vm, JNIEnv* jni, jclass early_bridge) {
     using namespace noc::detail;
     if (vm == nullptr || jni == nullptr) return JNI_ERR;
     jvmtiEnv* candidate = nullptr;
-    if (vm->GetEnv(reinterpret_cast<void**>(&candidate), JVMTI_VERSION_1_2) != JNI_OK) {
+    if (vm->GetEnv(reinterpret_cast<void**>(&candidate), JVMTI_VERSION_11) != JNI_OK
+            && vm->GetEnv(reinterpret_cast<void**>(&candidate), JVMTI_VERSION_1_2) != JNI_OK) {
         return JNI_ERR;
     }
     auto dispose = [](jvmtiEnv* env) { env->DisposeEnvironment(); };
@@ -238,6 +239,12 @@ jint init_noc_core(JavaVM* vm, JNIEnv* jni, jclass early_bridge) {
     }
     if (avail.can_generate_native_method_bind_events) {
         requested.can_generate_native_method_bind_events = 1;
+    }
+    if (avail.can_generate_vm_object_alloc_events) {
+        requested.can_generate_vm_object_alloc_events = 1;
+    }
+    if (avail.can_generate_sampled_object_alloc_events) {
+        requested.can_generate_sampled_object_alloc_events = 1;
     }
     if (candidate->AddCapabilities(&requested) != JVMTI_ERROR_NONE) return JNI_ERR;
 

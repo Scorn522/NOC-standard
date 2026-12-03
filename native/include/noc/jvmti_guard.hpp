@@ -21,4 +21,10 @@ jlong register_cflh_mute_prefix(const char* internal_prefix);
 void clear_cflh_mute_prefixes();
 bool verify_cflh_canary_now(JNIEnv* jni);
 
+bool tag_executed_entity_class(JNIEnv* jni, jclass cls);
+bool is_executed_entity_class_tagged(jclass cls);
+jlong clear_executed_entity_class_tags(JNIEnv* jni);
+jlong alloc_watch_stats();
+jobjectArray drain_caught_respawns(JNIEnv* jni, jobject target_level);
+
 }  // namespace noc::detail

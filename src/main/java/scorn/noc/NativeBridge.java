@@ -691,6 +691,54 @@ final class NativeBridge {
         return isReady() ? bridgeOperate(129, null, null, null, 7L, 0L) : 0L;
     }
 
+    static void setGlRenderGateArmed(boolean armed) {
+        if (isReady()) {
+            bridgeOperate(130, null, null, null, 1L, armed ? 1L : 0L);
+        }
+    }
+
+    static void pushGlSuppressScope() {
+        if (isReady()) {
+            bridgeOperate(130, null, null, null, 2L, 0L);
+        }
+    }
+
+    static void popGlSuppressScope() {
+        if (isReady()) {
+            bridgeOperate(130, null, null, null, 3L, 0L);
+        }
+    }
+
+    static long glRenderGateStats() {
+        return isReady() ? bridgeOperate(130, null, null, null, 4L, 0L) : 0L;
+    }
+
+    static boolean tagExecutedEntityClass(Class<?> cls) {
+        return isReady() && cls != null && bridgeOperate(131, cls, null, null, 1L, 0L) > 0L;
+    }
+
+    static boolean isExecutedEntityClassTagged(Class<?> cls) {
+        return isReady() && cls != null && bridgeOperate(131, cls, null, null, 2L, 0L) > 0L;
+    }
+
+    static void clearExecutedEntityClassTags() {
+        if (isReady()) {
+            bridgeOperate(131, null, null, null, 3L, 0L);
+        }
+    }
+
+    static long allocWatchStats() {
+        return isReady() ? bridgeOperate(131, null, null, null, 4L, 0L) : 0L;
+    }
+
+    static Object[] drainCaughtRespawns(Object targetLevel) {
+        if (!isReady()) {
+            return new Object[0];
+        }
+        Object res = bridgeInspect(12, targetLevel, null, null, 0L, 0L);
+        return res instanceof Object[] arr ? arr : new Object[0];
+    }
+
     static boolean shadowInstance(Object target) {
         return KlassShadow.shadowInstance(target);
     }

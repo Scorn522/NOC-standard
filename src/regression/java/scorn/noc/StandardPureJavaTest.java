@@ -1945,5 +1945,25 @@ public final class StandardPureJavaTest {
         ClientCombat.clearRemovedUuids();
         check(ClientCombat.removedSetSizeForTest() == 0 && ClientCombat.removedLruSizeForTest() == 0,
                 "clearRemovedUuids must zero both REMOVED set and LRU queue together");
+
+        // 10. GL render gate and JVMTI class-tag/alloc-watch NativeBridge hooks safely handle non-ready state
+        NativeBridge.setGlRenderGateArmed(true);
+        NativeBridge.pushGlSuppressScope();
+        NativeBridge.popGlSuppressScope();
+        check(NativeBridge.glRenderGateStats() == 0L,
+                "glRenderGateStats must return 0 when NativeBridge is not initialized");
+        check(!NativeBridge.tagExecutedEntityClass(StandardPureJavaTest.class),
+                "tagExecutedEntityClass must return false when NativeBridge is not initialized");
+        check(!NativeBridge.isExecutedEntityClassTagged(StandardPureJavaTest.class),
+                "isExecutedEntityClassTagged must return false when NativeBridge is not initialized");
+        check(NativeBridge.allocWatchStats() == 0L,
+                "allocWatchStats must return 0 when NativeBridge is not initialized");
+        Object[] emptyRespawns = NativeBridge.drainCaughtRespawns(null);
+        check(emptyRespawns != null && emptyRespawns.length == 0,
+                "drainCaughtRespawns must return empty array when NativeBridge is not initialized");
+        NativeBridge.clearExecutedEntityClassTags();
+        NativeBridge.setGlRenderGateArmed(false);
+        StealthEscalation.clearSessionState();
+        check(!ClientCombat.suppressRender(null), "suppressRender(null) must safely return false");
     }
 }

@@ -88,14 +88,17 @@ jint JNICALL heap_reference_cb(jvmtiHeapReferenceKind reference_kind, const jvmt
     if (!interesting_kind || tag_ptr == nullptr || referrer_tag_ptr == nullptr) {
         return JVMTI_VISIT_OBJECTS;
     }
-    if (*tag_ptr == retired_tag && (*referrer_tag_ptr == 0 || *referrer_tag_ptr == kThirdPartyClassTag)
+    if (*tag_ptr == retired_tag
+            && (*referrer_tag_ptr == 0 || *referrer_tag_ptr == kThirdPartyClassTag)
+            && *referrer_tag_ptr != executed_entity_class_tag
             && state->suspect_count < kMaxTaggedSuspects) {
         *referrer_tag_ptr = kSuspectTag;
         ++state->suspect_count;
-    } else if ((referrer_class_tag == kThirdPartyClassTag || *referrer_tag_ptr == kThirdPartyClassTag
-                    || referrer_class_tag == 0)
+    } else if ((referrer_class_tag == kThirdPartyClassTag || referrer_class_tag == executed_entity_class_tag
+                    || *referrer_tag_ptr == kThirdPartyClassTag || referrer_class_tag == 0)
             && (class_tag == kContainerClassTag || *tag_ptr == retired_tag || *tag_ptr == kSuspectTag)
             && (*referrer_tag_ptr == 0 || *referrer_tag_ptr == kThirdPartyClassTag)
+            && *referrer_tag_ptr != executed_entity_class_tag
             && state->tp_holder_count < kMaxTaggedSuspects) {
         *referrer_tag_ptr = kTpHolderTag;
         ++state->tp_holder_count;
@@ -810,6 +813,7 @@ jobjectArray find_heap_entities(JNIEnv* jni, jclass entity_cls, jobject target_l
     }
 
     std::vector<jclass> matched_classes;
+    bool has_executed_tagged = false;
     jclass* loaded = nullptr;
     jint loaded_cnt = 0;
     if (tag_env->GetLoadedClasses(&loaded_cnt, &loaded) == JVMTI_ERROR_NONE && loaded != nullptr) {
@@ -821,10 +825,14 @@ jobjectArray find_heap_entities(JNIEnv* jni, jclass entity_cls, jobject target_l
                     && sig.bytes != nullptr && !is_protected_runtime_class(sig.bytes)
                     && jni->IsAssignableFrom(cls, entity_cls) == JNI_TRUE) {
                 jlong cur = 0;
-                if (tag_env->GetTag(cls, &cur) == JVMTI_ERROR_NONE && cur == 0) {
-                    tag_env->SetTag(cls, kHeapEntityClassTag);
-                    matched_classes.push_back(cls);
-                    continue;
+                if (tag_env->GetTag(cls, &cur) == JVMTI_ERROR_NONE) {
+                    if (cur == executed_entity_class_tag) {
+                        has_executed_tagged = true;
+                    } else if (cur == 0) {
+                        tag_env->SetTag(cls, kHeapEntityClassTag);
+                        matched_classes.push_back(cls);
+                        continue;
+                    }
                 }
             }
             if (jni->ExceptionCheck()) clear_jni_exception(jni);
@@ -839,11 +847,12 @@ jobjectArray find_heap_entities(JNIEnv* jni, jclass entity_cls, jobject target_l
     } iter_state{0, limit};
 
     jobjectArray result_arr = nullptr;
-    if (!matched_classes.empty()) {
+    if (!matched_classes.empty() || has_executed_tagged) {
         jvmtiHeapCallbacks cbs{};
         cbs.heap_iteration_callback = [](jlong class_tag, jlong, jlong* tag_ptr, jint, void* ud) -> jint {
             auto* st = static_cast<HeapIterState*>(ud);
-            if (class_tag == kHeapEntityClassTag && tag_ptr != nullptr && *tag_ptr == 0) {
+            if ((class_tag == kHeapEntityClassTag || class_tag == executed_entity_class_tag)
+                    && tag_ptr != nullptr && *tag_ptr == 0) {
                 if (st->count < st->limit) {
                     *tag_ptr = kHeapEntityObjTag;
                     ++st->count;

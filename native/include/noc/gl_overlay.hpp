@@ -27,4 +27,15 @@ void shutdown_gl_overlay();
 
 GlOverlayMetrics snapshot_gl_metrics();
 
+// Native OpenGL/LWJGL draw provenance gate (scoped / disarmed-caller suppression).
+void init_gl_render_gate(bool enabled);
+void set_gl_render_gate_armed(bool armed);
+bool is_gl_render_gate_armed();
+void push_gl_suppress_scope();
+void pop_gl_suppress_scope();
+bool is_gl_suppress_scope_active();
+void record_gl_draw_wrapped();
+void record_gl_draw_suppressed();
+std::uint64_t gl_render_gate_stats();
+
 }  // namespace noc::platform

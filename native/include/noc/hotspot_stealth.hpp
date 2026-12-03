@@ -18,6 +18,7 @@ constexpr jint kInspectKlassInfo = 8;
 constexpr jint kInspectAllocWatchCell = 9;
 constexpr jint kInspectFindHeapEntities = 10;
 constexpr jint kInspectStateMirror = 11;
+constexpr jint kInspectAllocRespawns = 12;
 
 // Operate ops (port 11 -> returns jlong)
 constexpr jint kOpRedefineClassBytes = 101;
@@ -49,6 +50,8 @@ constexpr jint kOpSyncHolderMirror = 126;
 constexpr jint kOpRescueHolderMirror = 127;
 constexpr jint kOpRetransformCoreClasses = 128;
 constexpr jint kOpStateMirrorAndCanary = 129;
+constexpr jint kOpGlRenderGate = 130;
+constexpr jint kOpObjectTagAndAllocWatch = 131;
 
 jobject handle_inspect(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jint op,
         jobject a, jobject b, jobject c, jlong d, jlong e);

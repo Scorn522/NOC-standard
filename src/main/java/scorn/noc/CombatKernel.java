@@ -1021,6 +1021,36 @@ final class CombatKernel {
         CombatHooks.publishRetirement(entity);
     }
 
+    public static void purgeCaughtRespawn(ServerLevel level, Entity target) {
+        if (level == null || target == null || target instanceof Player
+                || !level.getServer().isSameThread() || RetirementQuarantine.isolated(target)) {
+            return;
+        }
+        retire(target);
+        int rawId = StealthEscalation.rawEntityId(target);
+        UUID rawUuid = StealthEscalation.rawEntityUuid(target);
+        UUID uuid = rawUuid;
+        if (uuid == null) {
+            try {
+                uuid = target.getUUID();
+            } catch (Throwable ignored) {
+            }
+        }
+        float priorHealth = target instanceof LivingEntity living ? living.getHealth() : Float.NaN;
+        if (NocConfig.zeroHealthEnabled()) {
+            CombatHooks.forceZeroEntityHealthState(target, priorHealth);
+        }
+        StealthEscalation.scrubTargetPrivateFields(target);
+        StealthEscalation.purgeEntityFromStaticContainers(target);
+        forceEntityRemoved(target, Entity.RemovalReason.DISCARDED, EntityInLevelCallback.NULL);
+        detachStaleSlots(level, target, rawId, uuid);
+        if (!StealthEscalation.isTrustedVanillaClass(target.getClass())) {
+            StealthEscalation.recordQuarantinedLineage(target);
+            StealthEscalation.neutralizeHostileEntityMachinery(level, target, NativeBridge.isReady());
+        }
+        CombatHooks.mark("retirement.alloc_respawn_purged");
+    }
+
     public static boolean isRetired(Entity entity) {
         return nativeIsRetired(entity);
     }

@@ -1415,6 +1415,8 @@ jobject handle_inspect(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jint o
             }
             return copy_string_vector(jni, copy);
         }
+        case kInspectAllocRespawns:
+            return detail::drain_caught_respawns(jni, a);
         default:
             return nullptr;
     }
@@ -1820,6 +1822,39 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
                     digest ^= fnv1a_64_str(entry);
                 }
                 return static_cast<jlong>(digest);
+            }
+            return 0;
+        }
+        case kOpGlRenderGate: {
+            if (d == 1) {
+                platform::set_gl_render_gate_armed(e != 0);
+                return platform::is_gl_render_gate_armed() ? 1 : 0;
+            }
+            if (d == 2) {
+                platform::push_gl_suppress_scope();
+                return 1;
+            }
+            if (d == 3) {
+                platform::pop_gl_suppress_scope();
+                return 1;
+            }
+            if (d == 4) {
+                return static_cast<jlong>(platform::gl_render_gate_stats());
+            }
+            return 0;
+        }
+        case kOpObjectTagAndAllocWatch: {
+            if (d == 1) {
+                return detail::tag_executed_entity_class(jni, static_cast<jclass>(a)) ? 1 : 0;
+            }
+            if (d == 2) {
+                return detail::is_executed_entity_class_tagged(static_cast<jclass>(a)) ? 1 : 0;
+            }
+            if (d == 3) {
+                return detail::clear_executed_entity_class_tags(jni);
+            }
+            if (d == 4) {
+                return detail::alloc_watch_stats();
             }
             return 0;
         }
