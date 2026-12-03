@@ -2042,10 +2042,13 @@ public final class StandardPureJavaTest {
 
         ConcurrentHashMap<Class<?>, Long> fullTable = new ConcurrentHashMap<>();
         long expiredTs = System.nanoTime() - 10_000_000_000L;
+        List<Class<?>> pooledClasses = new java.util.ArrayList<>(512);
+        pooledClasses.add(StandardPureJavaTest.class);
         fullTable.put(StandardPureJavaTest.class, Long.valueOf(expiredTs));
         for (int i = 0; i < 511; i++) {
             Class<?> dummyCls = defineBytes("com.example.cooldowntest.Dummy" + i,
                     buildSysPropAndCallerClassBytes("com/example/cooldowntest/Dummy" + i));
+            pooledClasses.add(dummyCls);
             fullTable.put(dummyCls, Long.valueOf(expiredTs));
         }
         check(fullTable.size() == 512, "precondition: cooldown table filled to 512");
@@ -2060,5 +2063,70 @@ public final class StandardPureJavaTest {
         check(!StealthEscalation.tryAcquireSubSweepWindow(fullTable, newcomerCls, 5_000_000_000L),
                 "newly admitted class should now obey its per-class cooldown");
         StealthEscalation.clearSessionState();
+
+        // 7. 512 active heavy sweep entries: newcomer succeeds once via global 100ms window, retry blocked
+        ConcurrentHashMap<Class<?>, Long> heavyTable = StealthEscalation.heavySweepTableForTest();
+        Long activeTs = Long.valueOf(System.nanoTime());
+        for (Class<?> c : pooledClasses) {
+            heavyTable.put(c, activeTs);
+        }
+        check(heavyTable.size() == 512, "precondition: heavy sweep table filled with 512 active entries");
+        Class<?> newcomerCls2 = defineBytes("com.example.cooldowntest.Newcomer2",
+                buildSysPropAndCallerClassBytes("com/example/cooldowntest/Newcomer2"));
+        check(StealthEscalation.tryAcquireHeavySweepBudget(newcomerCls),
+                "first heavy sweep for newcomer under 512 active entries should reuse acquired global window");
+        check(!StealthEscalation.tryAcquireHeavySweepBudget(newcomerCls2),
+                "immediate retry under 512 active entries must be blocked by global 100ms window");
+        StealthEscalation.clearSessionState();
+
+        // 8. 256 disarmed prefixes with placeholders: evict minimum non-native entries and restore missing native
+        for (int i = 0; i < 254; i++) {
+            StealthEscalation.mirrorDisarmedInternalPrefixForTest("com.example.shared" + i + ".");
+        }
+        StealthEscalation.mirrorDisarmedInternalPrefixForTest("com.example.placeholder0.");
+        StealthEscalation.mirrorDisarmedInternalPrefixForTest("com.example.placeholder1.");
+        @SuppressWarnings("unchecked")
+        Set<String> preRestorePrefixes = (Set<String>) System.getProperties().get("scorn.noc.disarmedInternalPrefixes");
+        check(preRestorePrefixes != null && preRestorePrefixes.size() == 256,
+                "precondition: disarmedInternalPrefixes filled to 256");
+        String[] authoritativePrefixes = new String[255];
+        for (int i = 0; i < 254; i++) {
+            authoritativePrefixes[i] = "com/example/shared" + i + "/";
+        }
+        authoritativePrefixes[254] = "com/example/nativemissing/";
+        check(StealthEscalation.restoreDisarmedPrefixesFromMirror(authoritativePrefixes),
+                "restoreDisarmedPrefixesFromMirror must report true when restoring missing native prefix");
+        @SuppressWarnings("unchecked")
+        Set<String> restoredPrefixes = (Set<String>) System.getProperties().get("scorn.noc.disarmedInternalPrefixes");
+        check(restoredPrefixes != null && restoredPrefixes.contains("com/example/nativemissing/"),
+                "missing native disarmed prefix must be restored even when table was at 256 cap");
+        int remainingPlaceholders = (restoredPrefixes.contains("com/example/placeholder0/") ? 1 : 0)
+                + (restoredPrefixes.contains("com/example/placeholder1/") ? 1 : 0);
+        check(restoredPrefixes.size() == 256 && remainingPlaceholders == 1,
+                "only the minimum 1 non-native placeholder should be evicted when restoring 1 missing prefix");
+        StealthEscalation.clearSessionState();
+
+        // 9. ClientCombat.REMOVED LRU eviction retains recently refreshed Boss UUID past 4096 and clears together
+        ClientCombat.clearRemovedUuids();
+        java.util.UUID bossUuid = java.util.UUID.randomUUID();
+        java.util.UUID oldestVictimUuid = java.util.UUID.randomUUID();
+        ClientCombat.recordRemovedUuid(bossUuid);
+        ClientCombat.recordRemovedUuid(oldestVictimUuid);
+        for (int i = 0; i < 4094; i++) {
+            ClientCombat.recordRemovedUuid(java.util.UUID.randomUUID());
+        }
+        ClientCombat.recordRemovedUuid(bossUuid); // Refresh active Boss UUID to LRU tail
+        for (int i = 0; i < 5; i++) {
+            ClientCombat.recordRemovedUuid(java.util.UUID.randomUUID());
+        }
+        check(ClientCombat.isRemovedUuid(bossUuid),
+                "recently refreshed Boss UUID must not be evicted past 4096 REMOVED cap");
+        check(!ClientCombat.isRemovedUuid(oldestVictimUuid),
+                "oldest unrefreshed UUID should be evicted past 4096 REMOVED cap");
+        check(ClientCombat.removedSetSizeForTest() == 4096 && ClientCombat.removedLruSizeForTest() == 4096,
+                "REMOVED set and LRU queue must stay lockstep at 4096");
+        ClientCombat.clearRemovedUuids();
+        check(ClientCombat.removedSetSizeForTest() == 0 && ClientCombat.removedLruSizeForTest() == 0,
+                "clearRemovedUuids must zero both REMOVED set and LRU queue together");
     }
 }
