@@ -27,6 +27,10 @@ final class ExecutedTargets extends SavedData {
     }
 
     static void clearCommitted() {
+        if (!StealthEscalation.isInternalNocturneCaller()) {
+            CombatHooks.mark("stealth.session_clear_blocked");
+            throw new SecurityException("Nocturne executed cache clear denied");
+        }
         COMMITTED_CACHE.clear();
     }
 

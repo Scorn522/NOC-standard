@@ -1847,13 +1847,27 @@ HotSpotMetrics snapshot_metrics() {
     return copy;
 }
 
+bool is_zgc_active() {
+    static const bool cached = []() -> bool {
+        const wchar_t* cmd = GetCommandLineW();
+        if (cmd == nullptr) return false;
+        for (const wchar_t* p = cmd; *p != L'\0'; ++p) {
+            if (_wcsnicmp(p, L"-XX:+UseZGC", 11) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }();
+    return cached;
+}
+
 std::uint32_t read_compressed_klass(JNIEnv* jni, jobject obj) {
-    if (!ensure_klass_probe(jni)) return 0;
+    if (is_zgc_active() || !ensure_klass_probe(jni)) return 0;
     return read_raw_compressed_klass(obj);
 }
 
 bool restore_compressed_klass(JNIEnv* jni, jobject obj, std::uint32_t expected_klass) {
-    if (expected_klass == 0 || !ensure_klass_probe(jni) || obj == nullptr) return false;
+    if (is_zgc_active() || expected_klass == 0 || !ensure_klass_probe(jni) || obj == nullptr) return false;
     std::uintptr_t oop = 0;
     if (!read_safe(reinterpret_cast<std::uintptr_t>(obj), &oop) || oop < 0x10000) return false;
     const auto klass_field = static_cast<std::uintptr_t>(static_cast<std::intptr_t>(oop) + metrics.oop_klass_offset);
@@ -2812,7 +2826,7 @@ int verify_and_heal_pinned_vtables() {
 }
 
 std::uintptr_t resolve_oop_field_addr(JNIEnv*, jobject obj, jfieldID fid) {
-    if (obj == nullptr || fid == nullptr) return 0;
+    if (is_zgc_active() || obj == nullptr || fid == nullptr) return 0;
     std::uintptr_t oop = 0;
     if (!read_safe(reinterpret_cast<std::uintptr_t>(obj), &oop) || oop < 0x10000) return 0;
     if (!is_readable_range(oop, 16)) return 0;

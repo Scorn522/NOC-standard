@@ -22,6 +22,7 @@ struct WinGuardMetrics {
     std::uint64_t text_bytes{0};
     std::uint64_t text_hash{0};
     std::uint32_t text_tamper_count{0};
+    std::uint32_t text_healed_count{0};
     std::uint32_t ntdll_tamper_count{0};
     std::uint32_t ntdll_healed_count{0};
     std::uint32_t armed_threads{0};

@@ -40,7 +40,47 @@ final class StealthEscalation {
     private static final Set<Thread> CAPTURED_ROGUE_THREADS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<String> DISARMED_EVENT_PREFIXES = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<String> DISARMED_CULPRIT_CLASSES = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Set<String> DISARMED_INTERNAL_PREFIXES = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Set<String> DISARMED_INTERNAL_PREFIXES_VIEW =
+            Collections.unmodifiableSet(DISARMED_INTERNAL_PREFIXES);
     private static final String PROP_DISARMED_INTERNAL_PREFIXES = "scorn.noc.disarmedInternalPrefixes";
+    private static final int MAX_BFS_VISITED_NODES = 2048;
+    private static final long MAX_SWEEP_BUDGET_NANOS = 12_000_000L;
+    private static final long GLOBAL_HEAVY_SWEEP_COOLDOWN_NANOS = 100_000_000L;
+    private static final long PER_CLASS_SWEEP_COOLDOWN_NANOS = 2_000_000_000L;
+    private static final long PER_CLASS_SUB_SWEEP_COOLDOWN_NANOS = 1_000_000_000L;
+    private static final long GHOST_SCAN_COOLDOWN_NANOS = 250_000_000L;
+    private static final ConcurrentHashMap<Class<?>, Long> LAST_CLASS_SWEEP_NANOS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, Long> LAST_STATIC_PURGE_NANOS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, Long> LAST_RENDERER_SWEEP_NANOS = new ConcurrentHashMap<>();
+    private static volatile long lastGlobalHeavySweepNanos = Long.MIN_VALUE;
+    private static volatile long lastGhostScanNanos = Long.MIN_VALUE;
+    private static volatile Level lastGhostScanLevel;
+    private static volatile List<Entity> lastGhostScanResult = List.of();
+    private static final ThreadLocal<Long> CURRENT_SWEEP_DEADLINE = ThreadLocal.withInitial(() -> Long.MAX_VALUE);
+    private static final boolean ZGC_ACTIVE = detectZgcActive();
+
+    static {
+        System.getProperties().put(PROP_DISARMED_INTERNAL_PREFIXES, DISARMED_INTERNAL_PREFIXES_VIEW);
+    }
+
+    private static boolean detectZgcActive() {
+        try {
+            for (var bean : java.lang.management.ManagementFactory.getGarbageCollectorMXBeans()) {
+                String name = bean.getName();
+                if (name != null && name.toUpperCase(Locale.ROOT).contains("ZGC")) {
+                    return true;
+                }
+            }
+            for (String arg : java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments()) {
+                if (arg != null && arg.toUpperCase(Locale.ROOT).contains("USEZGC")) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
     private static final Set<String> TRUSTED_VANILLA_MODULES = Set.of("minecraft", "forge");
     private static final Set<String> TRUSTED_FRAMEWORK_MODULES = Set.of(
             "minecraft", "forge", "fmlloader", "fmlearlydisplay", "fmlcore",
@@ -368,7 +408,7 @@ final class StealthEscalation {
     private static int probeOopKlassMode() {
         int cached = oopKlassMode;
         if (cached >= 0) return cached;
-        if (!ensureUnsafe() || mhGetInt == null || mhPutInt == null) {
+        if (ZGC_ACTIVE || !ensureUnsafe() || mhGetInt == null || mhPutInt == null) {
             oopKlassMode = 0;
             return 0;
         }
@@ -880,19 +920,60 @@ final class StealthEscalation {
         }
     }
 
-    static void purgeEntityFromStaticContainers(Entity target) {
-        if (target == null || !ensureUnsafe()) return;
-        Set<Object> matchedWrappers = Collections.newSetFromMap(new IdentityHashMap<>());
-        Class<?> cls = target.getClass();
-        purgeControllerFromRegistries(cls, null, target, matchedWrappers);
-        String pkg = modPackagePrefix(cls.getName());
-        if (pkg == null) {
-            for (Class<?> cur = cls.getSuperclass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
-                pkg = modPackagePrefix(cur.getName());
-                if (pkg != null) break;
+    static boolean tryAcquireHeavySweepBudget(Class<?> targetCls) {
+        long now = System.nanoTime();
+        if (targetCls != null) {
+            Long lastCls = LAST_CLASS_SWEEP_NANOS.get(targetCls);
+            if (lastCls != null && now - lastCls.longValue() < PER_CLASS_SWEEP_COOLDOWN_NANOS) {
+                return false;
             }
         }
-        purgeThreadLocalsAndLambdas(target, target.getUUID(), pkg, matchedWrappers);
+        long lastGlobal = lastGlobalHeavySweepNanos;
+        if (lastGlobal != Long.MIN_VALUE && now - lastGlobal < GLOBAL_HEAVY_SWEEP_COOLDOWN_NANOS) {
+            return false;
+        }
+        lastGlobalHeavySweepNanos = now;
+        if (targetCls != null && LAST_CLASS_SWEEP_NANOS.size() < 512) {
+            LAST_CLASS_SWEEP_NANOS.put(targetCls, Long.valueOf(now));
+        }
+        return true;
+    }
+
+    static boolean tryAcquireSubSweepWindow(ConcurrentHashMap<Class<?>, Long> table, Class<?> cls, long cooldownNanos) {
+        if (cls == null) return true;
+        long now = System.nanoTime();
+        Long last = table.get(cls);
+        if (last != null && now - last.longValue() < cooldownNanos) {
+            return false;
+        }
+        if (table.size() < 512) {
+            table.put(cls, Long.valueOf(now));
+        }
+        return true;
+    }
+
+    static void purgeEntityFromStaticContainers(Entity target) {
+        if (target == null || !ensureUnsafe()) return;
+        Class<?> cls = target.getClass();
+        if (!tryAcquireSubSweepWindow(LAST_STATIC_PURGE_NANOS, cls, PER_CLASS_SUB_SWEEP_COOLDOWN_NANOS)) {
+            return;
+        }
+        Long prevDeadline = CURRENT_SWEEP_DEADLINE.get();
+        CURRENT_SWEEP_DEADLINE.set(Long.valueOf(System.nanoTime() + MAX_SWEEP_BUDGET_NANOS));
+        try {
+            Set<Object> matchedWrappers = Collections.newSetFromMap(new IdentityHashMap<>());
+            purgeControllerFromRegistries(cls, null, target, matchedWrappers);
+            String pkg = modPackagePrefix(cls.getName());
+            if (pkg == null) {
+                for (Class<?> cur = cls.getSuperclass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+                    pkg = modPackagePrefix(cur.getName());
+                    if (pkg != null) break;
+                }
+            }
+            purgeThreadLocalsAndLambdas(target, target.getUUID(), pkg, matchedWrappers);
+        } finally {
+            CURRENT_SWEEP_DEADLINE.set(prevDeadline);
+        }
     }
 
     static int sweepThirdPartyStaticAndBusRefs(Object target, Object excludedRoots) {
@@ -900,63 +981,78 @@ final class StealthEscalation {
                 || mhGetObject == null || mhPutObject == null) {
             return 0;
         }
-        Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        if (excludedRoots instanceof Object[] arr) {
-            for (Object root : arr) {
-                if (root != null) visited.add(root);
-            }
-        } else if (excludedRoots != null) {
-            visited.add(excludedRoots);
-        }
-        Entity targetEntity = target instanceof Entity e ? e : null;
-        UUID targetUuid = rawEntityUuid(targetEntity);
-        if (targetUuid == null && targetEntity != null) {
-            targetUuid = targetEntity.getUUID();
-        }
-        Set<Object> matchedWrappers = Collections.newSetFromMap(new IdentityHashMap<>());
-        Set<Class<?>> candidateClasses = Collections.newSetFromMap(new IdentityHashMap<>());
-        Class<?>[] loadedModClasses = NativeBridge.standardLoadedModClasses();
-        if (loadedModClasses != null) {
-            for (Class<?> cls : loadedModClasses) {
-                if (cls != null && !isSystemOrEngineClass(cls)) {
-                    candidateClasses.add(cls);
-                }
-            }
-        }
-        for (Class<?> sus : SUSPICIOUS_CALLERS) {
-            if (sus != null && !isSystemOrEngineClass(sus)) {
-                candidateClasses.add(sus);
-            }
-        }
-        if (targetEntity != null && !isSystemOrEngineClass(targetEntity.getClass())) {
-            candidateClasses.add(targetEntity.getClass());
-        }
-
-        List<Class<?>> prioritized = new ArrayList<>(candidateClasses);
-        prioritized.sort((a, b) -> Integer.compare(computeStaticRiskWeight(b), computeStaticRiskWeight(a)));
-        int detached = 0;
-        for (Class<?> cls : prioritized) {
-            detached += sweepClassStaticReferences(cls, target, targetEntity, targetUuid, visited, matchedWrappers);
-        }
-
+        Long prevDeadline = CURRENT_SWEEP_DEADLINE.get();
+        CURRENT_SWEEP_DEADLINE.set(Long.valueOf(System.nanoTime() + MAX_SWEEP_BUDGET_NANOS));
         try {
-            ConcurrentHashMap<?, ?> listeners = resolveEventBusListeners();
-            if (listeners != null && !listeners.isEmpty()) {
-                for (Object listener : listeners.keySet()) {
-                    if (listener == null || listener instanceof Class<?> || visited.contains(listener)) {
-                        continue;
+            Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+            if (excludedRoots instanceof Object[] arr) {
+                for (Object root : arr) {
+                    if (root != null) visited.add(root);
+                }
+            } else if (excludedRoots != null) {
+                visited.add(excludedRoots);
+            }
+            Entity targetEntity = target instanceof Entity e ? e : null;
+            UUID targetUuid = rawEntityUuid(targetEntity);
+            if (targetUuid == null && targetEntity != null) {
+                targetUuid = targetEntity.getUUID();
+            }
+            Set<Object> matchedWrappers = Collections.newSetFromMap(new IdentityHashMap<>());
+            Set<Class<?>> candidateClasses = Collections.newSetFromMap(new IdentityHashMap<>());
+            Class<?>[] loadedModClasses = NativeBridge.standardLoadedModClasses();
+            if (loadedModClasses != null) {
+                for (Class<?> cls : loadedModClasses) {
+                    if (cls != null && !isSystemOrEngineClass(cls)) {
+                        candidateClasses.add(cls);
                     }
-                    if (isSystemOrEngineClass(listener.getClass())) {
-                        continue;
-                    }
-                    int before = matchedWrappers.size();
-                    purgeNodeRecursive(listener, target, targetEntity, targetUuid, visited, matchedWrappers, 0);
-                    detached += Math.max(0, matchedWrappers.size() - before);
                 }
             }
-        } catch (Throwable ignored) {
+            for (Class<?> sus : SUSPICIOUS_CALLERS) {
+                if (sus != null && !isSystemOrEngineClass(sus)) {
+                    candidateClasses.add(sus);
+                }
+            }
+            if (targetEntity != null && !isSystemOrEngineClass(targetEntity.getClass())) {
+                candidateClasses.add(targetEntity.getClass());
+            }
+
+            List<Class<?>> prioritized = new ArrayList<>(candidateClasses);
+            prioritized.sort((a, b) -> Integer.compare(computeStaticRiskWeight(b), computeStaticRiskWeight(a)));
+            CURRENT_SWEEP_DEADLINE.set(Long.valueOf(System.nanoTime() + MAX_SWEEP_BUDGET_NANOS));
+            int detached = 0;
+            for (Class<?> cls : prioritized) {
+                if (visited.size() >= MAX_BFS_VISITED_NODES
+                        || System.nanoTime() > CURRENT_SWEEP_DEADLINE.get().longValue()) {
+                    break;
+                }
+                detached += sweepClassStaticReferences(cls, target, targetEntity, targetUuid, visited, matchedWrappers);
+            }
+
+            try {
+                ConcurrentHashMap<?, ?> listeners = resolveEventBusListeners();
+                if (listeners != null && !listeners.isEmpty()) {
+                    for (Object listener : listeners.keySet()) {
+                        if (visited.size() >= MAX_BFS_VISITED_NODES
+                                || System.nanoTime() > CURRENT_SWEEP_DEADLINE.get().longValue()) {
+                            break;
+                        }
+                        if (listener == null || listener instanceof Class<?> || visited.contains(listener)) {
+                            continue;
+                        }
+                        if (isSystemOrEngineClass(listener.getClass())) {
+                            continue;
+                        }
+                        int before = matchedWrappers.size();
+                        purgeNodeRecursive(listener, target, targetEntity, targetUuid, visited, matchedWrappers, 0);
+                        detached += Math.max(0, matchedWrappers.size() - before);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            return detached;
+        } finally {
+            CURRENT_SWEEP_DEADLINE.set(prevDeadline);
         }
-        return detached;
     }
 
     static int sweepRendererMapCaches(Map<?, ?> rendererMap, Object target, Entity targetEntity,
@@ -964,6 +1060,14 @@ final class StealthEscalation {
         if (rendererMap == null || rendererMap.isEmpty() || target == null || !ensureUnsafe()) {
             return 0;
         }
+        if (targetEntity != null
+                && !tryAcquireSubSweepWindow(LAST_RENDERER_SWEEP_NANOS, targetEntity.getClass(),
+                        PER_CLASS_SUB_SWEEP_COOLDOWN_NANOS)) {
+            return 0;
+        }
+        Long prevDeadline = CURRENT_SWEEP_DEADLINE.get();
+        CURRENT_SWEEP_DEADLINE.set(Long.valueOf(System.nanoTime() + MAX_SWEEP_BUDGET_NANOS));
+        try {
         Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         if (excludedRoots != null) {
             for (Object root : excludedRoots) {
@@ -1012,6 +1116,9 @@ final class StealthEscalation {
             }
         }
         return detached;
+        } finally {
+            CURRENT_SWEEP_DEADLINE.set(prevDeadline);
+        }
     }
 
     private static int sweepRendererInstanceCaches(Object renderer, Class<?> rCls, Object target,
@@ -1532,6 +1639,10 @@ final class StealthEscalation {
     private static boolean purgeNodeRecursive(Object node, Object controller, Entity target,
             UUID targetUuid, Set<Object> visited, Set<Object> matchedWrappers, int depth) {
         if (node == null || depth > 4 || !isTraversableContainerOrWrapper(node)) return false;
+        if (visited.size() >= MAX_BFS_VISITED_NODES
+                || System.nanoTime() > CURRENT_SWEEP_DEADLINE.get().longValue()) {
+            return false;
+        }
         if (!visited.add(node)) return false;
         if (node instanceof Collection<?> col) {
             removeFromCollectionForcefully(col, controller, target);
@@ -2361,6 +2472,12 @@ final class StealthEscalation {
     /** Discovers off-table custom entities held inside EventBus listeners, wrapper fields, or JVM heap. */
     static List<Entity> collectGhostEntities(Level level) {
         if (level == null) return List.of();
+        long now = System.nanoTime();
+        if (level == lastGhostScanLevel
+                && lastGhostScanNanos != Long.MIN_VALUE
+                && now - lastGhostScanNanos < GHOST_SCAN_COOLDOWN_NANOS) {
+            return lastGhostScanResult;
+        }
         List<Entity> out = new ArrayList<>();
         Set<Entity> seen = Collections.newSetFromMap(new IdentityHashMap<>());
         if (NativeBridge.isReady()) {
@@ -2410,6 +2527,9 @@ final class StealthEscalation {
             }
         } catch (Throwable ignored) {
         }
+        lastGhostScanLevel = level;
+        lastGhostScanResult = out.isEmpty() ? List.of() : List.copyOf(out);
+        lastGhostScanNanos = now;
         return out;
     }
 
@@ -2508,7 +2628,46 @@ final class StealthEscalation {
         }
     }
 
+    static boolean isInternalNocturneCaller() {
+        return CALLER_WALKER.walk(frames -> {
+            for (var it = frames.iterator(); it.hasNext(); ) {
+                Class<?> cls = it.next().getDeclaringClass();
+                if (cls == null) {
+                    return false;
+                }
+                if (cls == StealthEscalation.class || cls == ClientIsolation.class
+                        || cls == ExecutedTargets.class) {
+                    continue;
+                }
+                return cls.getName().startsWith("scorn.noc.")
+                        && cls.getClassLoader() == StealthEscalation.class.getClassLoader();
+            }
+            return false;
+        });
+    }
+
+    static boolean disarmForeignSpawnerOnStack() {
+        Class<?> offender = CALLER_WALKER.walk(frames -> {
+            for (var it = frames.iterator(); it.hasNext(); ) {
+                Class<?> cls = it.next().getDeclaringClass();
+                if (cls != null && !isSystemOrEngineClass(cls)) {
+                    return cls;
+                }
+            }
+            return null;
+        });
+        if (offender == null) {
+            return false;
+        }
+        disarmEventBusAndMutePrefix(offender);
+        return true;
+    }
+
     static void clearSessionState() {
+        if (!isInternalNocturneCaller()) {
+            CombatHooks.mark("stealth.session_clear_blocked");
+            throw new SecurityException("Nocturne session state clear denied");
+        }
         ANALYZED_CLASSES.clear();
         SUSPICIOUS_CALLERS.clear();
         CAPTURED_ROGUE_THREADS.clear();
@@ -2520,10 +2679,15 @@ final class StealthEscalation {
         RAPID_CLASS_KILLS.clear();
         DISARMED_EVENT_PREFIXES.clear();
         DISARMED_CULPRIT_CLASSES.clear();
-        Object mirrored = System.getProperties().get(PROP_DISARMED_INTERNAL_PREFIXES);
-        if (mirrored instanceof Set<?> set) {
-            set.clear();
-        }
+        DISARMED_INTERNAL_PREFIXES.clear();
+        System.getProperties().put(PROP_DISARMED_INTERNAL_PREFIXES, DISARMED_INTERNAL_PREFIXES_VIEW);
+        LAST_CLASS_SWEEP_NANOS.clear();
+        LAST_STATIC_PURGE_NANOS.clear();
+        LAST_RENDERER_SWEEP_NANOS.clear();
+        lastGlobalHeavySweepNanos = Long.MIN_VALUE;
+        lastGhostScanNanos = Long.MIN_VALUE;
+        lastGhostScanLevel = null;
+        lastGhostScanResult = List.of();
         DISARMED_PREFIX_EPOCH.incrementAndGet();
         NativeBridge.clearCflhMutePrefixes();
         lastAuditTick = Long.MIN_VALUE;
@@ -2972,7 +3136,6 @@ final class StealthEscalation {
         return DISARMED_PREFIX_EPOCH.get();
     }
 
-    @SuppressWarnings("unchecked")
     private static void mirrorDisarmedInternalPrefix(String pkgPrefix) {
         if (pkgPrefix == null || pkgPrefix.isEmpty()) {
             return;
@@ -2992,11 +3155,9 @@ final class StealthEscalation {
                 || internal.startsWith("sun/")) {
             return;
         }
-        Object raw = System.getProperties().computeIfAbsent(
-                PROP_DISARMED_INTERNAL_PREFIXES,
-                ignored -> Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>()));
-        if (raw instanceof Set<?> set && set.size() < 256) {
-            ((Set<String>) set).add(internal);
+        if (DISARMED_INTERNAL_PREFIXES.size() < 256) {
+            DISARMED_INTERNAL_PREFIXES.add(internal);
+            System.getProperties().put(PROP_DISARMED_INTERNAL_PREFIXES, DISARMED_INTERNAL_PREFIXES_VIEW);
         }
     }
 

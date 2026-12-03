@@ -153,6 +153,10 @@ final class ClientIsolation {
     }
 
     static void clearSessionState() {
+        if (!StealthEscalation.isInternalNocturneCaller()) {
+            CombatHooks.mark("stealth.session_clear_blocked");
+            throw new SecurityException("Nocturne session state clear denied");
+        }
         SUPPRESSED_BOSS_UUIDS.clear();
         SUPPRESSED_BOSS_ENTITY_IDS.clear();
         SUPPRESSED_BOSS_LABELS.clear();

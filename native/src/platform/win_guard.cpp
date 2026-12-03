@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cwchar>
 #include <mutex>
+#include <string>
 #include <vector>
 #include <windows.h>
 #include <bcrypt.h>
@@ -30,6 +31,8 @@ struct NtdllStubBaseline {
 std::mutex guard_mutex;
 WinGuardMetrics metrics{};
 std::vector<AddrRange> code_extents;
+unsigned char* text_backup_buf = nullptr;
+std::size_t text_backup_bytes = 0;
 std::vector<AddrRange> jvm_ro_ranges;
 std::vector<NtdllStubBaseline> ntdll_baselines;
 std::vector<NtdllStubBaseline> win32_thread_baselines;
@@ -2367,13 +2370,56 @@ void scan_private_syscall_clones_locked(bool force) {
     }
 }
 
+void heal_code_extents_locked() {
+    if (text_backup_buf == nullptr || text_backup_bytes == 0 || code_extents.empty()) return;
+    std::size_t cursor = 0;
+    for (const auto& ext : code_extents) {
+        const std::size_t ext_len = ext.end - ext.base;
+        if (cursor + ext_len > text_backup_bytes) break;
+        std::size_t offset = 0;
+        while (offset < ext_len) {
+            const std::uintptr_t chunk_addr = ext.base + offset;
+            const std::size_t chunk_len = std::min<std::size_t>(0x1000, ext_len - offset);
+            const unsigned char* expected = text_backup_buf + cursor + offset;
+            if (is_readable_ptr(chunk_addr, chunk_len)
+                    && std::memcmp(reinterpret_cast<const void*>(chunk_addr), expected, chunk_len) != 0) {
+                ScopedSelfProtect auth;
+                PVOID prot_base = reinterpret_cast<PVOID>(chunk_addr);
+                SIZE_T prot_sz = chunk_len;
+                ULONG old_prot = 0;
+                if (direct_syscall::nt_protect_virtual_memory(
+                        GetCurrentProcess(), &prot_base, &prot_sz, PAGE_EXECUTE_READWRITE, &old_prot) >= 0) {
+                    std::memcpy(reinterpret_cast<void*>(chunk_addr), expected, chunk_len);
+                    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(chunk_addr), chunk_len);
+                    prot_base = reinterpret_cast<PVOID>(chunk_addr);
+                    prot_sz = chunk_len;
+                    ULONG dummy = 0;
+                    direct_syscall::nt_protect_virtual_memory(
+                            GetCurrentProcess(), &prot_base, &prot_sz, old_prot, &dummy);
+                    ++metrics.text_healed_count;
+                    atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            offset += chunk_len;
+        }
+        cursor += ext_len;
+    }
+}
+
 void audit_locked() {
     if (metrics.text_baseline_ready) {
         bool regions_ok = false;
-        const std::uint64_t current_hash = hash_code_extents(code_extents, &regions_ok);
-        const bool match = regions_ok && current_hash == metrics.text_hash;
+        std::uint64_t current_hash = hash_code_extents(code_extents, &regions_ok);
+        bool match = regions_ok && current_hash == metrics.text_hash;
+        if (!match) {
+            ++metrics.text_tamper_count;
+            if (heal_ntdll_stubs.load(std::memory_order_acquire) && text_backup_buf != nullptr) {
+                heal_code_extents_locked();
+                current_hash = hash_code_extents(code_extents, &regions_ok);
+                match = regions_ok && current_hash == metrics.text_hash;
+            }
+        }
         metrics.text_intact = match;
-        if (!match) ++metrics.text_tamper_count;
     }
     verify_ntdll_stubs_locked();
     verify_win32_thread_stubs_locked();
@@ -2440,6 +2486,29 @@ DWORD WINAPI watchdog_proc(LPVOID stop_param) {
     return 0;
 }
 
+bool has_cmdline_prop_override(const char* key, bool wanted_value) {
+    if (key == nullptr || key[0] == '\0') return false;
+    const wchar_t* cmd = GetCommandLineW();
+    if (cmd == nullptr || cmd[0] == L'\0') return false;
+    std::wstring needle = L"-D";
+    for (const char* p = key; *p != '\0'; ++p) {
+        needle.push_back(static_cast<wchar_t>(*p));
+    }
+    needle += (wanted_value ? L"=true" : L"=false");
+    const std::size_t nlen = needle.size();
+    for (const wchar_t* cur = cmd; *cur != L'\0'; ++cur) {
+        if (_wcsnicmp(cur, needle.c_str(), nlen) == 0) {
+            const bool left_ok = (cur == cmd) || cur[-1] == L' ' || cur[-1] == L'\t' || cur[-1] == L'"';
+            const wchar_t next = cur[nlen];
+            const bool right_ok = next == L'\0' || next == L' ' || next == L'\t' || next == L'"';
+            if (left_ok && right_ok) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool read_bool_prop(jvmtiEnv* runtime_env, const char* key, bool default_value) {
     if (runtime_env == nullptr) return default_value;
     char* val = nullptr;
@@ -2448,6 +2517,9 @@ bool read_bool_prop(jvmtiEnv* runtime_env, const char* key, bool default_value) 
     }
     const bool result = default_value ? (std::strcmp(val, "false") != 0) : (std::strcmp(val, "true") == 0);
     runtime_env->Deallocate(reinterpret_cast<unsigned char*>(val));
+    if (result != default_value && !has_cmdline_prop_override(key, result)) {
+        return default_value;
+    }
     return result;
 }
 
@@ -2511,6 +2583,29 @@ void init_win_guard(jvmtiEnv* runtime_env, void* anchor_fn, std::uintptr_t jvm_b
             metrics.text_hash = hash_code_extents(code_extents, &ok);
             metrics.text_intact = ok;
             metrics.text_baseline_ready = ok && !code_extents.empty();
+            if (metrics.text_baseline_ready && text_backup_buf == nullptr && total_exec > 0
+                    && total_exec <= (32ULL * 1024 * 1024)) {
+                auto* copy = static_cast<unsigned char*>(VirtualAlloc(
+                        nullptr, static_cast<SIZE_T>(total_exec), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+                if (copy != nullptr) {
+                    std::size_t off = 0;
+                    for (const auto& ext : code_extents) {
+                        const std::size_t len = ext.end - ext.base;
+                        if (is_readable_ptr(ext.base, len) && off + len <= total_exec) {
+                            std::memcpy(copy + off, reinterpret_cast<const void*>(ext.base), len);
+                            off += len;
+                        }
+                    }
+                    if (off == total_exec) {
+                        DWORD dummy = 0;
+                        VirtualProtect(copy, static_cast<SIZE_T>(total_exec), PAGE_READONLY, &dummy);
+                        text_backup_buf = copy;
+                        text_backup_bytes = static_cast<std::size_t>(total_exec);
+                    } else {
+                        VirtualFree(copy, 0, MEM_RELEASE);
+                    }
+                }
+            }
             core_range_base.store(alloc_base, std::memory_order_release);
             core_range_end.store(max_end, std::memory_order_release);
         }

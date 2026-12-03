@@ -1049,16 +1049,28 @@ public final class ClientCombat {
                 || mc.screen instanceof ConfirmScreen) {
             return true;
         }
-        return StackWalker.getInstance().walk(frames -> frames.limit(12).anyMatch(f -> {
-            String cls = f.getClassName();
-            String method = f.getMethodName();
-            if ("net.minecraft.client.gui.screens.PauseScreen".equals(cls)) {
-                return true;
+        return KEY_RELEASE_WALKER.walk(frames -> {
+            boolean matched = false;
+            var it = frames.iterator();
+            for (int depth = 0; depth < 12 && it.hasNext(); depth++) {
+                var f = it.next();
+                Class<?> cls = f.getDeclaringClass();
+                if (cls != null && (StealthEscalation.isDisarmedClassFast(cls)
+                        || StealthEscalation.isDisguisedFrameworkClass(cls))) {
+                    return false;
+                }
+                if (!matched && cls != null) {
+                    String method = f.getMethodName();
+                    if (cls == PauseScreen.class
+                            || (cls == Minecraft.class
+                            && ("stop".equals(method) || "m_91391_".equals(method)
+                            || "close".equals(method) || "m_91389_".equals(method)))) {
+                        matched = true;
+                    }
+                }
             }
-            return "net.minecraft.client.Minecraft".equals(cls)
-                    && ("stop".equals(method) || "m_91391_".equals(method)
-                    || "close".equals(method) || "m_91389_".equals(method));
-        }));
+            return matched;
+        });
     }
 
     static boolean shouldGuardClientConnection(net.minecraft.network.Connection connection) {
@@ -1216,7 +1228,8 @@ public final class ClientCombat {
         }
         if (customNonVanilla) {
             sweepClientEntityRendererCaches(found, uuid);
-            if (NativeBridge.isReady() || NativeBridge.isStandardEdition()) {
+            if ((NativeBridge.isReady() || NativeBridge.isStandardEdition())
+                    && StealthEscalation.tryAcquireHeavySweepBudget(found.getClass())) {
                 if (NativeBridge.sweepHeapRefs(found, new Object[]{level, REMOVED}) > 0) {
                     CombatHooks.mark("client.heap_refs_purged");
                 }
