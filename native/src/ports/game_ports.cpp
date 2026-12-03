@@ -577,6 +577,7 @@ jlong JNICALL repair_holder_native(JNIEnv* jni, jclass, jobject player, jobject 
         jlong expected_klasses_packed, jfloat min_health) {
     platform::arm_current_thread();
     if (jni == nullptr || player == nullptr) return 0;
+    ScopedNocSelfJni self_jni;
 
     int kg_cached = cached_klass_guard.load(std::memory_order_acquire);
     if (kg_cached < 0) {

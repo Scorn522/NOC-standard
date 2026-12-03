@@ -1963,6 +1963,26 @@ public final class StandardPureJavaTest {
                 "drainCaughtRespawns must return empty array when NativeBridge is not initialized");
         NativeBridge.clearExecutedEntityClassTags();
         NativeBridge.setGlRenderGateArmed(false);
+        // 11. JNI table guard, GL armed state, SelfTestTarget & subsystemSummary non-ready contracts
+        check(!NativeBridge.isGlRenderGateArmed(),
+                "isGlRenderGateArmed must return false when NativeBridge is not initialized");
+        check(!NativeBridge.verifyJniTableGuard(),
+                "verifyJniTableGuard must return false when NativeBridge is not initialized");
+        check(NativeBridge.jniTableGuardStats() == 0L,
+                "jniTableGuardStats must return 0 when NativeBridge is not initialized");
+        check(CoreIntegrity.SelfTestTarget.verify(),
+                "SelfTestTarget.verify() must succeed in pure-Java non-ready mode");
+        String selfTestReport = CoreIntegrity.SelfTestTarget.report();
+        check(selfTestReport.contains("probes="),
+                "SelfTestTarget.report() must include probes count");
+        String subsystems = CoreIntegrity.subsystemSummary();
+        check(subsystems.contains("glGate=") && subsystems.contains("allocWatch=")
+                        && subsystems.contains("jniGuard=") && subsystems.contains("asmSelfTest=true"),
+                "subsystemSummary must report glGate, allocWatch, jniGuard, and asmSelfTest=true");
+        String integrityReport = CoreIntegrity.snapshot().report();
+        check(integrityReport.contains("subsystems=") && integrityReport.contains("jniGuard="),
+                "CoreIntegrity.snapshot().report() must embed subsystems telemetry");
+
         StealthEscalation.clearSessionState();
         check(!ClientCombat.suppressRender(null), "suppressRender(null) must safely return false");
     }

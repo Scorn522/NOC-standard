@@ -10,6 +10,7 @@ namespace noc::detail {
 
 std::atomic<bool> payload_digest_verified{false};
 std::atomic<bool> entry_contract_verified{false};
+std::atomic<bool> has_protected_holder{false};
 
 jvmtiEnv* runtime = nullptr;
 jvmtiEnv* tag_env = nullptr;

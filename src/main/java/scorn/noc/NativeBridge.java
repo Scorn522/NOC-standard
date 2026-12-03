@@ -713,6 +713,18 @@ final class NativeBridge {
         return isReady() ? bridgeOperate(130, null, null, null, 4L, 0L) : 0L;
     }
 
+    static boolean isGlRenderGateArmed() {
+        return isReady() && bridgeOperate(130, null, null, null, 5L, 0L) > 0L;
+    }
+
+    static boolean verifyJniTableGuard() {
+        return isReady() && bridgeOperate(132, null, null, null, 1L, 0L) > 0L;
+    }
+
+    static long jniTableGuardStats() {
+        return isReady() ? bridgeOperate(132, null, null, null, 2L, 0L) : 0L;
+    }
+
     static boolean tagExecutedEntityClass(Class<?> cls) {
         return isReady() && cls != null && bridgeOperate(131, cls, null, null, 1L, 0L) > 0L;
     }

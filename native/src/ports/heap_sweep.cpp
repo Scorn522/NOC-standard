@@ -91,6 +91,7 @@ jint JNICALL heap_reference_cb(jvmtiHeapReferenceKind reference_kind, const jvmt
     if (*tag_ptr == retired_tag
             && (*referrer_tag_ptr == 0 || *referrer_tag_ptr == kThirdPartyClassTag)
             && *referrer_tag_ptr != executed_entity_class_tag
+            && *referrer_tag_ptr != protected_holder_tag
             && state->suspect_count < kMaxTaggedSuspects) {
         *referrer_tag_ptr = kSuspectTag;
         ++state->suspect_count;
@@ -99,6 +100,7 @@ jint JNICALL heap_reference_cb(jvmtiHeapReferenceKind reference_kind, const jvmt
             && (class_tag == kContainerClassTag || *tag_ptr == retired_tag || *tag_ptr == kSuspectTag)
             && (*referrer_tag_ptr == 0 || *referrer_tag_ptr == kThirdPartyClassTag)
             && *referrer_tag_ptr != executed_entity_class_tag
+            && *referrer_tag_ptr != protected_holder_tag
             && state->tp_holder_count < kMaxTaggedSuspects) {
         *referrer_tag_ptr = kTpHolderTag;
         ++state->tp_holder_count;

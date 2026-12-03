@@ -23,6 +23,7 @@ inline constexpr char integrity_name[] = "scorn/noc/CoreIntegrity";
 inline constexpr jint native_flag = 0x0100;
 inline constexpr jlong retired_tag = 1;
 inline constexpr jlong executed_entity_class_tag = 0x4E4F4341LL;
+inline constexpr jlong protected_holder_tag = 0x4E4F4342LL;
 inline constexpr unsigned char probe_code[] = {0x1a, 0x11, 0x21, 0x73, 0x82, 0xac};
 
 struct ServiceBaseline {
@@ -38,6 +39,7 @@ struct GameBaseline {
 
 extern std::atomic<bool> payload_digest_verified;
 extern std::atomic<bool> entry_contract_verified;
+extern std::atomic<bool> has_protected_holder;
 
 extern jvmtiEnv* runtime;
 extern jvmtiEnv* tag_env;

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -1455,6 +1456,7 @@ void JNICALL on_vm_death(jvmtiEnv*, JNIEnv*) {
         runtime->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_VM_OBJECT_ALLOC, nullptr);
         runtime->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_SAMPLED_OBJECT_ALLOC, nullptr);
     }
+    shutdown_jni_table_guard();
     platform::shutdown_gl_overlay();
     platform::shutdown_win_guard();
 }
@@ -1681,6 +1683,9 @@ jint JNICALL install_guard(JNIEnv* jni, jclass, jbyteArray canonical, jobjectArr
     platform::init_gl_overlay(read_bool_prop("noc.glOverlay", true));
     platform::init_gl_render_gate(read_bool_prop("noc.glRenderGate", true));
     alloc_watch_enabled.store(read_bool_prop("noc.allocWatch", true), std::memory_order_release);
+    if (read_bool_prop("noc.jniGuard", true)) {
+        install_or_reassert_jni_table_guard(jni);
+    }
     platform::register_protected_thread();
     runtime->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_THREAD_START, nullptr);
     runtime->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_GARBAGE_COLLECTION_START, nullptr);
@@ -1711,9 +1716,10 @@ jint JNICALL startup_anomaly_flags(JNIEnv*, jclass) {
     return flags;
 }
 
-void JNICALL shutdown_guard_for_relaunch(JNIEnv*, jclass) {
+void JNICALL shutdown_guard_for_relaunch(JNIEnv* jni, jclass) {
     alloc_watch_armed.store(false, std::memory_order_release);
     hotspot::disable_owned_env_healing();
+    shutdown_jni_table_guard(jni);
     platform::shutdown_gl_overlay();
     platform::shutdown_win_guard();
     {
@@ -1927,6 +1933,7 @@ jint JNICALL install_game_baselines(JNIEnv* jni, jclass, jobjectArray names, job
 
 jint JNICALL bind_natives(JNIEnv* jni, jclass, jclass host) {
     if (!owned_endpoint(jni, host) || !verify_methods(host)) return -1;
+    ScopedNocSelfJni self_jni;
     JNINativeMethod methods[] = {
         {const_cast<char*>("retire"), const_cast<char*>("(Ljava/lang/Object;)Z"), reinterpret_cast<void*>(retire)},
         {const_cast<char*>("isRetired"), const_cast<char*>("(Ljava/lang/Object;)Z"), reinterpret_cast<void*>(is_retired)},
@@ -2446,6 +2453,185 @@ jobjectArray drain_caught_respawns(JNIEnv* jni, jobject target_level) {
     }
     clear_jni_exception(jni);
     return arr;
+}
+
+namespace {
+
+std::atomic<bool> jni_table_guard_active{false};
+std::mutex jni_table_guard_mutex;
+jniNativeInterface orig_jni_table{};
+jniNativeInterface guarded_jni_table{};
+bool jni_table_captured = false;
+std::atomic<std::uint64_t> jni_define_blocked{0};
+std::atomic<std::uint64_t> jni_register_blocked{0};
+std::atomic<std::uint64_t> jni_field_blocked{0};
+
+DWORD noc_self_jni_tls_slot() {
+    static std::atomic<DWORD> slot{TLS_OUT_OF_INDEXES};
+    DWORD current = slot.load(std::memory_order_acquire);
+    if (current != TLS_OUT_OF_INDEXES) return current;
+    DWORD allocated = TlsAlloc();
+    if (allocated == TLS_OUT_OF_INDEXES) return TLS_OUT_OF_INDEXES;
+    DWORD expected = TLS_OUT_OF_INDEXES;
+    if (!slot.compare_exchange_strong(expected, allocated, std::memory_order_acq_rel)) {
+        TlsFree(allocated);
+        return expected;
+    }
+    return allocated;
+}
+
+bool is_noc_self_jni() {
+    const DWORD slot = noc_self_jni_tls_slot();
+    return slot != TLS_OUT_OF_INDEXES
+            && reinterpret_cast<std::intptr_t>(TlsGetValue(slot)) > 0;
+}
+
+jclass JNICALL guarded_jni_define_class(JNIEnv* env, const char* name, jobject loader,
+        const jbyte* buf, jsize len) {
+    if (jni_table_guard_active.load(std::memory_order_relaxed)
+            && !is_noc_self_jni() && name != nullptr) {
+        if (is_cflh_muted_class(name)
+                || (std::strncmp(name, "scorn/noc/", 10) == 0
+                        && !is_game_or_child_loader(env, loader))) {
+            jni_define_blocked.fetch_add(1, std::memory_order_relaxed);
+            return nullptr;
+        }
+    }
+    return orig_jni_table.DefineClass != nullptr
+            ? orig_jni_table.DefineClass(env, name, loader, buf, len) : nullptr;
+}
+
+jint JNICALL guarded_jni_register_natives(JNIEnv* env, jclass clazz,
+        const JNINativeMethod* methods, jint nMethods) {
+    if (jni_table_guard_active.load(std::memory_order_relaxed)
+            && !is_noc_self_jni() && clazz != nullptr && runtime != nullptr) {
+        bool block = false;
+        JvmtiBuffer<char> sig;
+        if (runtime->GetClassSignature(clazz, &sig.bytes, nullptr) == JVMTI_ERROR_NONE && sig.bytes != nullptr) {
+            if (std::strncmp(sig.bytes, "Lscorn/noc/", 11) == 0
+                    || std::strncmp(sig.bytes, "Lcpw/mods/earlyext/", 19) == 0
+                    || std::strcmp(sig.bytes, "Lsun/instrument/InstrumentationImpl;") == 0) {
+                block = true;
+            } else {
+                const std::size_t slen = std::strlen(sig.bytes);
+                if (slen > 2 && sig.bytes[0] == 'L' && sig.bytes[slen - 1] == ';') {
+                    std::string internal(sig.bytes + 1, slen - 2);
+                    if (is_cflh_muted_class(internal.c_str())) {
+                        block = true;
+                    }
+                }
+            }
+        }
+        if (block) {
+            jni_register_blocked.fetch_add(1, std::memory_order_relaxed);
+            return JNI_OK;
+        }
+    }
+    return orig_jni_table.RegisterNatives != nullptr
+            ? orig_jni_table.RegisterNatives(env, clazz, methods, nMethods) : JNI_ERR;
+}
+
+void JNICALL guarded_jni_set_float_field(JNIEnv* env, jobject obj, jfieldID fieldID, jfloat val) {
+    if (obj != nullptr
+            && jni_table_guard_active.load(std::memory_order_relaxed)
+            && has_protected_holder.load(std::memory_order_relaxed)
+            && !is_noc_self_jni()
+            && tag_env != nullptr
+            && (val <= 0.0F || std::isnan(val))) {
+        jlong t = 0;
+        if (tag_env->GetTag(obj, &t) == JVMTI_ERROR_NONE && t == protected_holder_tag) {
+            jni_field_blocked.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    if (orig_jni_table.SetFloatField != nullptr) {
+        orig_jni_table.SetFloatField(env, obj, fieldID, val);
+    }
+}
+
+void JNICALL guarded_jni_set_object_field(JNIEnv* env, jobject obj, jfieldID fieldID, jobject val) {
+    if (obj != nullptr
+            && jni_table_guard_active.load(std::memory_order_relaxed)
+            && has_protected_holder.load(std::memory_order_relaxed)
+            && !is_noc_self_jni()
+            && tag_env != nullptr) {
+        const jfieldID rr = cached_removal_reason_fid.load(std::memory_order_relaxed);
+        const jfieldID ed = cached_entity_data_fid.load(std::memory_order_relaxed);
+        const jfieldID cb = cached_level_callback_fid.load(std::memory_order_relaxed);
+        const bool dangerous = (rr != nullptr && fieldID == rr && val != nullptr)
+                || (ed != nullptr && fieldID == ed && val == nullptr)
+                || (cb != nullptr && fieldID == cb && val != nullptr);
+        if (dangerous) {
+            jlong t = 0;
+            if (tag_env->GetTag(obj, &t) == JVMTI_ERROR_NONE && t == protected_holder_tag) {
+                jni_field_blocked.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+    if (orig_jni_table.SetObjectField != nullptr) {
+        orig_jni_table.SetObjectField(env, obj, fieldID, val);
+    }
+}
+
+}  // namespace
+
+ScopedNocSelfJni::ScopedNocSelfJni() {
+    const DWORD slot = noc_self_jni_tls_slot();
+    if (slot != TLS_OUT_OF_INDEXES) {
+        const auto depth = reinterpret_cast<std::intptr_t>(TlsGetValue(slot));
+        TlsSetValue(slot, reinterpret_cast<void*>(depth + 1));
+    }
+}
+
+ScopedNocSelfJni::~ScopedNocSelfJni() {
+    const DWORD slot = noc_self_jni_tls_slot();
+    if (slot != TLS_OUT_OF_INDEXES) {
+        const auto depth = reinterpret_cast<std::intptr_t>(TlsGetValue(slot));
+        TlsSetValue(slot, reinterpret_cast<void*>(depth > 1 ? depth - 1 : 0));
+    }
+}
+
+bool install_or_reassert_jni_table_guard(JNIEnv* jni) {
+    if (runtime == nullptr) return false;
+    std::lock_guard<std::mutex> lock(jni_table_guard_mutex);
+    if (!jni_table_captured) {
+        jniNativeInterface* raw_tbl = nullptr;
+        if (runtime->GetJNIFunctionTable(&raw_tbl) != JVMTI_ERROR_NONE || raw_tbl == nullptr) {
+            return false;
+        }
+        orig_jni_table = *raw_tbl;
+        guarded_jni_table = *raw_tbl;
+        runtime->Deallocate(reinterpret_cast<unsigned char*>(raw_tbl));
+        guarded_jni_table.DefineClass = guarded_jni_define_class;
+        guarded_jni_table.RegisterNatives = guarded_jni_register_natives;
+        guarded_jni_table.SetFloatField = guarded_jni_set_float_field;
+        guarded_jni_table.SetObjectField = guarded_jni_set_object_field;
+        jni_table_captured = true;
+    }
+    if (runtime->SetJNIFunctionTable(&guarded_jni_table) != JVMTI_ERROR_NONE) {
+        return false;
+    }
+    jni_table_guard_active.store(true, std::memory_order_release);
+    hotspot::refresh_jni_table_baseline(jni, &guarded_jni_table);
+    return true;
+}
+
+void shutdown_jni_table_guard(JNIEnv* jni) {
+    std::lock_guard<std::mutex> lock(jni_table_guard_mutex);
+    jni_table_guard_active.store(false, std::memory_order_release);
+    if (runtime != nullptr && jni_table_captured) {
+        runtime->SetJNIFunctionTable(nullptr);
+        hotspot::refresh_jni_table_baseline(jni, &orig_jni_table);
+    }
+}
+
+jlong jni_table_guard_stats() {
+    const std::uint64_t active_bit = jni_table_guard_active.load(std::memory_order_acquire) ? (1ULL << 63) : 0ULL;
+    const std::uint64_t def_blk = (jni_define_blocked.load(std::memory_order_relaxed) & 0xFFFFULL) << 32;
+    const std::uint64_t reg_blk = (jni_register_blocked.load(std::memory_order_relaxed) & 0xFFFFULL) << 16;
+    const std::uint64_t fld_blk = jni_field_blocked.load(std::memory_order_relaxed) & 0xFFFFULL;
+    return static_cast<jlong>(active_bit | def_blk | reg_blk | fld_blk);
 }
 
 }  // namespace noc::detail

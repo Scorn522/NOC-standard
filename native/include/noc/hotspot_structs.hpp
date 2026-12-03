@@ -209,6 +209,9 @@ bool is_shadow_table_intact();
 // Actively walks and shadows any delayed foreign JvmtiEnv attached after startup.
 void adopt_delayed_foreign_envs();
 
+// Updates baseline_jni_slots after Nocturne intentionally swaps or releases JVMTI SetJNIFunctionTable.
+void refresh_jni_table_baseline(JNIEnv* jni, const jniNativeInterface* active_table);
+
 // Temporarily clears HotSpot Klass::JVM_ACC_IS_HIDDEN_CLASS (0x04000000u) for retransformation, restoring on scope exit.
 class HiddenClassRetransformScope {
 public:

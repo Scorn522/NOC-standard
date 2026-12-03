@@ -37,6 +37,7 @@ std::size_t text_backup_bytes = 0;
 std::vector<AddrRange> jvm_ro_ranges;
 std::vector<NtdllStubBaseline> ntdll_baselines;
 std::vector<NtdllStubBaseline> win32_thread_baselines;
+std::vector<NtdllStubBaseline> jvm_thread_baselines;
 
 PVOID veh_handle = nullptr;
 HANDLE watchdog_thread = nullptr;
@@ -60,6 +61,13 @@ struct JvmtiTableSnapshot {
     void* fn_get_loaded{nullptr};
     void* fn_set_tag{nullptr};
     void* fn_get_tag{nullptr};
+    void* fn_add_caps{nullptr};
+    void* fn_relinquish_caps{nullptr};
+    void* fn_dispose{nullptr};
+    void* fn_get_jni_tbl{nullptr};
+    void* fn_set_jni_tbl{nullptr};
+    void* fn_get_stack_trace{nullptr};
+    void* fn_set_heap_sampling{nullptr};
 };
 
 JvmtiTableSnapshot jvmti_table_snap{};
@@ -1628,6 +1636,7 @@ void snapshot_export_stubs(std::vector<NtdllStubBaseline>& out, HMODULE mod,
 void snapshot_ntdll_stubs(HMODULE ntdll) {
     ntdll_baselines.clear();
     win32_thread_baselines.clear();
+    jvm_thread_baselines.clear();
     if (ntdll == nullptr) return;
     static constexpr const char* kNtdllStubNames[] = {
         "NtProtectVirtualMemory",
@@ -1657,6 +1666,17 @@ void snapshot_ntdll_stubs(HMODULE ntdll) {
     } else if (kernel32 != nullptr) {
         snapshot_export_stubs(win32_thread_baselines, kernel32, kWin32ThreadStubs,
                 sizeof(kWin32ThreadStubs) / sizeof(kWin32ThreadStubs[0]));
+    }
+
+    static constexpr const char* kJvmThreadStubs[] = {
+        "JVM_StopThread",
+        "JVM_SuspendThread",
+        "JVM_GetAllThreads"
+    };
+    HMODULE jvm_mod = GetModuleHandleA("jvm.dll");
+    if (jvm_mod != nullptr) {
+        snapshot_export_stubs(jvm_thread_baselines, jvm_mod, kJvmThreadStubs,
+                sizeof(kJvmThreadStubs) / sizeof(kJvmThreadStubs[0]));
     }
 }
 
@@ -1720,8 +1740,12 @@ void verify_ntdll_stubs_locked() {
 }
 
 void verify_win32_thread_stubs_locked() {
-    if (win32_thread_baselines.empty()) return;
-    verify_stub_list_locked(win32_thread_baselines, false);
+    if (!win32_thread_baselines.empty()) {
+        verify_stub_list_locked(win32_thread_baselines, false);
+    }
+    if (!jvm_thread_baselines.empty()) {
+        verify_stub_list_locked(jvm_thread_baselines, false);
+    }
 }
 
 using JvmStopThreadFn = void(JNICALL*)(JNIEnv* env, jobject thread, jobject throwable);
@@ -1739,7 +1763,54 @@ std::atomic<JvmStopThreadFn> orig_jvm_stop_thread{nullptr};
 std::atomic<JvmSuspendThreadFn> orig_jvm_suspend_thread{nullptr};
 std::atomic<JvmGetAllThreadsFn> orig_jvm_get_all_threads{nullptr};
 std::atomic<bool> initial_mod_scan_done{false};
-thread_local bool in_java_thread_iat_hook = false;
+std::atomic<DWORD> java_thread_iat_tls{TLS_OUT_OF_INDEXES};
+std::atomic<DWORD> loadlib_iat_tls{TLS_OUT_OF_INDEXES};
+
+DWORD ensure_tls_slot(std::atomic<DWORD>& slot_atom) {
+    DWORD slot = slot_atom.load(std::memory_order_acquire);
+    if (slot != TLS_OUT_OF_INDEXES) return slot;
+    DWORD fresh = TlsAlloc();
+    if (fresh == TLS_OUT_OF_INDEXES) return TLS_OUT_OF_INDEXES;
+    DWORD expected = TLS_OUT_OF_INDEXES;
+    if (!slot_atom.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) {
+        TlsFree(fresh);
+        return expected;
+    }
+    return fresh;
+}
+
+bool get_tls_flag(std::atomic<DWORD>& slot_atom) {
+    const DWORD slot = slot_atom.load(std::memory_order_acquire);
+    if (slot == TLS_OUT_OF_INDEXES) return false;
+    return TlsGetValue(slot) != nullptr;
+}
+
+void set_tls_flag(std::atomic<DWORD>& slot_atom, bool value) {
+    const DWORD slot = ensure_tls_slot(slot_atom);
+    if (slot == TLS_OUT_OF_INDEXES) return;
+    TlsSetValue(slot, value ? reinterpret_cast<LPVOID>(static_cast<std::uintptr_t>(1)) : nullptr);
+}
+
+struct ScopedTlsFlag {
+    std::atomic<DWORD>& atom;
+    bool active{false};
+
+    explicit ScopedTlsFlag(std::atomic<DWORD>& target) : atom(target) {
+        if (!get_tls_flag(atom)) {
+            set_tls_flag(atom, true);
+            active = true;
+        }
+    }
+
+    ~ScopedTlsFlag() {
+        if (active) {
+            set_tls_flag(atom, false);
+        }
+    }
+
+    ScopedTlsFlag(const ScopedTlsFlag&) = delete;
+    ScopedTlsFlag& operator=(const ScopedTlsFlag&) = delete;
+};
 
 bool read_java_thread_name(JNIEnv* env, jobject thread_obj, char* out, std::size_t cap) {
     if (env == nullptr || thread_obj == nullptr || cap == 0 || env->ExceptionCheck()) return false;
@@ -1803,11 +1874,10 @@ void JNICALL hooked_jvm_stop_thread(JNIEnv* env, jobject thread_obj, jobject thr
         HMODULE jvm = GetModuleHandleA("jvm.dll");
         orig = jvm != nullptr ? reinterpret_cast<JvmStopThreadFn>(GetProcAddress(jvm, "JVM_StopThread")) : nullptr;
     }
-    if (!in_java_thread_iat_hook && env != nullptr && thread_obj != nullptr && !env->ExceptionCheck()) {
-        in_java_thread_iat_hook = true;
+    if (!get_tls_flag(java_thread_iat_tls) && env != nullptr && thread_obj != nullptr && !env->ExceptionCheck()) {
+        ScopedTlsFlag tls_guard(java_thread_iat_tls);
         char name[128]{};
         const bool got = read_java_thread_name(env, thread_obj, name, sizeof(name));
-        in_java_thread_iat_hook = false;
         if (got && is_protected_java_thread_name(name, false)) {
             atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -1822,11 +1892,10 @@ void JNICALL hooked_jvm_suspend_thread(JNIEnv* env, jobject thread_obj) {
         HMODULE jvm = GetModuleHandleA("jvm.dll");
         orig = jvm != nullptr ? reinterpret_cast<JvmSuspendThreadFn>(GetProcAddress(jvm, "JVM_SuspendThread")) : nullptr;
     }
-    if (!in_java_thread_iat_hook && env != nullptr && thread_obj != nullptr && !env->ExceptionCheck()) {
-        in_java_thread_iat_hook = true;
+    if (!get_tls_flag(java_thread_iat_tls) && env != nullptr && thread_obj != nullptr && !env->ExceptionCheck()) {
+        ScopedTlsFlag tls_guard(java_thread_iat_tls);
         char name[128]{};
         const bool got = read_java_thread_name(env, thread_obj, name, sizeof(name));
-        in_java_thread_iat_hook = false;
         if (got && is_protected_java_thread_name(name, false)) {
             atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -1843,10 +1912,10 @@ jobjectArray JNICALL hooked_jvm_get_all_threads(JNIEnv* env, jclass dummy) {
     }
     if (orig == nullptr) return nullptr;
     jobjectArray arr = orig(env, dummy);
-    if (arr == nullptr || env == nullptr || in_java_thread_iat_hook || env->ExceptionCheck()) {
+    if (arr == nullptr || env == nullptr || get_tls_flag(java_thread_iat_tls) || env->ExceptionCheck()) {
         return arr;
     }
-    in_java_thread_iat_hook = true;
+    ScopedTlsFlag tls_guard(java_thread_iat_tls);
     const jsize len = env->GetArrayLength(arr);
     if (len > 0 && env->PushLocalFrame(len + 16) == JNI_OK) {
         std::vector<jobject> kept;
@@ -1877,10 +1946,8 @@ jobjectArray JNICALL hooked_jvm_get_all_threads(JNIEnv* env, jclass dummy) {
             }
             if (env->ExceptionCheck()) env->ExceptionClear();
         }
-        in_java_thread_iat_hook = false;
         return static_cast<jobjectArray>(env->PopLocalFrame(result));
     }
-    in_java_thread_iat_hook = false;
     return arr;
 }
 
@@ -1951,7 +2018,6 @@ std::atomic<LoadLibWFn> orig_load_library_w{nullptr};
 std::atomic<LoadLibExAFn> orig_load_library_ex_a{nullptr};
 std::atomic<LoadLibAFn> orig_load_library_a{nullptr};
 std::atomic<bool> loadlib_iat_installed{false};
-thread_local bool in_loadlib_iat_hook = false;
 
 bool should_block_dll_load_wide(const wchar_t* raw_path, DWORD flags, std::uintptr_t caller_ip) {
     if (!guard_active.load(std::memory_order_acquire)
@@ -2008,12 +2074,15 @@ bool should_block_dll_load_wide(const wchar_t* raw_path, DWORD flags, std::uintp
 HMODULE WINAPI hooked_load_library_ex_w(LPCWSTR lib_file_name, HANDLE file, DWORD flags) {
     LoadLibExWFn orig = orig_load_library_ex_w.load(std::memory_order_acquire);
     if (orig == nullptr) orig = LoadLibraryExW;
-    if (in_loadlib_iat_hook) return orig(lib_file_name, file, flags);
-    in_loadlib_iat_hook = true;
-    const bool block = should_block_dll_load_wide(
-            lib_file_name, flags, reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
-    HMODULE result = block ? nullptr : orig(lib_file_name, file, flags);
-    in_loadlib_iat_hook = false;
+    if (get_tls_flag(loadlib_iat_tls)) return orig(lib_file_name, file, flags);
+    bool block = false;
+    HMODULE result = nullptr;
+    {
+        ScopedTlsFlag tls_guard(loadlib_iat_tls);
+        block = should_block_dll_load_wide(
+                lib_file_name, flags, reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
+        result = block ? nullptr : orig(lib_file_name, file, flags);
+    }
     if (block) SetLastError(ERROR_ACCESS_DENIED);
     return result;
 }
@@ -2021,12 +2090,15 @@ HMODULE WINAPI hooked_load_library_ex_w(LPCWSTR lib_file_name, HANDLE file, DWOR
 HMODULE WINAPI hooked_load_library_w(LPCWSTR lib_file_name) {
     LoadLibWFn orig = orig_load_library_w.load(std::memory_order_acquire);
     if (orig == nullptr) orig = LoadLibraryW;
-    if (in_loadlib_iat_hook) return orig(lib_file_name);
-    in_loadlib_iat_hook = true;
-    const bool block = should_block_dll_load_wide(
-            lib_file_name, 0, reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
-    HMODULE result = block ? nullptr : orig(lib_file_name);
-    in_loadlib_iat_hook = false;
+    if (get_tls_flag(loadlib_iat_tls)) return orig(lib_file_name);
+    bool block = false;
+    HMODULE result = nullptr;
+    {
+        ScopedTlsFlag tls_guard(loadlib_iat_tls);
+        block = should_block_dll_load_wide(
+                lib_file_name, 0, reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
+        result = block ? nullptr : orig(lib_file_name);
+    }
     if (block) SetLastError(ERROR_ACCESS_DENIED);
     return result;
 }
@@ -2034,16 +2106,19 @@ HMODULE WINAPI hooked_load_library_w(LPCWSTR lib_file_name) {
 HMODULE WINAPI hooked_load_library_ex_a(LPCSTR lib_file_name, HANDLE file, DWORD flags) {
     LoadLibExAFn orig = orig_load_library_ex_a.load(std::memory_order_acquire);
     if (orig == nullptr) orig = LoadLibraryExA;
-    if (in_loadlib_iat_hook || lib_file_name == nullptr || lib_file_name[0] == '\0') {
+    if (get_tls_flag(loadlib_iat_tls) || lib_file_name == nullptr || lib_file_name[0] == '\0') {
         return orig(lib_file_name, file, flags);
     }
     wchar_t wide[520]{};
     const int n = MultiByteToWideChar(CP_ACP, 0, lib_file_name, -1, wide, 519);
-    in_loadlib_iat_hook = true;
-    const bool block = n > 0 && should_block_dll_load_wide(
-            wide, flags, reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
-    HMODULE result = block ? nullptr : orig(lib_file_name, file, flags);
-    in_loadlib_iat_hook = false;
+    bool block = false;
+    HMODULE result = nullptr;
+    {
+        ScopedTlsFlag tls_guard(loadlib_iat_tls);
+        block = n > 0 && should_block_dll_load_wide(
+                wide, flags, reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
+        result = block ? nullptr : orig(lib_file_name, file, flags);
+    }
     if (block) SetLastError(ERROR_ACCESS_DENIED);
     return result;
 }
@@ -2051,16 +2126,19 @@ HMODULE WINAPI hooked_load_library_ex_a(LPCSTR lib_file_name, HANDLE file, DWORD
 HMODULE WINAPI hooked_load_library_a(LPCSTR lib_file_name) {
     LoadLibAFn orig = orig_load_library_a.load(std::memory_order_acquire);
     if (orig == nullptr) orig = LoadLibraryA;
-    if (in_loadlib_iat_hook || lib_file_name == nullptr || lib_file_name[0] == '\0') {
+    if (get_tls_flag(loadlib_iat_tls) || lib_file_name == nullptr || lib_file_name[0] == '\0') {
         return orig(lib_file_name);
     }
     wchar_t wide[520]{};
     const int n = MultiByteToWideChar(CP_ACP, 0, lib_file_name, -1, wide, 519);
-    in_loadlib_iat_hook = true;
-    const bool block = n > 0 && should_block_dll_load_wide(
-            wide, 0, reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
-    HMODULE result = block ? nullptr : orig(lib_file_name);
-    in_loadlib_iat_hook = false;
+    bool block = false;
+    HMODULE result = nullptr;
+    {
+        ScopedTlsFlag tls_guard(loadlib_iat_tls);
+        block = n > 0 && should_block_dll_load_wide(
+                wide, 0, reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
+        result = block ? nullptr : orig(lib_file_name);
+    }
     if (block) SetLastError(ERROR_ACCESS_DENIED);
     return result;
 }
@@ -2466,6 +2544,16 @@ void capture_jvmti_table_locked(jvmtiEnv* env) {
     jvmti_table_snap.fn_get_loaded = reinterpret_cast<void*>(tbl->GetLoadedClasses);
     jvmti_table_snap.fn_set_tag = reinterpret_cast<void*>(tbl->SetTag);
     jvmti_table_snap.fn_get_tag = reinterpret_cast<void*>(tbl->GetTag);
+    jvmti_table_snap.fn_add_caps = reinterpret_cast<void*>(tbl->AddCapabilities);
+    jvmti_table_snap.fn_relinquish_caps = reinterpret_cast<void*>(tbl->RelinquishCapabilities);
+    jvmti_table_snap.fn_dispose = reinterpret_cast<void*>(tbl->DisposeEnvironment);
+    jvmti_table_snap.fn_get_jni_tbl = reinterpret_cast<void*>(tbl->GetJNIFunctionTable);
+    jvmti_table_snap.fn_set_jni_tbl = reinterpret_cast<void*>(tbl->SetJNIFunctionTable);
+    jvmti_table_snap.fn_get_stack_trace = reinterpret_cast<void*>(tbl->GetStackTrace);
+    if (is_readable_ptr(reinterpret_cast<std::uintptr_t>(&tbl->SetHeapSamplingInterval), sizeof(void*))
+            && reinterpret_cast<void*>(tbl->SetHeapSamplingInterval) != nullptr) {
+        jvmti_table_snap.fn_set_heap_sampling = reinterpret_cast<void*>(tbl->SetHeapSamplingInterval);
+    }
     jvmti_table_snap.ready = true;
 }
 
@@ -2505,6 +2593,16 @@ bool heal_jvmti_table_locked() {
     check_slot(mut_tbl->GetLoadedClasses, jvmti_table_snap.fn_get_loaded);
     check_slot(mut_tbl->SetTag, jvmti_table_snap.fn_set_tag);
     check_slot(mut_tbl->GetTag, jvmti_table_snap.fn_get_tag);
+    check_slot(mut_tbl->AddCapabilities, jvmti_table_snap.fn_add_caps);
+    check_slot(mut_tbl->RelinquishCapabilities, jvmti_table_snap.fn_relinquish_caps);
+    check_slot(mut_tbl->DisposeEnvironment, jvmti_table_snap.fn_dispose);
+    check_slot(mut_tbl->GetJNIFunctionTable, jvmti_table_snap.fn_get_jni_tbl);
+    check_slot(mut_tbl->SetJNIFunctionTable, jvmti_table_snap.fn_set_jni_tbl);
+    check_slot(mut_tbl->GetStackTrace, jvmti_table_snap.fn_get_stack_trace);
+    if (jvmti_table_snap.fn_set_heap_sampling != nullptr
+            && is_readable_ptr(reinterpret_cast<std::uintptr_t>(&mut_tbl->SetHeapSamplingInterval), sizeof(void*))) {
+        check_slot(mut_tbl->SetHeapSamplingInterval, jvmti_table_snap.fn_set_heap_sampling);
+    }
     return ok && jvmti_table_snap.env->functions == jvmti_table_snap.table_ptr;
 }
 

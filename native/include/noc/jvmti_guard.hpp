@@ -27,4 +27,15 @@ jlong clear_executed_entity_class_tags(JNIEnv* jni);
 jlong alloc_watch_stats();
 jobjectArray drain_caught_respawns(JNIEnv* jni, jobject target_level);
 
+struct ScopedNocSelfJni {
+    ScopedNocSelfJni();
+    ~ScopedNocSelfJni();
+    ScopedNocSelfJni(const ScopedNocSelfJni&) = delete;
+    ScopedNocSelfJni& operator=(const ScopedNocSelfJni&) = delete;
+};
+
+bool install_or_reassert_jni_table_guard(JNIEnv* jni = nullptr);
+void shutdown_jni_table_guard(JNIEnv* jni = nullptr);
+jlong jni_table_guard_stats();
+
 }  // namespace noc::detail

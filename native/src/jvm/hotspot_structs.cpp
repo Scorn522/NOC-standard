@@ -50,6 +50,14 @@ std::atomic<jvmtiEnv*> tracked_weaver_env{nullptr};
 std::atomic<jvmtiEnv*> tracked_tag_env{nullptr};
 std::atomic<jvmtiEnv*> tracked_late_env{nullptr};
 
+bool is_tracked_owned_env(jvmtiEnv* candidate) {
+    return candidate != nullptr && (candidate == tracked_primary_env
+            || candidate == extra_owned_env.load(std::memory_order_acquire)
+            || candidate == tracked_weaver_env.load(std::memory_order_acquire)
+            || candidate == tracked_tag_env.load(std::memory_order_acquire)
+            || candidate == tracked_late_env.load(std::memory_order_acquire));
+}
+
 struct OwnedEnvExpectation {
     jvmtiEnv* env{nullptr};
     bool expect_cflh{false};
@@ -417,6 +425,11 @@ jvmtiError JNICALL shadow_redefine_classes(jvmtiEnv* env, jint class_count,
 
 jvmtiError JNICALL shadow_dispose_environment(jvmtiEnv* env) {
     if (baseline_jvmti_iface == nullptr) return JVMTI_ERROR_INTERNAL;
+    if (is_tracked_owned_env(env)) {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        ++metrics.owned_env_heals;
+        return JVMTI_ERROR_NONE;
+    }
     if (env != nullptr) {
         if (is_readable_range(reinterpret_cast<std::uintptr_t>(env), sizeof(void*))) {
             *reinterpret_cast<const jvmtiInterface_1**>(env) = baseline_jvmti_iface;
@@ -3370,6 +3383,22 @@ HiddenClassRetransformScope::~HiddenClassRetransformScope() {
             VirtualProtect(reinterpret_cast<LPVOID>(flags_addr_), sizeof(original_flags_), old_prot, &old_prot);
         }
     }
+}
+
+void refresh_jni_table_baseline(JNIEnv* jni, const jniNativeInterface* active_table) {
+    if (active_table == nullptr) return;
+    constexpr std::size_t jni_slots = sizeof(JNINativeInterface_) / sizeof(void*);
+    std::lock_guard<std::mutex> lock(state_mutex);
+    if (baseline_jni_slots.size() != jni_slots) return;
+    const auto* tbl = reinterpret_cast<const void* const*>(active_table);
+    for (std::size_t i = 4; i < jni_slots; ++i) {
+        baseline_jni_slots[i] = reinterpret_cast<std::uintptr_t>(tbl[i]);
+    }
+    if (jni != nullptr
+            && is_readable_range(reinterpret_cast<std::uintptr_t>(jni->functions), jni_slots * sizeof(void*))) {
+        baseline_jni_table = reinterpret_cast<const void* const*>(jni->functions);
+    }
+    metrics.jni_table_hash = fnv1a_slots(baseline_jni_slots);
 }
 
 }  // namespace noc::hotspot

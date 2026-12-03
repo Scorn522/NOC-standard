@@ -8,6 +8,28 @@ import net.minecraftforge.fml.loading.FMLEnvironment;
 final class CoreIntegrity {
     private static final int ASM_CHALLENGE = 0x1205;
 
+    static final class SelfTestTarget {
+        private static volatile int probeCounter;
+
+        private SelfTestTarget() {}
+
+        static boolean verify() {
+            probeCounter = probeCounter + 1;
+            boolean asmExpected = NativeBridge.isStandardEdition() || NativeBridge.isReady();
+            boolean asmOk = asmExpected ? asmActive() : (asmMarker(ASM_CHALLENGE) == ASM_CHALLENGE || asmActive());
+            boolean bridgeOk = !NativeBridge.isReady()
+                    || (NativeBridge.verifyRetransformCanary() && NativeBridge.verifyJniTableGuard());
+            return asmOk && bridgeOk && probeCounter > 0;
+        }
+
+        static String report() {
+            return "asm=" + asmActive()
+                    + ",jni=" + NativeBridge.verifyJniTableGuard()
+                    + ",cflh=" + NativeBridge.verifyRetransformCanary()
+                    + ",probes=" + probeCounter;
+        }
+    }
+
     private CoreIntegrity() {}
 
     static int asmMarker(int challenge) {
@@ -41,8 +63,20 @@ final class CoreIntegrity {
 
         String report() {
             return summary() + "\ntelemetry=" + StealthEscalation.telemetrySummary()
+                    + "\nsubsystems=" + subsystemSummary()
                     + "\nmixins=" + mixins + "\nobserved=" + hooks;
         }
+    }
+
+    static String subsystemSummary() {
+        return "glGate=" + (NativeBridge.isGlRenderGateArmed() ? "armed" : "idle")
+                + ":" + Long.toUnsignedString(NativeBridge.glRenderGateStats())
+                + " allocWatch=" + Long.toUnsignedString(NativeBridge.allocWatchStats())
+                + " jniGuard=" + (NativeBridge.verifyJniTableGuard() ? "ok" : (NativeBridge.isReady() ? "unarmed" : "offline"))
+                + ":" + Long.toUnsignedString(NativeBridge.jniTableGuardStats())
+                + " mirror=" + Long.toUnsignedString(NativeBridge.nativeMirrorCounts())
+                + " cflhCanary=" + NativeBridge.verifyRetransformCanary()
+                + " asmSelfTest=" + SelfTestTarget.verify();
     }
 
     static Snapshot snapshot() {

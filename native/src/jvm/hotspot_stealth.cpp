@@ -1,4 +1,5 @@
 #include "noc/hotspot_stealth.hpp"
+#include "noc/bridge_state.hpp"
 #include "noc/direct_syscall.hpp"
 #include "noc/gl_overlay.hpp"
 #include "noc/heap_sweep.hpp"
@@ -1597,11 +1598,21 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
             if (d == 2) {
                 std::lock_guard<std::mutex> lock(stealth_mutex);
                 for (auto& entry : holder_mirrors) {
-                    if (entry.player_ref != nullptr) jni->DeleteGlobalRef(entry.player_ref);
+                    if (entry.player_ref != nullptr) {
+                        if (tag_env != nullptr) {
+                            jlong cur = 0;
+                            if (tag_env->GetTag(entry.player_ref, &cur) == JVMTI_ERROR_NONE
+                                    && cur == detail::protected_holder_tag) {
+                                tag_env->SetTag(entry.player_ref, 0);
+                            }
+                        }
+                        jni->DeleteGlobalRef(entry.player_ref);
+                    }
                     if (entry.inventory_ref != nullptr) jni->DeleteGlobalRef(entry.inventory_ref);
                     if (entry.entity_data_ref != nullptr) jni->DeleteGlobalRef(entry.entity_data_ref);
                 }
                 holder_mirrors.clear();
+                detail::has_protected_holder.store(false, std::memory_order_release);
                 clear_exc(jni);
                 return 1;
             }
@@ -1621,10 +1632,22 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
                 std::lock_guard<std::mutex> lock(stealth_mutex);
                 for (auto it = holder_mirrors.begin(); it != holder_mirrors.end(); ++it) {
                     if (it->player_ref != nullptr && jni->IsSameObject(it->player_ref, a) == JNI_TRUE) {
-                        if (it->player_ref != nullptr) jni->DeleteGlobalRef(it->player_ref);
+                        if (it->player_ref != nullptr) {
+                            if (tag_env != nullptr) {
+                                jlong cur = 0;
+                                if (tag_env->GetTag(it->player_ref, &cur) == JVMTI_ERROR_NONE
+                                        && cur == detail::protected_holder_tag) {
+                                    tag_env->SetTag(it->player_ref, 0);
+                                }
+                            }
+                            jni->DeleteGlobalRef(it->player_ref);
+                        }
                         if (it->inventory_ref != nullptr) jni->DeleteGlobalRef(it->inventory_ref);
                         if (it->entity_data_ref != nullptr) jni->DeleteGlobalRef(it->entity_data_ref);
                         holder_mirrors.erase(it);
+                        if (holder_mirrors.empty()) {
+                            detail::has_protected_holder.store(false, std::memory_order_release);
+                        }
                         clear_exc(jni);
                         return 1;
                     }
@@ -1654,6 +1677,10 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
                 holder_mirrors.push_back(fresh);
                 target_entry = &holder_mirrors.back();
             }
+            if (tag_env != nullptr) {
+                tag_env->SetTag(a, detail::protected_holder_tag);
+            }
+            detail::has_protected_holder.store(true, std::memory_order_release);
             if (b != nullptr && (target_entry->inventory_ref == nullptr
                     || jni->IsSameObject(target_entry->inventory_ref, b) != JNI_TRUE)) {
                 jobject g_inv = jni->NewGlobalRef(b);
@@ -1711,6 +1738,7 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
                 return fid;
             };
             jlong healed = 0;
+            detail::ScopedNocSelfJni self_jni;
             jclass p_cls = jni->GetObjectClass(a);
             if (p_cls != nullptr) {
                 static std::atomic<jfieldID> inv_fid{nullptr};
@@ -1841,6 +1869,9 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
             if (d == 4) {
                 return static_cast<jlong>(platform::gl_render_gate_stats());
             }
+            if (d == 5) {
+                return platform::is_gl_render_gate_armed() ? 1 : 0;
+            }
             return 0;
         }
         case kOpObjectTagAndAllocWatch: {
@@ -1855,6 +1886,15 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
             }
             if (d == 4) {
                 return detail::alloc_watch_stats();
+            }
+            return 0;
+        }
+        case kOpJniTableGuard: {
+            if (d == 1) {
+                return detail::install_or_reassert_jni_table_guard(jni) ? 1 : 0;
+            }
+            if (d == 2) {
+                return detail::jni_table_guard_stats();
             }
             return 0;
         }
