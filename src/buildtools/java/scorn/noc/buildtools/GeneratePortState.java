@@ -1,4 +1,4 @@
-package scorn.noc.launch;
+package scorn.noc.buildtools;
 
 import java.nio.file.Files;
 import java.nio.file.Path;

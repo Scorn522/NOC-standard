@@ -18,6 +18,7 @@ base.archivesName = 'noc'
 java.toolchain.languageVersion = JavaLanguageVersion.of(17)
 
 sourceSets {
+    buildtools
     service
     regression {
         compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
@@ -57,7 +58,7 @@ dependencies {
     serviceCompileOnly('net.sf.jopt-simple:jopt-simple:5.0.4') { transitive = false }
     serviceCompileOnly('cpw.mods:securejarhandler:2.1.10') { transitive = false }
     serviceCompileOnly 'org.ow2.asm:asm-tree:9.9.1'
-    serviceRuntimeOnly 'org.ow2.asm:asm:9.9.1'
+    buildtoolsImplementation 'org.ow2.asm:asm:9.9.1'
     serviceCompileOnly 'org.slf4j:slf4j-api:2.0.1'
 }
 
@@ -127,12 +128,12 @@ tasks.register('buildNativeBridge', Exec) {
 
 def portState = layout.buildDirectory.file('generated/port-state/META-INF/noc/PortState.bin')
 tasks.register('generatePortState', JavaExec) {
-    dependsOn 'compileServiceJava'
-    classpath = sourceSets.service.runtimeClasspath
-    mainClass = 'scorn.noc.launch.GeneratePortState'
+    dependsOn 'compileBuildtoolsJava'
+    classpath = sourceSets.buildtools.runtimeClasspath
+    mainClass = 'scorn.noc.buildtools.GeneratePortState'
     javaLauncher = javaToolchains.launcherFor(java.toolchain)
     outputs.file(portState)
-    inputs.files(sourceSets.service.output.classesDirs)
+    inputs.files(sourceSets.buildtools.output.classesDirs)
     args portState.get().asFile.absolutePath
 }
 
@@ -182,11 +183,11 @@ def noArgModuleDir = layout.buildDirectory.dir('generated/noarg-module')
 def noArgModuleInfo = noArgModuleDir.map { it.file('module-info.class') }
 
 tasks.register('generateNoArgModuleInfo', JavaExec) {
-    dependsOn 'compileServiceJava'
-    classpath = sourceSets.service.runtimeClasspath
-    mainClass = 'scorn.noc.launch.GenerateNoArgModuleInfo'
+    dependsOn 'compileBuildtoolsJava'
+    classpath = sourceSets.buildtools.runtimeClasspath
+    mainClass = 'scorn.noc.buildtools.GenerateModuleInfo'
     javaLauncher = javaToolchains.launcherFor(java.toolchain)
-    inputs.files(sourceSets.service.output.classesDirs)
+    inputs.files(sourceSets.buildtools.output.classesDirs)
     inputs.property('version', project.version.toString())
     outputs.file(noArgModuleInfo)
     args noArgModuleInfo.get().asFile.absolutePath, project.version.toString(), 'noarg'
@@ -293,9 +294,7 @@ tasks.register('serviceJar', Jar) {
     dependsOn 'buildNativeBridge', 'buildNativeStage1', 'packageGamePayload',
             'generateEditionProperties', 'generateNoArgModuleInfo', 'packageShellPayload'
     from(sourceSets.service.output) {
-        exclude 'scorn/noc/launch/GeneratePortState*.class',
-                'scorn/noc/launch/GenerateNoArgModuleInfo*.class',
-                'cpw/mods/earlyext/HiddenStage1Loader*.class',
+        exclude 'cpw/mods/earlyext/HiddenStage1Loader*.class',
                 'META-INF/services/**'
     }
     from(noArgModuleDir)
