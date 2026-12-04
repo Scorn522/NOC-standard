@@ -14,11 +14,13 @@ import net.minecraftforge.fml.loading.ImmediateWindowProvider;
 
 /**
  * Pure-Java early Forge bootstrap hook for the Standard edition.
- * Claims {@code fmlearlywindow} to short-circuit later third-party providers while
- * delegating strictly to Forge's stock {@code DisplayWindow} in {@code Layer.BOOT}.
+ * Runs early bootstrap during {@code ServiceLoader} discovery without claiming
+ * {@code fmlearlywindow} or short-circuiting other providers, while delegating
+ * strictly to Forge's stock {@code DisplayWindow} in {@code Layer.BOOT}.
  */
 public final class NocStandardWindowProvider implements ImmediateWindowProvider {
     private static final String STOCK_PROVIDER = "fmlearlywindow";
+    private static final String PROVIDER_NAME = "noc_standard_window";
     private static final AtomicReference<ImmediateWindowProvider> PINNED_FALLBACK = new AtomicReference<>();
     private volatile ImmediateWindowProvider fallback;
     private volatile boolean fallbackResolved;
@@ -40,7 +42,7 @@ public final class NocStandardWindowProvider implements ImmediateWindowProvider 
 
     @Override
     public String name() {
-        return STOCK_PROVIDER;
+        return PROVIDER_NAME;
     }
 
     @Override

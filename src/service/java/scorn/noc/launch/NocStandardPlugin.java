@@ -54,6 +54,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
     private static volatile String activePostPropKey;
     private static volatile Map<String, byte[]> activePristineClasses;
     private static volatile boolean jvmtiRecoveryActive;
+    private static volatile boolean postHealTransformerRegistered;
     private static final Set<String> CORE_TARGET_SET = Set.of(NocTransformer.targets());
 
     @Override
@@ -271,6 +272,10 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             jvmtiRecoveryActive = true;
             if (activePostPropKey != null) {
                 applyInitialJdkGuards(inst, activePostPropKey);
+            }
+            if (!postHealTransformerRegistered && activePristineClasses != null) {
+                postHealTransformerRegistered = true;
+                inst.addTransformer(new NocStandardClassFileTransformer(activePristineClasses, activePostPropKey), false);
             }
             Map<String, byte[]> pristineMap = activePristineClasses;
             int[] healed = {0};

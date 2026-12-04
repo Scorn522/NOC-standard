@@ -1,30 +1,21 @@
 package scorn.noc.launch;
 
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
-import java.io.FileNotFoundException;
 import java.io.IOException;
-import java.io.InputStream;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.net.URL;
 import java.net.URLClassLoader;
-import java.net.URLConnection;
-import java.net.URLStreamHandler;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.CodeSource;
-import java.util.HashMap;
 import java.util.Locale;
-import java.util.Map;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import sun.misc.Unsafe;
@@ -55,11 +46,10 @@ public final class NocStandardBootstrap {
                 byte[] encrypted = readOptionalServicePayload();
                 if (encrypted != null) {
                     byte[] zipBytes = NocModLocator.decrypt("service-rt", encrypted);
-                    Map<String, byte[]> entries = unpackEntries(zipBytes);
-                    URL root = new URL("nocmem", "", -1, "/noc-rt/", new MemStreamHandler(entries));
+                    Path rtJar = writeRuntimeTempJar(zipBytes);
                     runtimeLoader = new URLClassLoader(
                             "noc-std-rt",
-                            new URL[]{root},
+                            new URL[]{rtJar.toUri().toURL()},
                             NocStandardBootstrap.class.getClassLoader());
                     Class<?> cls = Class.forName(RUNTIME_PLUGIN_CLASS, true, runtimeLoader);
                     activator = (BooleanSupplier) cls.getConstructor().newInstance();
@@ -324,76 +314,10 @@ public final class NocStandardBootstrap {
         }
     }
 
-    private static Map<String, byte[]> unpackEntries(byte[] zipBytes) throws IOException {
-        Map<String, byte[]> entries = new HashMap<>();
-        try (var zip = new ZipInputStream(new ByteArrayInputStream(zipBytes))) {
-            ZipEntry entry;
-            while ((entry = zip.getNextEntry()) != null) {
-                if (entry.isDirectory()) {
-                    continue;
-                }
-                String name = entry.getName();
-                while (name.startsWith("/")) {
-                    name = name.substring(1);
-                }
-                entries.put(name, zip.readAllBytes());
-            }
-        }
-        return entries;
-    }
-
-    private static final class MemStreamHandler extends URLStreamHandler {
-        private final Map<String, byte[]> entries;
-
-        private MemStreamHandler(Map<String, byte[]> entries) {
-            this.entries = entries;
-        }
-
-        @Override
-        protected URLConnection openConnection(URL url) throws IOException {
-            String path = url.getPath();
-            if (path == null) {
-                throw new FileNotFoundException(String.valueOf(url));
-            }
-            if (path.startsWith("/noc-rt/")) {
-                path = path.substring("/noc-rt/".length());
-            } else if (path.startsWith("/")) {
-                path = path.substring(1);
-            }
-            byte[] data = entries.get(path);
-            if (data == null) {
-                throw new FileNotFoundException(path);
-            }
-            return new MemUrlConnection(url, data);
-        }
-    }
-
-    private static final class MemUrlConnection extends URLConnection {
-        private final byte[] data;
-
-        private MemUrlConnection(URL url, byte[] data) {
-            super(url);
-            this.data = data;
-        }
-
-        @Override
-        public void connect() {
-            connected = true;
-        }
-
-        @Override
-        public int getContentLength() {
-            return data.length;
-        }
-
-        @Override
-        public long getContentLengthLong() {
-            return data.length;
-        }
-
-        @Override
-        public InputStream getInputStream() {
-            return new ByteArrayInputStream(data);
-        }
+    private static Path writeRuntimeTempJar(byte[] zipBytes) throws IOException {
+        Path jar = Files.createTempFile("noc-std-rt-", ".jar");
+        Files.write(jar, zipBytes);
+        jar.toFile().deleteOnExit();
+        return jar;
     }
 }

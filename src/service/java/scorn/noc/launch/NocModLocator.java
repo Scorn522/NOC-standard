@@ -1,34 +1,37 @@
 package scorn.noc.launch;
 
+import cpw.mods.jarhandling.JarMetadata;
+import cpw.mods.jarhandling.SecureJar;
 import cpw.mods.niofs.union.UnionFileSystem;
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.lang.module.ModuleDescriptor;
 import java.net.URISyntaxException;
-import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
-import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
-import java.util.zip.ZipInputStream;
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
-import net.minecraftforge.fml.loading.FMLPaths;
-import net.minecraftforge.fml.loading.moddiscovery.AbstractJarFileModLocator;
+import net.minecraftforge.fml.loading.moddiscovery.ModFile;
+import net.minecraftforge.fml.loading.moddiscovery.ModFileParser;
+import net.minecraftforge.forgespi.locating.IModFile;
+import net.minecraftforge.forgespi.locating.IModLocator;
+import net.minecraftforge.forgespi.locating.ModFileFactory;
 
-public final class NocModLocator extends AbstractJarFileModLocator {
+public final class NocModLocator implements IModLocator {
     private static final String PAYLOAD = "/META-INF/noc/payload.dat";
     private static byte[] cachedGameBytes;
     private static Path cachedGamePath;
@@ -54,12 +57,42 @@ public final class NocModLocator extends AbstractJarFileModLocator {
     public void initArguments(Map<String, ?> arguments) {}
 
     @Override
-    public Stream<Path> scanCandidates() {
+    public List<ModFileOrException> scanMods() {
         try {
-            return Stream.of(gamePayloadPath());
+            Path path = gamePayloadPath();
+            NocModJarMetadata metadata = new NocModJarMetadata();
+            SecureJar secureJar = SecureJar.from(
+                    () -> ModFile.DEFAULTMANIFEST,
+                    sj -> metadata,
+                    (p, base) -> true,
+                    path);
+            IModFile modFile = ModFileFactory.FACTORY.build(secureJar, this, ModFileParser::modsTomlParser);
+            metadata.setModFile(modFile);
+            return List.of(new ModFileOrException(modFile, null));
         } catch (IOException error) {
             throw new UncheckedIOException("Unable to locate the embedded Nocturne game mod", error);
         }
+    }
+
+    @Override
+    public void scanFile(IModFile file, Consumer<Path> pathConsumer) {
+        Path root = file.getSecureJar().getRootPath();
+        try (Stream<Path> walk = Files.find(root, Integer.MAX_VALUE,
+                (p, attrs) -> p.getNameCount() > 0 && p.getFileName().toString().endsWith(".class"))) {
+            SecureJar.Status status = walk
+                    .peek(pathConsumer)
+                    .map(p -> file.getSecureJar().verifyPath(p))
+                    .reduce((s1, s2) -> SecureJar.Status.values()[Math.min(s1.ordinal(), s2.ordinal())])
+                    .orElse(SecureJar.Status.INVALID);
+            file.setSecurityStatus(status);
+        } catch (IOException error) {
+            throw new UncheckedIOException("Failed to scan embedded Nocturne game mod", error);
+        }
+    }
+
+    @Override
+    public boolean isValid(IModFile modFile) {
+        return true;
     }
 
     static synchronized byte[] gamePayloadBytes() throws IOException {
@@ -71,7 +104,12 @@ public final class NocModLocator extends AbstractJarFileModLocator {
 
     static synchronized Path gamePayloadPath() throws IOException {
         if (cachedGamePath == null) {
-            cachedGamePath = NocMemoryFs.mountJar("noc-game.jar", gamePayloadBytes());
+            Path dir = Files.createTempDirectory("noc-game-");
+            Path jar = dir.resolve("noc-game.jar");
+            Files.write(jar, gamePayloadBytes());
+            jar.toFile().deleteOnExit();
+            dir.toFile().deleteOnExit();
+            cachedGamePath = jar;
         }
         return cachedGamePath;
     }
@@ -173,5 +211,47 @@ public final class NocModLocator extends AbstractJarFileModLocator {
             Files.deleteIfExists(staged);
         }
         return destination;
+    }
+
+    private static final class NocModJarMetadata implements JarMetadata {
+        private IModFile modFile;
+        private ModuleDescriptor descriptor;
+
+        private void setModFile(IModFile modFile) {
+            this.modFile = modFile;
+        }
+
+        @Override
+        public String name() {
+            return modFile.getModFileInfo().moduleName();
+        }
+
+        @Override
+        public String version() {
+            return modFile.getModFileInfo().versionString();
+        }
+
+        @Override
+        public ModuleDescriptor descriptor() {
+            if (descriptor != null) {
+                return descriptor;
+            }
+            ModuleDescriptor.Builder builder = ModuleDescriptor.newAutomaticModule(name());
+            String ver = version();
+            if (ver != null && !ver.isEmpty()) {
+                try {
+                    builder.version(ver);
+                } catch (IllegalArgumentException ignored) {
+                }
+            }
+            builder.packages(modFile.getSecureJar().getPackages());
+            for (SecureJar.Provider provider : modFile.getSecureJar().getProviders()) {
+                if (!provider.providers().isEmpty()) {
+                    builder.provides(provider.serviceName(), provider.providers());
+                }
+            }
+            descriptor = builder.build();
+            return descriptor;
+        }
     }
 }
