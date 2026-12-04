@@ -695,6 +695,87 @@ final class NativeBridge {
         return isReady() ? bridgeOperate(129, null, null, null, 7L, 0L) : 0L;
     }
 
+    // NoArg-only native capabilities; safe no-ops on Standard so shared business classes stay identical.
+    static void setGlRenderGateArmed(boolean armed) {
+    }
+
+    static void pushGlSuppressScope() {
+    }
+
+    static void popGlSuppressScope() {
+    }
+
+    static long glRenderGateStats() {
+        return 0L;
+    }
+
+    static boolean isGlRenderGateArmed() {
+        return false;
+    }
+
+    static boolean verifyJniTableGuard() {
+        return false;
+    }
+
+    static long jniTableGuardStats() {
+        return 0L;
+    }
+
+    static boolean armFieldWatch(Object target, java.lang.reflect.Field field, Object expectedObj,
+            int mode, long expectedRaw) {
+        return false;
+    }
+
+    static int disarmFieldWatchesForTarget(Object target) {
+        return 0;
+    }
+
+    static void clearFieldWatches() {
+    }
+
+    static int auditFieldWatches() {
+        return 0;
+    }
+
+    static long fieldWatchStats() {
+        return 0L;
+    }
+
+    static long guardedRegionStats() {
+        return 0L;
+    }
+
+    static int glSwapStagesMask() {
+        return 0;
+    }
+
+    static int pinKlassCpCache(Class<?> cls) {
+        return 0;
+    }
+
+    static int healPinnedCpCaches() {
+        return 0;
+    }
+
+    static boolean tagExecutedEntityClass(Class<?> cls) {
+        return false;
+    }
+
+    static boolean isExecutedEntityClassTagged(Class<?> cls) {
+        return false;
+    }
+
+    static void clearExecutedEntityClassTags() {
+    }
+
+    static long allocWatchStats() {
+        return 0L;
+    }
+
+    static Object[] drainCaughtRespawns(Object targetLevel) {
+        return new Object[0];
+    }
+
     static boolean shadowInstance(Object target) {
         return KlassShadow.shadowInstance(target);
     }

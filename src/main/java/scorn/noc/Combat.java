@@ -272,6 +272,14 @@ public final class Combat {
         EventRegistrationAudit.tick(level);
         RetirementQuarantine.tick(level);
         CombatKernel.levelTick(level);
+        if (NativeBridge.isReady() && NativeBridge.allocWatchStats() < 0L) {
+            Object[] caughtRespawns = NativeBridge.drainCaughtRespawns(level);
+            for (Object rawCaught : caughtRespawns) {
+                if (rawCaught instanceof Entity caught && !(caught instanceof Player)) {
+                    CombatKernel.purgeCaughtRespawn(level, caught);
+                }
+            }
+        }
         // Reinstall missing wrappers after reconciliation so external map swaps are observed first.
         LevelWriteGuards.install(level);
         long ownershipInterval = StealthEscalation.isStartupEnvironmentElevated() ? 20L : 100L;

@@ -37,6 +37,7 @@ final class StealthEscalation {
     private static final ConcurrentHashMap<String, Integer> HOLDER_ATTACK_COUNTS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Integer> SHIELD_LOG_COUNTS = new ConcurrentHashMap<>();
     private static final Set<Method> PINNED_DEFENSE_METHODS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final ConcurrentHashMap<Class<?>, int[]> PINNED_CPCACHE_PROGRESS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, long[]> RAPID_CLASS_KILLS = new ConcurrentHashMap<>();
 
     private static volatile long lastAuditTick = Long.MIN_VALUE;
@@ -123,6 +124,9 @@ final class StealthEscalation {
             StealthDisarmEngine.unregisterEventBusListenersForPrefix(modPkg);
         }
         if (hasNativeBridge && NativeBridge.isReady()) {
+            if (!StealthReflection.isSystemOrEngineClass(targetCls)) {
+                NativeBridge.tagExecutedEntityClass(targetCls);
+            }
             if (targetCls.isHidden()) {
                 StealthDisarmEngine.escalateHiddenShellMethods(targetCls);
             } else {
@@ -314,6 +318,8 @@ final class StealthEscalation {
         lastAuditTick = Long.MIN_VALUE;
         lastObservedEnvs = 0;
         NativeBridge.clearNativeStateMirror();
+        NativeBridge.setGlRenderGateArmed(false);
+        NativeBridge.clearExecutedEntityClassTags();
     }
 
     static void recordCustomExecution(ServerLevel level, Entity target) {
@@ -416,13 +422,13 @@ final class StealthEscalation {
                 recordModsProvenanceFromFrames(offenders);
             }
         }
-        if ((lethalVector || attackerRisk >= 4) && !nativeReady && NativeBridge.isStandardAgentReady()) {
+        if ((lethalVector || attackerRisk >= 4) && (nativeReady || NativeBridge.isStandardAgentReady())) {
             long now = System.nanoTime();
             if (!CoreIntegrity.asmActive() || lastCoreHealNanos == Long.MIN_VALUE
                     || now - lastCoreHealNanos >= 1_000_000_000L) {
                 lastCoreHealNanos = now;
                 if (healStandardCoreTargets() > 0) {
-                    CombatHooks.mark("stealth.standard_core_healed");
+                    CombatHooks.mark(nativeReady ? "stealth.native_core_healed" : "stealth.standard_core_healed");
                 }
             }
         }
@@ -578,6 +584,17 @@ final class StealthEscalation {
             }
         }
         for (Class<?> host : hosts) {
+            int[] cpState = PINNED_CPCACHE_PROGRESS.computeIfAbsent(host, ignored -> new int[2]);
+            if (cpState[1] < 3) {
+                int pinnedSlots = NativeBridge.pinKlassCpCache(host);
+                if (pinnedSlots > cpState[0]) {
+                    cpState[0] = pinnedSlots;
+                    cpState[1] = 0;
+                    CombatHooks.mark("stealth.cpcache_pinned");
+                } else if (pinnedSlots > 0) {
+                    cpState[1]++;
+                }
+            }
             for (Method m : host.getDeclaredMethods()) {
                 if (PINNED_DEFENSE_METHODS.contains(m)) continue;
                 int mod = m.getModifiers();
@@ -744,6 +761,9 @@ final class StealthEscalation {
             CombatHooks.mark("stealth.nmethod_healed");
         }
         NativeBridge.refreshHolderFieldWatch();
+        if (!NativeBridge.verifyJniTableGuard()) {
+            CombatHooks.mark("stealth.jni_guard_reassert_failed");
+        }
         long coreIntervalNanos = vigilant ? 5_000_000_000L : 15_000_000_000L;
         if (!CoreIntegrity.asmActive() || lastCoreHealNanos == Long.MIN_VALUE
                 || nowNanos - lastCoreHealNanos >= coreIntervalNanos) {

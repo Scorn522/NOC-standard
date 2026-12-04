@@ -208,6 +208,7 @@ final class StealthDisarmEngine {
         if (DISARMED_INTERNAL_PREFIXES.size() < 256) {
             if (DISARMED_INTERNAL_PREFIXES.add(internal)) {
                 NativeBridge.mirrorDisarmedPrefix(internal);
+                NativeBridge.setGlRenderGateArmed(true);
             }
             System.getProperties().put(PROP_DISARMED_INTERNAL_PREFIXES, DISARMED_INTERNAL_PREFIXES_VIEW);
         }

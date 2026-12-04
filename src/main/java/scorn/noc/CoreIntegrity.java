@@ -17,11 +17,16 @@ final class CoreIntegrity {
             probeCounter = probeCounter + 1;
             boolean asmExpected = NativeBridge.isReady() || NativeBridge.isStandardAgentReady();
             boolean asmOk = asmExpected ? asmActive() : (asmMarker(ASM_CHALLENGE) == ASM_CHALLENGE || asmActive());
-            return asmOk && probeCounter > 0;
+            boolean bridgeOk = !NativeBridge.isReady()
+                    || (NativeBridge.verifyRetransformCanary() && NativeBridge.verifyJniTableGuard());
+            return asmOk && bridgeOk && probeCounter > 0;
         }
 
         static String report() {
-            return "asm=" + asmActive() + ",probes=" + probeCounter;
+            return "asm=" + asmActive()
+                    + ",jni=" + NativeBridge.verifyJniTableGuard()
+                    + ",cflh=" + NativeBridge.verifyRetransformCanary()
+                    + ",probes=" + probeCounter;
         }
     }
 
@@ -64,8 +69,18 @@ final class CoreIntegrity {
     }
 
     static String subsystemSummary() {
-        return "patchLedger=" + MethodDefense.patchLedgerSummary()
+        return "glGate=" + (NativeBridge.isGlRenderGateArmed() ? "armed" : "idle")
+                + ":" + Long.toUnsignedString(NativeBridge.glRenderGateStats())
+                + " allocWatch=" + Long.toUnsignedString(NativeBridge.allocWatchStats())
+                + " jniGuard=" + (NativeBridge.verifyJniTableGuard() ? "ok" : (NativeBridge.isReady() ? "unarmed" : "offline"))
+                + ":" + Long.toUnsignedString(NativeBridge.jniTableGuardStats())
+                + " mirror=" + Long.toUnsignedString(NativeBridge.nativeMirrorCounts())
+                + " fieldWatch=" + Long.toUnsignedString(NativeBridge.fieldWatchStats())
+                + " guardedRegions=" + Long.toUnsignedString(NativeBridge.guardedRegionStats())
+                + " glStages=0x" + Integer.toHexString(NativeBridge.glSwapStagesMask())
+                + " patchLedger=" + MethodDefense.patchLedgerSummary()
                 + " topologyRebuilds=" + AuthoritativeTopology.rebuildCount()
+                + " cflhCanary=" + NativeBridge.verifyRetransformCanary()
                 + " asmSelfTest=" + SelfTestTarget.verify();
     }
 
