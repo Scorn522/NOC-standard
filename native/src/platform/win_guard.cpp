@@ -760,6 +760,54 @@ void verify_guarded_regions() {
     }
 }
 
+struct ScopedSuspendCurrentThreadDr {
+    CONTEXT saved{};
+    bool had_active_dr{false};
+    bool suspended{false};
+
+    ScopedSuspendCurrentThreadDr() {
+        saved.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        HANDLE self = GetCurrentThread();
+        ScopedSelfProtect auth;
+        const bool got = direct_syscall::ready()
+                ? (direct_syscall::nt_get_context_thread(self, &saved) >= 0)
+                : (GetThreadContext(self, &saved) != FALSE);
+        if (!got) {
+            had_active_dr = true;
+            return;
+        }
+        if ((saved.Dr7 & 0xFFULL) == 0ULL) {
+            return;
+        }
+        had_active_dr = true;
+        CONTEXT cleared = saved;
+        cleared.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        cleared.Dr7 &= ~0xFFULL;
+        suspended = direct_syscall::ready()
+                ? (direct_syscall::nt_set_context_thread(self, &cleared) >= 0)
+                : (SetThreadContext(self, &cleared) != FALSE);
+    }
+
+    bool safe_for_veh_mutation() const {
+        return !had_active_dr || suspended;
+    }
+
+    ~ScopedSuspendCurrentThreadDr() {
+        if (!suspended) return;
+        saved.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        HANDLE self = GetCurrentThread();
+        ScopedSelfProtect auth;
+        if (direct_syscall::ready()) {
+            direct_syscall::nt_set_context_thread(self, &saved);
+        } else {
+            SetThreadContext(self, &saved);
+        }
+    }
+
+    ScopedSuspendCurrentThreadDr(const ScopedSuspendCurrentThreadDr&) = delete;
+    ScopedSuspendCurrentThreadDr& operator=(const ScopedSuspendCurrentThreadDr&) = delete;
+};
+
 void audit_locked() {
     if (metrics.text_baseline_ready) {
         bool regions_ok = false;
@@ -785,12 +833,15 @@ void audit_locked() {
     if (veh_handle != nullptr && metrics.veh_armed
             && !guard_shutting_down.load(std::memory_order_acquire)
             && (veh_rotate_div.fetch_add(1, std::memory_order_relaxed) & 0x0FU) == 0U) {
-        PVOID fresh_veh = AddVectoredExceptionHandler(1, portal_veh_handler);
-        if (fresh_veh != nullptr) {
-            PVOID old_veh = veh_handle;
-            veh_handle = fresh_veh;
-            if (old_veh != nullptr) {
-                RemoveVectoredExceptionHandler(old_veh);
+        ScopedSuspendCurrentThreadDr dr_guard;
+        if (dr_guard.safe_for_veh_mutation()) {
+            PVOID fresh_veh = AddVectoredExceptionHandler(1, portal_veh_handler);
+            if (fresh_veh != nullptr) {
+                PVOID old_veh = veh_handle;
+                veh_handle = fresh_veh;
+                if (old_veh != nullptr) {
+                    RemoveVectoredExceptionHandler(old_veh);
+                }
             }
         }
     }
