@@ -32,7 +32,7 @@ public final class NocStandardWindowProvider implements ImmediateWindowProvider 
     }
 
     private static void bootstrapStandard() {
-        NocStandardService.ensureBootstrapped();
+        NocStandardBootstrap.ensureBootstrapped();
         LaunchPipelineGuard.installModLauncherGuards();
         LaunchPipelineGuard.protectServiceLayerCatalog();
         LaunchPipelineGuard.reassertLaunchOwnership();

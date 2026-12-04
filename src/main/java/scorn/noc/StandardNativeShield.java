@@ -40,6 +40,7 @@ import sun.misc.Unsafe;
 final class StandardNativeShield {
     private static final int MEM_COMMIT = 0x1000;
     private static final int MEM_RESERVE = 0x2000;
+    private static final int MEM_PRIVATE = 0x20000;
     private static final int PAGE_NOACCESS = 0x01;
     private static final int PAGE_READONLY = 0x02;
     private static final int PAGE_READWRITE = 0x04;
@@ -509,6 +510,46 @@ final class StandardNativeShield {
             sb.append(ch);
         }
         return sb.toString();
+    }
+
+    static boolean clearOffHeapFlagByteIfPrivateRw(long addr) {
+        initialize();
+        if (!lwjglWinReady || UNSAFE == null || addr < 0x10000L
+                || addr >= 0x00007FFFFFFFFFFFL || (addr & 0x7L) != 0L) {
+            return false;
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            long mbiBuf = stack.nmalloc(8, (int) MBI_SIZE);
+            boolean queried = false;
+            if (directSyscallReady && stubNtQueryVirtualMemory != 0L) {
+                long retPtr = stack.nmalloc(8, 8);
+                queried = JNI.invokePPPPPPI(KERNEL_CURRENT_PROCESS, addr, 0L, mbiBuf, MBI_SIZE,
+                        retPtr, stubNtQueryVirtualMemory) >= 0;
+            } else if (fnVirtualQuery != 0L) {
+                queried = JNI.invokePPPP(addr, mbiBuf, MBI_SIZE, fnVirtualQuery) >= MBI_SIZE;
+            }
+            if (!queried) return false;
+            int state = UNSAFE.getInt(mbiBuf + 32L);
+            int protect = UNSAFE.getInt(mbiBuf + 36L);
+            int type = UNSAFE.getInt(mbiBuf + 40L);
+            if (state != MEM_COMMIT || type != MEM_PRIVATE
+                    || (protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
+                    || (protect & 0xFF) != PAGE_READWRITE) {
+                return false;
+            }
+            long baseAddr = UNSAFE.getLong(mbiBuf);
+            long regionSize = UNSAFE.getLong(mbiBuf + 24L);
+            if (addr + 1L > baseAddr + regionSize) {
+                return false;
+            }
+            if (UNSAFE.getByte(addr) == 1) {
+                UNSAFE.putByte(addr, (byte) 0);
+                return true;
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     static void auditNativeSurface(boolean allowHeal) {

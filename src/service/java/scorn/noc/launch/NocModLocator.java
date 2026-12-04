@@ -33,6 +33,10 @@ public final class NocModLocator extends AbstractJarFileModLocator {
     private static byte[] cachedGameBytes;
     private static Path cachedGamePath;
 
+    static {
+        NocStandardBootstrap.ensureBootstrapped();
+    }
+
     static boolean isStandardEdition() {
         return true;
     }

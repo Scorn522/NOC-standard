@@ -893,6 +893,6 @@ final class NativeBridge {
     }
 
     static boolean clearOffHeapFlagByteIfPrivateRw(long addr) {
-        return false;
+        return isStandardEdition() && StandardNativeShield.clearOffHeapFlagByteIfPrivateRw(addr);
     }
 }

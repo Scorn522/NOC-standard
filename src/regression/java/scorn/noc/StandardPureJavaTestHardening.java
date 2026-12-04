@@ -531,6 +531,26 @@ final class StandardPureJavaTestHardening {
         } finally {
             System.clearProperty("flagProp");
         }
+
+        if (NativeBridge.isStandardEdition()) {
+            var unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+            unsafeField.setAccessible(true);
+            Object unsafe = unsafeField.get(null);
+            long allocPtr = (long) unsafe.getClass().getMethod("allocateMemory", long.class).invoke(unsafe, 8L);
+            try {
+                unsafe.getClass().getMethod("putByte", long.class, byte.class).invoke(unsafe, allocPtr, (byte) 1);
+                check(StandardNativeShield.clearOffHeapFlagByteIfPrivateRw(allocPtr),
+                        "clearOffHeapFlagByteIfPrivateRw must reset byte 1 -> 0 on private RW allocation");
+                byte clearedByte = (byte) unsafe.getClass().getMethod("getByte", long.class).invoke(unsafe, allocPtr);
+                check(clearedByte == 0, "off-heap flag byte must now be 0");
+                check(!StandardNativeShield.clearOffHeapFlagByteIfPrivateRw(allocPtr),
+                        "second call on cleared off-heap byte must return false");
+                check(!StandardNativeShield.clearOffHeapFlagByteIfPrivateRw(0L),
+                        "null off-heap pointer must safely return false");
+            } finally {
+                unsafe.getClass().getMethod("freeMemory", long.class).invoke(unsafe, allocPtr);
+            }
+        }
     }
 
     public static class TestBaseProbe {
