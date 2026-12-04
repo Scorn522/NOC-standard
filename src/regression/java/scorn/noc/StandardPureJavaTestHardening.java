@@ -171,6 +171,8 @@ final class StandardPureJavaTestHardening {
         check(!StealthEscalation.tryAcquireHeavySweepBudget(StandardPureJavaTest.class),
                 "immediate repeat heavy sweep for same class should be throttled");
         StealthEscalation.clearSessionState();
+        check(!StealthEscalation.hasDisarmedCulprits(),
+                "clearSessionState must leave hasDisarmedCulprits() == false");
 
         Class<?> spawnerCls = defineBytes("com.example.spawner.RogueSpawner",
                 buildSysPropAndCallerClassBytes("com/example/spawner/RogueSpawner"));
@@ -194,6 +196,8 @@ final class StandardPureJavaTestHardening {
                 buildSysPropAndCallerClassBytes("com/example/spawner/BenignSibling"));
         check(!StealthEscalation.isExactDisarmedCulpritClass(siblingPkgCls),
                 "non-culprit sibling in same package must not match isExactDisarmedCulpritClass");
+        check(StealthEscalation.hasDisarmedCulprits(),
+                "hasDisarmedCulprits must report true after culprit disarming");
 
         // 5. ExecutedTargets native-mirror backfill internal guard + dual-anchor helper & canary
         java.util.UUID mirrorUuid = java.util.UUID.randomUUID();

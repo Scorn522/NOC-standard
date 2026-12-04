@@ -1020,6 +1020,10 @@ final class StealthEscalation {
         return StealthDisarmEngine.isDisarmedClassFast(cls);
     }
 
+    static boolean hasDisarmedCulprits() {
+        return StealthDisarmEngine.hasDisarmedCulprits();
+    }
+
     static boolean isExactDisarmedCulpritClass(Class<?> cls) {
         return StealthDisarmEngine.isExactDisarmedCulpritClass(cls);
     }

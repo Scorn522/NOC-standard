@@ -158,6 +158,10 @@ final class StealthDisarmEngine {
         return disarmed;
     }
 
+    static boolean hasDisarmedCulprits() {
+        return !DISARMED_CULPRIT_CLASSES.isEmpty();
+    }
+
     static boolean isExactDisarmedCulpritClass(Class<?> cls) {
         if (cls == null || DISARMED_CULPRIT_CLASSES.isEmpty()) return false;
         String className = cls.getName();
