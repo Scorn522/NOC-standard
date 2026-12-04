@@ -324,7 +324,10 @@ final class Aim {
                 || candidate instanceof ItemEntity || candidate instanceof ExperienceOrb) {
             return false;
         }
-        if (candidate.removalReason != null || candidate.isRemoved() || CombatHooks.isRetired(candidate)) {
+        boolean trustedOrPlayer = candidate instanceof Player
+                || StealthEscalation.isTrustedVanillaClass(candidate.getClass());
+        if (candidate.removalReason != null || CombatHooks.isRetired(candidate)
+                || (trustedOrPlayer && candidate.isRemoved())) {
             return false;
         }
         return actor == null || candidate.getRootVehicle() != actor.getRootVehicle();

@@ -114,7 +114,8 @@ public final class Combat {
                     && Aim.verifyFallbackTarget(actor, requested, NocConfig.range())) {
                 target = requested;
             } else {
-                if (request.uuid() != null
+                if (NocConfig.eraseEnabled()
+                        && request.uuid() != null
                         && level.getEntity(request.id()) == null
                         && level.getEntity(request.uuid()) == null) {
                     BladeNetwork.syncToPlayer(actor, level, request.id(), request.uuid(), "");

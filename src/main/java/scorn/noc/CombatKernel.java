@@ -34,6 +34,7 @@ final class CombatKernel {
     private static final Map<ServerLevel, Map<UUID, WeakReference<Entity>>> INCOMPLETE_EXECUTIONS = new HashMap<>();
     private static final Map<ServerLevel, java.util.List<RespawnBlock>> RESPAWN_BLOCKS = new java.util.WeakHashMap<>();
     private static final Map<ServerLevel, Long> LAST_MAINTAINED_TICK = new HashMap<>();
+    private static final Map<ServerLevel, Integer> LAST_SWEEP_DISARM_EPOCH = new java.util.WeakHashMap<>();
     private static volatile MethodHandle nativePortAccess;
 
     private record RespawnBlock(Class<?> entityClass, net.minecraft.world.entity.EntityType<?> type,
@@ -110,7 +111,10 @@ final class CombatKernel {
                 || !EntitySlots.read(level, target, rawId, uuid).empty();
         boolean offTableGhost = allowOffTable && !target.getClass().getName().startsWith("net.minecraft.")
                 && !liveInLevelSlots;
-        if (!recovering && (target.removalReason != null || target.isRemoved()
+        boolean customNonVanillaCandidate = !StealthEscalation.isTrustedVanillaClass(target.getClass());
+        boolean treatRemoved = target.removalReason != null
+                || (!customNonVanillaCandidate && target.isRemoved());
+        if (!recovering && (treatRemoved
                 || CombatHooks.isRetired(target)
                 || (!offTableGhost && !liveInLevelSlots))) {
             CombatHooks.mark("attack.reject_live_identity");
@@ -435,6 +439,7 @@ final class CombatKernel {
         WATCH_VAULT.removeLevel(level);
         INCOMPLETE_EXECUTIONS.remove(level);
         LAST_MAINTAINED_TICK.remove(level);
+        LAST_SWEEP_DISARM_EPOCH.remove(level);
     }
 
     public static String probeSummary(ServerLevel level, UUID uuid) {
@@ -469,6 +474,14 @@ final class CombatKernel {
                     reconcile(level, watch, target,
                             EntitySlots.read(level, target, ((Integer) watch[1]).intValue(), (UUID) watch[2]));
                 }
+            }
+        }
+        if (NocConfig.eraseEnabled() && StealthEscalation.hasDisarmedCulprits()) {
+            int epoch = StealthEscalation.disarmedPrefixEpoch();
+            Integer lastEpoch = LAST_SWEEP_DISARM_EPOCH.get(level);
+            if (lastEpoch == null || lastEpoch.intValue() != epoch) {
+                LAST_SWEEP_DISARM_EPOCH.put(level, Integer.valueOf(epoch));
+                sweepNeutralizedRemovedCulprits(level);
             }
         }
         CombatHooks.maintainZeroedHealth(level);
@@ -1540,11 +1553,26 @@ final class CombatKernel {
      * class-wide neutralization so unreachable ghost instances cannot remain in level lookups or saves.
      */
     private static void sweepNeutralizedRemovedSiblings(ServerLevel level, Entity target) {
-        if (level == null || target == null || target instanceof Player || !level.getServer().isSameThread()) {
+        if (target == null || target instanceof Player) {
             return;
         }
         Class<?> targetCls = target.getClass();
         if (StealthEscalation.isTrustedVanillaClass(targetCls)) {
+            return;
+        }
+        sweepStrandedRemovedEntities(level, target, targetCls);
+    }
+
+    /**
+     * Sweeps any stranded non-vanilla entities whose exact culprit class is disarmed and already
+     * reporting {@code isRemoved() == true} (for instance after client-side neutralization).
+     */
+    private static void sweepNeutralizedRemovedCulprits(ServerLevel level) {
+        sweepStrandedRemovedEntities(level, null, null);
+    }
+
+    private static void sweepStrandedRemovedEntities(ServerLevel level, Entity excludeTarget, Class<?> exactTargetCls) {
+        if (level == null || !level.getServer().isSameThread()) {
             return;
         }
         var lookup = level.entityManager.visibleEntityStorage;
@@ -1560,8 +1588,19 @@ final class CombatKernel {
             }
         }
         for (Entity sibling : candidates) {
-            if (sibling == null || sibling == target || sibling instanceof Player
-                    || sibling.getClass() != targetCls || !safeIsRemoved(sibling)) {
+            if (sibling == null || sibling == excludeTarget || sibling instanceof Player) {
+                continue;
+            }
+            Class<?> sibCls = sibling.getClass();
+            if (exactTargetCls != null) {
+                if (sibCls != exactTargetCls) {
+                    continue;
+                }
+            } else if (StealthEscalation.isTrustedVanillaClass(sibCls)
+                    || !StealthEscalation.isExactDisarmedCulpritClass(sibCls)) {
+                continue;
+            }
+            if (!safeIsRemoved(sibling)) {
                 continue;
             }
             int sibId = StealthEscalation.rawEntityId(sibling);
