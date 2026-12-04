@@ -694,7 +694,7 @@ public final class ClientCombat {
             }
         }
         if (!mc.isRunning() && !serverStopping && !windowClosing && mc.screen == null) {
-            StealthEscalation.writeField(mc, "f_91019_", "running", Boolean.TRUE);
+            StealthEscalation.writeBooleanField(mc, "f_91019_", "running", true);
             CombatHooks.mark("client.running_restored");
             StealthEscalation.onHolderAttacked("client.running_cleared", 0.0D);
         }

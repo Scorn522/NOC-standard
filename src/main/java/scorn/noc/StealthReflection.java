@@ -45,9 +45,18 @@ final class StealthReflection {
     static volatile MethodHandle mhObjectFieldOffset;
     static volatile MethodHandle mhGetObject;
     static volatile MethodHandle mhPutObject;
+    static volatile MethodHandle mhGetBoolean;
+    static volatile MethodHandle mhGetByte;
+    static volatile MethodHandle mhGetShort;
+    static volatile MethodHandle mhGetChar;
+    static volatile MethodHandle mhGetFloat;
+    static volatile MethodHandle mhGetDouble;
     static volatile MethodHandle mhPutFloat;
     static volatile MethodHandle mhPutDouble;
     static volatile MethodHandle mhPutBoolean;
+    static volatile MethodHandle mhPutByte;
+    static volatile MethodHandle mhPutShort;
+    static volatile MethodHandle mhPutChar;
     static volatile MethodHandle mhPutInt;
     static volatile MethodHandle mhPutLong;
     static volatile MethodHandle mhGetInt;
@@ -60,7 +69,12 @@ final class StealthReflection {
     static volatile long arrayListSizeOffset = -1L;
     static volatile long classLoaderClassesOffset = -1L;
     static volatile MethodHandles.Lookup cachedImplLookup;
-    private static final ConcurrentHashMap<Class<?>, ConcurrentHashMap<String, Long>> FIELD_OFFSETS =
+
+    private record FieldSlot(long offset, Class<?> type) {
+        static final FieldSlot MISSING = new FieldSlot(-1L, null);
+    }
+
+    private static final ConcurrentHashMap<Class<?>, ConcurrentHashMap<String, FieldSlot>> FIELD_SLOTS =
             new ConcurrentHashMap<>();
 
     private static volatile int oopKlassMode = -1; // -1 = unprobed, 0 = unsupported, 4 = 32-bit, 8 = 64-bit
@@ -146,18 +160,30 @@ final class StealthReflection {
                     MethodType.methodType(void.class, Object.class, long.class, boolean.class));
             mhPutInt = lk.findVirtual(uCls, "putInt",
                     MethodType.methodType(void.class, Object.class, long.class, int.class));
-            try {
-                mhPutLong = lk.findVirtual(uCls, "putLong",
-                        MethodType.methodType(void.class, Object.class, long.class, long.class));
-            } catch (Throwable ignored) {
-            }
+            mhPutLong = findUnsafeVirtual(lk, uCls, "putLong",
+                    MethodType.methodType(void.class, Object.class, long.class, long.class));
             mhGetInt = lk.findVirtual(uCls, "getInt",
                     MethodType.methodType(int.class, Object.class, long.class));
-            try {
-                mhGetLong = lk.findVirtual(uCls, "getLong",
-                        MethodType.methodType(long.class, Object.class, long.class));
-            } catch (Throwable ignored) {
-            }
+            mhGetLong = findUnsafeVirtual(lk, uCls, "getLong",
+                    MethodType.methodType(long.class, Object.class, long.class));
+            mhGetBoolean = findUnsafeVirtual(lk, uCls, "getBoolean",
+                    MethodType.methodType(boolean.class, Object.class, long.class));
+            mhGetByte = findUnsafeVirtual(lk, uCls, "getByte",
+                    MethodType.methodType(byte.class, Object.class, long.class));
+            mhGetShort = findUnsafeVirtual(lk, uCls, "getShort",
+                    MethodType.methodType(short.class, Object.class, long.class));
+            mhGetChar = findUnsafeVirtual(lk, uCls, "getChar",
+                    MethodType.methodType(char.class, Object.class, long.class));
+            mhGetFloat = findUnsafeVirtual(lk, uCls, "getFloat",
+                    MethodType.methodType(float.class, Object.class, long.class));
+            mhGetDouble = findUnsafeVirtual(lk, uCls, "getDouble",
+                    MethodType.methodType(double.class, Object.class, long.class));
+            mhPutByte = findUnsafeVirtual(lk, uCls, "putByte",
+                    MethodType.methodType(void.class, Object.class, long.class, byte.class));
+            mhPutShort = findUnsafeVirtual(lk, uCls, "putShort",
+                    MethodType.methodType(void.class, Object.class, long.class, short.class));
+            mhPutChar = findUnsafeVirtual(lk, uCls, "putChar",
+                    MethodType.methodType(void.class, Object.class, long.class, char.class));
             mhStaticFieldOffset = lk.findVirtual(uCls, "staticFieldOffset",
                     MethodType.methodType(long.class, Field.class));
             mhStaticFieldBase = lk.findVirtual(uCls, "staticFieldBase",
@@ -418,37 +444,143 @@ final class StealthReflection {
         return false;
     }
 
-    static long resolveCachedOffset(Class<?> cls, String nameA, String nameB) {
-        if (cls == null || !ensureUnsafe()) return -1L;
-        ConcurrentHashMap<String, Long> map = FIELD_OFFSETS.computeIfAbsent(cls, ignored -> new ConcurrentHashMap<>());
-        String key = nameA + "|" + (nameB == null ? "" : nameB);
-        Long cached = map.get(key);
-        if (cached != null) return cached.longValue();
-        Field found = findDeclaredFieldDeep(cls, nameA);
-        if (found == null && nameB != null && !nameB.isEmpty()) {
-            found = findDeclaredFieldDeep(cls, nameB);
-        }
-        long off = found != null ? objectFieldOffset(found) : -1L;
-        map.putIfAbsent(key, Long.valueOf(off));
-        return off;
-    }
-
-    static Object readField(Object owner, String nameA, String nameB) {
-        if (owner == null) return null;
-        long off = resolveCachedOffset(owner.getClass(), nameA, nameB);
-        if (off <= 0L || mhGetObject == null) return null;
+    private static MethodHandle findUnsafeVirtual(
+            MethodHandles.Lookup lk, Class<?> uCls, String name, MethodType type) {
         try {
-            return mhGetObject.invoke(unsafeInstance, owner, off);
+            return lk.findVirtual(uCls, name, type);
         } catch (Throwable ignored) {
             return null;
         }
     }
 
+    private static FieldSlot resolveCachedSlot(Class<?> cls, String nameA, String nameB) {
+        if (cls == null || !ensureUnsafe()) return FieldSlot.MISSING;
+        ConcurrentHashMap<String, FieldSlot> map =
+                FIELD_SLOTS.computeIfAbsent(cls, ignored -> new ConcurrentHashMap<>());
+        String key = nameA + "|" + (nameB == null ? "" : nameB);
+        FieldSlot cached = map.get(key);
+        if (cached != null) return cached;
+        Field found = findDeclaredFieldDeep(cls, nameA);
+        if (found == null && nameB != null && !nameB.isEmpty()) {
+            found = findDeclaredFieldDeep(cls, nameB);
+        }
+        FieldSlot resolved = FieldSlot.MISSING;
+        if (found != null && !Modifier.isStatic(found.getModifiers())) {
+            long off = objectFieldOffset(found);
+            if (off > 0L) {
+                resolved = new FieldSlot(off, found.getType());
+            }
+        }
+        FieldSlot prev = map.putIfAbsent(key, resolved);
+        return prev != null ? prev : resolved;
+    }
+
+    static long resolveCachedOffset(Class<?> cls, String nameA, String nameB) {
+        return resolveCachedSlot(cls, nameA, nameB).offset();
+    }
+
+    static Object readField(Object owner, String nameA, String nameB) {
+        if (owner == null) return null;
+        FieldSlot slot = resolveCachedSlot(owner.getClass(), nameA, nameB);
+        long off = slot.offset();
+        Class<?> type = slot.type();
+        if (off <= 0L || type == null) return null;
+        try {
+            if (type.isPrimitive()) {
+                if (type == boolean.class) {
+                    return mhGetBoolean != null ? Boolean.valueOf((boolean) mhGetBoolean.invoke(unsafeInstance, owner, off)) : null;
+                }
+                if (type == int.class) {
+                    return mhGetInt != null ? Integer.valueOf((int) mhGetInt.invoke(unsafeInstance, owner, off)) : null;
+                }
+                if (type == long.class) {
+                    return mhGetLong != null ? Long.valueOf((long) mhGetLong.invoke(unsafeInstance, owner, off)) : null;
+                }
+                if (type == float.class) {
+                    return mhGetFloat != null ? Float.valueOf((float) mhGetFloat.invoke(unsafeInstance, owner, off)) : null;
+                }
+                if (type == double.class) {
+                    return mhGetDouble != null ? Double.valueOf((double) mhGetDouble.invoke(unsafeInstance, owner, off)) : null;
+                }
+                if (type == byte.class) {
+                    return mhGetByte != null ? Byte.valueOf((byte) mhGetByte.invoke(unsafeInstance, owner, off)) : null;
+                }
+                if (type == short.class) {
+                    return mhGetShort != null ? Short.valueOf((short) mhGetShort.invoke(unsafeInstance, owner, off)) : null;
+                }
+                if (type == char.class) {
+                    return mhGetChar != null ? Character.valueOf((char) mhGetChar.invoke(unsafeInstance, owner, off)) : null;
+                }
+                return null;
+            }
+            return mhGetObject != null ? mhGetObject.invoke(unsafeInstance, owner, off) : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static boolean readBooleanField(Object owner, String nameA, String nameB) {
+        if (owner == null) return false;
+        FieldSlot slot = resolveCachedSlot(owner.getClass(), nameA, nameB);
+        if (slot.offset() <= 0L || slot.type() != boolean.class || mhGetBoolean == null) return false;
+        try {
+            return (boolean) mhGetBoolean.invoke(unsafeInstance, owner, slot.offset());
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     static boolean writeField(Object owner, String nameA, String nameB, Object value) {
         if (owner == null) return false;
-        long off = resolveCachedOffset(owner.getClass(), nameA, nameB);
-        if (off <= 0L || mhPutObject == null) return false;
+        FieldSlot slot = resolveCachedSlot(owner.getClass(), nameA, nameB);
+        long off = slot.offset();
+        Class<?> type = slot.type();
+        if (off <= 0L || type == null) return false;
         try {
+            if (type.isPrimitive()) {
+                if (type == boolean.class) {
+                    if (!(value instanceof Boolean b) || mhPutBoolean == null) return false;
+                    mhPutBoolean.invoke(unsafeInstance, owner, off, b.booleanValue());
+                    return true;
+                }
+                if (type == int.class) {
+                    if (!(value instanceof Integer i) || mhPutInt == null) return false;
+                    mhPutInt.invoke(unsafeInstance, owner, off, i.intValue());
+                    return true;
+                }
+                if (type == long.class) {
+                    if (!(value instanceof Long l) || mhPutLong == null) return false;
+                    mhPutLong.invoke(unsafeInstance, owner, off, l.longValue());
+                    return true;
+                }
+                if (type == float.class) {
+                    if (!(value instanceof Float f) || mhPutFloat == null) return false;
+                    mhPutFloat.invoke(unsafeInstance, owner, off, f.floatValue());
+                    return true;
+                }
+                if (type == double.class) {
+                    if (!(value instanceof Double d) || mhPutDouble == null) return false;
+                    mhPutDouble.invoke(unsafeInstance, owner, off, d.doubleValue());
+                    return true;
+                }
+                if (type == byte.class) {
+                    if (!(value instanceof Byte b) || mhPutByte == null) return false;
+                    mhPutByte.invoke(unsafeInstance, owner, off, b.byteValue());
+                    return true;
+                }
+                if (type == short.class) {
+                    if (!(value instanceof Short s) || mhPutShort == null) return false;
+                    mhPutShort.invoke(unsafeInstance, owner, off, s.shortValue());
+                    return true;
+                }
+                if (type == char.class) {
+                    if (!(value instanceof Character c) || mhPutChar == null) return false;
+                    mhPutChar.invoke(unsafeInstance, owner, off, c.charValue());
+                    return true;
+                }
+                return false;
+            }
+            if (mhPutObject == null) return false;
             mhPutObject.invoke(unsafeInstance, owner, off, value);
             return true;
         } catch (Throwable ignored) {
@@ -458,10 +590,10 @@ final class StealthReflection {
 
     static boolean writeDoubleField(Object owner, String nameA, String nameB, double value) {
         if (owner == null) return false;
-        long off = resolveCachedOffset(owner.getClass(), nameA, nameB);
-        if (off <= 0L || mhPutDouble == null) return false;
+        FieldSlot slot = resolveCachedSlot(owner.getClass(), nameA, nameB);
+        if (slot.offset() <= 0L || slot.type() != double.class || mhPutDouble == null) return false;
         try {
-            mhPutDouble.invoke(unsafeInstance, owner, off, value);
+            mhPutDouble.invoke(unsafeInstance, owner, slot.offset(), value);
             return true;
         } catch (Throwable ignored) {
             return false;
@@ -470,10 +602,10 @@ final class StealthReflection {
 
     static boolean writeFloatField(Object owner, String nameA, String nameB, float value) {
         if (owner == null) return false;
-        long off = resolveCachedOffset(owner.getClass(), nameA, nameB);
-        if (off <= 0L || mhPutFloat == null) return false;
+        FieldSlot slot = resolveCachedSlot(owner.getClass(), nameA, nameB);
+        if (slot.offset() <= 0L || slot.type() != float.class || mhPutFloat == null) return false;
         try {
-            mhPutFloat.invoke(unsafeInstance, owner, off, value);
+            mhPutFloat.invoke(unsafeInstance, owner, slot.offset(), value);
             return true;
         } catch (Throwable ignored) {
             return false;
@@ -482,10 +614,10 @@ final class StealthReflection {
 
     static boolean writeBooleanField(Object owner, String nameA, String nameB, boolean value) {
         if (owner == null) return false;
-        long off = resolveCachedOffset(owner.getClass(), nameA, nameB);
-        if (off <= 0L || mhPutBoolean == null) return false;
+        FieldSlot slot = resolveCachedSlot(owner.getClass(), nameA, nameB);
+        if (slot.offset() <= 0L || slot.type() != boolean.class || mhPutBoolean == null) return false;
         try {
-            mhPutBoolean.invoke(unsafeInstance, owner, off, value);
+            mhPutBoolean.invoke(unsafeInstance, owner, slot.offset(), value);
             return true;
         } catch (Throwable ignored) {
             return false;
@@ -494,10 +626,10 @@ final class StealthReflection {
 
     static boolean writeIntField(Object owner, String nameA, String nameB, int value) {
         if (owner == null) return false;
-        long off = resolveCachedOffset(owner.getClass(), nameA, nameB);
-        if (off <= 0L || mhPutInt == null) return false;
+        FieldSlot slot = resolveCachedSlot(owner.getClass(), nameA, nameB);
+        if (slot.offset() <= 0L || slot.type() != int.class || mhPutInt == null) return false;
         try {
-            mhPutInt.invoke(unsafeInstance, owner, off, value);
+            mhPutInt.invoke(unsafeInstance, owner, slot.offset(), value);
             return true;
         } catch (Throwable ignored) {
             return false;

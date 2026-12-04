@@ -705,8 +705,8 @@ final class ClientIsolation {
         NativeBridge.verifyStandardObjectKlass(baselineGui, "gui");
         NativeBridge.verifyStandardObjectKlass(baselineMainRenderTarget, "main_render_target");
         NativeBridge.verifyStandardObjectKlass(baselineRenderBuffers, "render_buffers");
-        if (Boolean.TRUE.equals(StealthEscalation.readField(mc, "f_91079_", "noRender"))) {
-            StealthEscalation.writeField(mc, "f_91079_", "noRender", Boolean.FALSE);
+        if (StealthEscalation.readBooleanField(mc, "f_91079_", "noRender")) {
+            StealthEscalation.writeBooleanField(mc, "f_91079_", "noRender", false);
             CombatHooks.mark("holder.no_render_cleared");
         }
         if (mc.player != null) {
