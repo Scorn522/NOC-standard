@@ -112,6 +112,7 @@ final class StealthEscalation {
                 StealthDisarmEngine.resetHostileClassStaticState(sus, targetCls);
             }
         }
+        StealthDisarmEngine.resetDisarmedPackageLoadedClasses(targetCls, modPkg);
         StealthDisarmEngine.disarmEventBusAndMutePrefix(targetCls);
         if (modPkg != null && !modPkg.equals(StealthReflection.exactPackagePrefix(clsName))) {
             if (StealthDisarmEngine.DISARMED_EVENT_PREFIXES.addIfUnderLimit(modPkg, 128)) {
@@ -292,6 +293,7 @@ final class StealthEscalation {
         StealthDisarmEngine.ANALYZED_CALLER_TARGETS.clear();
         StealthDisarmEngine.SUSPICIOUS_CALLERS.clear();
         StealthDisarmEngine.CAPTURED_ROGUE_THREADS.clear();
+        StealthDisarmEngine.MOD_SET_SYSPROPS.clear();
         HOLDER_ATTACK_COUNTS.clear();
         SHIELD_LOG_COUNTS.clear();
         QUARANTINED_CUSTOM_LOADERS.clear();
@@ -1022,6 +1024,10 @@ final class StealthEscalation {
 
     static boolean hasDisarmedCulprits() {
         return StealthDisarmEngine.hasDisarmedCulprits();
+    }
+
+    static void recordForeignSystemPropertyWrite(String key) {
+        StealthDisarmEngine.recordForeignSystemPropertyWrite(key);
     }
 
     static boolean isExactDisarmedCulpritClass(Class<?> cls) {

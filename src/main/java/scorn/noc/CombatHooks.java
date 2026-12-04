@@ -2314,6 +2314,7 @@ public final class CombatHooks {
             reportGuardTriggerIfCombat("system.setProperty", isProtectedNocPropertyKey(key));
             throw new SecurityException("Nocturne System.setProperty denied: " + key);
         }
+        StealthEscalation.recordForeignSystemPropertyWrite(key);
         return System.setProperty(key, value);
     }
 

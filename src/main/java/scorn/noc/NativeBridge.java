@@ -907,4 +907,8 @@ final class NativeBridge {
     static int rewriteStandardCallerCallSites(Class<?> callerCls, String ownerInternal, String name, String desc) {
         return 0;
     }
+
+    static boolean clearOffHeapFlagByteIfPrivateRw(long addr) {
+        return false;
+    }
 }

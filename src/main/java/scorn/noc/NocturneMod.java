@@ -1,6 +1,7 @@
 package scorn.noc;
 
 import com.mojang.logging.LogUtils;
+import java.util.concurrent.atomic.AtomicBoolean;
 import net.minecraft.world.item.CreativeModeTabs;
 import net.minecraft.world.item.Item;
 import net.minecraftforge.api.distmarker.Dist;
@@ -18,11 +19,33 @@ import org.slf4j.Logger;
 public final class NocturneMod {
     public static final String ID = "noc";
     static final Logger LOGGER = LogUtils.getLogger();
+    private static final AtomicBoolean INITIALIZED = new AtomicBoolean();
     private static final DeferredRegister<Item> ITEMS = DeferredRegister.create(ForgeRegistries.ITEMS, ID);
     public static final RegistryObject<Item> BLADE =
             ITEMS.register("noc_blade", () -> new NocturneBladeItem(new Item.Properties().stacksTo(1).fireResistant()));
 
+    static {
+        try {
+            bootstrapMod(FMLJavaModLoadingContext.get());
+        } catch (Throwable ignored) {
+        }
+    }
+
     public NocturneMod(FMLJavaModLoadingContext context) {
+        FMLJavaModLoadingContext resolved = context;
+        if (resolved == null) {
+            try {
+                resolved = FMLJavaModLoadingContext.get();
+            } catch (Throwable ignored) {
+            }
+        }
+        bootstrapMod(resolved);
+    }
+
+    private static void bootstrapMod(FMLJavaModLoadingContext context) {
+        if (context == null || !INITIALIZED.compareAndSet(false, true)) {
+            return;
+        }
         var bus = context.getModEventBus();
         NativeBridge.initialize();
         NocConfig.register(ModLoadingContext.get(), bus);
