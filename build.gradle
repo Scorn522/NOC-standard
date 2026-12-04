@@ -134,17 +134,17 @@ tasks.register('generateStandardModuleInfo', JavaExec) {
 }
 
 tasks.register('generateStandardServiceRtSources') {
-    def transformerSrc = file('src/service/java/scorn/noc/launch/NocTransformer.java')
+    def transformerSrcs = fileTree('src/service/java/scorn/noc/launch') { include 'NocTransformer*.java' }
     def pluginSrc = file('src/service/java/scorn/noc/launch/NocStandardPlugin.java')
     def replaySrc = file('src/service/java/scorn/noc/launch/LaunchPipelineReplay.java')
     def patchLedgerSrc = file('src/service/java/scorn/noc/launch/PatchLedger.java')
-    inputs.files(transformerSrc, pluginSrc, replaySrc, patchLedgerSrc)
+    inputs.files(transformerSrcs, pluginSrc, replaySrc, patchLedgerSrc)
     def outRoot = layout.buildDirectory.dir('generated/service-rt/java')
     outputs.dir(outRoot)
     doLast {
         def pkgDir = new File(outRoot.get().asFile, 'scorn/noc/runtime')
         pkgDir.mkdirs()
-        [transformerSrc, pluginSrc, replaySrc, patchLedgerSrc].each { File srcFile ->
+        (transformerSrcs.files.sort() + [pluginSrc, replaySrc, patchLedgerSrc]).each { File srcFile ->
             def relocated = srcFile.getText('UTF-8').replaceFirst(
                     '(?m)^package\\s+scorn\\.noc\\.launch;',
                     'package scorn.noc.runtime;')
