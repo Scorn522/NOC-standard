@@ -52,6 +52,7 @@ final class HolderArmor {
 
     private static final ThreadLocal<Integer> CLIENT_SLOT_SWITCH_DEPTH = ThreadLocal.withInitial(() -> 0);
     private static final ThreadLocal<Boolean> RECOVERING_HAND = ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static final ThreadLocal<Boolean> IN_HEAL_TICK_FAST = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static volatile long clientDropReleaseDeadlineNanos;
 
     private static final Map<Player, ArmorState> STATES = new IdentityHashMap<>();
@@ -355,23 +356,37 @@ final class HolderArmor {
         }
     }
 
-    static void healTickFast(Player player) {
+    static void healDirectFieldTamperNow(Player player) {
         if (player == null) return;
-        if (isGuardedHolder(player) || !StealthEscalation.isTrustedVanillaClass(player.getClass())) {
-            HolderGuard.maintainJavaKlassAndData(player);
-        }
-        if (!isGuardedHolder(player)) return;
-        CombatKernel.restoreViableHealth(player);
         ArmorState state;
         synchronized (LOCK) {
             state = STATES.get(player);
         }
         healDirectFieldTamper(player, state);
-        if (state != null) {
-            repairInventoryStructureIfTampered(player, state);
-            protectGuardedAttributes(player, state);
+    }
+
+    static void healTickFast(Player player) {
+        if (player == null || Boolean.TRUE.equals(IN_HEAL_TICK_FAST.get())) return;
+        IN_HEAL_TICK_FAST.set(Boolean.TRUE);
+        try {
+            if (isGuardedHolder(player) || !StealthEscalation.isTrustedVanillaClass(player.getClass())) {
+                HolderGuard.maintainJavaKlassAndData(player);
+            }
+            if (!isGuardedHolder(player)) return;
+            CombatKernel.restoreViableHealth(player);
+            ArmorState state;
+            synchronized (LOCK) {
+                state = STATES.get(player);
+            }
+            healDirectFieldTamper(player, state);
+            if (state != null) {
+                repairInventoryStructureIfTampered(player, state);
+                protectGuardedAttributes(player, state);
+            }
+            protectHolderCapabilities(player);
+        } finally {
+            IN_HEAL_TICK_FAST.set(Boolean.FALSE);
         }
-        protectHolderCapabilities(player);
     }
 
     private static void protectGuardedAttributes(Player player, ArmorState state) {

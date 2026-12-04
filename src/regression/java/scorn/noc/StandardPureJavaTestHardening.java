@@ -476,6 +476,18 @@ final class StandardPureJavaTestHardening {
 
         StealthEscalation.clearSessionState();
         check(!ClientCombat.suppressRender(null), "suppressRender(null) must safely return false");
+
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/CombatKernel.class")) {
+            check(in != null, "Missing CombatKernel.class resource");
+            byte[] kernelBytes = in.readAllBytes();
+            Set<String> restoreCalls = collectCalls(
+                    kernelBytes, "restoreViableHealth", "(Lnet/minecraft/world/entity/player/Player;)V");
+            check(!restoreCalls.contains("scorn/noc/HolderArmor.healTickFast(Lnet/minecraft/world/entity/player/Player;)V"),
+                    "CombatKernel.restoreViableHealth must not call HolderArmor.healTickFast");
+            check(restoreCalls.contains(
+                            "scorn/noc/HolderArmor.healDirectFieldTamperNow(Lnet/minecraft/world/entity/player/Player;)V"),
+                    "CombatKernel.restoreViableHealth must call HolderArmor.healDirectFieldTamperNow");
+        }
     }
 
     public static class TestBaseProbe {
