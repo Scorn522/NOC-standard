@@ -1,4 +1,4 @@
-package scorn.noc.launch;
+package scorn.noc.buildtools;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -7,12 +7,12 @@ import org.objectweb.asm.ModuleVisitor;
 import org.objectweb.asm.Opcodes;
 
 /** Build tool only: emits the explicit open module-info.class for noarg and standard Layer 1 JARs. */
-public final class GenerateNoArgModuleInfo implements Opcodes {
-    private GenerateNoArgModuleInfo() {}
+public final class GenerateModuleInfo implements Opcodes {
+    private GenerateModuleInfo() {}
 
     public static void main(String[] args) throws Exception {
         if (args.length < 1) {
-            throw new IllegalArgumentException("Usage: GenerateNoArgModuleInfo <output-path> [version] [edition]");
+            throw new IllegalArgumentException("Usage: GenerateModuleInfo <output-path> [version] [edition]");
         }
         Path target = Path.of(args[0]);
         String version = args.length > 1 && args[1] != null && !args[1].isBlank() ? args[1].trim() : "0.1.4";

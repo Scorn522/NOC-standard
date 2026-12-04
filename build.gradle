@@ -18,6 +18,7 @@ base.archivesName = 'noc'
 java.toolchain.languageVersion = JavaLanguageVersion.of(17)
 
 sourceSets {
+    buildtools
     service
     serviceRt {
         java.srcDir(layout.buildDirectory.dir('generated/service-rt/java'))
@@ -60,7 +61,7 @@ dependencies {
     serviceCompileOnly('net.sf.jopt-simple:jopt-simple:5.0.4') { transitive = false }
     serviceCompileOnly('cpw.mods:securejarhandler:2.1.10') { transitive = false }
     serviceCompileOnly 'org.ow2.asm:asm-tree:9.9.1'
-    serviceRuntimeOnly 'org.ow2.asm:asm:9.9.1'
+    buildtoolsImplementation 'org.ow2.asm:asm:9.9.1'
     serviceCompileOnly 'org.slf4j:slf4j-api:2.0.1'
     serviceRtCompileOnly('net.minecraftforge:fmlloader:1.20.1-47.4.23') { transitive = false }
     serviceRtCompileOnly('net.minecraftforge:forgespi:7.0.1') { transitive = false }
@@ -123,11 +124,11 @@ def standardModuleDir = layout.buildDirectory.dir('generated/standard-module')
 def standardModuleInfo = standardModuleDir.map { it.file('module-info.class') }
 
 tasks.register('generateStandardModuleInfo', JavaExec) {
-    dependsOn 'compileServiceJava'
-    classpath = sourceSets.service.runtimeClasspath
-    mainClass = 'scorn.noc.launch.GenerateNoArgModuleInfo'
+    dependsOn 'compileBuildtoolsJava'
+    classpath = sourceSets.buildtools.runtimeClasspath
+    mainClass = 'scorn.noc.buildtools.GenerateModuleInfo'
     javaLauncher = javaToolchains.launcherFor(java.toolchain)
-    inputs.files(sourceSets.service.output.classesDirs)
+    inputs.files(sourceSets.buildtools.output.classesDirs)
     inputs.property('version', project.version.toString())
     outputs.file(standardModuleInfo)
     args standardModuleInfo.get().asFile.absolutePath, project.version.toString(), 'standard'
@@ -235,8 +236,7 @@ tasks.register('serviceJar', Jar) {
     inputs.property('nocEdition', nocEdition)
     dependsOn 'packageGamePayload', 'packageServiceRtPayload', 'generateEditionProperties', 'generateStandardModuleInfo'
     from(sourceSets.service.output) {
-        exclude 'scorn/noc/launch/GenerateNoArgModuleInfo*.class',
-                'scorn/noc/launch/NocStandardPlugin*.class',
+        exclude 'scorn/noc/launch/NocStandardPlugin*.class',
                 'scorn/noc/launch/NocTransformer*.class',
                 'META-INF/services/**'
     }
