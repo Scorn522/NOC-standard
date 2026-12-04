@@ -183,6 +183,17 @@ final class StandardPureJavaTestHardening {
         isDisarmedFn.setAccessible(true);
         check(Boolean.TRUE.equals(spawnerCls.getMethod("invokeTarget", Method.class).invoke(null, isDisarmedFn)),
                 "spawner caller should now evaluate isCallerDisarmed() == true");
+        Method deepIsDisarmedFn = StandardPureJavaTestHardening.class.getDeclaredMethod(
+                "invokeIsCallerDisarmedThroughDeepStack");
+        deepIsDisarmedFn.setAccessible(true);
+        check(Boolean.TRUE.equals(spawnerCls.getMethod("invokeTarget", Method.class).invoke(null, deepIsDisarmedFn)),
+                "deep-stack (>=8 frames) spawner caller should still evaluate isCallerDisarmed() == true");
+        check(StealthEscalation.isExactDisarmedCulpritClass(spawnerCls),
+                "disarmed culprit class must match isExactDisarmedCulpritClass");
+        Class<?> siblingPkgCls = defineBytes("com.example.spawner.BenignSibling",
+                buildSysPropAndCallerClassBytes("com/example/spawner/BenignSibling"));
+        check(!StealthEscalation.isExactDisarmedCulpritClass(siblingPkgCls),
+                "non-culprit sibling in same package must not match isExactDisarmedCulpritClass");
 
         // 5. ExecutedTargets native-mirror backfill internal guard + dual-anchor helper & canary
         java.util.UUID mirrorUuid = java.util.UUID.randomUUID();
@@ -846,5 +857,17 @@ final class StandardPureJavaTestHardening {
                 "zero MSB must safely abort packed scrub");
         check(!StealthEscalation.scrubSplitUuidLongArrays(List.of(highArr, lowArr), msb, 0L),
                 "zero LSB must safely abort split scrub");
+    }
+
+    @SuppressWarnings("unused")
+    public static boolean invokeIsCallerDisarmedThroughDeepStack() {
+        return deepCallerStackRelay(5);
+    }
+
+    private static boolean deepCallerStackRelay(int depth) {
+        if (depth > 0) {
+            return deepCallerStackRelay(depth - 1);
+        }
+        return StealthEscalation.isCallerDisarmed();
     }
 }

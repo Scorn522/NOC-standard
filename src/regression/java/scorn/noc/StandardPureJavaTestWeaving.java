@@ -73,6 +73,15 @@ final class StandardPureJavaTestWeaving {
         assertWoven("net/minecraft/client/Minecraft", "crash", "(Lnet/minecraft/CrashReport;)V", shutdownHook);
         assertWoven("net/minecraft/client/Minecraft", "destroy", "()V", shutdownHook);
         assertWoven("net/minecraft/client/Minecraft", "close", "()V", shutdownHook);
+        String worldEntryHook = "scorn/noc/CombatHooks.blockWorldEntry(Lnet/minecraft/world/level/entity/EntityAccess;)Z";
+        assertWoven("net/minecraft/world/level/entity/PersistentEntitySectionManager",
+                "addEntity", "(Lnet/minecraft/world/level/entity/EntityAccess;Z)Z", worldEntryHook);
+        assertWoven("net/minecraft/world/level/entity/PersistentEntitySectionManager",
+                "addEntityWithoutEvent", "(Lnet/minecraft/world/level/entity/EntityAccess;Z)Z", worldEntryHook);
+        assertWoven("net/minecraft/world/level/entity/PersistentEntitySectionManager",
+                "startTracking", "(Lnet/minecraft/world/level/entity/EntityAccess;)V", worldEntryHook);
+        assertWoven("net/minecraft/world/level/entity/PersistentEntitySectionManager",
+                "startTicking", "(Lnet/minecraft/world/level/entity/EntityAccess;)V", worldEntryHook);
     }
 
 
