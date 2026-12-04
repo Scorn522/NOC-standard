@@ -550,6 +550,12 @@ final class StandardPureJavaTestHardening {
             } finally {
                 unsafe.getClass().getMethod("freeMemory", long.class).invoke(unsafe, allocPtr);
             }
+            int textMismatches = StandardNativeShield.auditJvmAndInstrumentTextMismatches();
+            check(textMismatches == 0,
+                    "clean Corretto 17 jvm.dll and instrument.dll .text+.reloc audit must have 0 mismatches, got "
+                            + textMismatches);
+            check(StandardNativeShield.summary().contains("textHeals="),
+                    "StandardNativeShield.summary must report textHeals");
         }
     }
 

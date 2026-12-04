@@ -51,6 +51,10 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
     private static final java.util.concurrent.atomic.AtomicLong CANARY_HITS =
             new java.util.concurrent.atomic.AtomicLong();
     private static volatile ClassFileTransformer canaryTransformer;
+    private static volatile String activePostPropKey;
+    private static volatile Map<String, byte[]> activePristineClasses;
+    private static volatile boolean jvmtiRecoveryActive;
+    private static final Set<String> CORE_TARGET_SET = Set.of(NocTransformer.targets());
 
     @Override
     public boolean getAsBoolean() {
@@ -137,7 +141,9 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
         }
         NocTransformer.enableStandardGuards();
         Map<String, byte[]> pristineClasses = unpackPristineGameClasses(gameJarBytes);
+        activePristineClasses = pristineClasses;
         String postPropKey = "scorn.noc.std.pt." + UUID.randomUUID();
+        activePostPropKey = postPropKey;
         Function<Object[], byte[]> postHook = params -> handlePostRetransform(params, pristineClasses);
         System.getProperties().put(postPropKey, postHook);
 
@@ -257,6 +263,79 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
         }
         if (op == 5) {
             return runRetransformCanary(inst) ? 1 : 0;
+        }
+        if (op == 7) {
+            if (!inst.isRetransformClassesSupported()) {
+                return 0;
+            }
+            jvmtiRecoveryActive = true;
+            if (activePostPropKey != null) {
+                applyInitialJdkGuards(inst, activePostPropKey);
+            }
+            Map<String, byte[]> pristineMap = activePristineClasses;
+            int[] healed = {0};
+            ClassFileTransformer oneShot = new ClassFileTransformer() {
+                @Override
+                public byte[] transform(Module module, ClassLoader loader, String className,
+                                        Class<?> cls, ProtectionDomain pd, byte[] bytes) {
+                    if (className == null || bytes == null || Boolean.TRUE.equals(IN_TRANSFORM.get())) {
+                        return null;
+                    }
+                    if (className.startsWith("scorn/noc/launch/") || className.startsWith("scorn/noc/runtime/")) {
+                        return null;
+                    }
+                    IN_TRANSFORM.set(Boolean.TRUE);
+                    try {
+                        byte[] pristine = pristineMap == null ? null : pristineMap.get(className);
+                        if (pristine != null) {
+                            if (!Arrays.equals(bytes, pristine)) {
+                                healed[0]++;
+                                return pristine;
+                            }
+                            return null;
+                        }
+                        if (CORE_TARGET_SET.contains(className)) {
+                            byte[] out = NocTransformer.transform(className, bytes, true, null);
+                            if (out != null) {
+                                healed[0]++;
+                            }
+                            return out;
+                        }
+                        return null;
+                    } catch (Throwable ignored) {
+                        return null;
+                    } finally {
+                        IN_TRANSFORM.set(Boolean.FALSE);
+                    }
+                }
+            };
+            inst.addTransformer(oneShot, true);
+            try {
+                for (Class<?> c : inst.getAllLoadedClasses()) {
+                    if (c == null || c.isHidden() || c.isPrimitive() || c.isArray()) {
+                        continue;
+                    }
+                    String internalName = c.getName().replace('.', '/');
+                    if (internalName.startsWith("scorn/noc/launch/")
+                            || internalName.startsWith("scorn/noc/runtime/")) {
+                        continue;
+                    }
+                    boolean isCoreTarget = CORE_TARGET_SET.contains(internalName);
+                    boolean isPristineTarget = pristineMap != null && pristineMap.containsKey(internalName);
+                    if ((isCoreTarget || isPristineTarget) && inst.isModifiableClass(c)) {
+                        try {
+                            inst.retransformClasses(c);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                if (healed[0] > 0) {
+                    System.setProperty("scorn.noc.standard.pluginReady", "true");
+                }
+                return healed[0];
+            } finally {
+                inst.removeTransformer(oneShot);
+            }
         }
         if (args.length < 2) {
             return 0;
@@ -581,6 +660,16 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             }
             if (!shouldInspect(className)) {
                 return null;
+            }
+            if (classBeingRedefined == null && jvmtiRecoveryActive && CORE_TARGET_SET.contains(className)) {
+                IN_TRANSFORM.set(Boolean.TRUE);
+                try {
+                    return NocTransformer.transform(className, classfileBuffer, true, null);
+                } catch (Throwable ignored) {
+                    return null;
+                } finally {
+                    IN_TRANSFORM.set(Boolean.FALSE);
+                }
             }
             if (classBeingRedefined == null && (className.startsWith("net/minecraft/")
                     || className.startsWith("com/mojang/")

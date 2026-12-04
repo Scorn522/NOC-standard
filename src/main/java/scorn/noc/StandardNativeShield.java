@@ -67,6 +67,7 @@ final class StandardNativeShield {
 
     private static final AtomicInteger PROLOGUES_HEALED = new AtomicInteger();
     private static final AtomicInteger NTDLL_HEALED = new AtomicInteger();
+    private static final AtomicInteger TEXT_SPANS_HEALED = new AtomicInteger();
     private static final AtomicInteger KLASS_RESTORES = new AtomicInteger();
     private static final AtomicInteger GL_REPAIRS = new AtomicInteger();
     private static volatile int directEnvVarMask;
@@ -993,10 +994,273 @@ final class StandardNativeShield {
         return KLASS_RESTORES.get();
     }
 
+    static int auditJvmAndInstrumentTextMismatches() {
+        return healJvmAndInstrumentTextSections(false);
+    }
+
+    static int healJvmAndInstrumentTextSections(boolean allowHeal) {
+        initialize();
+        if (!lwjglWinReady || UNSAFE == null) {
+            return 0;
+        }
+        String javaHome = System.getProperty("java.home", "");
+        if (javaHome.isEmpty()) {
+            return 0;
+        }
+        int total = 0;
+        total += auditOrHealModuleText("jvm.dll", Path.of(javaHome, "bin", "server", "jvm.dll"), allowHeal);
+        total += auditOrHealModuleText("instrument.dll", Path.of(javaHome, "bin", "instrument.dll"), allowHeal);
+        return total;
+    }
+
+    private static int auditOrHealModuleText(String modName, Path diskPath, boolean allowHeal) {
+        if (!lwjglWinReady || UNSAFE == null || diskPath == null || !Files.isRegularFile(diskPath)) {
+            return 0;
+        }
+        long modBase = WinBase.GetModuleHandle(modName);
+        if (modBase == 0L || !isReadableRange(modBase, 0x200L, false)) {
+            return 0;
+        }
+        if ((UNSAFE.getShort(modBase) & 0xFFFF) != 0x5A4D) {
+            return 0;
+        }
+        int liveLfanew = UNSAFE.getInt(modBase + 0x3CL);
+        if (liveLfanew <= 0 || liveLfanew > 0x400 || !isReadableRange(modBase + liveLfanew, 0x110L, false)) {
+            return 0;
+        }
+        if (UNSAFE.getInt(modBase + liveLfanew) != 0x00004550
+                || (UNSAFE.getShort(modBase + liveLfanew + 24L) & 0xFFFF) != 0x020B) {
+            return 0;
+        }
+        int liveTimestamp = UNSAFE.getInt(modBase + liveLfanew + 8L);
+        int liveImageSize = UNSAFE.getInt(modBase + liveLfanew + 24L + 56L);
+
+        byte[] disk;
+        try {
+            disk = Files.readAllBytes(diskPath);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+        if (disk.length < 0x200) {
+            return 0;
+        }
+        ByteBuffer diskBuf = ByteBuffer.wrap(disk).order(ByteOrder.LITTLE_ENDIAN);
+        if ((diskBuf.getShort(0) & 0xFFFF) != 0x5A4D) {
+            return 0;
+        }
+        int peOff = diskBuf.getInt(0x3C);
+        if (peOff <= 0 || peOff + 0x110 > disk.length) {
+            return 0;
+        }
+        if (diskBuf.getInt(peOff) != 0x00004550 || (diskBuf.getShort(peOff + 4) & 0xFFFF) != 0x8664
+                || (diskBuf.getShort(peOff + 24) & 0xFFFF) != 0x020B) {
+            return 0;
+        }
+        int diskTimestamp = diskBuf.getInt(peOff + 8);
+        int diskImageSize = diskBuf.getInt(peOff + 24 + 56);
+        if (liveTimestamp != diskTimestamp || liveImageSize != diskImageSize) {
+            return 0;
+        }
+
+        int numSections = diskBuf.getShort(peOff + 6) & 0xFFFF;
+        int optSize = diskBuf.getShort(peOff + 20) & 0xFFFF;
+        int secTable = peOff + 24 + optSize;
+        if (numSections <= 0 || secTable + numSections * 40 > disk.length) {
+            return 0;
+        }
+        int textRva = 0;
+        int textLen = 0;
+        int textRawPtr = 0;
+        for (int i = 0; i < numSections; i++) {
+            int o = secTable + i * 40;
+            String secName = readAsciiZ(disk, o, 8);
+            int virtualSize = diskBuf.getInt(o + 8);
+            int virtualAddr = diskBuf.getInt(o + 12);
+            int rawSize = diskBuf.getInt(o + 16);
+            int rawPtr = diskBuf.getInt(o + 20);
+            int ch = diskBuf.getInt(o + 36);
+            if (".text".equals(secName) && (ch & 0x20000000) != 0 && (ch & 0x80000000) == 0) {
+                textRva = virtualAddr;
+                textRawPtr = rawPtr;
+                textLen = Math.min(virtualSize, rawSize);
+                break;
+            }
+        }
+        if (textRva <= 0 || textLen <= 0 || textRawPtr < 0
+                || (long) textRawPtr + textLen > disk.length
+                || textLen > 64 * 1024 * 1024) {
+            return 0;
+        }
+
+        byte[] expected = Arrays.copyOfRange(disk, textRawPtr, textRawPtr + textLen);
+        long preferredBase = diskBuf.getLong(peOff + 24 + 24);
+        long delta = modBase - preferredBase;
+        int numRvaAndSizes = diskBuf.getInt(peOff + 24 + 108);
+        if (delta != 0L && numRvaAndSizes > 5 && peOff + 24 + 160 <= disk.length) {
+            int relocRva = diskBuf.getInt(peOff + 24 + 152);
+            int relocSize = diskBuf.getInt(peOff + 24 + 156);
+            if (relocRva > 0 && relocSize >= 8) {
+                int relocOff = rvaToFileOffset(disk, relocRva);
+                if (relocOff >= 0) {
+                    int relocEnd = Math.min(disk.length, relocOff + relocSize);
+                    applyPeRelocationsToText(disk, diskBuf, relocOff, relocEnd, delta, expected, textRva, textLen);
+                }
+            }
+        }
+
+        List<long[]> spans = new ArrayList<>();
+        int totalDiffBytes = 0;
+        boolean aborted = false;
+        long spanStart = -1L;
+        long spanEnd = -1L;
+
+        for (int pageOff = 0; pageOff < textLen; pageOff += 4096) {
+            int chunk = Math.min(4096, textLen - pageOff);
+            long pageAddr = modBase + Integer.toUnsignedLong(textRva) + pageOff;
+            if (!isReadableRange(pageAddr, chunk, false)) {
+                continue;
+            }
+            int i = 0;
+            while (i + 8 <= chunk) {
+                long liveWord = UNSAFE.getLong(pageAddr + i);
+                long expWord = leLong(expected, pageOff + i);
+                if (liveWord != expWord) {
+                    for (int b = 0; b < 8; b++) {
+                        int off = pageOff + i + b;
+                        byte liveByte = UNSAFE.getByte(pageAddr + i + b);
+                        if (liveByte != expected[off]) {
+                            totalDiffBytes++;
+                            long uOff = Integer.toUnsignedLong(off);
+                            if (spanStart < 0L) {
+                                spanStart = uOff;
+                                spanEnd = uOff + 1L;
+                            } else if (uOff - spanEnd <= 8L) {
+                                spanEnd = uOff + 1L;
+                            } else {
+                                spans.add(new long[]{spanStart, spanEnd});
+                                spanStart = uOff;
+                                spanEnd = uOff + 1L;
+                                if (spans.size() > 64) {
+                                    aborted = true;
+                                    break;
+                                }
+                            }
+                            if (totalDiffBytes > 4096) {
+                                aborted = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (aborted) break;
+                }
+                i += 8;
+            }
+            if (aborted) break;
+            while (i < chunk) {
+                int off = pageOff + i;
+                byte liveByte = UNSAFE.getByte(pageAddr + i);
+                if (liveByte != expected[off]) {
+                    totalDiffBytes++;
+                    long uOff = Integer.toUnsignedLong(off);
+                    if (spanStart < 0L) {
+                        spanStart = uOff;
+                        spanEnd = uOff + 1L;
+                    } else if (uOff - spanEnd <= 8L) {
+                        spanEnd = uOff + 1L;
+                    } else {
+                        spans.add(new long[]{spanStart, spanEnd});
+                        spanStart = uOff;
+                        spanEnd = uOff + 1L;
+                        if (spans.size() > 64) {
+                            aborted = true;
+                            break;
+                        }
+                    }
+                    if (totalDiffBytes > 4096) {
+                        aborted = true;
+                        break;
+                    }
+                }
+                i++;
+            }
+            if (aborted) break;
+        }
+        if (spanStart >= 0L) {
+            spans.add(new long[]{spanStart, spanEnd});
+        }
+        if (aborted || spans.size() > 64 || totalDiffBytes > 4096) {
+            return allowHeal ? 0 : Math.max(1, spans.size());
+        }
+        if (!allowHeal) {
+            return spans.size();
+        }
+        int healed = 0;
+        for (long[] span : spans) {
+            int start = (int) span[0];
+            int end = (int) span[1];
+            int len = end - start;
+            if (len <= 0 || len > 64) {
+                continue;
+            }
+            byte[] patch = Arrays.copyOfRange(expected, start, end);
+            long targetAddr = modBase + Integer.toUnsignedLong(textRva) + start;
+            if (writeProtectedBytes(targetAddr, patch)) {
+                healed++;
+                TEXT_SPANS_HEALED.incrementAndGet();
+                CombatHooks.mark("standard.jvm_text_healed");
+            }
+        }
+        return healed;
+    }
+
+    private static void applyPeRelocationsToText(
+            byte[] disk, ByteBuffer diskBuf, int relocOff, int relocEnd,
+            long delta, byte[] expected, int textRva, int textLen) {
+        int off = relocOff;
+        while (off + 8 <= relocEnd && off + 8 <= disk.length) {
+            int pageRva = diskBuf.getInt(off);
+            int blockSize = diskBuf.getInt(off + 4);
+            if (blockSize < 8 || off + blockSize > relocEnd || off + blockSize > disk.length) {
+                break;
+            }
+            int entryCount = (blockSize - 8) / 2;
+            for (int i = 0; i < entryCount; i++) {
+                int entry = diskBuf.getShort(off + 8 + i * 2) & 0xFFFF;
+                int type = entry >>> 12;
+                if (type == 0) {
+                    continue;
+                }
+                long rva = Integer.toUnsignedLong(pageRva) + (entry & 0x0FFF);
+                long relOff = rva - Integer.toUnsignedLong(textRva);
+                if (relOff < 0L) {
+                    continue;
+                }
+                if (type == 10 && relOff + 8L <= textLen) {
+                    int idx = (int) relOff;
+                    long patched = leLong(expected, idx) + delta;
+                    for (int b = 0; b < 8; b++) {
+                        expected[idx + b] = (byte) ((patched >>> (b * 8)) & 0xFFL);
+                    }
+                } else if (type == 3 && relOff + 4L <= textLen) {
+                    int idx = (int) relOff;
+                    int patched = leInt(expected, idx) + (int) delta;
+                    for (int b = 0; b < 4; b++) {
+                        expected[idx + b] = (byte) ((patched >>> (b * 8)) & 0xFF);
+                    }
+                }
+            }
+            off += blockSize;
+        }
+    }
+
+    static int textSpansHealed() {
+        return TEXT_SPANS_HEALED.get();
+    }
+
     static String summary() {
         return String.format(Locale.ROOT,
-                "winApi=%s syscall=%s ntHeals=%d proHeals=%d klassRestores=%d glRepairs=%d envMask=0x%x/0x%x",
+                "winApi=%s syscall=%s ntHeals=%d proHeals=%d textHeals=%d klassRestores=%d glRepairs=%d envMask=0x%x/0x%x",
                 lwjglWinReady, directSyscallReady, NTDLL_HEALED.get(), PROLOGUES_HEALED.get(),
-                KLASS_RESTORES.get(), GL_REPAIRS.get(), directEnvVarMask, directEnvSuspectMask);
+                TEXT_SPANS_HEALED.get(), KLASS_RESTORES.get(), GL_REPAIRS.get(), directEnvVarMask, directEnvSuspectMask);
     }
 }

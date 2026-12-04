@@ -83,6 +83,21 @@ final class NativeBridge {
                     StandardNativeShield.tryInProcessAgentAttach();
                 }
                 claimStandardRuntimeOps();
+                boolean canaryOk = verifyRetransformCanary();
+                boolean asmActive = CoreIntegrity.asmActive();
+                if (!canaryOk || !asmActive) {
+                    int textHealed = StandardNativeShield.healJvmAndInstrumentTextSections(true);
+                    if (!"true".equals(System.getProperty("scorn.noc.standard.agentReady"))) {
+                        StandardNativeShield.tryInProcessAgentAttach();
+                        claimStandardRuntimeOps();
+                    }
+                    if (textHealed > 0 || verifyRetransformCanary()) {
+                        int recovered = recoverStandardAfterJvmtiHeal();
+                        NocturneMod.LOGGER.info(
+                                "Nocturne Standard JVMTI recovery textSpansHealed={} classesRecovered={} asmActive={}",
+                                textHealed, recovered, CoreIntegrity.asmActive());
+                    }
+                }
                 boolean pluginOk = !FMLEnvironment.production
                         || "true".equals(System.getProperty("scorn.noc.standard.pluginReady"));
                 if (pluginOk && CoreIntegrity.asmActive()) {
@@ -894,5 +909,12 @@ final class NativeBridge {
 
     static boolean clearOffHeapFlagByteIfPrivateRw(long addr) {
         return isStandardEdition() && StandardNativeShield.clearOffHeapFlagByteIfPrivateRw(addr);
+    }
+
+    static int recoverStandardAfterJvmtiHeal() {
+        var ops = claimStandardRuntimeOps();
+        if (ops == null) return 0;
+        Integer res = ops.apply(new Object[]{7});
+        return res != null ? res.intValue() : 0;
     }
 }
