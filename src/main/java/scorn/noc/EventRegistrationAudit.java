@@ -6,6 +6,7 @@ import net.minecraftforge.eventbus.api.Event;
 
 public final class EventRegistrationAudit {
     private static volatile String state = "NOT_OBSERVED";
+    private static volatile int activePulseMask;
     private static Object server;
     private static long lastTick = Long.MIN_VALUE;
     private EventRegistrationAudit() {}
@@ -18,8 +19,11 @@ public final class EventRegistrationAudit {
         int observed() { return seen; }
     }
 
-    static void reset() { server = null; lastTick = Long.MIN_VALUE; state = "NOT_OBSERVED"; }
+    static void reset() { server = null; lastTick = Long.MIN_VALUE; state = "NOT_OBSERVED"; activePulseMask = 0; }
     static String report() { return state; }
+    static void markCombat() { activePulseMask |= 1; }
+    static void markHolder() { activePulseMask |= 2; }
+    static void markRevival() { activePulseMask |= 4; }
 
     private static volatile java.lang.reflect.Field busShutdownField;
     private static volatile boolean busShutdownResolved;
@@ -59,17 +63,21 @@ public final class EventRegistrationAudit {
         server = current;
         lastTick = now;
         resetBusShutdownIfNeeded(MinecraftForge.EVENT_BUS);
+        activePulseMask = 0;
         Pulse pulse = new Pulse();
         MinecraftForge.EVENT_BUS.post(pulse);
-        if (pulse.seen != 7) {
+        int seen = activePulseMask | pulse.seen;
+        if (seen != 7) {
             // Forge 6.2 register(Class) is idempotent for already registered targets.
-            if ((pulse.seen & 1) == 0) MinecraftForge.EVENT_BUS.register(Combat.class);
-            if ((pulse.seen & 2) == 0) MinecraftForge.EVENT_BUS.register(HolderGuard.class);
-            if ((pulse.seen & 4) == 0) MinecraftForge.EVENT_BUS.register(RevivalLinks.class);
+            if ((seen & 1) == 0) MinecraftForge.EVENT_BUS.register(Combat.class);
+            if ((seen & 2) == 0) MinecraftForge.EVENT_BUS.register(HolderGuard.class);
+            if ((seen & 4) == 0) MinecraftForge.EVENT_BUS.register(RevivalLinks.class);
+            activePulseMask = 0;
             pulse = new Pulse();
             MinecraftForge.EVENT_BUS.post(pulse);
+            seen = activePulseMask | pulse.seen;
             CombatHooks.mark("events.registration_repaired");
         }
-        state = pulse.seen == 7 ? "VERIFIED combat,holder,revival" : "FAILED missing listeners mask=" + pulse.seen;
+        state = seen == 7 ? "VERIFIED combat,holder,revival" : "FAILED missing listeners mask=" + seen;
     }
 }

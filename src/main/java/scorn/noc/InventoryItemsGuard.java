@@ -72,11 +72,14 @@ final class InventoryItemsGuard extends NonNullList<ItemStack> {
         NonNullList<ItemStack> clean = (raw == null || raw.getClass() != NonNullList.class || raw.size() != expectedSize)
                 ? NonNullList.withSize(expectedSize, ItemStack.EMPTY)
                 : raw;
-        return new InventoryItemsGuard(inventory, clean, kind);
+        InventoryItemsGuard guard = new InventoryItemsGuard(inventory, clean, kind);
+        return guard.inventory == inventory && guard.storage == clean && guard.size() == expectedSize
+                ? guard
+                : clean;
     }
 
     private static NonNullList<ItemStack> unwrapList(Inventory inventory, NonNullList<ItemStack> raw) {
-        if (raw instanceof InventoryItemsGuard guard && guard.inventory == inventory) {
+        if (raw instanceof InventoryItemsGuard guard && guard.inventory == inventory && guard.storage != null) {
             return guard.storage;
         }
         return raw;
@@ -92,7 +95,7 @@ final class InventoryItemsGuard extends NonNullList<ItemStack> {
     }
 
     static NonNullList<ItemStack> underlyingStorage(NonNullList<ItemStack> list) {
-        return list instanceof InventoryItemsGuard guard ? guard.storage : list;
+        return list instanceof InventoryItemsGuard guard && guard.storage != null ? guard.storage : list;
     }
 
     private static void requireServerThread(Player player) {

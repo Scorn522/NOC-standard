@@ -35,7 +35,10 @@ public final class Combat {
     }
 
     @SubscribeEvent
-    public static void registrationPulse(EventRegistrationAudit.Pulse pulse) { pulse.combat(); }
+    public static void registrationPulse(EventRegistrationAudit.Pulse pulse) {
+        pulse.combat();
+        EventRegistrationAudit.markCombat();
+    }
 
     @SubscribeEvent
     public static void playerLoggedIn(PlayerEvent.PlayerLoggedInEvent event) {

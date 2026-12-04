@@ -310,7 +310,7 @@ final class HolderConnectionGuard {
                 ReferenceCountUtil.release(msg);
                 return;
             }
-            if (shouldBlock.getAsBoolean() && isInboundClientboundAttackPacket(msg)) {
+            if (shouldBlock != null && shouldBlock.getAsBoolean() && isInboundClientboundAttackPacket(msg)) {
                 CombatHooks.mark("holder.net_inbound_clientbound_blocked");
                 ReferenceCountUtil.release(msg);
                 return;
@@ -320,7 +320,7 @@ final class HolderConnectionGuard {
 
         @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
-            if (shouldBlock.getAsBoolean() && hasClassCastException(cause)) {
+            if (shouldBlock != null && shouldBlock.getAsBoolean() && hasClassCastException(cause)) {
                 CombatHooks.mark("owner.net_exception_suppressed");
                 if (!ctx.channel().config().isAutoRead()) {
                     ctx.channel().config().setAutoRead(true);
@@ -332,7 +332,7 @@ final class HolderConnectionGuard {
 
         @Override
         public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
-            if (shouldBlock.getAsBoolean()) {
+            if (shouldBlock != null && shouldBlock.getAsBoolean()) {
                 ServerPlayer player = owner == null ? null : owner.get();
                 int playerId = player == null ? -1 : player.getId();
                 if (msg instanceof ClientboundDisconnectPacket) {
@@ -417,7 +417,7 @@ final class HolderConnectionGuard {
 
         @Override
         public void close(ChannelHandlerContext ctx, ChannelPromise promise) throws Exception {
-            if (shouldBlock.getAsBoolean()) {
+            if (shouldBlock != null && shouldBlock.getAsBoolean()) {
                 CombatHooks.mark("owner.net_guard");
                 if (!ctx.channel().config().isAutoRead()) {
                     ctx.channel().config().setAutoRead(true);

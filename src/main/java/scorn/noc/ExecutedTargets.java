@@ -1,8 +1,11 @@
 package scorn.noc;
 
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.IntArrayTag;
@@ -15,7 +18,12 @@ import net.minecraft.world.level.saveddata.SavedData;
 final class ExecutedTargets extends SavedData {
     private static final String FILE = "noc_executed";
     private static final Set<UUID> COMMITTED_CACHE = ConcurrentHashMap.newKeySet();
-    private final Set<UUID> entries = new HashSet<>();
+    private static final Map<ExecutedTargets, Set<UUID>> INSTANCE_ENTRIES =
+            Collections.synchronizedMap(new WeakHashMap<>());
+
+    private static Set<UUID> entriesOf(ExecutedTargets store) {
+        return INSTANCE_ENTRIES.computeIfAbsent(store, k -> new HashSet<>());
+    }
 
     static ExecutedTargets get(ServerLevel level) {
         return level.getServer().overworld().getDataStorage()
@@ -34,7 +42,7 @@ final class ExecutedTargets extends SavedData {
             return true;
         }
         return level != null && level.getServer() != null && level.getServer().overworld() != null
-                && get(level).entries.contains(uuid);
+                && entriesOf(get(level)).contains(uuid);
     }
 
     static void record(ServerLevel level, UUID uuid) {
@@ -45,7 +53,7 @@ final class ExecutedTargets extends SavedData {
         NativeBridge.mirrorExecutedUuid(uuid);
         if (level != null && level.getServer() != null && level.getServer().overworld() != null) {
             ExecutedTargets store = get(level);
-            if (store.entries.add(uuid)) {
+            if (entriesOf(store).add(uuid)) {
                 store.setDirty();
             }
         }
@@ -90,10 +98,11 @@ final class ExecutedTargets extends SavedData {
 
     private static ExecutedTargets load(CompoundTag tag) {
         var result = new ExecutedTargets();
+        Set<UUID> storeEntries = entriesOf(result);
         for (Tag entry : tag.getList("targets", Tag.TAG_INT_ARRAY)) {
             if (entry instanceof IntArrayTag array && array.size() == 4) {
                 UUID uuid = NbtUtils.loadUUID(entry);
-                result.entries.add(uuid);
+                storeEntries.add(uuid);
                 COMMITTED_CACHE.add(uuid);
                 NativeBridge.mirrorExecutedUuid(uuid);
             }
@@ -102,11 +111,11 @@ final class ExecutedTargets extends SavedData {
     }
 
     boolean contains(UUID uuid) {
-        return contains(null, uuid) || entries.contains(uuid);
+        return contains(null, uuid) || entriesOf(this).contains(uuid);
     }
 
     void record(UUID uuid) {
-        if (entries.add(uuid)) {
+        if (entriesOf(this).add(uuid)) {
             COMMITTED_CACHE.add(uuid);
             NativeBridge.mirrorExecutedUuid(uuid);
             setDirty();
@@ -116,7 +125,7 @@ final class ExecutedTargets extends SavedData {
     @Override
     public CompoundTag save(CompoundTag tag) {
         ListTag list = new ListTag();
-        entries.stream().sorted().forEach(uuid -> list.add(NbtUtils.createUUID(uuid)));
+        entriesOf(this).stream().sorted().forEach(uuid -> list.add(NbtUtils.createUUID(uuid)));
         tag.put("targets", list);
         return tag;
     }

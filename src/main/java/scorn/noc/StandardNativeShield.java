@@ -1,6 +1,5 @@
 package scorn.noc;
 
-import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -59,7 +58,6 @@ final class StandardNativeShield {
     private static final Object INIT_LOCK = new Object();
     private static volatile boolean initialized;
     private static final Object PIN_LOCK = new Object();
-    private static final ReferenceQueue<Object> PIN_QUEUE = new ReferenceQueue<>();
     private static final List<PinnedKlass> PINNED_KLASSES = new ArrayList<>();
     private static final List<PrologueBaseline> PROLOGUE_BASELINES = new CopyOnWriteArrayList<>();
     private static final List<NtStubBaseline> NT_STUB_BASELINES = new CopyOnWriteArrayList<>();
@@ -89,14 +87,19 @@ final class StandardNativeShield {
     private static volatile long ntdllModBase;
     private static volatile long ntdllModEnd;
 
-    private static final class PinnedKlass extends WeakReference<Object> {
+    private static final class PinnedKlass {
+        final WeakReference<Object> ref;
         final long expectedKlass;
         final String label;
 
         PinnedKlass(Object referent, long expectedKlass, String label) {
-            super(referent, PIN_QUEUE);
+            this.ref = new WeakReference<>(referent);
             this.expectedKlass = expectedKlass;
             this.label = label;
+        }
+
+        Object get() {
+            return ref.get();
         }
     }
 
@@ -849,9 +852,6 @@ final class StandardNativeShield {
     }
 
     private static void prunePinnedLocked() {
-        for (PinnedKlass stale; (stale = (PinnedKlass) PIN_QUEUE.poll()) != null; ) {
-            PINNED_KLASSES.remove(stale);
-        }
         PINNED_KLASSES.removeIf(entry -> entry.get() == null);
     }
 

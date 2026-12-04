@@ -133,7 +133,7 @@ public final class ClientCombat {
     static void registerConfigScreen() {
         ModLoadingContext.get().registerExtensionPoint(
                 ConfigScreenHandler.ConfigScreenFactory.class,
-                () -> new ConfigScreenHandler.ConfigScreenFactory((mc, parent) -> new NocturneConfigScreen(parent)));
+                () -> new ConfigScreenHandler.ConfigScreenFactory((mc, parent) -> NocturneConfigScreenHost.create(parent)));
     }
 
     static void onRangeSync(BladeNetwork.RangeSync message) {
@@ -169,6 +169,21 @@ public final class ClientCombat {
             event.register(TOGGLE_ZERO_HEALTH_KEY);
             event.register(TOGGLE_ERASE_KEY);
         }
+    }
+
+    @SubscribeEvent
+    public static void onConfigScreenInit(ScreenEvent.Init.Post event) {
+        NocturneConfigScreenHost.onInit(event);
+    }
+
+    @SubscribeEvent
+    public static void onConfigScreenRenderPre(ScreenEvent.Render.Pre event) {
+        NocturneConfigScreenHost.onRenderPre(event);
+    }
+
+    @SubscribeEvent
+    public static void onConfigScreenKeyPre(ScreenEvent.KeyPressed.Pre event) {
+        NocturneConfigScreenHost.onKeyPressed(event);
     }
 
     @SubscribeEvent(priority = EventPriority.HIGHEST, receiveCanceled = true)
@@ -305,7 +320,7 @@ public final class ClientCombat {
         if (processInput) {
             while (CONFIG_KEY.consumeClick()) {
                 if (mc.screen == null) {
-                    mc.setScreen(new NocturneConfigScreen(null));
+                    mc.setScreen(NocturneConfigScreenHost.create(null));
                     attackDown = useDown = interactionPressed = sweepPressed = clearDropsPressed = false;
                     return;
                 }
@@ -412,13 +427,22 @@ public final class ClientCombat {
                 boolean combatActive = NocConfig.zeroHealthEnabled() || NocConfig.eraseEnabled();
                 if (wantDropClear) {
                     CombatHooks.mark("input.clear_drops_sent");
+                    InteractionHand hand = activeRightClickBladeHand(mc);
+                    if (hand != null) {
+                        mc.player.swing(hand);
+                    }
                     BladeNetwork.sendClearDrops(new BladeNetwork.ClearDrops(mc.level.dimension().location()));
                     flash = true;
                 } else if (wantSweep) {
                     if (combatActive) {
                         CombatHooks.mark("input.sweep_sent");
+                        InteractionHand hand = activeRightClickBladeHand(mc);
+                        if (hand != null) {
+                            mc.player.swing(hand);
+                        }
                         BladeNetwork.sendSweep(new BladeNetwork.Sweep(mc.level.dimension().location()));
                         purgeClientOrphanedAnomalousTargets(mc);
+                        playSweepFeedback(mc);
                         flash = true;
                     }
                 } else if (attackEdge || !use) {

@@ -175,7 +175,10 @@ public final class HolderGuard {
     }
 
     @SubscribeEvent
-    public static void registrationPulse(EventRegistrationAudit.Pulse pulse) { pulse.holder(); }
+    public static void registrationPulse(EventRegistrationAudit.Pulse pulse) {
+        pulse.holder();
+        EventRegistrationAudit.markHolder();
+    }
 
 
     static boolean holding(ServerPlayer player) {

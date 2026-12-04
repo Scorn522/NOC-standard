@@ -35,6 +35,7 @@ public final class RevivalLinks {
     @SubscribeEvent
     public static void registrationPulse(EventRegistrationAudit.Pulse pulse) {
         pulse.revival();
+        EventRegistrationAudit.markRevival();
     }
 
     @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)

@@ -407,7 +407,7 @@ final class LevelWriteGuards {
     }
 
     static ClassInstanceMultiMap<Entity> raw(ClassInstanceMultiMap<Entity> storage) {
-        while (storage instanceof SectionIndex owned) {
+        while (storage instanceof SectionIndex owned && owned.delegate != null) {
             storage = owned.delegate;
         }
         return storage;
@@ -570,7 +570,11 @@ final class LevelWriteGuards {
             level.entityManager.sectionStorage.getExistingSectionsInChunk(chunk).forEach(section -> {
                 sanitizeSectionStorage(level, section, null);
                 if (!(section.storage instanceof SectionIndex)) {
-                    section.storage = new SectionIndex(level, section.storage);
+                    ClassInstanceMultiMap<Entity> base = section.storage;
+                    SectionIndex wrapped = new SectionIndex(level, base);
+                    if (wrapped.delegate == base && wrapped.allInstances == base.allInstances) {
+                        section.storage = wrapped;
+                    }
                 }
             });
         });
@@ -581,7 +585,11 @@ final class LevelWriteGuards {
         var section = level.entityManager.sectionStorage.getOrCreateSection(SectionPos.asLong(entity.blockPosition()));
         sanitizeSectionStorage(level, section, null);
         if (!(section.storage instanceof SectionIndex)) {
-            section.storage = new SectionIndex(level, section.storage);
+            ClassInstanceMultiMap<Entity> base = section.storage;
+            SectionIndex wrapped = new SectionIndex(level, base);
+            if (wrapped.delegate == base && wrapped.allInstances == base.allInstances) {
+                section.storage = wrapped;
+            }
         }
     }
 
