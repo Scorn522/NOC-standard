@@ -158,6 +158,14 @@ final class StealthDisarmEngine {
         return disarmed;
     }
 
+    static boolean isExactDisarmedCulpritClass(Class<?> cls) {
+        if (cls == null || DISARMED_CULPRIT_CLASSES.isEmpty()) return false;
+        String className = cls.getName();
+        if (DISARMED_CULPRIT_CLASSES.contains(className)) return true;
+        String base = StealthReflection.stripHiddenSuffix(className);
+        return !base.equals(className) && DISARMED_CULPRIT_CLASSES.contains(base);
+    }
+
     private static boolean hasDisarmedCallerOnStack(int skipFrames, int limit) {
         if (!hasDisarmedPrefixes()) return false;
         return EVENTBUS_CALLER_WALKER.walk(frames -> frames
@@ -170,7 +178,7 @@ final class StealthDisarmEngine {
     }
 
     static boolean isCallerDisarmed() {
-        return hasDisarmedCallerOnStack(2, 6);
+        return hasDisarmedCallerOnStack(2, 16);
     }
 
     static boolean shouldBlockEventBusRegistration(Object listener) {

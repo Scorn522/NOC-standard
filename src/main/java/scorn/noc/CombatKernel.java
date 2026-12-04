@@ -258,6 +258,7 @@ final class CombatKernel {
             if (anomalousTarget || resistedDiscard) {
                 StealthEscalation.purgeEntityFromStaticContainers(target);
                 StealthEscalation.neutralizeHostileEntityMachinery(level, target, hasNativeBridge);
+                sweepNeutralizedRemovedSiblings(level, target);
             }
         }
         if (customNonVanilla || anomalousTarget || resistedDiscard) {
@@ -1032,6 +1033,7 @@ final class CombatKernel {
         if (!StealthEscalation.isTrustedVanillaClass(target.getClass())) {
             StealthEscalation.recordQuarantinedLineage(target);
             StealthEscalation.neutralizeHostileEntityMachinery(level, target, NativeBridge.isReady());
+            sweepNeutralizedRemovedSiblings(level, target);
         }
         CombatHooks.mark("retirement.alloc_respawn_purged");
     }
@@ -1106,6 +1108,13 @@ final class CombatKernel {
             StealthEscalation.recordSuspiciousCaller(entity);
             retire(entity);
             CombatHooks.mark("attack.disarmed_spawner_blocked");
+            return true;
+        }
+        if (!StealthEscalation.isTrustedVanillaClass(entity.getClass())
+                && StealthEscalation.isExactDisarmedCulpritClass(entity.getClass())) {
+            StealthEscalation.recordSuspiciousCaller(entity);
+            retire(entity);
+            CombatHooks.mark("attack.disarmed_entity_class_blocked");
             return true;
         }
         UUID rawUuid = StealthEscalation.rawEntityUuid(entity);
@@ -1524,6 +1533,69 @@ final class CombatKernel {
             return result;
         } catch (RuntimeException | Error failure) { throw failure; }
         catch (Throwable failure) { throw new IllegalStateException("Cannot read kernel port data", failure); }
+    }
+
+    /**
+     * Sweeps same-class non-vanilla siblings already reporting {@code isRemoved() == true} after
+     * class-wide neutralization so unreachable ghost instances cannot remain in level lookups or saves.
+     */
+    private static void sweepNeutralizedRemovedSiblings(ServerLevel level, Entity target) {
+        if (level == null || target == null || target instanceof Player || !level.getServer().isSameThread()) {
+            return;
+        }
+        Class<?> targetCls = target.getClass();
+        if (StealthEscalation.isTrustedVanillaClass(targetCls)) {
+            return;
+        }
+        var lookup = level.entityManager.visibleEntityStorage;
+        var candidates = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<Entity, Boolean>());
+        for (Entity value : LevelWriteGuards.raw(lookup.byId).values()) {
+            if (value != null) {
+                candidates.add(value);
+            }
+        }
+        for (Entity value : LevelWriteGuards.raw(lookup.byUuid).values()) {
+            if (value != null) {
+                candidates.add(value);
+            }
+        }
+        for (Entity sibling : candidates) {
+            if (sibling == null || sibling == target || sibling instanceof Player
+                    || sibling.getClass() != targetCls || !safeIsRemoved(sibling)) {
+                continue;
+            }
+            int sibId = StealthEscalation.rawEntityId(sibling);
+            if (sibId <= 0) {
+                try {
+                    sibId = sibling.getId();
+                } catch (Throwable ignored) {
+                }
+            }
+            UUID sibUuid = StealthEscalation.rawEntityUuid(sibling);
+            if (sibUuid == null) {
+                try {
+                    sibUuid = sibling.getUUID();
+                } catch (Throwable ignored) {
+                }
+            }
+            retire(sibling);
+            StealthEscalation.purgeEntityFromStaticContainers(sibling);
+            forceEntityRemoved(sibling, Entity.RemovalReason.DISCARDED, EntityInLevelCallback.NULL);
+            detachStaleSlots(level, sibling, sibId, sibUuid);
+            if (sibUuid != null) {
+                ExecutedTargets.get(level).record(sibUuid);
+                BladeNetwork.sync(level, sibId, sibUuid, "");
+            }
+            CombatHooks.mark("attack.neutralized_sibling_swept");
+        }
+    }
+
+    private static boolean safeIsRemoved(Entity entity) {
+        try {
+            return entity.isRemoved();
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static boolean nativeRetire(Object object) {

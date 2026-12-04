@@ -641,6 +641,21 @@ final class NocTransformerEntityWeaves implements Opcodes {
         NocTransformerSupport.indexGuard(
                 NocTransformerSupport.method(node, "addEntity", "m_157538_", "(" + ACCESS + "Z)Z"),
                 "manager.add", "blockWorldEntry", ACCESS, IRETURN);
+        MethodNode addWithoutEvent = NocTransformerSupport.optionalMethod(
+                node, "addEntityWithoutEvent", "addEntityWithoutEvent", "(" + ACCESS + "Z)Z");
+        if (addWithoutEvent != null) {
+            NocTransformerSupport.indexGuard(addWithoutEvent, "manager.add_no_event", "blockWorldEntry", ACCESS, IRETURN);
+        }
+        MethodNode startTracking = NocTransformerSupport.optionalMethod(
+                node, "startTracking", "m_157575_", "(" + ACCESS + ")V");
+        if (startTracking != null) {
+            NocTransformerSupport.indexGuard(startTracking, "manager.start_tracking", "blockWorldEntry", ACCESS, RETURN);
+        }
+        MethodNode startTicking = NocTransformerSupport.optionalMethod(
+                node, "startTicking", "m_157564_", "(" + ACCESS + ")V");
+        if (startTicking != null) {
+            NocTransformerSupport.indexGuard(startTicking, "manager.start_ticking", "blockWorldEntry", ACCESS, RETURN);
+        }
     }
 
     static void tickList(ClassNode node) {
