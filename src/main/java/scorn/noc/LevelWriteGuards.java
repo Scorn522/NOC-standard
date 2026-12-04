@@ -1,6 +1,5 @@
 package scorn.noc;
 
-import it.unimi.dsi.fastutil.ints.AbstractInt2ObjectMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectFunction;
 import it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
@@ -8,7 +7,6 @@ import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntSet;
 import it.unimi.dsi.fastutil.objects.ObjectCollection;
 import it.unimi.dsi.fastutil.objects.ObjectSet;
-import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -177,23 +175,29 @@ final class LevelWriteGuards {
     }
 
     private static <V extends EntityAccess> Int2ObjectMap<V> wrap(ServerLevel level, Int2ObjectMap<V> map) {
-        if (map instanceof IntIndex<V> idx) {
+        if (map instanceof IntIndex<V> idx && idx.delegate != null) {
             if (isStandardIntMap(idx.delegate)) return map;
-            return new IntIndex<>(level, sanitizeIntMap(idx.delegate, true, val -> rejects(level, val), null), value -> value);
+            Int2ObjectMap<V> sanitized = sanitizeIntMap(idx.delegate, true, val -> rejects(level, val), null);
+            return new IntIndex<>(level, sanitized != null ? sanitized : new Int2ObjectLinkedOpenHashMap<>(), value -> value);
         }
-        return new IntIndex<>(level, sanitizeIntMap(map, true, val -> rejects(level, val), null), value -> value);
+        Int2ObjectMap<V> sanitized = sanitizeIntMap(map, true, val -> rejects(level, val), null);
+        return new IntIndex<>(level, sanitized != null ? sanitized : new Int2ObjectLinkedOpenHashMap<>(), value -> value);
     }
 
     private static Int2ObjectMap<net.minecraft.server.level.ChunkMap.TrackedEntity> wrapTracked(
             ServerLevel level, Int2ObjectMap<net.minecraft.server.level.ChunkMap.TrackedEntity> map) {
-        if (map instanceof IntIndex<net.minecraft.server.level.ChunkMap.TrackedEntity> idx) {
+        if (map instanceof IntIndex<net.minecraft.server.level.ChunkMap.TrackedEntity> idx && idx.delegate != null) {
             if (isStandardIntMap(idx.delegate)) return map;
+            Int2ObjectMap<net.minecraft.server.level.ChunkMap.TrackedEntity> sanitized = sanitizeIntMap(
+                    idx.delegate, false, tracked -> tracked != null && rejects(level, tracked.entity), null);
             return new IntIndex<>(level,
-                    sanitizeIntMap(idx.delegate, false, tracked -> tracked != null && rejects(level, tracked.entity), null),
+                    sanitized != null ? sanitized : new Int2ObjectOpenHashMap<>(),
                     tracked -> tracked.entity);
         }
+        Int2ObjectMap<net.minecraft.server.level.ChunkMap.TrackedEntity> sanitized = sanitizeIntMap(
+                map, false, tracked -> tracked != null && rejects(level, tracked.entity), null);
         return new IntIndex<>(level,
-                sanitizeIntMap(map, false, tracked -> tracked != null && rejects(level, tracked.entity), null),
+                sanitized != null ? sanitized : new Int2ObjectOpenHashMap<>(),
                 tracked -> tracked.entity);
     }
 
@@ -436,7 +440,8 @@ final class LevelWriteGuards {
     @SuppressWarnings({"rawtypes", "unchecked"})
     static Object wrapLikePreviousInt(ServerLevel level, Object previousField, Int2ObjectMap clean) {
         if (level != null && previousField instanceof IntIndex<?> prev) {
-            return new IntIndex<>(level, clean, (Function) prev.entity);
+            Int2ObjectMap safeClean = clean != null ? clean : new Int2ObjectLinkedOpenHashMap<>();
+            return new IntIndex<>(level, safeClean, (Function) prev.entity);
         }
         return clean;
     }
@@ -444,7 +449,7 @@ final class LevelWriteGuards {
     @SuppressWarnings({"rawtypes", "unchecked"})
     static Object wrapLikePreviousUuid(ServerLevel level, Object previousField, Map clean) {
         if (level != null && previousField instanceof UuidIndex<?>) {
-            return new UuidIndex<>(level, clean);
+            return new UuidIndex<>(level, clean != null ? clean : new HashMap<>());
         }
         return clean;
     }
@@ -455,19 +460,18 @@ final class LevelWriteGuards {
 
     private static boolean rejects(ServerLevel level, EntityAccess value) {
         return value != null && !(value instanceof Player) && level.getServer().overworld() != null
-                && ExecutedTargets.get(level).contains(value.getUUID());
+                && ExecutedTargets.contains(level, value.getUUID());
     }
 
-    private static final class IntIndex<V> extends AbstractInt2ObjectMap<V> {
+    private static final class IntIndex<V> implements Int2ObjectMap<V> {
         private final ServerLevel level;
         private final Int2ObjectMap<V> delegate;
-
         private final Function<V, EntityAccess> entity;
 
         IntIndex(ServerLevel level, Int2ObjectMap<V> delegate, Function<V, EntityAccess> entity) {
             this.level = level;
-            this.delegate = delegate;
-            this.entity = entity;
+            this.delegate = delegate != null ? delegate : new Int2ObjectLinkedOpenHashMap<>();
+            this.entity = entity != null ? entity : v -> null;
             purge();
         }
 
@@ -480,6 +484,7 @@ final class LevelWriteGuards {
         }
 
         @Override public int size() { return delegate.size(); }
+        @Override public boolean isEmpty() { return delegate.isEmpty(); }
         @Override public V get(int key) {
             V value = delegate.get(key);
             if (value != null && rejectsValue(value)) {
@@ -488,19 +493,38 @@ final class LevelWriteGuards {
             }
             return value;
         }
+        @Override public V get(Object key) {
+            return key instanceof Integer i ? get(i.intValue()) : delegate.get(key);
+        }
+        @Override public V getOrDefault(int key, V defaultValue) {
+            V value = get(key);
+            return value != null || containsKey(key) ? value : defaultValue;
+        }
         @Override public boolean containsKey(int key) { return delegate.containsKey(key); }
+        @Override public boolean containsKey(Object key) { return delegate.containsKey(key); }
         @Override public boolean containsValue(Object value) { return delegate.containsValue(value); }
         @Override public V remove(int key) { requireThread(level); return delegate.remove(key); }
+        @Override public V remove(Object key) { requireThread(level); return delegate.remove(key); }
         @Override public void clear() { requireThread(level); delegate.clear(); }
         @Override public V defaultReturnValue() { return delegate.defaultReturnValue(); }
         @Override public void defaultReturnValue(V value) { requireThread(level); delegate.defaultReturnValue(value); }
         @Override public ObjectSet<Int2ObjectMap.Entry<V>> int2ObjectEntrySet() { return delegate.int2ObjectEntrySet(); }
+        @Override public ObjectSet<Map.Entry<Integer, V>> entrySet() { return delegate.entrySet(); }
         @Override public IntSet keySet() { return delegate.keySet(); }
         @Override public ObjectCollection<V> values() { return delegate.values(); }
+        @Override public boolean equals(Object o) { return o == this || delegate.equals(o); }
+        @Override public int hashCode() { return delegate.hashCode(); }
+        @Override public String toString() { return delegate.toString(); }
 
         @Override public V put(int key, V value) {
             requireThread(level);
             return rejectsValue(value) ? delegate.get(key) : delegate.put(key, value);
+        }
+
+        @Override public V put(Integer key, V value) {
+            requireThread(level);
+            Objects.requireNonNull(key);
+            return put(key.intValue(), value);
         }
 
         @Override public void putAll(Map<? extends Integer, ? extends V> entries) {
@@ -649,13 +673,13 @@ final class LevelWriteGuards {
         @Override public int size() { return delegate.size(); }
     }
 
-    private static final class UuidIndex<V extends EntityAccess> extends AbstractMap<UUID, V> {
+    private static final class UuidIndex<V extends EntityAccess> implements Map<UUID, V> {
         private final ServerLevel level;
         private final Map<UUID, V> delegate;
 
         UuidIndex(ServerLevel level, Map<UUID, V> delegate) {
             this.level = level;
-            this.delegate = delegate;
+            this.delegate = delegate != null ? delegate : new HashMap<>();
             purge();
         }
 
@@ -663,23 +687,38 @@ final class LevelWriteGuards {
             delegate.entrySet().removeIf(entry -> rejects(level, entry.getValue()));
         }
 
-        @Override public Set<Map.Entry<UUID, V>> entrySet() {
-            return new java.util.AbstractSet<>() {
-                @Override public Iterator<Map.Entry<UUID, V>> iterator() {
-                    Iterator<Map.Entry<UUID, V>> it = delegate.entrySet().iterator();
-                    return new Iterator<>() {
-                        @Override public boolean hasNext() { return it.hasNext(); }
-                        @Override public Map.Entry<UUID, V> next() { return it.next(); }
-                        @Override public void remove() { requireThread(level); it.remove(); }
-                    };
-                }
-                @Override public int size() { return delegate.size(); }
-                @Override public void clear() { requireThread(level); delegate.clear(); }
-                @Override public boolean remove(Object o) { requireThread(level); return delegate.entrySet().remove(o); }
-            };
+        private final class EntryIterator implements Iterator<Map.Entry<UUID, V>> {
+            private final Iterator<Map.Entry<UUID, V>> it = delegate.entrySet().iterator();
+            @Override public boolean hasNext() { return it.hasNext(); }
+            @Override public Map.Entry<UUID, V> next() { return it.next(); }
+            @Override public void remove() { requireThread(level); it.remove(); }
         }
+
+        private final class EntrySet implements Set<Map.Entry<UUID, V>> {
+            @Override public int size() { return delegate.size(); }
+            @Override public boolean isEmpty() { return delegate.isEmpty(); }
+            @Override public boolean contains(Object o) { return delegate.entrySet().contains(o); }
+            @Override public Iterator<Map.Entry<UUID, V>> iterator() { return new EntryIterator(); }
+            @Override public Object[] toArray() { return delegate.entrySet().toArray(); }
+            @Override public <T> T[] toArray(T[] a) { return delegate.entrySet().toArray(a); }
+            @Override public boolean add(Map.Entry<UUID, V> e) { throw new UnsupportedOperationException(); }
+            @Override public boolean remove(Object o) { requireThread(level); return delegate.entrySet().remove(o); }
+            @Override public boolean containsAll(Collection<?> c) { return delegate.entrySet().containsAll(c); }
+            @Override public boolean addAll(Collection<? extends Map.Entry<UUID, V>> c) { throw new UnsupportedOperationException(); }
+            @Override public boolean retainAll(Collection<?> c) { requireThread(level); return delegate.entrySet().retainAll(c); }
+            @Override public boolean removeAll(Collection<?> c) { requireThread(level); return delegate.entrySet().removeAll(c); }
+            @Override public void clear() { requireThread(level); delegate.clear(); }
+            @Override public boolean equals(Object o) { return o == this || delegate.entrySet().equals(o); }
+            @Override public int hashCode() { return delegate.entrySet().hashCode(); }
+        }
+
+        @Override public Set<Map.Entry<UUID, V>> entrySet() { return new EntrySet(); }
+        @Override public Set<UUID> keySet() { return delegate.keySet(); }
+        @Override public Collection<V> values() { return delegate.values(); }
         @Override public int size() { return delegate.size(); }
+        @Override public boolean isEmpty() { return delegate.isEmpty(); }
         @Override public boolean containsKey(Object key) { return delegate.containsKey(key); }
+        @Override public boolean containsValue(Object value) { return delegate.containsValue(value); }
         @Override public V get(Object key) {
             V value = delegate.get(key);
             if (value != null && rejects(level, value)) {
@@ -690,10 +729,18 @@ final class LevelWriteGuards {
         }
         @Override public V remove(Object key) { requireThread(level); return delegate.remove(key); }
         @Override public void clear() { requireThread(level); delegate.clear(); }
+        @Override public boolean equals(Object o) { return o == this || delegate.equals(o); }
+        @Override public int hashCode() { return delegate.hashCode(); }
+        @Override public String toString() { return delegate.toString(); }
 
         @Override public V put(UUID key, V value) {
             requireThread(level);
             return rejects(level, value) ? delegate.get(key) : delegate.put(key, value);
+        }
+
+        @Override public void putAll(Map<? extends UUID, ? extends V> m) {
+            requireThread(level);
+            m.forEach(this::put);
         }
 
         @Override public V computeIfAbsent(UUID key, Function<? super UUID, ? extends V> create) {

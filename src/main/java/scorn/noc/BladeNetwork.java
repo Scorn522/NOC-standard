@@ -149,7 +149,21 @@ final class BladeNetwork {
         }
     }
 
-    record Attack(ResourceLocation dimension, int id, UUID uuid) {
+    static final class Attack {
+        private final ResourceLocation dimension;
+        private final int id;
+        private final UUID uuid;
+
+        Attack(ResourceLocation dimension, int id, UUID uuid) {
+            this.dimension = dimension;
+            this.id = id;
+            this.uuid = uuid;
+        }
+
+        ResourceLocation dimension() { return dimension; }
+        int id() { return id; }
+        UUID uuid() { return uuid; }
+
         void encode(FriendlyByteBuf buffer) {
             buffer.writeResourceLocation(dimension);
             buffer.writeVarInt(id);
@@ -161,11 +175,40 @@ final class BladeNetwork {
         }
     }
 
-    record Removed(ResourceLocation dimension, int id, UUID uuid, String label, String fallbackLabel,
-                   String typeKey, boolean anomalous, java.util.List<UUID> bossUuids) {
+    static final class Removed {
+        private final ResourceLocation dimension;
+        private final int id;
+        private final UUID uuid;
+        private final String label;
+        private final String fallbackLabel;
+        private final String typeKey;
+        private final boolean anomalous;
+        private final java.util.List<UUID> bossUuids;
+
+        Removed(ResourceLocation dimension, int id, UUID uuid, String label, String fallbackLabel,
+                String typeKey, boolean anomalous, java.util.List<UUID> bossUuids) {
+            this.dimension = dimension;
+            this.id = id;
+            this.uuid = uuid;
+            this.label = label;
+            this.fallbackLabel = fallbackLabel;
+            this.typeKey = typeKey;
+            this.anomalous = anomalous;
+            this.bossUuids = bossUuids;
+        }
+
         Removed(ResourceLocation dimension, int id, UUID uuid, String label, String typeKey, boolean anomalous) {
             this(dimension, id, uuid, label, "", typeKey, anomalous, java.util.List.of());
         }
+
+        ResourceLocation dimension() { return dimension; }
+        int id() { return id; }
+        UUID uuid() { return uuid; }
+        String label() { return label; }
+        String fallbackLabel() { return fallbackLabel; }
+        String typeKey() { return typeKey; }
+        boolean anomalous() { return anomalous; }
+        java.util.List<UUID> bossUuids() { return bossUuids; }
 
         void encode(FriendlyByteBuf buffer) {
             buffer.writeResourceLocation(dimension);
@@ -201,7 +244,15 @@ final class BladeNetwork {
         }
     }
 
-    record Sweep(ResourceLocation dimension) {
+    static final class Sweep {
+        private final ResourceLocation dimension;
+
+        Sweep(ResourceLocation dimension) {
+            this.dimension = dimension;
+        }
+
+        ResourceLocation dimension() { return dimension; }
+
         void encode(FriendlyByteBuf buffer) {
             buffer.writeResourceLocation(dimension);
         }
@@ -211,7 +262,15 @@ final class BladeNetwork {
         }
     }
 
-    record ClearDrops(ResourceLocation dimension) {
+    static final class ClearDrops {
+        private final ResourceLocation dimension;
+
+        ClearDrops(ResourceLocation dimension) {
+            this.dimension = dimension;
+        }
+
+        ResourceLocation dimension() { return dimension; }
+
         void encode(FriendlyByteBuf buffer) {
             buffer.writeResourceLocation(dimension);
         }
@@ -221,10 +280,27 @@ final class BladeNetwork {
         }
     }
 
-    record RangeUpdate(double range, double coneReach, boolean zeroHealth, boolean erase) {
+    static final class RangeUpdate {
+        private final double range;
+        private final double coneReach;
+        private final boolean zeroHealth;
+        private final boolean erase;
+
+        RangeUpdate(double range, double coneReach, boolean zeroHealth, boolean erase) {
+            this.range = range;
+            this.coneReach = coneReach;
+            this.zeroHealth = zeroHealth;
+            this.erase = erase;
+        }
+
         RangeUpdate(double range, double coneReach) {
             this(range, coneReach, NocConfig.zeroHealthEnabled(), NocConfig.eraseEnabled());
         }
+
+        double range() { return range; }
+        double coneReach() { return coneReach; }
+        boolean zeroHealth() { return zeroHealth; }
+        boolean erase() { return erase; }
 
         void encode(FriendlyByteBuf buffer) {
             buffer.writeDouble(range);
@@ -239,7 +315,24 @@ final class BladeNetwork {
         }
     }
 
-    record RangeSync(double range, double coneReach, boolean zeroHealth, boolean erase) {
+    static final class RangeSync {
+        private final double range;
+        private final double coneReach;
+        private final boolean zeroHealth;
+        private final boolean erase;
+
+        RangeSync(double range, double coneReach, boolean zeroHealth, boolean erase) {
+            this.range = range;
+            this.coneReach = coneReach;
+            this.zeroHealth = zeroHealth;
+            this.erase = erase;
+        }
+
+        double range() { return range; }
+        double coneReach() { return coneReach; }
+        boolean zeroHealth() { return zeroHealth; }
+        boolean erase() { return erase; }
+
         void encode(FriendlyByteBuf buffer) {
             buffer.writeDouble(range);
             buffer.writeDouble(coneReach);

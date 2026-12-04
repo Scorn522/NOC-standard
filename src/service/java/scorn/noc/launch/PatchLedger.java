@@ -18,7 +18,41 @@ import org.objectweb.asm.tree.MethodNode;
 public final class PatchLedger {
     private static final int MAX_ENTRIES = 512;
 
-    record Entry(String internalName, String lastReason, long beforeHash, long afterHash, int revisions) {}
+    static final class Entry {
+        private final String internalName;
+        private final String lastReason;
+        private final long beforeHash;
+        private final long afterHash;
+        private final int revisions;
+
+        Entry(String internalName, String lastReason, long beforeHash, long afterHash, int revisions) {
+            this.internalName = internalName;
+            this.lastReason = lastReason;
+            this.beforeHash = beforeHash;
+            this.afterHash = afterHash;
+            this.revisions = revisions;
+        }
+
+        String internalName() { return internalName; }
+        String lastReason() { return lastReason; }
+        long beforeHash() { return beforeHash; }
+        long afterHash() { return afterHash; }
+        int revisions() { return revisions; }
+
+        @Override
+        public boolean equals(Object o) {
+            return this == o || (o instanceof Entry other
+                    && java.util.Objects.equals(internalName, other.internalName)
+                    && java.util.Objects.equals(lastReason, other.lastReason)
+                    && beforeHash == other.beforeHash && afterHash == other.afterHash
+                    && revisions == other.revisions);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(internalName, lastReason, beforeHash, afterHash, revisions);
+        }
+    }
 
     private static final ConcurrentHashMap<String, Entry> ENTRIES = new ConcurrentHashMap<>();
     private static final AtomicInteger APPLIED_COUNT = new AtomicInteger();

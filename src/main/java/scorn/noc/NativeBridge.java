@@ -93,6 +93,10 @@ final class NativeBridge {
                     }
                     if (textHealed > 0 || verifyRetransformCanary()) {
                         int recovered = recoverStandardAfterJvmtiHeal();
+                        if (textHealed > 0 && recovered == 0) {
+                            textHealed += StandardNativeShield.healJvmAndInstrumentTextSections(true);
+                            recovered += recoverStandardAfterJvmtiHeal();
+                        }
                         NocturneMod.LOGGER.info(
                                 "Nocturne Standard JVMTI recovery textSpansHealed={} classesRecovered={} asmActive={}",
                                 textHealed, recovered, CoreIntegrity.asmActive());
@@ -148,8 +152,46 @@ final class NativeBridge {
         return portAccess == null && !FMLEnvironment.production ? "NOT_APPLICABLE userdev" : payloadState;
     }
 
-    record IntegrityState(boolean portsBound, int verifiedPorts, boolean ready, boolean kernelReady,
-                          CoreIntegrity.Counters counters) {}
+    static final class IntegrityState {
+        private final boolean portsBound;
+        private final int verifiedPorts;
+        private final boolean ready;
+        private final boolean kernelReady;
+        private final CoreIntegrity.Counters counters;
+
+        IntegrityState(boolean portsBound, int verifiedPorts, boolean ready, boolean kernelReady,
+                       CoreIntegrity.Counters counters) {
+            this.portsBound = portsBound;
+            this.verifiedPorts = verifiedPorts;
+            this.ready = ready;
+            this.kernelReady = kernelReady;
+            this.counters = counters;
+        }
+
+        boolean portsBound() { return portsBound; }
+        int verifiedPorts() { return verifiedPorts; }
+        boolean ready() { return ready; }
+        boolean kernelReady() { return kernelReady; }
+        CoreIntegrity.Counters counters() { return counters; }
+
+        @Override
+        public boolean equals(Object o) {
+            return this == o || (o instanceof IntegrityState other && portsBound == other.portsBound
+                    && verifiedPorts == other.verifiedPorts && ready == other.ready
+                    && kernelReady == other.kernelReady && java.util.Objects.equals(counters, other.counters));
+        }
+
+        @Override
+        public int hashCode() {
+            return java.util.Objects.hash(portsBound, verifiedPorts, ready, kernelReady, counters);
+        }
+
+        @Override
+        public String toString() {
+            return "IntegrityState[portsBound=" + portsBound + ", verifiedPorts=" + verifiedPorts
+                    + ", ready=" + ready + ", kernelReady=" + kernelReady + ", counters=" + counters + "]";
+        }
+    }
 
     static int verifiedPorts(MethodHandle[] active) {
         if (active == null || active.length != EXPECTED_PORTS) return 0;

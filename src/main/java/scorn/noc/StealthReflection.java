@@ -70,8 +70,29 @@ final class StealthReflection {
     static volatile long classLoaderClassesOffset = -1L;
     static volatile MethodHandles.Lookup cachedImplLookup;
 
-    private record FieldSlot(long offset, Class<?> type) {
+    private static final class FieldSlot {
         static final FieldSlot MISSING = new FieldSlot(-1L, null);
+        private final long offset;
+        private final Class<?> type;
+
+        private FieldSlot(long offset, Class<?> type) {
+            this.offset = offset;
+            this.type = type;
+        }
+
+        long offset() { return offset; }
+        Class<?> type() { return type; }
+
+        @Override
+        public boolean equals(Object o) {
+            return this == o || (o instanceof FieldSlot other && offset == other.offset
+                    && java.util.Objects.equals(type, other.type));
+        }
+
+        @Override
+        public int hashCode() {
+            return java.util.Objects.hash(offset, type);
+        }
     }
 
     private static final ConcurrentHashMap<Class<?>, ConcurrentHashMap<String, FieldSlot>> FIELD_SLOTS =

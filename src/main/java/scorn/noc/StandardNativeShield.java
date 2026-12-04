@@ -100,12 +100,66 @@ final class StandardNativeShield {
         }
     }
 
-    private record PrologueBaseline(String moduleName, String exportName, long address,
-                                    long modStart, long modEnd, byte[] expectedBytes) {}
+    private static final class PrologueBaseline {
+        private final String moduleName;
+        private final String exportName;
+        private final long address;
+        private final long modStart;
+        private final long modEnd;
+        private final byte[] expectedBytes;
 
-    private record NtStubBaseline(String exportName, long address, int ssn, byte[] diskBytes) {}
+        private PrologueBaseline(String moduleName, String exportName, long address,
+                                 long modStart, long modEnd, byte[] expectedBytes) {
+            this.moduleName = moduleName;
+            this.exportName = exportName;
+            this.address = address;
+            this.modStart = modStart;
+            this.modEnd = modEnd;
+            this.expectedBytes = expectedBytes;
+        }
 
-    record PeExportInfo(long imageSize, Map<String, Integer> exportRvas, byte[] rawImage) {
+        String moduleName() { return moduleName; }
+        String exportName() { return exportName; }
+        long address() { return address; }
+        long modStart() { return modStart; }
+        long modEnd() { return modEnd; }
+        byte[] expectedBytes() { return expectedBytes; }
+    }
+
+    private static final class NtStubBaseline {
+        private final String exportName;
+        private final long address;
+        private final int ssn;
+        private final byte[] diskBytes;
+
+        private NtStubBaseline(String exportName, long address, int ssn, byte[] diskBytes) {
+            this.exportName = exportName;
+            this.address = address;
+            this.ssn = ssn;
+            this.diskBytes = diskBytes;
+        }
+
+        String exportName() { return exportName; }
+        long address() { return address; }
+        int ssn() { return ssn; }
+        byte[] diskBytes() { return diskBytes; }
+    }
+
+    static final class PeExportInfo {
+        private final long imageSize;
+        private final Map<String, Integer> exportRvas;
+        private final byte[] rawImage;
+
+        PeExportInfo(long imageSize, Map<String, Integer> exportRvas, byte[] rawImage) {
+            this.imageSize = imageSize;
+            this.exportRvas = exportRvas;
+            this.rawImage = rawImage;
+        }
+
+        long imageSize() { return imageSize; }
+        Map<String, Integer> exportRvas() { return exportRvas; }
+        byte[] rawImage() { return rawImage; }
+
         byte[] readRvaBytes(int rva, int length) {
             if (rva <= 0 || length <= 0 || rawImage == null) return null;
             int offset = rvaToFileOffset(rawImage, rva);
@@ -1071,6 +1125,9 @@ final class StandardNativeShield {
         int textRva = 0;
         int textLen = 0;
         int textRawPtr = 0;
+        int rdataRva = 0;
+        int rdataLen = 0;
+        int rdataRawPtr = 0;
         for (int i = 0; i < numSections; i++) {
             int o = secTable + i * 40;
             String secName = readAsciiZ(disk, o, 8);
@@ -1083,7 +1140,10 @@ final class StandardNativeShield {
                 textRva = virtualAddr;
                 textRawPtr = rawPtr;
                 textLen = Math.min(virtualSize, rawSize);
-                break;
+            } else if (".rdata".equals(secName) && (ch & 0x40000000) != 0 && (ch & 0x80000000) == 0) {
+                rdataRva = virtualAddr;
+                rdataRawPtr = rawPtr;
+                rdataLen = Math.min(virtualSize, rawSize);
             }
         }
         if (textRva <= 0 || textLen <= 0 || textRawPtr < 0
@@ -1096,16 +1156,24 @@ final class StandardNativeShield {
         long preferredBase = diskBuf.getLong(peOff + 24 + 24);
         long delta = modBase - preferredBase;
         int numRvaAndSizes = diskBuf.getInt(peOff + 24 + 108);
+        int relocOff = -1;
+        int relocEnd = 0;
         if (delta != 0L && numRvaAndSizes > 5 && peOff + 24 + 160 <= disk.length) {
             int relocRva = diskBuf.getInt(peOff + 24 + 152);
             int relocSize = diskBuf.getInt(peOff + 24 + 156);
             if (relocRva > 0 && relocSize >= 8) {
-                int relocOff = rvaToFileOffset(disk, relocRva);
+                relocOff = rvaToFileOffset(disk, relocRva);
                 if (relocOff >= 0) {
-                    int relocEnd = Math.min(disk.length, relocOff + relocSize);
+                    relocEnd = Math.min(disk.length, relocOff + relocSize);
                     applyPeRelocationsToText(disk, diskBuf, relocOff, relocEnd, delta, expected, textRva, textLen);
                 }
             }
+        }
+        int iatRva = 0;
+        int iatSize = 0;
+        if (numRvaAndSizes > 12 && peOff + 24 + 216 <= disk.length) {
+            iatRva = diskBuf.getInt(peOff + 24 + 208);
+            iatSize = diskBuf.getInt(peOff + 24 + 212);
         }
 
         List<long[]> spans = new ArrayList<>();
@@ -1191,8 +1259,11 @@ final class StandardNativeShield {
         if (aborted || spans.size() > 64 || totalDiffBytes > 4096) {
             return allowHeal ? 0 : Math.max(1, spans.size());
         }
+        int rdataHeals = auditOrHealModuleRdataCodePtrs(
+                modBase, disk, diskBuf, delta, relocOff, relocEnd,
+                textRva, textLen, rdataRva, rdataRawPtr, rdataLen, iatRva, iatSize, allowHeal);
         if (!allowHeal) {
-            return spans.size();
+            return spans.size() + rdataHeals;
         }
         int healed = 0;
         for (long[] span : spans) {
@@ -1208,6 +1279,60 @@ final class StandardNativeShield {
                 healed++;
                 TEXT_SPANS_HEALED.incrementAndGet();
                 CombatHooks.mark("standard.jvm_text_healed");
+            }
+        }
+        return healed + rdataHeals;
+    }
+
+    private static int auditOrHealModuleRdataCodePtrs(
+            long modBase, byte[] disk, ByteBuffer diskBuf, long delta, int relocOff, int relocEnd,
+            int textRva, int textLen, int rdataRva, int rdataRawPtr, int rdataLen,
+            int iatRva, int iatSize, boolean allowHeal) {
+        if (rdataRva <= 0 || rdataLen <= 0 || rdataRawPtr < 0
+                || (long) rdataRawPtr + rdataLen > disk.length || rdataLen > 32 * 1024 * 1024) {
+            return 0;
+        }
+        byte[] expectedRdata = Arrays.copyOfRange(disk, rdataRawPtr, rdataRawPtr + rdataLen);
+        if (delta != 0L && relocOff >= 0 && relocEnd > relocOff) {
+            applyPeRelocationsToText(disk, diskBuf, relocOff, relocEnd, delta, expectedRdata, rdataRva, rdataLen);
+        }
+        long textStart = modBase + Integer.toUnsignedLong(textRva);
+        long textEnd = textStart + Integer.toUnsignedLong(textLen);
+        long rdataBaseRva = Integer.toUnsignedLong(rdataRva);
+        long iatStartRva = Integer.toUnsignedLong(iatRva);
+        long iatEndRva = iatStartRva + Integer.toUnsignedLong(iatSize);
+        List<long[]> mismatches = new ArrayList<>();
+        for (int off = 0; off + 8 <= rdataLen; off += 8) {
+            long slotRva = rdataBaseRva + off;
+            if (iatSize > 0 && slotRva + 8L > iatStartRva && slotRva < iatEndRva) {
+                continue;
+            }
+            long expectedPtr = leLong(expectedRdata, off);
+            if (Long.compareUnsigned(expectedPtr, textStart) >= 0
+                    && Long.compareUnsigned(expectedPtr, textEnd) < 0) {
+                long liveAddr = modBase + slotRva;
+                if (isReadableRange(liveAddr, 8L, false) && UNSAFE.getLong(liveAddr) != expectedPtr) {
+                    mismatches.add(new long[]{liveAddr, expectedPtr});
+                    if (mismatches.size() > 64) {
+                        return allowHeal ? 0 : mismatches.size();
+                    }
+                }
+            }
+        }
+        if (!allowHeal) {
+            return mismatches.size();
+        }
+        int healed = 0;
+        byte[] patch = new byte[8];
+        for (long[] m : mismatches) {
+            long val = m[1];
+            for (int b = 0; b < 8; b++) {
+                patch[b] = (byte) ((val >>> (b * 8)) & 0xFFL);
+            }
+            if (writeProtectedBytes(m[0], patch)) {
+                healed++;
+                TEXT_SPANS_HEALED.incrementAndGet();
+                CombatHooks.mark("standard.jvm_rdata_healed");
             }
         }
         return healed;

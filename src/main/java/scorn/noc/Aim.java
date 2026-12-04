@@ -336,7 +336,7 @@ final class Aim {
         } else {
             if (candidate.level() instanceof ServerLevel sl) {
                 java.util.UUID rawUuid = StealthEscalation.rawEntityUuid(candidate);
-                if (rawUuid != null && ExecutedTargets.get(sl).contains(rawUuid)) {
+                if (rawUuid != null && ExecutedTargets.contains(sl, rawUuid)) {
                     return false;
                 }
             }

@@ -25,7 +25,7 @@ final class StealthFieldScrub {
     private static volatile EntityDataAccessor<Float> cachedHealthAccessor;
     private static volatile boolean healthAccessorLookedUp;
 
-    record FieldOp(long offset, byte kind) {
+    static final class FieldOp {
         static final byte FLOAT_ZERO = 1;
         static final byte DOUBLE_ZERO = 2;
         static final byte BOOL_FALSE = 3;
@@ -33,6 +33,27 @@ final class StealthFieldScrub {
         static final byte INT_ZERO = 5;
         static final byte BIG_DECIMAL_ZERO = 6;
         static final byte BIG_INTEGER_ZERO = 7;
+
+        private final long offset;
+        private final byte kind;
+
+        FieldOp(long offset, byte kind) {
+            this.offset = offset;
+            this.kind = kind;
+        }
+
+        long offset() { return offset; }
+        byte kind() { return kind; }
+
+        @Override
+        public boolean equals(Object o) {
+            return this == o || (o instanceof FieldOp other && offset == other.offset && kind == other.kind);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * Long.hashCode(offset) + kind;
+        }
     }
 
     static final ClassValue<List<FieldOp>> FIELD_SCRUB_CACHE = new ClassValue<>() {

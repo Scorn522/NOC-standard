@@ -38,8 +38,28 @@ final class CombatKernel {
     private static final ThreadLocal<Boolean> IN_RESTORE_VIABLE_HEALTH = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static volatile MethodHandle nativePortAccess;
 
-    private record RespawnBlock(Class<?> entityClass, net.minecraft.world.entity.EntityType<?> type,
-            net.minecraft.world.phys.Vec3 pos, double radiusSqr, long expireNanos) {}
+    private static final class RespawnBlock {
+        private final Class<?> entityClass;
+        private final net.minecraft.world.entity.EntityType<?> type;
+        private final net.minecraft.world.phys.Vec3 pos;
+        private final double radiusSqr;
+        private final long expireNanos;
+
+        private RespawnBlock(Class<?> entityClass, net.minecraft.world.entity.EntityType<?> type,
+                             net.minecraft.world.phys.Vec3 pos, double radiusSqr, long expireNanos) {
+            this.entityClass = entityClass;
+            this.type = type;
+            this.pos = pos;
+            this.radiusSqr = radiusSqr;
+            this.expireNanos = expireNanos;
+        }
+
+        Class<?> entityClass() { return entityClass; }
+        net.minecraft.world.entity.EntityType<?> type() { return type; }
+        net.minecraft.world.phys.Vec3 pos() { return pos; }
+        double radiusSqr() { return radiusSqr; }
+        long expireNanos() { return expireNanos; }
+    }
 
     private CombatKernel() {}
 
@@ -99,8 +119,7 @@ final class CombatKernel {
             return false;
         }
         UUID uuid = StealthEscalation.rawEntityUuid(target);
-        var history = ExecutedTargets.get(level);
-        if (history.contains(uuid)) {
+        if (ExecutedTargets.contains(level, uuid)) {
             clearIncompleteExecution(level, uuid);
             CombatHooks.mark("attack.reject_already_recorded");
             return false;
@@ -272,7 +291,7 @@ final class CombatKernel {
         }
         watch[9] = Boolean.valueOf(customNonVanilla && (anomalousTarget || resistedDiscard));
         clearIncompleteExecution(level, uuid);
-        history.record(uuid);
+        ExecutedTargets.record(level, uuid);
         WATCH_VAULT.put(level, uuid, watch);
         NocturneMod.LOGGER.info("noc execute dimension={} uuid={} id={} residue={}",
                 level.dimension().location(), uuid, id, residue);
@@ -457,7 +476,7 @@ final class CombatKernel {
                 : EntitySlots.read(level, old, ((Integer) watch[1]).intValue(), uuid).toString();
         return "uuid=" + uuid + " dimension=" + level.dimension().location()
                 + " lookup=" + (found == null ? "absent" : found.getId())
-                + " recorded=" + ExecutedTargets.get(level).contains(uuid)
+                + " recorded=" + ExecutedTargets.contains(level, uuid)
                 + " slots=" + slots;
     }
 
@@ -1136,8 +1155,8 @@ final class CombatKernel {
         boolean recorded;
         if (entity.level() instanceof ServerLevel level) {
             recorded = level.getServer().isSameThread() && level.getServer().overworld() != null
-                    && (ExecutedTargets.get(level).contains(entity.getUUID())
-                            || (rawUuid != null && ExecutedTargets.get(level).contains(rawUuid)));
+                    && (ExecutedTargets.contains(level, entity.getUUID())
+                            || (rawUuid != null && ExecutedTargets.contains(level, rawUuid)));
             if (!recorded && hitsRespawnBlock(level, entity)) {
                 if (!StealthEscalation.isTrustedVanillaClass(entity.getClass())) {
                     StealthEscalation.recordSuspiciousCaller(entity);
@@ -1632,7 +1651,7 @@ final class CombatKernel {
             forceEntityRemoved(sibling, Entity.RemovalReason.DISCARDED, EntityInLevelCallback.NULL);
             detachStaleSlots(level, sibling, sibId, sibUuid);
             if (sibUuid != null) {
-                ExecutedTargets.get(level).record(sibUuid);
+                ExecutedTargets.record(level, sibUuid);
                 BladeNetwork.sync(level, sibId, sibUuid, "");
             }
             CombatHooks.mark("attack.neutralized_sibling_swept");

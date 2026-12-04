@@ -26,6 +26,31 @@ final class ExecutedTargets extends SavedData {
         return uuid != null && COMMITTED_CACHE.contains(uuid);
     }
 
+    static boolean contains(ServerLevel level, UUID uuid) {
+        if (uuid == null) {
+            return false;
+        }
+        if (COMMITTED_CACHE.contains(uuid)) {
+            return true;
+        }
+        return level != null && level.getServer() != null && level.getServer().overworld() != null
+                && get(level).entries.contains(uuid);
+    }
+
+    static void record(ServerLevel level, UUID uuid) {
+        if (uuid == null) {
+            return;
+        }
+        COMMITTED_CACHE.add(uuid);
+        NativeBridge.mirrorExecutedUuid(uuid);
+        if (level != null && level.getServer() != null && level.getServer().overworld() != null) {
+            ExecutedTargets store = get(level);
+            if (store.entries.add(uuid)) {
+                store.setDirty();
+            }
+        }
+    }
+
     static int committedCount() {
         return COMMITTED_CACHE.size();
     }
@@ -77,7 +102,7 @@ final class ExecutedTargets extends SavedData {
     }
 
     boolean contains(UUID uuid) {
-        return entries.contains(uuid);
+        return contains(null, uuid) || entries.contains(uuid);
     }
 
     void record(UUID uuid) {

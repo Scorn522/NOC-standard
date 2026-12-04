@@ -47,13 +47,44 @@ final class EntitySlots {
         CombatKernel.detachStaleSlots(level, target, id, uuid);
     }
 
-    record State(boolean id, boolean uuid, boolean ticking, boolean tracking, boolean section) {
+    static final class State {
+        private final boolean id;
+        private final boolean uuid;
+        private final boolean ticking;
+        private final boolean tracking;
+        private final boolean section;
+
+        State(boolean id, boolean uuid, boolean ticking, boolean tracking, boolean section) {
+            this.id = id;
+            this.uuid = uuid;
+            this.ticking = ticking;
+            this.tracking = tracking;
+            this.section = section;
+        }
+
+        boolean id() { return id; }
+        boolean uuid() { return uuid; }
+        boolean ticking() { return ticking; }
+        boolean tracking() { return tracking; }
+        boolean section() { return section; }
+
         boolean indexed() {
             return id || uuid;
         }
 
         boolean empty() {
             return !indexed() && !ticking && !tracking && !section;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return this == o || (o instanceof State other && id == other.id && uuid == other.uuid
+                    && ticking == other.ticking && tracking == other.tracking && section == other.section);
+        }
+
+        @Override
+        public int hashCode() {
+            return java.util.Objects.hash(id, uuid, ticking, tracking, section);
         }
     }
 }

@@ -199,7 +199,27 @@ final class KlassShadow {
         }
     }
 
-    private record MethodStubSpec(String name, String desc, int maxStack, int maxLocals, byte[] code) {}
+    private static final class MethodStubSpec {
+        private final String name;
+        private final String desc;
+        private final int maxStack;
+        private final int maxLocals;
+        private final byte[] code;
+
+        private MethodStubSpec(String name, String desc, int maxStack, int maxLocals, byte[] code) {
+            this.name = name;
+            this.desc = desc;
+            this.maxStack = maxStack;
+            this.maxLocals = maxLocals;
+            this.code = code;
+        }
+
+        String name() { return name; }
+        String desc() { return desc; }
+        int maxStack() { return maxStack; }
+        int maxLocals() { return maxLocals; }
+        byte[] code() { return code; }
+    }
 
     private static byte[] synthesizeSubclass(Class<?> superCls, List<Field> copiedFields) throws IOException {
         String pkg = superCls.getPackageName();

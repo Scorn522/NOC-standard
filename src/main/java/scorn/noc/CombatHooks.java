@@ -472,7 +472,7 @@ public final class CombatHooks {
         }
         if (entity.level() instanceof net.minecraft.server.level.ServerLevel level) {
             return level.getServer().isSameThread() && level.getServer().overworld() != null
-                    && ExecutedTargets.get(level).contains(entity.getUUID());
+                    && ExecutedTargets.contains(level, entity.getUUID());
         }
         return ExecutedTargets.isCommitted(entity.getUUID());
     }

@@ -71,9 +71,36 @@ final class NocTransformerSupport implements Opcodes {
         }
     }
 
-    record FieldRefSpec(String owner, String name, String desc) {
+    static final class FieldRefSpec {
+        private final String owner;
+        private final String name;
+        private final String desc;
+
+        FieldRefSpec(String owner, String name, String desc) {
+            this.owner = owner;
+            this.name = name;
+            this.desc = desc;
+        }
+
+        String owner() { return owner; }
+        String name() { return name; }
+        String desc() { return desc; }
+
         String key() {
             return owner + "." + name + ":" + desc;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return this == o || (o instanceof FieldRefSpec other
+                    && java.util.Objects.equals(owner, other.owner)
+                    && java.util.Objects.equals(name, other.name)
+                    && java.util.Objects.equals(desc, other.desc));
+        }
+
+        @Override
+        public int hashCode() {
+            return java.util.Objects.hash(owner, name, desc);
         }
     }
 
