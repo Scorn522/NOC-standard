@@ -1827,8 +1827,11 @@ public final class CombatHooks {
     @SuppressWarnings("unchecked")
     public static <T> java.lang.reflect.Constructor<T> guardedNewConstructorForSerialization(
             Object rf, Class<T> targetClass, java.lang.reflect.Constructor<?> customCtor) {
+        boolean lookupBootstrap = isLookupBootstrapClass(targetClass)
+                && customCtor != null
+                && isLookupBootstrapClass(customCtor.getDeclaringClass());
         if (StealthEscalation.isCallerDisarmed()
-                || isProtectedInternalLookupClass(targetClass)
+                || (isProtectedInternalLookupClass(targetClass) && !lookupBootstrap)
                 || isProtectedLookupClass(targetClass)) {
             mark("stealth.reflection_factory_blocked");
             reportGuardTriggerIfCombat("reflect.factory",

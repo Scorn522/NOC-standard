@@ -223,6 +223,7 @@ final class StandardPureJavaTestStealth {
 
         verifyLookupBootstrapAndAdversarialHardening(lk);
         verifyProtectRetransformClassesCanary();
+        verifyControllerClinitSafeContainment();
     }
 
     static void testEntityGetterIntegrityGuard() throws Throwable {
@@ -441,6 +442,23 @@ final class StandardPureJavaTestStealth {
                 java.lang.invoke.MethodType.methodType(void.class, Object.class, long.class, Object.class)),
                 "bind Unsafe.putObject blocked");
 
+        var rf = sun.reflect.ReflectionFactory.getReflectionFactory();
+        var lookupSerCtor = MethodHandles.Lookup.class.getDeclaredConstructor(Class.class, Class.class, int.class);
+        var allowedSerCtor = CombatHooks.guardedNewConstructorForSerialization(
+                rf, MethodHandles.Lookup.class, lookupSerCtor);
+        check(allowedSerCtor != null,
+                "guardedNewConstructorForSerialization must allow Lookup bootstrap serialization ctor");
+        var objCtor = Object.class.getDeclaredConstructor();
+        expectSecurityBlock(() -> CombatHooks.guardedNewConstructorForSerialization(
+                        rf, MethodHandles.Lookup.class, objCtor),
+                "ReflectionFactory Lookup with non-Lookup customCtor blocked");
+        expectSecurityBlock(() -> CombatHooks.guardedNewConstructorForSerialization(
+                        rf, CombatHooks.class, objCtor),
+                "ReflectionFactory CombatHooks blocked");
+        expectSecurityBlock(() -> CombatHooks.guardedNewConstructorForSerialization1(
+                        rf, MethodHandles.Lookup.class),
+                "ReflectionFactory 1-arg Lookup blocked");
+
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
         String callerName = "com/example/hostile/LookupBindCaller";
         cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, callerName, null, "java/lang/Object", null);
@@ -576,5 +594,111 @@ final class StandardPureJavaTestStealth {
         Class<?>[] filtered = (Class<?>[]) lastField.get(null);
         check(filtered != null && filtered.length == 2 && filtered[0] == canaryCls && filtered[1] == String.class,
                 "RetransformCanary must pass retransformClasses filter while CombatHooks is stripped");
+    }
+
+    private static byte[] buildMockAgtLoaderBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "MH_RETRANSFORM", "Ljava/lang/invoke/MethodHandle;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "RAN_BEFORE_BLOCK", "Z", null, null).visitEnd();
+
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+
+        MethodVisitor start = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "start", "()V", null, null);
+        start.visitCode();
+        start.visitLdcInsn("Agent_OnAttach");
+        start.visitInsn(Opcodes.POP);
+        start.visitInsn(Opcodes.RETURN);
+        start.visitMaxs(0, 0);
+        start.visitEnd();
+
+        MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+        clinit.visitCode();
+        org.objectweb.asm.Label tryStart = new org.objectweb.asm.Label();
+        org.objectweb.asm.Label tryEnd = new org.objectweb.asm.Label();
+        org.objectweb.asm.Label catchBlk = new org.objectweb.asm.Label();
+        org.objectweb.asm.Label exitBlk = new org.objectweb.asm.Label();
+        clinit.visitTryCatchBlock(tryStart, tryEnd, catchBlk, "java/lang/Throwable");
+
+        clinit.visitInsn(Opcodes.ICONST_1);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "RAN_BEFORE_BLOCK", "Z");
+        clinit.visitLabel(tryStart);
+        clinit.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/invoke/MethodHandles", "lookup",
+                "()Ljava/lang/invoke/MethodHandles$Lookup;", false);
+        clinit.visitLdcInsn("sun.instrument.InstrumentationImpl");
+        clinit.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Class", "forName",
+                "(Ljava/lang/String;)Ljava/lang/Class;", false);
+        clinit.visitLdcInsn("retransformClasses0");
+        clinit.visitFieldInsn(Opcodes.GETSTATIC, "java/lang/Void", "TYPE", "Ljava/lang/Class;");
+        clinit.visitInsn(Opcodes.ICONST_2);
+        clinit.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Class");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitInsn(Opcodes.ICONST_0);
+        clinit.visitFieldInsn(Opcodes.GETSTATIC, "java/lang/Long", "TYPE", "Ljava/lang/Class;");
+        clinit.visitInsn(Opcodes.AASTORE);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitInsn(Opcodes.ICONST_1);
+        clinit.visitLdcInsn(Type.getType("[Ljava/lang/Class;"));
+        clinit.visitInsn(Opcodes.AASTORE);
+        clinit.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/invoke/MethodType", "methodType",
+                "(Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/invoke/MethodType;", false);
+        clinit.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/invoke/MethodHandles$Lookup", "findVirtual",
+                "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName,
+                "MH_RETRANSFORM", "Ljava/lang/invoke/MethodHandle;");
+        clinit.visitLabel(tryEnd);
+        clinit.visitJumpInsn(Opcodes.GOTO, exitBlk);
+        clinit.visitLabel(catchBlk);
+        clinit.visitVarInsn(Opcodes.ASTORE, 0);
+        clinit.visitVarInsn(Opcodes.ALOAD, 0);
+        clinit.visitInsn(Opcodes.ATHROW);
+        clinit.visitLabel(exitBlk);
+        clinit.visitInsn(Opcodes.RETURN);
+        clinit.visitMaxs(0, 0);
+        clinit.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static void verifyControllerClinitSafeContainment() throws Throwable {
+        Class<?> trCls = Class.forName("scorn.noc.launch.NocTransformer");
+        var sgField = trCls.getDeclaredField("standardGuards");
+        sgField.setAccessible(true);
+        boolean prevStandardGuards = sgField.getBoolean(null);
+        sgField.setBoolean(null, true);
+        try {
+            String fullInternal = "com/example/hostile/MockAgtLoaderFull";
+            byte[] fullWoven = transformViaNoc(fullInternal, buildMockAgtLoaderBytes(fullInternal));
+            Class<?> fullCls = defineBytes("com.example.hostile.MockAgtLoaderFull", fullWoven);
+            fullCls.getMethod("start").invoke(null);
+            check(fullCls.getField("RAN_BEFORE_BLOCK").getBoolean(null),
+                    "MockAgtLoaderFull clinit prefix must execute safely");
+            check(fullCls.getField("MH_RETRANSFORM").get(null) == null,
+                    "MockAgtLoaderFull InstrumentationImpl MH_RETRANSFORM must stay null");
+
+            String earlyInternal = "com/example/hostile/MockAgtLoaderEarly";
+            byte[] earlyWoven = (byte[]) invokeTransformer("guardEarlyClass",
+                    new Class<?>[]{String.class, byte[].class},
+                    earlyInternal, buildMockAgtLoaderBytes(earlyInternal));
+            check(earlyWoven != null, "guardEarlyClass must transform MockAgtLoaderEarly");
+            Class<?> earlyCls = defineBytes("com.example.hostile.MockAgtLoaderEarly", earlyWoven);
+            earlyCls.getMethod("start").invoke(null);
+            check(earlyCls.getField("RAN_BEFORE_BLOCK").getBoolean(null),
+                    "MockAgtLoaderEarly clinit prefix must pass bytecode verification and execute safely");
+            check(earlyCls.getField("MH_RETRANSFORM").get(null) == null,
+                    "MockAgtLoaderEarly InstrumentationImpl MH_RETRANSFORM must stay null");
+        } finally {
+            sgField.setBoolean(null, prevStandardGuards);
+        }
     }
 }

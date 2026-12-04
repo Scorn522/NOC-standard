@@ -14,6 +14,7 @@ import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
+import org.objectweb.asm.tree.FrameNode;
 import org.objectweb.asm.tree.IincInsnNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
@@ -25,6 +26,7 @@ import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.MultiANewArrayInsnNode;
+import org.objectweb.asm.tree.TryCatchBlockNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 import org.slf4j.Logger;
@@ -1333,6 +1335,10 @@ final class NocTransformerGuards implements Opcodes {
             for (MethodNode m : node.methods) {
                 if (toStub.contains(m)) {
                     modified |= stubMethodDefaultReturn(m);
+                } else if ("<clinit>".equals(m.name)
+                        && (m.access & (ACC_ABSTRACT | ACC_NATIVE)) == 0
+                        && (isInstrumentationMethod(m, isCft, flaggedFields) || isTamperMethod(node, m))) {
+                    modified |= wrapClinitCatchThrowable(m);
                 }
             }
             if (modified) {
@@ -1387,6 +1393,47 @@ final class NocTransformerGuards implements Opcodes {
             LOGGER.info("Nocturne dynamic loader guard wrapped class={}", node.name);
         }
         return wrapped || tamperModified;
+    }
+
+    private static boolean wrapClinitCatchThrowable(MethodNode clinit) {
+        if (clinit == null || clinit.instructions == null || clinit.instructions.size() == 0) {
+            return false;
+        }
+        if (clinit.tryCatchBlocks != null) {
+            for (TryCatchBlockNode tcb : clinit.tryCatchBlocks) {
+                if (!"java/lang/Throwable".equals(tcb.type) || tcb.handler == null) {
+                    continue;
+                }
+                AbstractInsnNode first = tcb.handler.getNext();
+                while (first != null && first.getOpcode() < 0) {
+                    first = first.getNext();
+                }
+                if (first != null && first.getOpcode() == POP) {
+                    AbstractInsnNode second = first.getNext();
+                    while (second != null && second.getOpcode() < 0) {
+                        second = second.getNext();
+                    }
+                    if (second != null && second.getOpcode() == RETURN) {
+                        return false;
+                    }
+                }
+            }
+        }
+        LabelNode tryStart = new LabelNode();
+        LabelNode tryEnd = new LabelNode();
+        LabelNode catchHandler = new LabelNode();
+        clinit.instructions.insert(tryStart);
+        NocTransformerSupport.append(clinit.instructions,
+                tryEnd,
+                catchHandler,
+                new FrameNode(F_FULL, 0, new Object[0], 1, new Object[]{"java/lang/Throwable"}),
+                new InsnNode(POP),
+                new InsnNode(RETURN));
+        if (clinit.tryCatchBlocks == null) {
+            clinit.tryCatchBlocks = new ArrayList<>();
+        }
+        clinit.tryCatchBlocks.add(new TryCatchBlockNode(tryStart, tryEnd, catchHandler, "java/lang/Throwable"));
+        return true;
     }
 
     private static boolean stubMethodDefaultReturn(MethodNode m) {
