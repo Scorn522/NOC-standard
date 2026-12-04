@@ -324,12 +324,47 @@ final class Aim {
                 || candidate instanceof ItemEntity || candidate instanceof ExperienceOrb) {
             return false;
         }
-        boolean trustedOrPlayer = candidate instanceof Player
-                || StealthEscalation.isTrustedVanillaClass(candidate.getClass());
-        if (candidate.removalReason != null || CombatHooks.isRetired(candidate)
-                || (trustedOrPlayer && candidate.isRemoved())) {
+        if (CombatHooks.isRetired(candidate)) {
             return false;
         }
+        boolean trustedOrPlayer = candidate instanceof Player
+                || StealthEscalation.isTrustedVanillaClass(candidate.getClass());
+        if (trustedOrPlayer) {
+            if (candidate.removalReason != null || candidate.isRemoved()) {
+                return false;
+            }
+        } else {
+            if (candidate.level() instanceof ServerLevel sl) {
+                java.util.UUID rawUuid = StealthEscalation.rawEntityUuid(candidate);
+                if (rawUuid != null && ExecutedTargets.get(sl).contains(rawUuid)) {
+                    return false;
+                }
+            }
+            if (candidate.removalReason != null && !isStillIndexedInLevel(candidate)) {
+                return false;
+            }
+        }
         return actor == null || candidate.getRootVehicle() != actor.getRootVehicle();
+    }
+
+    private static boolean isStillIndexedInLevel(Entity candidate) {
+        if (candidate == null) return false;
+        var level = candidate.level();
+        if (level instanceof ServerLevel sl) {
+            int rawId = StealthEscalation.rawEntityId(candidate);
+            java.util.UUID rawUuid = StealthEscalation.rawEntityUuid(candidate);
+            return sl.getEntity(rawId) == candidate
+                    || (rawUuid != null && sl.getEntity(rawUuid) == candidate)
+                    || !EntitySlots.read(sl, candidate, rawId, rawUuid).empty();
+        }
+        if (level != null && level.isClientSide()) {
+            int rawId = StealthEscalation.rawEntityId(candidate);
+            if (level.getEntity(rawId) == candidate) {
+                return true;
+            }
+            return candidate.levelCallback != null
+                    && candidate.levelCallback != net.minecraft.world.level.entity.EntityInLevelCallback.NULL;
+        }
+        return false;
     }
 }

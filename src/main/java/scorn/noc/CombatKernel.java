@@ -35,6 +35,7 @@ final class CombatKernel {
     private static final Map<ServerLevel, java.util.List<RespawnBlock>> RESPAWN_BLOCKS = new java.util.WeakHashMap<>();
     private static final Map<ServerLevel, Long> LAST_MAINTAINED_TICK = new HashMap<>();
     private static final Map<ServerLevel, Integer> LAST_SWEEP_DISARM_EPOCH = new java.util.WeakHashMap<>();
+    private static final ThreadLocal<Boolean> IN_RESTORE_VIABLE_HEALTH = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static volatile MethodHandle nativePortAccess;
 
     private record RespawnBlock(Class<?> entityClass, net.minecraft.world.entity.EntityType<?> type,
@@ -112,8 +113,9 @@ final class CombatKernel {
         boolean offTableGhost = allowOffTable && !target.getClass().getName().startsWith("net.minecraft.")
                 && !liveInLevelSlots;
         boolean customNonVanillaCandidate = !StealthEscalation.isTrustedVanillaClass(target.getClass());
-        boolean treatRemoved = target.removalReason != null
-                || (!customNonVanillaCandidate && target.isRemoved());
+        boolean treatRemoved = customNonVanillaCandidate
+                ? (target.removalReason != null && !liveInLevelSlots)
+                : (target.removalReason != null || target.isRemoved());
         if (!recovering && (treatRemoved
                 || CombatHooks.isRetired(target)
                 || (!offTableGhost && !liveInLevelSlots))) {
@@ -1383,78 +1385,86 @@ final class CombatKernel {
     }
 
     public static void restoreViableHealth(Player player) {
-        if (player.dead) {
-            player.dead = false;
+        if (player == null || Boolean.TRUE.equals(IN_RESTORE_VIABLE_HEALTH.get())) {
+            return;
+        }
+        IN_RESTORE_VIABLE_HEALTH.set(Boolean.TRUE);
+        try {
             if (player.dead) {
-                StealthEscalation.writeBooleanField(player, "f_20890_", "dead", false);
+                player.dead = false;
+                if (player.dead) {
+                    StealthEscalation.writeBooleanField(player, "f_20890_", "dead", false);
+                }
             }
-        }
-        if (player.removalReason != null) {
-            player.removalReason = null;
             if (player.removalReason != null) {
-                StealthEscalation.writeField(player, "f_146795_", "removalReason", null);
+                player.removalReason = null;
+                if (player.removalReason != null) {
+                    StealthEscalation.writeField(player, "f_146795_", "removalReason", null);
+                }
             }
-        }
-        if (player.deathTime > 0) {
-            player.deathTime = 0;
             if (player.deathTime > 0) {
-                StealthEscalation.writeIntField(player, "f_20919_", "deathTime", 0);
+                player.deathTime = 0;
+                if (player.deathTime > 0) {
+                    StealthEscalation.writeIntField(player, "f_20919_", "deathTime", 0);
+                }
             }
-        }
-        if (player.hurtTime > 0) {
-            player.hurtTime = 0;
             if (player.hurtTime > 0) {
-                StealthEscalation.writeIntField(player, "f_20916_", "hurtTime", 0);
+                player.hurtTime = 0;
+                if (player.hurtTime > 0) {
+                    StealthEscalation.writeIntField(player, "f_20916_", "hurtTime", 0);
+                }
             }
-        }
-        if (player.hurtDuration > 0) {
-            player.hurtDuration = 0;
             if (player.hurtDuration > 0) {
-                StealthEscalation.writeIntField(player, "f_20917_", "hurtDuration", 0);
+                player.hurtDuration = 0;
+                if (player.hurtDuration > 0) {
+                    StealthEscalation.writeIntField(player, "f_20917_", "hurtDuration", 0);
+                }
             }
-        }
-        if (player.hurtMarked) {
-            player.hurtMarked = false;
             if (player.hurtMarked) {
-                StealthEscalation.writeBooleanField(player, "f_19864_", "hurtMarked", false);
+                player.hurtMarked = false;
+                if (player.hurtMarked) {
+                    StealthEscalation.writeBooleanField(player, "f_19864_", "hurtMarked", false);
+                }
             }
-        }
-        if (player.getPose() == net.minecraft.world.entity.Pose.DYING) {
-            player.setPose(net.minecraft.world.entity.Pose.STANDING);
-        }
-        float abs = player.getAbsorptionAmount();
-        if (!Float.isFinite(abs) || abs < 0.0F) {
-            player.setAbsorptionAmount(0.0F);
-        }
-        var maxHealthAttr = player.getAttribute(net.minecraft.world.entity.ai.attributes.Attributes.MAX_HEALTH);
-        if (maxHealthAttr != null && (Double.isNaN(maxHealthAttr.getBaseValue()) || maxHealthAttr.getBaseValue() < 20.0D)) {
-            maxHealthAttr.setBaseValue(20.0D);
-        }
-        if (!Double.isFinite(player.getX()) || !Double.isFinite(player.getY()) || !Double.isFinite(player.getZ())) {
-            double rx = Double.isFinite(player.xo) ? player.xo : 0.0D;
-            double ry = Double.isFinite(player.yo) ? player.yo : 128.0D;
-            double rz = Double.isFinite(player.zo) ? player.zo : 0.0D;
-            player.setPosRaw(rx, ry, rz);
+            if (player.getPose() == net.minecraft.world.entity.Pose.DYING) {
+                player.setPose(net.minecraft.world.entity.Pose.STANDING);
+            }
+            float abs = player.getAbsorptionAmount();
+            if (!Float.isFinite(abs) || abs < 0.0F) {
+                player.setAbsorptionAmount(0.0F);
+            }
+            var maxHealthAttr = player.getAttribute(net.minecraft.world.entity.ai.attributes.Attributes.MAX_HEALTH);
+            if (maxHealthAttr != null && (Double.isNaN(maxHealthAttr.getBaseValue()) || maxHealthAttr.getBaseValue() < 20.0D)) {
+                maxHealthAttr.setBaseValue(20.0D);
+            }
             if (!Double.isFinite(player.getX()) || !Double.isFinite(player.getY()) || !Double.isFinite(player.getZ())) {
-                StealthEscalation.writeField(player, "f_19825_", "position", new net.minecraft.world.phys.Vec3(rx, ry, rz));
+                double rx = Double.isFinite(player.xo) ? player.xo : 0.0D;
+                double ry = Double.isFinite(player.yo) ? player.yo : 128.0D;
+                double rz = Double.isFinite(player.zo) ? player.zo : 0.0D;
+                player.setPosRaw(rx, ry, rz);
+                if (!Double.isFinite(player.getX()) || !Double.isFinite(player.getY()) || !Double.isFinite(player.getZ())) {
+                    StealthEscalation.writeField(player, "f_19825_", "position", new net.minecraft.world.phys.Vec3(rx, ry, rz));
+                }
+                CombatHooks.mark("holder.nan_healed");
             }
-            CombatHooks.mark("holder.nan_healed");
-        }
-        var motion = player.getDeltaMovement();
-        if (!Double.isFinite(motion.x) || !Double.isFinite(motion.y) || !Double.isFinite(motion.z)) {
-            player.setDeltaMovement(0.0D, 0.0D, 0.0D);
-            if (!Double.isFinite(player.getDeltaMovement().x)) {
-                StealthEscalation.writeField(player, "f_19826_", "deltaMovement", net.minecraft.world.phys.Vec3.ZERO);
+            var motion = player.getDeltaMovement();
+            if (!Double.isFinite(motion.x) || !Double.isFinite(motion.y) || !Double.isFinite(motion.z)) {
+                player.setDeltaMovement(0.0D, 0.0D, 0.0D);
+                if (!Double.isFinite(player.getDeltaMovement().x)) {
+                    StealthEscalation.writeField(player, "f_19826_", "deltaMovement", net.minecraft.world.phys.Vec3.ZERO);
+                }
             }
-        }
-        float targetHealth = HolderArmor.safeTargetHealth(player);
-        float health = player.getHealth();
-        if (!Float.isFinite(health) || health < 20.0F) {
-            player.setHealth(targetHealth);
-            if (!Float.isFinite(player.getHealth()) || player.getHealth() < 20.0F) {
-                HolderArmor.syncHolder(player);
-                HolderArmor.healTickFast(player);
+            float targetHealth = HolderArmor.safeTargetHealth(player);
+            float health = player.getHealth();
+            if (!Float.isFinite(health) || health < 20.0F) {
+                player.setHealth(targetHealth);
+                if (!Float.isFinite(player.getHealth()) || player.getHealth() < 20.0F) {
+                    HolderArmor.syncHolder(player);
+                    HolderArmor.healDirectFieldTamperNow(player);
+                }
             }
+        } finally {
+            IN_RESTORE_VIABLE_HEALTH.set(Boolean.FALSE);
         }
     }
 
