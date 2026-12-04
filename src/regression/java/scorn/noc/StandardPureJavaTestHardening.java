@@ -1,0 +1,850 @@
+package scorn.noc;
+
+import java.lang.invoke.MethodHandles;
+import java.lang.reflect.Method;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
+
+import static scorn.noc.StandardPureJavaTestSupport.*;
+
+final class StandardPureJavaTestHardening {
+    private StandardPureJavaTestHardening() {}
+
+    static void testPureJavaDefenseUpgrades() throws Throwable {
+        // 1. JPMS module-name true whitelist vs disguised framework class
+        Class<?> spoofedCls = defineBytes("net.minecraft.spoof.EvilBoss",
+                buildEmptyPublicClass("net/minecraft/spoof/EvilBoss"));
+        Class<?> asmHandlerCls = defineBytes("net.minecraftforge.eventbus.ASMEventHandler_99_Test",
+                buildEmptyPublicClass("net/minecraftforge/eventbus/ASMEventHandler_99_Test"));
+        check(StealthEscalation.isDisguisedFrameworkClass(spoofedCls, true),
+                "unnamed module class in net.minecraft. must be flagged disguised");
+        check(!StealthEscalation.isDisguisedFrameworkClass(asmHandlerCls, true),
+                "ASMEventHandler dynamic class must be exempt");
+        check(!StealthEscalation.isDisguisedFrameworkClass(String.class, true),
+                "java.lang.String must not be flagged disguised");
+        check(!StealthEscalation.isDisguisedFrameworkClass(StandardPureJavaTest.class, true),
+                "non-framework class must not be flagged disguised");
+
+        // 2. ServicesCatalog provider disguise filter
+        Class<?> guardCls = Class.forName("scorn.noc.launch.LaunchPipelineGuard");
+        Method filterMethod = guardCls.getDeclaredMethod("isDisguisedFrameworkProvider",
+                String.class, Module.class, Module.class);
+        filterMethod.setAccessible(true);
+        Module unnamedMod = spoofedCls.getModule();
+        Module ownMod = guardCls.getModule();
+        check((boolean) filterMethod.invoke(null, "net.minecraftforge.fml.fake.EvilLocator", unnamedMod, ownMod),
+                "unnamed framework ServiceProvider must be blocked");
+        check(!(boolean) filterMethod.invoke(null, "com.example.good.MyLocator", unnamedMod, ownMod),
+                "normal mod ServiceProvider must be allowed");
+        check(!(boolean) filterMethod.invoke(null, "net.minecraftforge.eventbus.ASMEventHandler_1", unnamedMod, ownMod),
+                "ASMEventHandler ServiceProvider must be exempt");
+
+        // 3. Client renderer map cache reference sweep
+        Class<?> rendererCls = defineBytes("com.example.hostile.CustomRenderer",
+                buildCustomRendererTestClass("com/example/hostile/CustomRenderer"));
+        Object rendererObj = rendererCls.getDeclaredConstructor().newInstance();
+        Object targetObj = new Object();
+        java.util.UUID targetUuid = java.util.UUID.randomUUID();
+        java.util.List<Object> list = new java.util.ArrayList<>();
+        list.add(targetObj);
+        list.add(targetUuid);
+        rendererCls.getField("directRef").set(rendererObj, targetObj);
+        rendererCls.getField("cachedUuid").set(rendererObj, targetUuid);
+        rendererCls.getField("refList").set(rendererObj, list);
+        StealthEscalation.disarmEventBusAndMutePrefix("com.example.hostile.CustomTarget");
+        java.util.Map<Object, Object> renderersMap = new java.util.HashMap<>();
+        renderersMap.put("k", rendererObj);
+        int detached = StealthEscalation.sweepRendererMapCaches(
+                renderersMap, targetObj, null, targetUuid, "com.example.hostile.");
+        check(detached > 0, "sweepRendererMapCaches must report detached refs");
+        check(rendererCls.getField("directRef").get(rendererObj) == null,
+                "custom renderer directRef must be nulled");
+        check(rendererCls.getField("cachedUuid").get(rendererObj) == null,
+                "custom renderer cachedUuid must be nulled");
+        check(list.isEmpty(), "custom renderer refList entries must be cleared");
+
+        // 4. Targeted Mixin handler neutralization
+        Class<?> nodeCls = Class.forName("org.objectweb.asm.tree.ClassNode");
+        Object classNode = nodeCls.getDeclaredConstructor().newInstance();
+        new ClassReader(buildMixinHandlerTestNodeBytes()).accept((ClassVisitor) classNode, 0);
+        boolean stripped = (boolean) invokeTransformer("stripDisarmedMixinHandlers",
+                new Class<?>[]{nodeCls, Set.class},
+                classNode, Set.of("com/example/hostile/"));
+        check(stripped, "stripDisarmedMixinHandlers must modify hostile Mixin handlers");
+        ClassWriter outWriter = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        nodeCls.getMethod("accept", ClassVisitor.class).invoke(classNode, outWriter);
+        byte[] strippedBytes = outWriter.toByteArray();
+        check(!collectCalls(strippedBytes, "handler$evil0$renderGhost", "()V")
+                        .contains("com/example/hostile/GhostRenderer.draw()V"),
+                "hostile void Mixin handler must be stripped");
+        check(!collectCalls(strippedBytes, "wrapWithCondition$evil0$skipVanilla", "()Z")
+                        .contains("com/example/hostile/GhostRenderer.shouldDraw()Z"),
+                "hostile wrapWithCondition handler must be stripped");
+        check(collectCalls(strippedBytes, "handler$good0$overlay", "()V")
+                        .contains("com/example/benign/GoodHud.draw()V"),
+                "benign Mixin handler must remain intact");
+        check(collectCalls(strippedBytes, "redirect$evil0$getCamera", "()Ljava/lang/Object;")
+                        .contains("com/example/hostile/GhostRenderer.cam()Ljava/lang/Object;"),
+                "non-void @Redirect getter must never be stripped");
+        check(collectCalls(strippedBytes, "handler$z0$noc$poll", "()V")
+                        .contains("com/example/hostile/GhostRenderer.draw()V"),
+                "noc$-named method must never be stripped");
+
+        Class<?> mixinCarrier = defineBytes("net.minecraft.client.renderer.LevelRenderer$MixinTest",
+                strippedBytes);
+        Object carrier = mixinCarrier.getDeclaredConstructor().newInstance();
+        Method condM = mixinCarrier.getMethod("wrapWithCondition$evil0$skipVanilla");
+        check(Boolean.TRUE.equals(condM.invoke(carrier)),
+                "stripped wrapWithCondition must return true");
+    }
+
+    static void testRedTeamHardeningFixes() throws Throwable {
+        StealthEscalation.clearSessionState();
+        Class<?> spoofedPlayer = defineBytesChildFirst("net.minecraft.server.level.ServerPlayer",
+                buildSpoofedDimensionClassBytes());
+        Method dimMethod = CombatKernel.class.getDeclaredMethod("inLegitimateDimensionChange");
+        dimMethod.setAccessible(true);
+        boolean spoofedAllowed = (boolean) spoofedPlayer.getMethod("changeDimension", Method.class)
+                .invoke(null, dimMethod);
+        check(!spoofedAllowed, "spoofed ServerPlayer.changeDimension must not bypass dimension check");
+
+        byte[] wovenPropRunner = transformViaNoc("com/example/proptest/PropAndSessionAttacker",
+                buildSysPropAndCallerClassBytes("com/example/proptest/PropAndSessionAttacker"));
+        Class<?> propCls = defineBytes("com.example.proptest.PropAndSessionAttacker", wovenPropRunner);
+        invokeStaticBlockCheck(propCls, "setNocProp");
+        invokeStaticBlockCheck(propCls, "clearNocProp");
+        invokeStaticBlockCheck(propCls, "replaceProps");
+        try {
+            propCls.getMethod("setBenignProp").invoke(null);
+            check("ok".equals(System.getProperty("example.benign.prop")),
+                    "benign non-noc system property write must remain allowed");
+        } finally {
+            System.clearProperty("example.benign.prop");
+        }
+
+        StealthEscalation.disarmEventBusAndMutePrefix("com.example.disarmedprefix.FakeMod");
+        Object rawSet = System.getProperties().get("scorn.noc.disarmedInternalPrefixes");
+        check(rawSet instanceof Set<?>, "disarmedInternalPrefixes must be published as Set");
+        boolean rejectedMutation = false;
+        try {
+            @SuppressWarnings("unchecked")
+            Set<String> s = (Set<String>) rawSet;
+            s.add("com/example/injected/");
+        } catch (UnsupportedOperationException expected) {
+            rejectedMutation = true;
+        }
+        check(rejectedMutation, "disarmedInternalPrefixes property view must be unmodifiable");
+
+        Class<?> directSessionCls = defineBytes("com.example.directcaller.DirectSessionCaller",
+                buildSysPropAndCallerClassBytes("com/example/directcaller/DirectSessionCaller"));
+        Method clearMethod = StealthEscalation.class.getDeclaredMethod("clearSessionState");
+        clearMethod.setAccessible(true);
+        expectSecurityBlock(() -> {
+            try {
+                directSessionCls.getMethod("invokeTarget", Method.class).invoke(null, clearMethod);
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof java.lang.reflect.InvocationTargetException inner && inner.getCause() != null) {
+                    cause = inner.getCause();
+                }
+                if (cause instanceof RuntimeException re) throw re;
+                throw new AssertionError(cause);
+            } catch (Throwable t) {
+                throw new AssertionError(t);
+            }
+        }, "foreign caller invoking StealthEscalation.clearSessionState must throw SecurityException");
+
+        StealthEscalation.clearSessionState();
+        check(StealthEscalation.tryAcquireHeavySweepBudget(StandardPureJavaTest.class),
+                "first heavy sweep budget acquire should succeed");
+        check(!StealthEscalation.tryAcquireHeavySweepBudget(StandardPureJavaTest.class),
+                "immediate repeat heavy sweep for same class should be throttled");
+        StealthEscalation.clearSessionState();
+
+        Class<?> spawnerCls = defineBytes("com.example.spawner.RogueSpawner",
+                buildSysPropAndCallerClassBytes("com/example/spawner/RogueSpawner"));
+        Method spawnerAudit = StealthEscalation.class.getDeclaredMethod("disarmForeignSpawnerOnStack");
+        spawnerAudit.setAccessible(true);
+        Object disarmedOk = spawnerCls.getMethod("invokeTarget", Method.class).invoke(null, spawnerAudit);
+        check(Boolean.TRUE.equals(disarmedOk),
+                "disarmForeignSpawnerOnStack must identify and disarm foreign caller frame");
+        Method isDisarmedFn = StealthEscalation.class.getDeclaredMethod("isCallerDisarmed");
+        isDisarmedFn.setAccessible(true);
+        check(Boolean.TRUE.equals(spawnerCls.getMethod("invokeTarget", Method.class).invoke(null, isDisarmedFn)),
+                "spawner caller should now evaluate isCallerDisarmed() == true");
+
+        // 5. ExecutedTargets native-mirror backfill internal guard + dual-anchor helper & canary
+        java.util.UUID mirrorUuid = java.util.UUID.randomUUID();
+        ExecutedTargets.restoreCommittedFromMirror(List.of(mirrorUuid));
+        check(ExecutedTargets.isCommitted(mirrorUuid),
+                "internal restoreCommittedFromMirror must populate COMMITTED_CACHE");
+        Method clearCommittedMethod = ExecutedTargets.class.getDeclaredMethod("clearCommitted");
+        clearCommittedMethod.setAccessible(true);
+        expectSecurityBlock(() -> {
+            try {
+                directSessionCls.getMethod("invokeTarget", Method.class).invoke(null, clearCommittedMethod);
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof java.lang.reflect.InvocationTargetException inner && inner.getCause() != null) {
+                    cause = inner.getCause();
+                }
+                if (cause instanceof RuntimeException re) throw re;
+                throw new AssertionError(cause);
+            } catch (Throwable t) {
+                throw new AssertionError(t);
+            }
+        }, "foreign caller invoking ExecutedTargets.clearCommitted must throw SecurityException");
+        ExecutedTargets.clearCommitted();
+        check(!ClientCombat.matchesDualAnchor(null, 1, mirrorUuid),
+                "matchesDualAnchor(null, ...) must return false");
+        check(NativeBridge.verifyRetransformCanary(),
+                "verifyRetransformCanary in headless pure-Java mode must remain non-failing");
+
+        // 6. Equal-count XOR digest detects A->B swap + full 512 cooldown table refreshes & evicts expired
+        java.util.UUID uuidA = java.util.UUID.randomUUID();
+        java.util.UUID uuidB = java.util.UUID.randomUUID();
+        ExecutedTargets.restoreCommittedFromMirror(List.of(uuidA));
+        long digestA = ExecutedTargets.committedXorDigest();
+        ExecutedTargets.clearCommitted();
+        ExecutedTargets.restoreCommittedFromMirror(List.of(uuidB));
+        long digestB = ExecutedTargets.committedXorDigest();
+        check(ExecutedTargets.committedCount() == 1 && digestA != digestB,
+                "committedXorDigest must distinguish equal-count swapped UUID sets");
+        ExecutedTargets.clearCommitted();
+
+        ConcurrentHashMap<Class<?>, Long> fullTable = new ConcurrentHashMap<>();
+        long expiredTs = System.nanoTime() - 10_000_000_000L;
+        List<Class<?>> pooledClasses = new java.util.ArrayList<>(512);
+        pooledClasses.add(StandardPureJavaTest.class);
+        fullTable.put(StandardPureJavaTest.class, Long.valueOf(expiredTs));
+        for (int i = 0; i < 511; i++) {
+            Class<?> dummyCls = defineBytes("com.example.cooldowntest.Dummy" + i,
+                    buildSysPropAndCallerClassBytes("com/example/cooldowntest/Dummy" + i));
+            pooledClasses.add(dummyCls);
+            fullTable.put(dummyCls, Long.valueOf(expiredTs));
+        }
+        check(fullTable.size() == 512, "precondition: cooldown table filled to 512");
+        check(StealthEscalation.tryAcquireSubSweepWindow(fullTable, StandardPureJavaTest.class, 5_000_000_000L),
+                "existing class in 512-entry table should still refresh when expired");
+        check(!StealthEscalation.tryAcquireSubSweepWindow(fullTable, StandardPureJavaTest.class, 5_000_000_000L),
+                "existing class in 512-entry table must enforce cooldown after refresh");
+        Class<?> newcomerCls = defineBytes("com.example.cooldowntest.Newcomer",
+                buildSysPropAndCallerClassBytes("com/example/cooldowntest/Newcomer"));
+        check(StealthEscalation.tryAcquireSubSweepWindow(fullTable, newcomerCls, 5_000_000_000L),
+                "expired entries should be evicted to admit newcomer class");
+        check(!StealthEscalation.tryAcquireSubSweepWindow(fullTable, newcomerCls, 5_000_000_000L),
+                "newly admitted class should now obey its per-class cooldown");
+        StealthEscalation.clearSessionState();
+
+        // 7. 512 active heavy sweep entries: newcomer succeeds once via global 100ms window, retry blocked
+        ConcurrentHashMap<Class<?>, Long> heavyTable = StealthEscalation.heavySweepTableForTest();
+        Long activeTs = Long.valueOf(System.nanoTime());
+        for (Class<?> c : pooledClasses) {
+            heavyTable.put(c, activeTs);
+        }
+        check(heavyTable.size() == 512, "precondition: heavy sweep table filled with 512 active entries");
+        Class<?> newcomerCls2 = defineBytes("com.example.cooldowntest.Newcomer2",
+                buildSysPropAndCallerClassBytes("com/example/cooldowntest/Newcomer2"));
+        check(StealthEscalation.tryAcquireHeavySweepBudget(newcomerCls),
+                "first heavy sweep for newcomer under 512 active entries should reuse acquired global window");
+        check(!StealthEscalation.tryAcquireHeavySweepBudget(newcomerCls2),
+                "immediate retry under 512 active entries must be blocked by global 100ms window");
+        StealthEscalation.clearSessionState();
+
+        // 8. 256 disarmed prefixes with placeholders: evict minimum non-native entries and restore missing native
+        for (int i = 0; i < 254; i++) {
+            StealthEscalation.mirrorDisarmedInternalPrefixForTest("com.example.shared" + i + ".");
+        }
+        StealthEscalation.mirrorDisarmedInternalPrefixForTest("com.example.placeholder0.");
+        StealthEscalation.mirrorDisarmedInternalPrefixForTest("com.example.placeholder1.");
+        @SuppressWarnings("unchecked")
+        Set<String> preRestorePrefixes = (Set<String>) System.getProperties().get("scorn.noc.disarmedInternalPrefixes");
+        check(preRestorePrefixes != null && preRestorePrefixes.size() == 256,
+                "precondition: disarmedInternalPrefixes filled to 256");
+        String[] authoritativePrefixes = new String[255];
+        for (int i = 0; i < 254; i++) {
+            authoritativePrefixes[i] = "com/example/shared" + i + "/";
+        }
+        authoritativePrefixes[254] = "com/example/nativemissing/";
+        check(StealthEscalation.restoreDisarmedPrefixesFromMirror(authoritativePrefixes),
+                "restoreDisarmedPrefixesFromMirror must report true when restoring missing native prefix");
+        @SuppressWarnings("unchecked")
+        Set<String> restoredPrefixes = (Set<String>) System.getProperties().get("scorn.noc.disarmedInternalPrefixes");
+        check(restoredPrefixes != null && restoredPrefixes.contains("com/example/nativemissing/"),
+                "missing native disarmed prefix must be restored even when table was at 256 cap");
+        int remainingPlaceholders = (restoredPrefixes.contains("com/example/placeholder0/") ? 1 : 0)
+                + (restoredPrefixes.contains("com/example/placeholder1/") ? 1 : 0);
+        check(restoredPrefixes.size() == 256 && remainingPlaceholders == 1,
+                "only the minimum 1 non-native placeholder should be evicted when restoring 1 missing prefix");
+        StealthEscalation.clearSessionState();
+
+        // 9. ClientCombat.REMOVED LRU eviction retains recently refreshed Boss UUID past 4096 and clears together
+        ClientCombat.clearRemovedUuids();
+        java.util.UUID bossUuid = java.util.UUID.randomUUID();
+        java.util.UUID oldestVictimUuid = java.util.UUID.randomUUID();
+        ClientCombat.recordRemovedUuid(bossUuid);
+        ClientCombat.recordRemovedUuid(oldestVictimUuid);
+        for (int i = 0; i < 4094; i++) {
+            ClientCombat.recordRemovedUuid(java.util.UUID.randomUUID());
+        }
+        ClientCombat.recordRemovedUuid(bossUuid); // Refresh active Boss UUID to LRU tail
+        for (int i = 0; i < 5; i++) {
+            ClientCombat.recordRemovedUuid(java.util.UUID.randomUUID());
+        }
+        check(ClientCombat.isRemovedUuid(bossUuid),
+                "recently refreshed Boss UUID must not be evicted past 4096 REMOVED cap");
+        check(!ClientCombat.isRemovedUuid(oldestVictimUuid),
+                "oldest unrefreshed UUID should be evicted past 4096 REMOVED cap");
+        check(ClientCombat.removedSetSizeForTest() == 4096 && ClientCombat.removedLruSizeForTest() == 4096,
+                "REMOVED set and LRU queue must stay lockstep at 4096");
+        ClientCombat.clearRemovedUuids();
+        check(ClientCombat.removedSetSizeForTest() == 0 && ClientCombat.removedLruSizeForTest() == 0,
+                "clearRemovedUuids must zero both REMOVED set and LRU queue together");
+
+        // 10. GL render gate and JVMTI class-tag/alloc-watch NativeBridge hooks safely handle non-ready state
+        NativeBridge.setGlRenderGateArmed(true);
+        NativeBridge.pushGlSuppressScope();
+        NativeBridge.popGlSuppressScope();
+        check(NativeBridge.glRenderGateStats() == 0L,
+                "glRenderGateStats must return 0 when NativeBridge is not initialized");
+        check(!NativeBridge.tagExecutedEntityClass(StandardPureJavaTest.class),
+                "tagExecutedEntityClass must return false when NativeBridge is not initialized");
+        check(!NativeBridge.isExecutedEntityClassTagged(StandardPureJavaTest.class),
+                "isExecutedEntityClassTagged must return false when NativeBridge is not initialized");
+        check(NativeBridge.allocWatchStats() == 0L,
+                "allocWatchStats must return 0 when NativeBridge is not initialized");
+        Object[] emptyRespawns = NativeBridge.drainCaughtRespawns(null);
+        check(emptyRespawns != null && emptyRespawns.length == 0,
+                "drainCaughtRespawns must return empty array when NativeBridge is not initialized");
+        NativeBridge.clearExecutedEntityClassTags();
+        NativeBridge.setGlRenderGateArmed(false);
+        // 11. JNI table guard, GL armed state, SelfTestTarget & subsystemSummary non-ready contracts
+        check(!NativeBridge.isGlRenderGateArmed(),
+                "isGlRenderGateArmed must return false when NativeBridge is not initialized");
+        check(!NativeBridge.verifyJniTableGuard(),
+                "verifyJniTableGuard must return false when NativeBridge is not initialized");
+        check(NativeBridge.jniTableGuardStats() == 0L,
+                "jniTableGuardStats must return 0 when NativeBridge is not initialized");
+        check(CoreIntegrity.SelfTestTarget.verify(),
+                "SelfTestTarget.verify() must succeed in pure-Java non-ready mode");
+        String selfTestReport = CoreIntegrity.SelfTestTarget.report();
+        check(selfTestReport.contains("probes="),
+                "SelfTestTarget.report() must include probes count");
+        String subsystems = CoreIntegrity.subsystemSummary();
+        check(subsystems.contains("glGate=") && subsystems.contains("allocWatch=")
+                        && subsystems.contains("jniGuard=") && subsystems.contains("asmSelfTest=true"),
+                "subsystemSummary must report glGate, allocWatch, jniGuard, and asmSelfTest=true");
+        String integrityReport = CoreIntegrity.snapshot().report();
+        check(integrityReport.contains("subsystems=") && integrityReport.contains("jniGuard="),
+                "CoreIntegrity.snapshot().report() must embed subsystems telemetry");
+
+        // 12. JVMTI FieldModification watch & guarded-region / GL swap stages non-ready contracts
+        check(!NativeBridge.armFieldWatch(new Object(), null, null, 0, 0L),
+                "armFieldWatch must return false when NativeBridge is not initialized");
+        check(NativeBridge.disarmFieldWatchesForTarget(null) == 0,
+                "disarmFieldWatchesForTarget must return 0 when NativeBridge is not initialized");
+        check(NativeBridge.auditFieldWatches() == 0,
+                "auditFieldWatches must return 0 when NativeBridge is not initialized");
+        check(NativeBridge.fieldWatchStats() == 0L,
+                "fieldWatchStats must return 0 when NativeBridge is not initialized");
+        check(NativeBridge.guardedRegionStats() == 0L,
+                "guardedRegionStats must return 0 when NativeBridge is not initialized");
+        check(NativeBridge.glSwapStagesMask() == 0,
+                "glSwapStagesMask must return 0 when NativeBridge is not initialized");
+        NativeBridge.clearFieldWatches();
+        check(subsystems.contains("fieldWatch=") && subsystems.contains("guardedRegions=")
+                        && subsystems.contains("glStages=0x"),
+                "subsystemSummary must report fieldWatch, guardedRegions, and glStages");
+
+        // 13. B1: PatchLedger, validateSchema, restoreAgainstBaseline INVOKESPECIAL & IsolatedStateVault
+        Class<?> replayCls = Class.forName("scorn.noc.launch.LaunchPipelineReplay");
+        replayCls.getMethod("publishHelpers").invoke(null);
+        Class<?> ledgerCls = Class.forName("scorn.noc.launch.PatchLedger");
+        String baseInternal = TestBaseProbe.class.getName().replace('.', '/');
+        String subInternal = "scorn/noc/DynamicProbeSub";
+        byte[] baselineSub = buildProbeSubclassBytes(subInternal, baseInternal, 42, false, false);
+        byte[] tamperedSub = buildProbeSubclassBytes(subInternal, baseInternal, 999, true, false);
+        byte[] driftedSub = buildProbeSubclassBytes(subInternal, baseInternal, 42, false, true);
+        check(MethodDefense.validateSchema(baselineSub, baselineSub, subInternal),
+                "PatchLedger.validateSchema must accept matching schema");
+        check(!MethodDefense.validateSchema(baselineSub, driftedSub, subInternal),
+                "PatchLedger.validateSchema must reject added field drift");
+        ledgerCls.getMethod("recordSchemaRejected", String.class, String.class)
+                .invoke(null, subInternal, "test_drift");
+        check(((Integer) ledgerCls.getMethod("schemaRejectedCount").invoke(null)).intValue() >= 1,
+                "PatchLedger.schemaRejectedCount must increment on rejected schema");
+        byte[] restoredSub = MethodDefense.restoreAgainstBaseline(
+                StandardPureJavaTest.class.getClassLoader(), tamperedSub, baselineSub);
+        check(MethodDefense.validateSchema(tamperedSub, restoredSub, subInternal),
+                "MethodDefense.validateSchema must pass for restored bytecode");
+        check(((Integer) ledgerCls.getMethod("restoredCount").invoke(null)).intValue() >= 1,
+                "PatchLedger.restoredCount must increment after baseline restoration");
+        check(MethodDefense.patchLedgerSummary().contains("restored="),
+                "MethodDefense.patchLedgerSummary must report ledger counters");
+        Class<?> restoredCls = new ClassLoader(StandardPureJavaTest.class.getClassLoader()) {
+            Class<?> define() {
+                return defineClass(subInternal.replace('/', '.'), restoredSub, 0, restoredSub.length);
+            }
+        }.define();
+        TestBaseProbe restoredInst = (TestBaseProbe) restoredCls.getDeclaredConstructor().newInstance();
+        check(restoredInst.value() == 42,
+                "Restored method must execute baseline return 42 instead of tampered 999");
+        check(restoredInst.hookTarget() == 11,
+                "Added override method must be delegated via INVOKESPECIAL to parent return 11");
+        IsolatedStateVault.RemovedUuidVault lruVault = new IsolatedStateVault.RemovedUuidVault(2);
+        java.util.UUID u1 = java.util.UUID.randomUUID();
+        java.util.UUID u2 = java.util.UUID.randomUUID();
+        java.util.UUID u3 = java.util.UUID.randomUUID();
+        lruVault.record(u1);
+        lruVault.record(u2);
+        lruVault.record(u3);
+        check(!lruVault.contains(u1) && lruVault.contains(u2) && lruVault.contains(u3) && lruVault.size() == 2,
+                "RemovedUuidVault must enforce bounded eviction");
+        lruVault.clear();
+        check(lruVault.size() == 0, "Internal caller must be allowed to clear RemovedUuidVault");
+
+        // 14. B2: AuthoritativeTopology atomic full-table rebuild over hostile collections
+        long rebuildBefore = AuthoritativeTopology.rebuildCount();
+        TopologyTestHolder holder = new TopologyTestHolder();
+        java.util.UUID targetUuid = java.util.UUID.randomUUID();
+        net.minecraft.world.level.entity.EntityAccess fakeEntity =
+                (net.minecraft.world.level.entity.EntityAccess) java.lang.reflect.Proxy.newProxyInstance(
+                        StandardPureJavaTest.class.getClassLoader(),
+                        new Class<?>[]{net.minecraft.world.level.entity.EntityAccess.class},
+                        (proxy, m, a) -> switch (m.getName()) {
+                            case "getId", "m_19879_" -> 77;
+                            case "getUUID", "m_20148_" -> targetUuid;
+                            case "equals" -> proxy == a[0];
+                            case "hashCode" -> System.identityHashCode(proxy);
+                            default -> null;
+                        });
+        Set<java.util.UUID> hostileUuids = new HostileUuidSet(targetUuid);
+        holder.knownUuids = hostileUuids;
+        check(AuthoritativeTopology.rebuildKnownUuids(holder, targetUuid, false),
+                "AuthoritativeTopology.rebuildKnownUuids must replace hostile UUID set");
+        check(holder.knownUuids.getClass() == HashSet.class && !holder.knownUuids.contains(targetUuid),
+                "Rebuilt knownUuids must be genuine HashSet without target UUID");
+
+        it.unimi.dsi.fastutil.ints.Int2ObjectMap<net.minecraft.world.level.entity.EntityAccess> hostileById =
+                new HostileIntMap(77, fakeEntity);
+        holder.byId = hostileById;
+        check(AuthoritativeTopology.rebuildIntLookupIfNeeded(holder, "byId", "byId", null, 77, fakeEntity, false),
+                "AuthoritativeTopology.rebuildIntLookupIfNeeded must replace hostile byId map");
+        check(holder.byId.getClass() == it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap.class
+                        && holder.byId.get(77) == null,
+                "Rebuilt byId must be genuine Int2ObjectLinkedOpenHashMap without target entity");
+
+        java.util.Map<java.util.UUID, net.minecraft.world.level.entity.EntityAccess> hostileByUuid =
+                new HostileUuidMap(targetUuid, fakeEntity);
+        holder.byUuid = hostileByUuid;
+        check(AuthoritativeTopology.rebuildUuidLookupIfNeeded(holder, "byUuid", "byUuid", null, targetUuid, fakeEntity, false),
+                "AuthoritativeTopology.rebuildUuidLookupIfNeeded must replace hostile byUuid map");
+        check(holder.byUuid.getClass() == java.util.HashMap.class && holder.byUuid.get(targetUuid) == null,
+                "Rebuilt byUuid must be genuine HashMap without target entity");
+        check(AuthoritativeTopology.rebuildCount() >= rebuildBefore + 3,
+                "AuthoritativeTopology.rebuildCount must advance across all 3 rebuilds");
+
+        String refreshedSubsystems = CoreIntegrity.subsystemSummary();
+        check(refreshedSubsystems.contains("patchLedger=") && refreshedSubsystems.contains("topologyRebuilds="),
+                "subsystemSummary must report patchLedger and topologyRebuilds telemetry");
+
+        StealthEscalation.clearSessionState();
+        check(!ClientCombat.suppressRender(null), "suppressRender(null) must safely return false");
+    }
+
+    public static class TestBaseProbe {
+        public TestBaseProbe() {}
+
+        public int value() {
+            return 7;
+        }
+
+        public int hookTarget() {
+            return 11;
+        }
+    }
+
+    private static final class TopologyTestHolder {
+        Set<java.util.UUID> knownUuids;
+        it.unimi.dsi.fastutil.ints.Int2ObjectMap<net.minecraft.world.level.entity.EntityAccess> byId;
+        java.util.Map<java.util.UUID, net.minecraft.world.level.entity.EntityAccess> byUuid;
+    }
+
+    private static final class HostileUuidSet extends HashSet<java.util.UUID> {
+        HostileUuidSet(java.util.UUID pinned) {
+            super.add(pinned);
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            return false;
+        }
+    }
+
+    private static final class HostileIntMap
+            extends it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<net.minecraft.world.level.entity.EntityAccess> {
+        HostileIntMap(int id, net.minecraft.world.level.entity.EntityAccess e) {
+            super.put(id, e);
+        }
+
+        @Override
+        public net.minecraft.world.level.entity.EntityAccess remove(int k) {
+            return null;
+        }
+    }
+
+    private static final class HostileUuidMap
+            extends java.util.HashMap<java.util.UUID, net.minecraft.world.level.entity.EntityAccess> {
+        HostileUuidMap(java.util.UUID u, net.minecraft.world.level.entity.EntityAccess e) {
+            super.put(u, e);
+        }
+
+        @Override
+        public net.minecraft.world.level.entity.EntityAccess remove(Object key) {
+            return null;
+        }
+    }
+
+    static byte[] buildProbeSubclassBytes(String internalName, String superInternalName,
+            int returnVal, boolean includeHookOverride, boolean includeExtraField) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, superInternalName, null);
+        if (includeExtraField) {
+            cw.visitField(Opcodes.ACC_PUBLIC, "evilField", "I", null, null).visitEnd();
+        }
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, superInternalName, "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "value", "()I", null, null);
+        mv.visitCode();
+        mv.visitIntInsn(Opcodes.SIPUSH, returnVal);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+
+        if (includeHookOverride) {
+            MethodVisitor hv = cw.visitMethod(Opcodes.ACC_PUBLIC, "hookTarget", "()I", null, null);
+            hv.visitCode();
+            hv.visitIntInsn(Opcodes.SIPUSH, returnVal);
+            hv.visitInsn(Opcodes.IRETURN);
+            hv.visitMaxs(0, 0);
+            hv.visitEnd();
+        }
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    static void testRound4OffenseDefenseUpgrades() throws Throwable {
+        // 1. Verify NocTransformer.rewriteCallerCallSites strips static + virtual invokes with wide args cleanly.
+        ClassWriter targetCw = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
+        String targetInternal = "com/example/r4/TargetApi";
+        targetCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, targetInternal, null, "java/lang/Object", null);
+        targetCw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "CALLS", "I", null, 0).visitEnd();
+        MethodVisitor tInit = targetCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        tInit.visitCode();
+        tInit.visitVarInsn(Opcodes.ALOAD, 0);
+        tInit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        tInit.visitInsn(Opcodes.RETURN);
+        tInit.visitMaxs(0, 0);
+        tInit.visitEnd();
+
+        MethodVisitor mStaticInt = targetCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "secretInt", "(DJ)I", null, null);
+        mStaticInt.visitCode();
+        mStaticInt.visitFieldInsn(Opcodes.GETSTATIC, targetInternal, "CALLS", "I");
+        mStaticInt.visitInsn(Opcodes.ICONST_1);
+        mStaticInt.visitInsn(Opcodes.IADD);
+        mStaticInt.visitFieldInsn(Opcodes.PUTSTATIC, targetInternal, "CALLS", "I");
+        mStaticInt.visitIntInsn(Opcodes.BIPUSH, 42);
+        mStaticInt.visitInsn(Opcodes.IRETURN);
+        mStaticInt.visitMaxs(0, 0);
+        mStaticInt.visitEnd();
+
+        MethodVisitor mVirtLong = targetCw.visitMethod(Opcodes.ACC_PUBLIC, "virtLong", "(I)J", null, null);
+        mVirtLong.visitCode();
+        mVirtLong.visitFieldInsn(Opcodes.GETSTATIC, targetInternal, "CALLS", "I");
+        mVirtLong.visitInsn(Opcodes.ICONST_1);
+        mVirtLong.visitInsn(Opcodes.IADD);
+        mVirtLong.visitFieldInsn(Opcodes.PUTSTATIC, targetInternal, "CALLS", "I");
+        mVirtLong.visitLdcInsn(99L);
+        mVirtLong.visitInsn(Opcodes.LRETURN);
+        mVirtLong.visitMaxs(0, 0);
+        mVirtLong.visitEnd();
+
+        MethodVisitor mVirtStr = targetCw.visitMethod(Opcodes.ACC_PUBLIC, "virtStr", "()Ljava/lang/String;", null, null);
+        mVirtStr.visitCode();
+        mVirtStr.visitFieldInsn(Opcodes.GETSTATIC, targetInternal, "CALLS", "I");
+        mVirtStr.visitInsn(Opcodes.ICONST_1);
+        mVirtStr.visitInsn(Opcodes.IADD);
+        mVirtStr.visitFieldInsn(Opcodes.PUTSTATIC, targetInternal, "CALLS", "I");
+        mVirtStr.visitLdcInsn("ok");
+        mVirtStr.visitInsn(Opcodes.ARETURN);
+        mVirtStr.visitMaxs(0, 0);
+        mVirtStr.visitEnd();
+
+        MethodVisitor mVirtVoid = targetCw.visitMethod(Opcodes.ACC_PUBLIC, "virtVoid", "(F)V", null, null);
+        mVirtVoid.visitCode();
+        mVirtVoid.visitFieldInsn(Opcodes.GETSTATIC, targetInternal, "CALLS", "I");
+        mVirtVoid.visitInsn(Opcodes.ICONST_1);
+        mVirtVoid.visitInsn(Opcodes.IADD);
+        mVirtVoid.visitFieldInsn(Opcodes.PUTSTATIC, targetInternal, "CALLS", "I");
+        mVirtVoid.visitInsn(Opcodes.RETURN);
+        mVirtVoid.visitMaxs(0, 0);
+        mVirtVoid.visitEnd();
+        targetCw.visitEnd();
+
+        ClassWriter callerCw = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
+        String callerInternal = "com/example/r4/CallerProbe";
+        callerCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, callerInternal, null, "java/lang/Object", null);
+        MethodVisitor cInit = callerCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        cInit.visitCode();
+        cInit.visitVarInsn(Opcodes.ALOAD, 0);
+        cInit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        cInit.visitInsn(Opcodes.RETURN);
+        cInit.visitMaxs(0, 0);
+        cInit.visitEnd();
+
+        MethodVisitor runInt = callerCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "runInt", "()I", null, null);
+        runInt.visitCode();
+        runInt.visitInsn(Opcodes.DCONST_1);
+        runInt.visitInsn(Opcodes.LCONST_1);
+        runInt.visitMethodInsn(Opcodes.INVOKESTATIC, targetInternal, "secretInt", "(DJ)I", false);
+        runInt.visitInsn(Opcodes.IRETURN);
+        runInt.visitMaxs(0, 0);
+        runInt.visitEnd();
+
+        MethodVisitor runLong = callerCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "runLong", "()J", null, null);
+        runLong.visitCode();
+        runLong.visitTypeInsn(Opcodes.NEW, targetInternal);
+        runLong.visitInsn(Opcodes.DUP);
+        runLong.visitMethodInsn(Opcodes.INVOKESPECIAL, targetInternal, "<init>", "()V", false);
+        runLong.visitIntInsn(Opcodes.BIPUSH, 7);
+        runLong.visitMethodInsn(Opcodes.INVOKEVIRTUAL, targetInternal, "virtLong", "(I)J", false);
+        runLong.visitInsn(Opcodes.LRETURN);
+        runLong.visitMaxs(0, 0);
+        runLong.visitEnd();
+
+        MethodVisitor runStr = callerCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "runStr", "()Ljava/lang/String;", null, null);
+        runStr.visitCode();
+        runStr.visitTypeInsn(Opcodes.NEW, targetInternal);
+        runStr.visitInsn(Opcodes.DUP);
+        runStr.visitMethodInsn(Opcodes.INVOKESPECIAL, targetInternal, "<init>", "()V", false);
+        runStr.visitMethodInsn(Opcodes.INVOKEVIRTUAL, targetInternal, "virtStr", "()Ljava/lang/String;", false);
+        runStr.visitInsn(Opcodes.ARETURN);
+        runStr.visitMaxs(0, 0);
+        runStr.visitEnd();
+
+        MethodVisitor runVoid = callerCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "runVoid", "()V", null, null);
+        runVoid.visitCode();
+        runVoid.visitTypeInsn(Opcodes.NEW, targetInternal);
+        runVoid.visitInsn(Opcodes.DUP);
+        runVoid.visitMethodInsn(Opcodes.INVOKESPECIAL, targetInternal, "<init>", "()V", false);
+        runVoid.visitInsn(Opcodes.FCONST_1);
+        runVoid.visitMethodInsn(Opcodes.INVOKEVIRTUAL, targetInternal, "virtVoid", "(F)V", false);
+        runVoid.visitInsn(Opcodes.RETURN);
+        runVoid.visitMaxs(0, 0);
+        runVoid.visitEnd();
+        callerCw.visitEnd();
+
+        byte[] rewrittenCaller = (byte[]) invokeTransformer("rewriteCallerCallSites",
+                new Class<?>[]{byte[].class, String.class, String.class, String.class},
+                callerCw.toByteArray(), targetInternal, "secretInt", "(DJ)I");
+        check(rewrittenCaller != null, "rewriteCallerCallSites must rewrite static int call");
+        rewrittenCaller = (byte[]) invokeTransformer("rewriteCallerCallSites",
+                new Class<?>[]{byte[].class, String.class, String.class, String.class},
+                rewrittenCaller, targetInternal, "virtLong", "(I)J");
+        check(rewrittenCaller != null, "rewriteCallerCallSites must rewrite virtual long call");
+        rewrittenCaller = (byte[]) invokeTransformer("rewriteCallerCallSites",
+                new Class<?>[]{byte[].class, String.class, String.class, String.class},
+                rewrittenCaller, targetInternal, "virtStr", "()Ljava/lang/String;");
+        check(rewrittenCaller != null, "rewriteCallerCallSites must rewrite virtual String call");
+        rewrittenCaller = (byte[]) invokeTransformer("rewriteCallerCallSites",
+                new Class<?>[]{byte[].class, String.class, String.class, String.class},
+                rewrittenCaller, targetInternal, "virtVoid", "(F)V");
+        check(rewrittenCaller != null, "rewriteCallerCallSites must rewrite virtual void call");
+
+        final byte[] finalTargetBytes = targetCw.toByteArray();
+        final byte[] finalCallerBytes = rewrittenCaller;
+        ClassLoader memLoader = new ClassLoader(StandardPureJavaTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if ("com.example.r4.TargetApi".equals(name)) {
+                    return defineClass(name, finalTargetBytes, 0, finalTargetBytes.length);
+                }
+                if ("com.example.r4.CallerProbe".equals(name)) {
+                    return defineClass(name, finalCallerBytes, 0, finalCallerBytes.length);
+                }
+                return super.findClass(name);
+            }
+        };
+        Class<?> targetCls = Class.forName("com.example.r4.TargetApi", true, memLoader);
+        Class<?> callerCls = Class.forName("com.example.r4.CallerProbe", true, memLoader);
+        check(((Integer) callerCls.getMethod("runInt").invoke(null)).intValue() == 0,
+                "rewritten secretInt call must return 0");
+        check(((Long) callerCls.getMethod("runLong").invoke(null)).longValue() == 0L,
+                "rewritten virtLong call must return 0L");
+        check(callerCls.getMethod("runStr").invoke(null) == null,
+                "rewritten virtStr call must return null");
+        callerCls.getMethod("runVoid").invoke(null);
+        check(targetCls.getField("CALLS").getInt(null) == 0,
+                "rewritten caller must never invoke TargetApi methods");
+
+        // Protected vanilla/self owner refusal check
+        ClassWriter protCw = new ClassWriter(0);
+        protCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/client/Minecraft", null, "java/lang/Object", null);
+        protCw.visitEnd();
+        Object refused = invokeTransformer("rewriteCallerCallSites",
+                new Class<?>[]{byte[].class, String.class, String.class, String.class},
+                protCw.toByteArray(), targetInternal, "secretInt", "(DJ)I");
+        check(refused == null, "rewriteCallerCallSites must refuse protected net/minecraft/* classes");
+
+        // 2. Verify restoreStubbedCoreBodies restores callsite-redirected LevelRenderer and Gui bodies
+        ClassWriter baseRenderCw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        baseRenderCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/client/renderer/LevelRenderer", null, "java/lang/Object", null);
+        MethodVisitor br = baseRenderCw.visitMethod(Opcodes.ACC_PUBLIC, "renderLevel", "(I)V", null, null);
+        br.visitCode();
+        for (int k = 0; k < 10; k++) {
+            br.visitInsn(Opcodes.NOP);
+        }
+        br.visitMethodInsn(Opcodes.INVOKESTATIC, "com/example/CleanRenderMarker", "ran", "()V", false);
+        br.visitInsn(Opcodes.RETURN);
+        br.visitMaxs(0, 2);
+        br.visitEnd();
+        baseRenderCw.visitEnd();
+
+        ClassWriter hackedRenderCw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        hackedRenderCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/client/renderer/LevelRenderer", null, "java/lang/Object", null);
+        MethodVisitor hr = hackedRenderCw.visitMethod(Opcodes.ACC_PUBLIC, "renderLevel", "(I)V", null, null);
+        hr.visitCode();
+        hr.visitVarInsn(Opcodes.ILOAD, 1);
+        hr.visitMethodInsn(Opcodes.INVOKESTATIC, "com/example/hostile/RenderHijack", "instead", "(I)V", false);
+        hr.visitInsn(Opcodes.RETURN);
+        hr.visitMaxs(0, 2);
+        hr.visitEnd();
+        hackedRenderCw.visitEnd();
+
+        byte[] restoredRender = (byte[]) invokeTransformer("transform",
+                new Class<?>[]{String.class, byte[].class, boolean.class, byte[].class},
+                "net/minecraft/client/renderer/LevelRenderer", hackedRenderCw.toByteArray(), Boolean.TRUE, baseRenderCw.toByteArray());
+        Set<String> restoredRenderCalls = collectCalls(restoredRender, "renderLevel", "(I)V");
+        check(restoredRenderCalls.contains("com/example/CleanRenderMarker.ran()V"),
+                "callsite-redirected LevelRenderer.renderLevel must be restored from clean baseline: " + restoredRenderCalls);
+
+        // Verify disarmedInternalPrefixes triggers restoreStubbedCoreBodies even on larger callsite rewrites
+        @SuppressWarnings("unchecked")
+        Set<String> prevDisarmed = (Set<String>) System.getProperties().get("scorn.noc.disarmedInternalPrefixes");
+        try {
+            System.getProperties().put("scorn.noc.disarmedInternalPrefixes", Set.of("com/example/evilmod/"));
+            ClassWriter baseGuiCw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+            baseGuiCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/client/gui/Gui", null, "java/lang/Object", null);
+            MethodVisitor bg = baseGuiCw.visitMethod(Opcodes.ACC_PUBLIC, "render", "(I)V", null, null);
+            bg.visitCode();
+            bg.visitMethodInsn(Opcodes.INVOKESTATIC, "com/example/CleanGuiMarker", "draw", "()V", false);
+            bg.visitInsn(Opcodes.RETURN);
+            bg.visitMaxs(0, 2);
+            bg.visitEnd();
+            baseGuiCw.visitEnd();
+
+            ClassWriter hackedGuiCw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+            hackedGuiCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/client/gui/Gui", null, "java/lang/Object", null);
+            MethodVisitor hg = hackedGuiCw.visitMethod(Opcodes.ACC_PUBLIC, "render", "(I)V", null, null);
+            hg.visitCode();
+            for (int k = 0; k < 12; k++) {
+                hg.visitInsn(Opcodes.NOP);
+            }
+            hg.visitMethodInsn(Opcodes.INVOKESTATIC, "com/example/evilmod/GuiHook", "hijack", "()V", false);
+            hg.visitInsn(Opcodes.RETURN);
+            hg.visitMaxs(0, 2);
+            hg.visitEnd();
+            hackedGuiCw.visitEnd();
+
+            byte[] restoredGui = (byte[]) invokeTransformer("transform",
+                    new Class<?>[]{String.class, byte[].class, boolean.class, byte[].class},
+                    "net/minecraft/client/gui/Gui", hackedGuiCw.toByteArray(), Boolean.TRUE, baseGuiCw.toByteArray());
+            Set<String> restoredGuiCalls = collectCalls(restoredGui, "render", "(I)V");
+            check(restoredGuiCalls.contains("com/example/CleanGuiMarker.draw()V"),
+                    "Gui.render referencing disarmed prefix must be restored from clean baseline: " + restoredGuiCalls);
+        } finally {
+            if (prevDisarmed != null) {
+                System.getProperties().put("scorn.noc.disarmedInternalPrefixes", prevDisarmed);
+            } else {
+                System.getProperties().remove("scorn.noc.disarmedInternalPrefixes");
+            }
+        }
+
+        // 3. Verify StealthEscalation.jvmMethodDescriptor and StealthEscalation.shouldInterceptCall
+        Method descProbe = StandardPureJavaTestSupport.class.getDeclaredMethod("collectCalls", byte[].class, String.class, String.class);
+        check("([BLjava/lang/String;Ljava/lang/String;)Ljava/util/Set;".equals(StealthEscalation.jvmMethodDescriptor(descProbe)),
+                "jvmMethodDescriptor must produce exact JVM descriptor");
+        check(StealthEscalation.shouldInterceptCall("com.example.mod.Tick", "com.example.mod.Helper", "m_a",
+                        "()Lcom/example/r4/TargetApi;", targetCls),
+                "shouldInterceptCall must match obfuscated getter returning third-party targetCls");
+        check(StealthEscalation.shouldInterceptCall("com.example.mod.Tick", "com.example.r4.Renderer", "renderCustom",
+                        "()V", targetCls),
+                "shouldInterceptCall must match same-package render helper call");
+        check(StealthEscalation.shouldInterceptCall("com.example.mod.Tick", "net.minecraft.server.level.ServerLevel",
+                        "addFreshEntity", "(Lnet/minecraft/world/entity/Entity;)Z", null),
+                "third-party caller invoking ServerLevel.addFreshEntity must be interceptable");
+        check(!StealthEscalation.shouldInterceptCall("net.minecraft.server.level.ServerLevel",
+                        "net.minecraft.world.entity.LivingEntity", "getHealth", "()F", null),
+                "vanilla caller invoking LivingEntity.getHealth must never be intercepted");
+        check(!StealthEscalation.shouldInterceptCall("com.example.mod.Tick",
+                        "scorn.noc.CombatHooks", "anything", "()V", null),
+                "scorn.noc.* must never be intercepted");
+    }
+
+    static void testRound5SymmetryUpgrades() {
+        long msb = 0x1122334455667788L;
+        long lsb = 0x99AABBCCDDEEFF00L;
+        long keepMsb = 0xCAFEBABECAFED00DL;
+        long keepLsb = 0x123456789ABCDEF0L;
+
+        // 1. Packed single long[] UUID clearing (normal and swapped order), leaving lone MSB/LSB untouched
+        long[] packed = new long[16];
+        packed[0] = keepMsb;
+        packed[1] = keepLsb;
+        packed[4] = msb;
+        packed[5] = lsb;
+        packed[8] = msb; // lone MSB without matching LSB must survive
+        packed[10] = lsb;
+        packed[11] = msb; // swapped (lsb, msb) order
+        check(StealthEscalation.scrubPackedUuidLongArray(packed, msb, lsb),
+                "scrubPackedUuidLongArray must clear adjacent (msb, lsb) and (lsb, msb) pairs");
+        check(packed[0] == keepMsb && packed[1] == keepLsb, "unrelated UUID slots must remain intact");
+        check(packed[4] == 0L && packed[5] == 0L && packed[10] == 0L && packed[11] == 0L,
+                "matched packed UUID pairs must be zeroed");
+        check(packed[8] == msb, "lone half-UUID slot must not be false-positived");
+        check(!StealthEscalation.scrubPackedUuidLongArray(packed, msb, lsb),
+                "second pass on cleared array must return false");
+
+        // 2. Parallel split long[] arrays (like IsolatedStateVault / bit-packed buckets)
+        long[] highArr = new long[]{keepMsb, msb, 0L, keepMsb};
+        long[] lowArr = new long[]{keepLsb, lsb, keepLsb, 0L};
+        check(StealthEscalation.scrubSplitUuidLongArrays(List.of(highArr, lowArr), msb, lsb),
+                "scrubSplitUuidLongArrays must clear matched split index");
+        check(highArr[1] == 0L && lowArr[1] == 0L, "matched split index must be zeroed");
+        check(highArr[0] == keepMsb && lowArr[0] == keepLsb && highArr[3] == keepMsb,
+                "unmatched split indices must remain intact");
+
+        // 3. Zero-guard safety
+        check(!StealthEscalation.scrubPackedUuidLongArray(packed, 0L, lsb),
+                "zero MSB must safely abort packed scrub");
+        check(!StealthEscalation.scrubSplitUuidLongArrays(List.of(highArr, lowArr), msb, 0L),
+                "zero LSB must safely abort split scrub");
+    }
+}
