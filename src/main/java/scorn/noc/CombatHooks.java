@@ -1650,8 +1650,64 @@ public final class CombatHooks {
                 || "setHealth".equals(memberName) || "m_21153_".equals(memberName);
     }
 
+    private static java.lang.reflect.Field[] filterFieldArrayResult(
+            java.lang.reflect.Field[] members, Class<?> cls) {
+        return filterClassMembers(cls, members, java.lang.reflect.Field[]::new);
+    }
+
+    private static java.lang.reflect.Method[] filterMethodArrayResult(
+            java.lang.reflect.Method[] members, Class<?> cls) {
+        return filterClassMembers(cls, members, java.lang.reflect.Method[]::new);
+    }
+
+    private static java.lang.reflect.Constructor<?>[] filterConstructorArrayResult(
+            java.lang.reflect.Constructor<?>[] members, Class<?> cls) {
+        return filterClassMembers(cls, members, java.lang.reflect.Constructor<?>[]::new);
+    }
+
+    private static java.lang.invoke.MethodHandle resolveClassMemberArrayFilter(Class<?> retType) {
+        String helperName;
+        if (retType == java.lang.reflect.Field[].class) {
+            helperName = "filterFieldArrayResult";
+        } else if (retType == java.lang.reflect.Method[].class) {
+            helperName = "filterMethodArrayResult";
+        } else if (retType == java.lang.reflect.Constructor[].class) {
+            helperName = "filterConstructorArrayResult";
+        } else {
+            return null;
+        }
+        try {
+            return java.lang.invoke.MethodHandles.lookup().findStatic(
+                    CombatHooks.class, helperName,
+                    java.lang.invoke.MethodType.methodType(retType, retType, Class.class));
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static java.lang.invoke.MethodHandle wrapGuardedClassReflectionHandle(
+            Class<?> refc, java.lang.invoke.MethodHandle handle) {
+        if (handle == null || refc != Class.class) return handle;
+        java.lang.invoke.MethodType mt = handle.type();
+        if (mt.parameterCount() < 1 || mt.parameterType(0) != Class.class) {
+            return handle;
+        }
+        java.lang.invoke.MethodHandle filter = resolveClassMemberArrayFilter(mt.returnType());
+        if (filter == null) return handle;
+        try {
+            if (mt.parameterCount() > 1) {
+                filter = java.lang.invoke.MethodHandles.dropArguments(
+                        filter, 2, java.util.Arrays.copyOfRange(mt.parameterArray(), 1, mt.parameterCount()));
+            }
+            return java.lang.invoke.MethodHandles.foldArguments(filter, handle);
+        } catch (Throwable ignored) {
+            return handle;
+        }
+    }
+
     private static java.lang.invoke.MethodHandle wrapGuardedEntityMethodHandle(
             Class<?> recv, String name, java.lang.invoke.MethodHandle handle) {
+        if (recv == Class.class) return wrapGuardedClassReflectionHandle(recv, handle);
         if (handle == null || !isDestructiveEntityMethod(recv, name)) return handle;
         java.lang.invoke.MethodType mt = handle.type();
         if (mt.parameterCount() < 1 || mt.parameterType(0).isPrimitive()) {
@@ -1773,6 +1829,17 @@ public final class CombatHooks {
             throw new IllegalAccessException("Nocturne bind access denied");
         }
         java.lang.invoke.MethodHandle bound = lk.bind(receiver, name, type);
+        if (receiver instanceof Class<?> targetCls) {
+            java.lang.invoke.MethodHandle filter = resolveClassMemberArrayFilter(bound.type().returnType());
+            if (filter != null) {
+                try {
+                    return java.lang.invoke.MethodHandles.filterReturnValue(
+                            bound, java.lang.invoke.MethodHandles.insertArguments(filter, 1, targetCls));
+                } catch (Throwable ignored) {
+                    return bound;
+                }
+            }
+        }
         return isDestructiveEntityMethod(refc, name)
                 ? wrapGuardedBoundEntityMethodHandle(receiver, bound)
                 : bound;

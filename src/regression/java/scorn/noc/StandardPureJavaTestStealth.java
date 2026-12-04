@@ -459,6 +459,31 @@ final class StandardPureJavaTestStealth {
                         rf, MethodHandles.Lookup.class),
                 "ReflectionFactory 1-arg Lookup blocked");
 
+        MethodHandles.Lookup privLk = (MethodHandles.Lookup) allowedSerCtor.newInstance(Object.class, null, -1);
+        var fields0Mh = CombatHooks.guardedFindVirtual(privLk, Class.class, "getDeclaredFields0",
+                java.lang.invoke.MethodType.methodType(java.lang.reflect.Field[].class, boolean.class));
+        var methods0Mh = CombatHooks.guardedFindVirtual(privLk, Class.class, "getDeclaredMethods0",
+                java.lang.invoke.MethodType.methodType(java.lang.reflect.Method[].class, boolean.class));
+        check(((java.lang.reflect.Field[]) fields0Mh.invokeExact(CombatHooks.class, false)).length == 0,
+                "getDeclaredFields0 via Lookup must hide scorn.noc.* fields");
+        check(((java.lang.reflect.Method[]) methods0Mh.invokeExact(CombatHooks.class, false)).length == 0,
+                "getDeclaredMethods0 via Lookup must hide scorn.noc.* methods");
+        var lookupFields0 = (java.lang.reflect.Field[]) fields0Mh.invokeExact(MethodHandles.Lookup.class, false);
+        check(lookupFields0.length == 1 && "IMPL_LOOKUP".equals(lookupFields0[0].getName()),
+                "getDeclaredFields0 on Lookup via Lookup must expose only IMPL_LOOKUP");
+        var mgrFields0 = (java.lang.reflect.Field[]) fields0Mh.invokeExact(
+                net.minecraft.world.level.entity.PersistentEntitySectionManager.class, false);
+        for (var f : mgrFields0) {
+            check(!"entityGetter".equals(f.getName()) && !"visibleEntityStorage".equals(f.getName()),
+                    "getDeclaredFields0 via Lookup must hide protected storage field: " + f.getName());
+        }
+        check(((java.lang.reflect.Field[]) fields0Mh.invokeExact(benignConfigClass(), false)).length > 0,
+                "getDeclaredFields0 via Lookup must allow benign mod fields");
+        var boundFields0 = CombatHooks.guardedBind(privLk, CombatHooks.class, "getDeclaredFields0",
+                java.lang.invoke.MethodType.methodType(java.lang.reflect.Field[].class, boolean.class));
+        check(((java.lang.reflect.Field[]) boundFields0.invokeExact(false)).length == 0,
+                "Lookup.bind(CombatHooks.class, getDeclaredFields0) must hide scorn.noc.* fields");
+
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
         String callerName = "com/example/hostile/LookupBindCaller";
         cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, callerName, null, "java/lang/Object", null);
