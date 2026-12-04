@@ -220,6 +220,9 @@ final class StandardPureJavaTestStealth {
                 .getDeclaredField("entityGetter");
         expectSecurityBlock(() -> CombatHooks.guardedSetAccessible(getterField, true),
                 "setAccessible entityGetter blocked");
+
+        verifyLookupBootstrapAndAdversarialHardening(lk);
+        verifyProtectRetransformClassesCanary();
     }
 
     static void testEntityGetterIntegrityGuard() throws Throwable {
@@ -367,5 +370,211 @@ final class StandardPureJavaTestStealth {
                 "callMemoryWrite", "callGlfwDestroy", "callGlfwHide", "callGlfwShouldClose", "callGlfwOpacity"}) {
             invokeStaticBlockCheck(disarmedCls, m);
         }
+    }
+
+    private static void verifyLookupBootstrapAndAdversarialHardening(MethodHandles.Lookup lk) throws Throwable {
+        var rawLookupCtors = MethodHandles.Lookup.class.getDeclaredConstructors();
+        check(rawLookupCtors.length > 0, "Lookup must expose constructors in JDK");
+        var lookupCtor = CombatHooks.guardedGetDeclaredConstructor(
+                MethodHandles.Lookup.class, rawLookupCtors[0].getParameterTypes());
+        check(lookupCtor != null, "guardedGetDeclaredConstructor must allow Lookup constructor");
+        check(CombatHooks.guardedGetDeclaredConstructors(MethodHandles.Lookup.class).length > 0,
+                "guardedGetDeclaredConstructors must allow Lookup constructors");
+        CombatHooks.guardConstructorNewInstance(lookupCtor);
+
+        var implLookupField = CombatHooks.guardedGetDeclaredField(MethodHandles.Lookup.class, "IMPL_LOOKUP");
+        check("IMPL_LOOKUP".equals(implLookupField.getName()), "guardedGetDeclaredField must allow IMPL_LOOKUP");
+        var lookupFields = CombatHooks.guardedGetDeclaredFields(MethodHandles.Lookup.class);
+        check(lookupFields.length == 1 && "IMPL_LOOKUP".equals(lookupFields[0].getName()),
+                "guardedGetDeclaredFields on Lookup must expose only IMPL_LOOKUP");
+        try {
+            CombatHooks.guardedSetAccessible(implLookupField, true);
+            Object implLookupVal = CombatHooks.guardedFieldGet(implLookupField, null);
+            check(implLookupVal instanceof MethodHandles.Lookup, "IMPL_LOOKUP value must be Lookup");
+        } catch (RuntimeException ex) {
+            if (ex instanceof SecurityException) {
+                throw new AssertionError("Nocturne must not block IMPL_LOOKUP setAccessible", ex);
+            }
+        } catch (IllegalAccessException jdkDenied) {
+            check(jdkDenied.getMessage() == null || !jdkDenied.getMessage().startsWith("Nocturne"),
+                    "Nocturne must not deny IMPL_LOOKUP Field.get: " + jdkDenied.getMessage());
+        }
+
+        boolean blockedLookupMethod = false;
+        try {
+            CombatHooks.guardedGetDeclaredMethod(MethodHandles.Lookup.class, "findVirtual",
+                    Class.class, String.class, java.lang.invoke.MethodType.class);
+        } catch (NoSuchMethodException expected) {
+            blockedLookupMethod = true;
+        }
+        check(blockedLookupMethod, "guardedGetDeclaredMethod on Lookup.findVirtual must stay blocked");
+        check(CombatHooks.guardedGetDeclaredMethods(MethodHandles.Lookup.class).length == 0,
+                "guardedGetDeclaredMethods on Lookup must return empty array");
+
+        boolean blockedAllowedModes = false;
+        try {
+            CombatHooks.guardedGetDeclaredField(MethodHandles.Lookup.class, "allowedModes");
+        } catch (NoSuchFieldException expected) {
+            blockedAllowedModes = true;
+        }
+        check(blockedAllowedModes, "guardedGetDeclaredField on Lookup.allowedModes must stay blocked");
+        expectIllegalAccess(() -> CombatHooks.guardedFieldSet(implLookupField, null, lk),
+                "Field.set IMPL_LOOKUP blocked");
+        expectSecurityBlock(() -> CombatHooks.guardedLookupIn(lk, MethodHandles.Lookup.class),
+                "Lookup.in Lookup.class blocked");
+        expectIllegalAccess(() -> CombatHooks.guardedFindSetter(
+                lk, MethodHandles.Lookup.class, "allowedModes", int.class),
+                "findSetter Lookup.allowedModes blocked");
+
+        var uField = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+        uField.setAccessible(true);
+        sun.misc.Unsafe unsafe = (sun.misc.Unsafe) uField.get(null);
+        var unsafePutObjectMethod = sun.misc.Unsafe.class.getDeclaredMethod(
+                "putObject", Object.class, long.class, Object.class);
+        expectIllegalAccess(() -> CombatHooks.guardedFindVirtual(lk, sun.misc.Unsafe.class, "putObject",
+                java.lang.invoke.MethodType.methodType(void.class, Object.class, long.class, Object.class)),
+                "findVirtual Unsafe.putObject blocked");
+        expectIllegalAccess(() -> CombatHooks.guardedMethodInvoke(
+                unsafePutObjectMethod, unsafe, new Object(), 0L, null),
+                "Method.invoke Unsafe.putObject blocked");
+        expectIllegalAccess(() -> CombatHooks.guardedBind(lk, unsafe, "putObject",
+                java.lang.invoke.MethodType.methodType(void.class, Object.class, long.class, Object.class)),
+                "bind Unsafe.putObject blocked");
+
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        String callerName = "com/example/hostile/LookupBindCaller";
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, callerName, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callBind",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                null, new String[]{"java/lang/Throwable"});
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitLdcInsn("toString");
+        mv.visitLdcInsn(Type.getMethodType("()Ljava/lang/String;"));
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/invoke/MethodHandles$Lookup", "bind",
+                "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                false);
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        byte[] wovenBind = transformViaNoc(callerName, cw.toByteArray());
+        check(collectCalls(wovenBind, "callBind",
+                        "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;")
+                        .contains("scorn/noc/CombatHooks.guardedBind("
+                                + "Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Object;"
+                                + "Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;"),
+                "Lookup.bind must rewrite to guardedBind");
+    }
+
+    private static void verifyProtectRetransformClassesCanary() throws Throwable {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        String implName = "sun/instrument/InstrumentationImpl";
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, implName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "LAST", "[Ljava/lang/Class;", null, null).visitEnd();
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        MethodVisitor rem = cw.visitMethod(Opcodes.ACC_PUBLIC, "removeTransformer",
+                "(Ljava/lang/instrument/ClassFileTransformer;)Z", null, null);
+        rem.visitCode();
+        rem.visitInsn(Opcodes.ICONST_0);
+        rem.visitInsn(Opcodes.IRETURN);
+        rem.visitMaxs(0, 0);
+        rem.visitEnd();
+
+        MethodVisitor retr = cw.visitMethod(Opcodes.ACC_PUBLIC, "retransformClasses",
+                "([Ljava/lang/Class;)V", null, null);
+        retr.visitCode();
+        retr.visitVarInsn(Opcodes.ALOAD, 1);
+        retr.visitFieldInsn(Opcodes.PUTSTATIC, implName, "LAST", "[Ljava/lang/Class;");
+        retr.visitInsn(Opcodes.RETURN);
+        retr.visitMaxs(0, 0);
+        retr.visitEnd();
+
+        MethodVisitor tr = cw.visitMethod(Opcodes.ACC_PUBLIC, "transform",
+                "(Ljava/lang/Module;Ljava/lang/ClassLoader;Ljava/lang/String;Ljava/lang/Class;Ljava/security/ProtectionDomain;[BZ)[B",
+                null, null);
+        tr.visitCode();
+        tr.visitInsn(Opcodes.ACONST_NULL);
+        tr.visitInsn(Opcodes.ARETURN);
+        tr.visitMaxs(0, 0);
+        tr.visitEnd();
+        cw.visitEnd();
+
+        byte[] guarded = (byte[]) invokeTransformer("guardJdkClass",
+                new Class<?>[]{String.class, byte[].class, boolean.class, boolean.class, String.class},
+                implName, cw.toByteArray(), Boolean.FALSE, Boolean.FALSE, "scorn.noc.test.pt");
+        check(guarded != null, "guardJdkClass must transform InstrumentationImpl");
+
+        // Rename internal class name so an isolated test loader can execute the transformed method safely under JPMS.
+        String mockName = "com/example/test/MockInstrumentationImpl";
+        ClassWriter remapped = new ClassWriter(0);
+        new ClassReader(guarded).accept(new ClassVisitor(Opcodes.ASM9, remapped) {
+            @Override
+            public void visit(int version, int access, String name, String sig, String superName, String[] interfaces) {
+                super.visit(version, access, mockName, sig, superName, interfaces);
+            }
+
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                MethodVisitor mv = super.visitMethod(access, name, desc, sig, ex);
+                return new MethodVisitor(Opcodes.ASM9, mv) {
+                    @Override
+                    public void visitFieldInsn(int opcode, String owner, String fName, String fDesc) {
+                        super.visitFieldInsn(opcode, implName.equals(owner) ? mockName : owner, fName, fDesc);
+                    }
+
+                    @Override
+                    public void visitFrame(int type, int numLocal, Object[] local, int numStack, Object[] stack) {
+                        Object[] mappedLocal = local == null ? null : local.clone();
+                        if (mappedLocal != null) {
+                            for (int i = 0; i < mappedLocal.length; i++) {
+                                if (implName.equals(mappedLocal[i])) mappedLocal[i] = mockName;
+                            }
+                        }
+                        Object[] mappedStack = stack == null ? null : stack.clone();
+                        if (mappedStack != null) {
+                            for (int i = 0; i < mappedStack.length; i++) {
+                                if (implName.equals(mappedStack[i])) mappedStack[i] = mockName;
+                            }
+                        }
+                        super.visitFrame(type, numLocal, mappedLocal, numStack, mappedStack);
+                    }
+                };
+            }
+        }, 0);
+
+        Class<?> mockCls = defineBytes("com.example.test.MockInstrumentationImpl", remapped.toByteArray());
+        Object mockInst = mockCls.getConstructor().newInstance();
+        Method retransform = mockCls.getMethod("retransformClasses", Class[].class);
+        var lastField = mockCls.getField("LAST");
+
+        ClassWriter canaryCw = new ClassWriter(0);
+        String canaryName = "scorn/noc/runtime/NocStandardPlugin$RetransformCanary";
+        canaryCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, canaryName, null, "java/lang/Object", null);
+        canaryCw.visitEnd();
+        byte[] canaryBytes = canaryCw.toByteArray();
+        Class<?> canaryCls = new ClassLoader(null) {
+            Class<?> defineCanary() {
+                return defineClass("scorn.noc.runtime.NocStandardPlugin$RetransformCanary",
+                        canaryBytes, 0, canaryBytes.length);
+            }
+        }.defineCanary();
+
+        lastField.set(null, null);
+        retransform.invoke(mockInst, (Object) new Class<?>[]{CombatHooks.class});
+        check(lastField.get(null) == null, "retransformClasses on CombatHooks alone must return before LAST write");
+
+        lastField.set(null, null);
+        retransform.invoke(mockInst, (Object) new Class<?>[]{canaryCls, CombatHooks.class, String.class});
+        Class<?>[] filtered = (Class<?>[]) lastField.get(null);
+        check(filtered != null && filtered.length == 2 && filtered[0] == canaryCls && filtered[1] == String.class,
+                "RetransformCanary must pass retransformClasses filter while CombatHooks is stripped");
     }
 }

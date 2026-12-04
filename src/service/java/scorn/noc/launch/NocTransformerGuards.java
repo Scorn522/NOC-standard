@@ -809,6 +809,12 @@ final class NocTransformerGuards implements Opcodes {
                             m.instructions.set(insn, NocTransformerSupport.invoke(HOOKS, "guardedLookupIn",
                                     "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandles$Lookup;"));
                             modified = true;
+                        } else if ("bind".equals(call.name)
+                                && "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;"
+                                        .equals(call.desc)) {
+                            m.instructions.set(insn, NocTransformerSupport.invoke(HOOKS, "guardedBind",
+                                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Object;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;"));
+                            modified = true;
                         }
                     } else if (call.getOpcode() == INVOKESTATIC
                             && "java/lang/invoke/MethodHandles".equals(call.owner)
@@ -1768,6 +1774,14 @@ final class NocTransformerGuards implements Opcodes {
                 new MethodInsnNode(INVOKEVIRTUAL, "java/lang/Class", "getName", "()Ljava/lang/String;", false),
                 new VarInsnNode(ASTORE, nameVar),
                 new VarInsnNode(ALOAD, nameVar),
+                new LdcInsnNode("scorn.noc.runtime.NocStandardPlugin$RetransformCanary"),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "equals", "(Ljava/lang/Object;)Z", false),
+                new JumpInsnNode(IFNE, incKept1),
+                new VarInsnNode(ALOAD, nameVar),
+                new LdcInsnNode("scorn.noc.launch.NocStandardPlugin$RetransformCanary"),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "equals", "(Ljava/lang/Object;)Z", false),
+                new JumpInsnNode(IFNE, incKept1),
+                new VarInsnNode(ALOAD, nameVar),
                 new LdcInsnNode("scorn.noc."),
                 new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false),
                 new JumpInsnNode(IFNE, next1));
@@ -1821,6 +1835,14 @@ final class NocTransformerGuards implements Opcodes {
                 new VarInsnNode(ALOAD, clsVar),
                 new MethodInsnNode(INVOKEVIRTUAL, "java/lang/Class", "getName", "()Ljava/lang/String;", false),
                 new VarInsnNode(ASTORE, nameVar),
+                new VarInsnNode(ALOAD, nameVar),
+                new LdcInsnNode("scorn.noc.runtime.NocStandardPlugin$RetransformCanary"),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "equals", "(Ljava/lang/Object;)Z", false),
+                new JumpInsnNode(IFNE, copyCls2),
+                new VarInsnNode(ALOAD, nameVar),
+                new LdcInsnNode("scorn.noc.launch.NocStandardPlugin$RetransformCanary"),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "equals", "(Ljava/lang/Object;)Z", false),
+                new JumpInsnNode(IFNE, copyCls2),
                 new VarInsnNode(ALOAD, nameVar),
                 new LdcInsnNode("scorn.noc."),
                 new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false),

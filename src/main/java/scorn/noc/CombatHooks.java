@@ -1197,6 +1197,38 @@ public final class CombatHooks {
                 || "java.lang.module.Configuration".equals(cls);
     }
 
+    private static boolean isLookupBootstrapClass(Class<?> cls) {
+        return cls == java.lang.invoke.MethodHandles.Lookup.class;
+    }
+
+    private static boolean isLookupBootstrapField(Class<?> cls, String name) {
+        return isLookupBootstrapClass(cls) && "IMPL_LOOKUP".equals(name);
+    }
+
+    private static boolean isLookupBootstrapMember(java.lang.reflect.Member m) {
+        if (m == null || !isLookupBootstrapClass(m.getDeclaringClass())) {
+            return false;
+        }
+        return m instanceof java.lang.reflect.Constructor<?>
+                || (m instanceof java.lang.reflect.Field && "IMPL_LOOKUP".equals(m.getName()));
+    }
+
+    private static boolean isProtectedUnsafeMethod(String name) {
+        if (name == null) return true;
+        return name.startsWith("put")
+                || name.startsWith("compareAndSwap")
+                || name.startsWith("compareAndSet")
+                || name.startsWith("getAndSet")
+                || name.startsWith("getAndAdd")
+                || "copyMemory".equals(name)
+                || "setMemory".equals(name)
+                || "allocateInstance".equals(name)
+                || "defineClass".equals(name)
+                || "defineAnonymousClass".equals(name)
+                || "freeMemory".equals(name)
+                || "reallocateMemory".equals(name);
+    }
+
     private static boolean isProtectedStaticLookupTarget(Class<?> recv, String fieldName) {
         return isProtectedInternalLookupClass(recv) || shouldBlockVarHandleField(recv, fieldName);
     }
@@ -1300,8 +1332,9 @@ public final class CombatHooks {
     public static java.lang.invoke.MethodHandle guardedFindSetter(
             java.lang.invoke.MethodHandles.Lookup lk, Class<?> recv, String name, Class<?> type)
             throws NoSuchFieldException, IllegalAccessException {
-        if (recv != null && recv.getName().startsWith("scorn.noc.")) {
+        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(recv)) {
             mark("holder.setter_handle_blocked");
+            reportGuardTriggerIfCombat("mh.findSetter", recv != null && recv.getName().startsWith("scorn.noc."));
             throw new IllegalAccessException("Nocturne MethodHandle setter access denied");
         }
         return wrapGuardedSetterHandle(recv, lk.findSetter(recv, name, type));
@@ -1322,8 +1355,9 @@ public final class CombatHooks {
             java.lang.invoke.MethodHandles.Lookup lk, java.lang.reflect.Field f)
             throws IllegalAccessException {
         Class<?> recv = f == null ? null : f.getDeclaringClass();
-        if (recv != null && recv.getName().startsWith("scorn.noc.")) {
+        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(recv)) {
             mark("holder.setter_handle_blocked");
+            reportGuardTriggerIfCombat("mh.unreflectSetter", recv != null && recv.getName().startsWith("scorn.noc."));
             throw new IllegalAccessException("Nocturne MethodHandle setter access denied");
         }
         return wrapGuardedSetterHandle(recv, lk.unreflectSetter(f));
@@ -1450,6 +1484,9 @@ public final class CombatHooks {
                 || "java.lang.ProcessImpl".equals(cls)) {
             return true;
         }
+        if ("sun.misc.Unsafe".equals(cls) && isProtectedUnsafeMethod(memberName)) {
+            return true;
+        }
         if (!HolderArmor.hasAnyTracked() || !isProtectedLookupClass(recv)) {
             return false;
         }
@@ -1471,12 +1508,14 @@ public final class CombatHooks {
             java.lang.invoke.MethodHandles.Lookup lk, Class<?> refc, String name,
             java.lang.invoke.MethodType type, Class<?> specialCaller)
             throws NoSuchMethodException, IllegalAccessException {
-        if (StealthEscalation.isCallerDisarmed() || isProtectedSpecialTarget(refc, name)) {
+        if (StealthEscalation.isCallerDisarmed()
+                || isProtectedInternalLookupClass(refc)
+                || isProtectedSpecialTarget(refc, name)) {
             mark("holder.find_special_blocked");
             reportGuardTriggerIfCombat("mh.findSpecial", refc != null && refc.getName().startsWith("scorn.noc."));
             throw new IllegalAccessException("Nocturne findSpecial access denied");
         }
-        return lk.findSpecial(refc, name, type, specialCaller);
+        return wrapGuardedEntityMethodHandle(refc, name, lk.findSpecial(refc, name, type, specialCaller));
     }
 
     public static java.lang.invoke.MethodHandle guardedUnreflectSpecial(
@@ -1484,12 +1523,14 @@ public final class CombatHooks {
             throws IllegalAccessException {
         Class<?> recv = m == null ? null : m.getDeclaringClass();
         String name = m == null ? null : m.getName();
-        if (StealthEscalation.isCallerDisarmed() || isProtectedSpecialTarget(recv, name)) {
+        if (StealthEscalation.isCallerDisarmed()
+                || isProtectedInternalLookupClass(recv)
+                || isProtectedSpecialTarget(recv, name)) {
             mark("holder.unreflect_special_blocked");
             reportGuardTriggerIfCombat("mh.unreflectSpecial", recv != null && recv.getName().startsWith("scorn.noc."));
             throw new IllegalAccessException("Nocturne unreflectSpecial access denied");
         }
-        return lk.unreflectSpecial(m, specialCaller);
+        return wrapGuardedEntityMethodHandle(recv, name, lk.unreflectSpecial(m, specialCaller));
     }
 
     public static java.lang.invoke.MethodHandles.Lookup guardedPrivateLookupIn(
@@ -1573,7 +1614,8 @@ public final class CombatHooks {
             throws IllegalAccessException {
         if (f == null) return true;
         Class<?> decl = f.getDeclaringClass();
-        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(decl)) {
+        if (StealthEscalation.isCallerDisarmed()
+                || (isProtectedInternalLookupClass(decl) && !isLookupBootstrapField(decl, f.getName()))) {
             mark("stealth.reflect_field_get_blocked");
             reportGuardTriggerIfCombat(opTag, decl != null && decl.getName().startsWith("scorn.noc."));
             throw new IllegalAccessException("Nocturne Field." + opTag + " denied");
@@ -1685,6 +1727,57 @@ public final class CombatHooks {
         return wrapGuardedEntityMethodHandle(decl, name, lk.unreflect(m));
     }
 
+    private static java.lang.invoke.MethodHandle wrapGuardedBoundEntityMethodHandle(
+            Object receiver, java.lang.invoke.MethodHandle handle) {
+        if (handle == null || receiver == null) return handle;
+        java.lang.invoke.MethodType mt = handle.type();
+        Class<?> ret = mt.returnType();
+        java.lang.invoke.MethodHandle fallback;
+        if (ret == void.class) {
+            fallback = java.lang.invoke.MethodHandles.empty(java.lang.invoke.MethodType.methodType(void.class));
+        } else if (ret == boolean.class) {
+            fallback = java.lang.invoke.MethodHandles.constant(boolean.class, false);
+        } else {
+            return handle;
+        }
+        try {
+            java.lang.invoke.MethodHandle test = java.lang.invoke.MethodHandles.insertArguments(
+                    java.lang.invoke.MethodHandles.lookup().findStatic(
+                            CombatHooks.class, "blockSetterWrite",
+                            java.lang.invoke.MethodType.methodType(boolean.class, Object.class)),
+                    0, receiver);
+            if (mt.parameterCount() > 0) {
+                test = java.lang.invoke.MethodHandles.dropArguments(test, 0, mt.parameterArray());
+                fallback = java.lang.invoke.MethodHandles.dropArguments(fallback, 0, mt.parameterArray());
+            }
+            return java.lang.invoke.MethodHandles.guardWithTest(test, fallback, handle);
+        } catch (Throwable ignored) {
+            return handle;
+        }
+    }
+
+    public static java.lang.invoke.MethodHandle guardedBind(
+            java.lang.invoke.MethodHandles.Lookup lk, Object receiver, String name,
+            java.lang.invoke.MethodType type)
+            throws NoSuchMethodException, IllegalAccessException {
+        Class<?> refc = receiver == null ? null : receiver.getClass();
+        String cls = refc == null ? "" : refc.getName();
+        if (StealthEscalation.isCallerDisarmed()
+                || isProtectedInternalLookupClass(refc)
+                || "java.lang.Runtime".equals(cls)
+                || "java.lang.Thread".equals(cls)
+                || isProtectedSpecialTarget(refc, name)
+                || (isDestructiveEntityMethod(refc, name) && blockSetterWrite(receiver))) {
+            mark("stealth.bind_blocked");
+            reportGuardTriggerIfCombat("mh.bind", cls.startsWith("scorn.noc."));
+            throw new IllegalAccessException("Nocturne bind access denied");
+        }
+        java.lang.invoke.MethodHandle bound = lk.bind(receiver, name, type);
+        return isDestructiveEntityMethod(refc, name)
+                ? wrapGuardedBoundEntityMethodHandle(receiver, bound)
+                : bound;
+    }
+
     public static java.lang.invoke.MethodHandle guardedFindConstructor(
             java.lang.invoke.MethodHandles.Lookup lk, Class<?> refc, java.lang.invoke.MethodType type)
             throws NoSuchMethodException, IllegalAccessException {
@@ -1721,7 +1814,8 @@ public final class CombatHooks {
     public static void guardConstructorNewInstance(java.lang.reflect.Constructor<?> ctor) {
         if (ctor == null) return;
         Class<?> decl = ctor.getDeclaringClass();
-        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(decl)) {
+        if (StealthEscalation.isCallerDisarmed()
+                || (isProtectedInternalLookupClass(decl) && !isLookupBootstrapClass(decl))) {
             mark("stealth.constructor_new_instance_blocked");
             reportGuardTriggerIfCombat("reflect.newInstance",
                     decl != null && decl.getName().startsWith("scorn.noc."));
@@ -1778,7 +1872,22 @@ public final class CombatHooks {
     private static <T extends java.lang.reflect.Member> T[] filterClassMembers(
             Class<?> cls, T[] members, java.util.function.IntFunction<T[]> arrayFactory) {
         if (cls == null || members == null) return members;
-        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(cls)) {
+        if (StealthEscalation.isCallerDisarmed()) {
+            mark("stealth.class_metadata_hidden");
+            return arrayFactory.apply(0);
+        }
+        if (isProtectedInternalLookupClass(cls)) {
+            if (isLookupBootstrapClass(cls)) {
+                java.util.List<T> allowed = new java.util.ArrayList<>(members.length);
+                for (T member : members) {
+                    if (isLookupBootstrapMember(member)) {
+                        allowed.add(member);
+                    }
+                }
+                if (!allowed.isEmpty()) {
+                    return allowed.toArray(arrayFactory.apply(0));
+                }
+            }
             mark("stealth.class_metadata_hidden");
             return arrayFactory.apply(0);
         }
@@ -1801,9 +1910,17 @@ public final class CombatHooks {
         return filtered != null ? filtered.toArray(arrayFactory.apply(0)) : members;
     }
 
-    private static boolean shouldHideSingleMember(Class<?> cls, String memberName) {
+    private static boolean shouldHideSingleMember(
+            Class<?> cls, String memberName, boolean allowLookupBootstrapField) {
         if (cls == null) return false;
-        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(cls)) {
+        if (StealthEscalation.isCallerDisarmed()) {
+            mark("stealth.class_metadata_hidden");
+            return true;
+        }
+        if (isProtectedInternalLookupClass(cls)) {
+            if (allowLookupBootstrapField && isLookupBootstrapField(cls, memberName)) {
+                return false;
+            }
             mark("stealth.class_metadata_hidden");
             return true;
         }
@@ -1821,7 +1938,7 @@ public final class CombatHooks {
 
     public static java.lang.reflect.Field guardedGetDeclaredField(Class<?> cls, String name)
             throws NoSuchFieldException {
-        if (shouldHideSingleMember(cls, name)) {
+        if (shouldHideSingleMember(cls, name, true)) {
             throw new NoSuchFieldException(name);
         }
         return cls.getDeclaredField(name);
@@ -1829,7 +1946,7 @@ public final class CombatHooks {
 
     public static java.lang.reflect.Field guardedGetField(Class<?> cls, String name)
             throws NoSuchFieldException {
-        if (shouldHideSingleMember(cls, name)) {
+        if (shouldHideSingleMember(cls, name, true)) {
             throw new NoSuchFieldException(name);
         }
         return cls.getField(name);
@@ -1845,7 +1962,7 @@ public final class CombatHooks {
 
     public static java.lang.reflect.Method guardedGetDeclaredMethod(Class<?> cls, String name, Class<?>... params)
             throws NoSuchMethodException {
-        if (shouldHideSingleMember(cls, name)) {
+        if (shouldHideSingleMember(cls, name, false)) {
             throw new NoSuchMethodException(name);
         }
         return cls.getDeclaredMethod(name, params);
@@ -1853,7 +1970,7 @@ public final class CombatHooks {
 
     public static java.lang.reflect.Method guardedGetMethod(Class<?> cls, String name, Class<?>... params)
             throws NoSuchMethodException {
-        if (shouldHideSingleMember(cls, name)) {
+        if (shouldHideSingleMember(cls, name, false)) {
             throw new NoSuchMethodException(name);
         }
         return cls.getMethod(name, params);
@@ -1865,7 +1982,8 @@ public final class CombatHooks {
 
     public static <T> java.lang.reflect.Constructor<T> guardedGetDeclaredConstructor(
             Class<T> cls, Class<?>... params) throws NoSuchMethodException {
-        if (StealthEscalation.isCallerDisarmed() || isProtectedInternalLookupClass(cls)) {
+        if (StealthEscalation.isCallerDisarmed()
+                || (isProtectedInternalLookupClass(cls) && !isLookupBootstrapClass(cls))) {
             mark("stealth.class_metadata_hidden");
             throw new NoSuchMethodException("<init>");
         }
@@ -1880,6 +1998,8 @@ public final class CombatHooks {
             String name = m.getName();
             if (StealthEscalation.isCallerDisarmed()
                     || isProtectedInternalLookupClass(decl)
+                    || ("sun.misc.Unsafe".equals(decl != null ? decl.getName() : "")
+                            && isProtectedUnsafeMethod(name))
                     || (isProtectedSpecialTarget(decl, name) && HolderArmor.isProtectedWriteTarget(target))) {
                 mark("stealth.method_invoke_blocked");
                 reportGuardTriggerIfCombat("reflect.methodInvoke",
@@ -1908,6 +2028,9 @@ public final class CombatHooks {
             return true;
         }
         if (ao instanceof java.lang.reflect.Member m) {
+            if (isLookupBootstrapMember(m)) {
+                return false;
+            }
             Class<?> decl = m.getDeclaringClass();
             if (isProtectedInternalLookupClass(decl) || isProtectedStorageField(decl, m.getName())) {
                 mark("stealth.reflect_set_accessible_blocked");
