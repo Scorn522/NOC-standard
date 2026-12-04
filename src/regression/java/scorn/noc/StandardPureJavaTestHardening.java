@@ -488,6 +488,49 @@ final class StandardPureJavaTestHardening {
                             "scorn/noc/HolderArmor.healDirectFieldTamperNow(Lnet/minecraft/world/entity/player/Player;)V"),
                     "CombatKernel.restoreViableHealth must call HolderArmor.healDirectFieldTamperNow");
         }
+
+        // Deep static final singleton reset + member-matched System property clearing
+        byte[] innerBytes = buildStatefulInnerClassBytes("com/example/stateful/Holder$Inner");
+        byte[] holderBytes = buildStatefulHolderClassBytes(
+                "com/example/stateful/Holder", "com/example/stateful/Holder$Inner");
+        var statefulLoader = new ClassLoader(StandardPureJavaTest.class.getClassLoader()) {
+            private final java.util.Map<String, byte[]> defs = java.util.Map.of(
+                    "com.example.stateful.Holder$Inner", innerBytes,
+                    "com.example.stateful.Holder", holderBytes);
+            private final java.util.Map<String, Class<?>> loaded = new java.util.HashMap<>();
+
+            @Override
+            protected synchronized Class<?> findClass(String n) throws ClassNotFoundException {
+                Class<?> c = loaded.get(n);
+                if (c != null) return c;
+                byte[] b = defs.get(n);
+                if (b == null) throw new ClassNotFoundException(n);
+                c = defineClass(n, b, 0, b.length);
+                loaded.put(n, c);
+                return c;
+            }
+        };
+        Class<?> statefulHolderCls = Class.forName("com.example.stateful.Holder", true, statefulLoader);
+        Object singletonBefore = statefulHolderCls.getField("INSTANCE").get(null);
+        check(singletonBefore != null, "stateful INSTANCE must start non-null");
+        System.setProperty("flagProp", "true");
+        try {
+            Set<String> capturedNames = new HashSet<>();
+            StealthDisarmEngine.resetHostileClassStaticState(
+                    statefulHolderCls, null, "com.example.stateful.", capturedNames);
+            StealthDisarmEngine.clearDisarmedModSystemProperties("com.example.stateful.", capturedNames);
+            Object singletonAfter = statefulHolderCls.getField("INSTANCE").get(null);
+            check(singletonAfter == singletonBefore,
+                    "static final singleton container reference must remain non-null after disarm reset");
+            check(!singletonAfter.getClass().getField("active").getBoolean(singletonAfter),
+                    "nested singleton boolean active flag must be reset to false");
+            check(((Set<?>) singletonAfter.getClass().getField("tracked").get(singletonAfter)).isEmpty(),
+                    "nested singleton Set tracked collection must be cleared");
+            check(System.getProperty("flagProp") == null,
+                    "member-matched System property flagProp must be cleared");
+        } finally {
+            System.clearProperty("flagProp");
+        }
     }
 
     public static class TestBaseProbe {
@@ -873,6 +916,55 @@ final class StandardPureJavaTestHardening {
                 "zero MSB must safely abort packed scrub");
         check(!StealthEscalation.scrubSplitUuidLongArrays(List.of(highArr, lowArr), msb, 0L),
                 "zero LSB must safely abort split scrub");
+    }
+
+    private static byte[] buildStatefulInnerClassBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC, "active", "Z", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC, "tracked", "Ljava/util/Set;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC, "flagProp", "I", null, null).visitEnd();
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitInsn(Opcodes.ICONST_1);
+        init.visitFieldInsn(Opcodes.PUTFIELD, internalName, "active", "Z");
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitTypeInsn(Opcodes.NEW, "java/util/HashSet");
+        init.visitInsn(Opcodes.DUP);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/HashSet", "<init>", "()V", false);
+        init.visitFieldInsn(Opcodes.PUTFIELD, internalName, "tracked", "Ljava/util/Set;");
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitFieldInsn(Opcodes.GETFIELD, internalName, "tracked", "Ljava/util/Set;");
+        init.visitLdcInsn("a");
+        init.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/Set", "add", "(Ljava/lang/Object;)Z", true);
+        init.visitInsn(Opcodes.POP);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildStatefulHolderClassBytes(String internalName, String innerInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        String innerDesc = "L" + innerInternal + ";";
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "INSTANCE", innerDesc, null, null).visitEnd();
+        MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+        clinit.visitCode();
+        clinit.visitTypeInsn(Opcodes.NEW, innerInternal);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, innerInternal, "<init>", "()V", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "INSTANCE", innerDesc);
+        clinit.visitInsn(Opcodes.RETURN);
+        clinit.visitMaxs(0, 0);
+        clinit.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
     }
 
     @SuppressWarnings("unused")

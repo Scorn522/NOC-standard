@@ -891,4 +891,8 @@ final class NativeBridge {
         Integer res = ops.apply(new Object[]{6, callerCls, ownerInternal, name, desc});
         return res != null ? res.intValue() : 0;
     }
+
+    static boolean clearOffHeapFlagByteIfPrivateRw(long addr) {
+        return false;
+    }
 }

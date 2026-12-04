@@ -56,6 +56,101 @@ final class StealthDisarmEngine {
     static final AtomicLong LAST_GLOBAL_SUB_SWEEP_FALLBACK_NANOS = new AtomicLong(Long.MIN_VALUE);
     static final ThreadLocal<Long> CURRENT_SWEEP_DEADLINE = ThreadLocal.withInitial(() -> Long.MAX_VALUE);
     static final AtomicInteger HOLDER_COUNTER_STRIKES = new AtomicInteger();
+    private static final Set<String> STARTUP_SYSPROP_KEYS = captureStartupSystemPropertyKeys();
+    static final ConcurrentHashMap<String, Set<String>> MOD_SET_SYSPROPS = new ConcurrentHashMap<>();
+
+    private static Set<String> captureStartupSystemPropertyKeys() {
+        try {
+            return Set.copyOf(System.getProperties().stringPropertyNames());
+        } catch (Throwable ignored) {
+            return Set.of();
+        }
+    }
+
+    static boolean isStandardOrProtectedPropertyKey(String key) {
+        if (key == null || key.isEmpty()) {
+            return true;
+        }
+        return key.startsWith("java.") || key.startsWith("jdk.") || key.startsWith("sun.")
+                || key.startsWith("os.") || key.startsWith("user.") || key.startsWith("file.")
+                || key.startsWith("path.") || key.startsWith("line.") || key.startsWith("org.")
+                || key.startsWith("com.") || key.startsWith("net.") || key.startsWith("fml.")
+                || key.startsWith("forge.") || key.startsWith("mcp.") || key.startsWith("minecraft.")
+                || key.startsWith("lwjgl.") || key.startsWith("noc.") || key.startsWith("scorn.")
+                || key.startsWith("awt.") || key.startsWith("http.") || key.startsWith("https.")
+                || key.startsWith("socks") || key.startsWith("javax.") || key.startsWith("io.netty.")
+                || key.startsWith("log4j");
+    }
+
+    static void recordForeignSystemPropertyWrite(String key) {
+        if (isStandardOrProtectedPropertyKey(key)) {
+            return;
+        }
+        Class<?> caller = StealthReflection.CALLER_WALKER.walk(frames -> frames
+                .skip(2)
+                .limit(10)
+                .map(StackWalker.StackFrame::getDeclaringClass)
+                .filter(c -> c != null && !c.isHidden() && !StealthReflection.isSystemOrEnginePackage(c.getName()))
+                .findFirst()
+                .orElse(null));
+        if (caller == null) {
+            return;
+        }
+        String modPkg = StealthReflection.modPackagePrefix(caller.getName());
+        if (modPkg == null || modPkg.isEmpty() || MOD_SET_SYSPROPS.size() >= 64) {
+            return;
+        }
+        Set<String> keys = MOD_SET_SYSPROPS.computeIfAbsent(modPkg,
+                ignored -> Collections.newSetFromMap(new ConcurrentHashMap<>()));
+        if (keys.size() < 64) {
+            keys.add(key);
+        }
+    }
+
+    private static boolean isEntityRendererClass(Class<?> cls) {
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            if ("net.minecraft.client.renderer.entity.EntityRenderer".equals(c.getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean shouldTraverseContainerValue(Object val, String modPkg) {
+        if (val == null || modPkg == null || modPkg.isEmpty()) {
+            return false;
+        }
+        Class<?> valCls = val.getClass();
+        if (valCls.isArray() || val instanceof Class<?> || val instanceof String
+                || val instanceof Enum<?> || val instanceof Number || val instanceof Boolean
+                || val instanceof Character) {
+            return false;
+        }
+        if (val instanceof Entity || val instanceof Level || val instanceof net.minecraft.server.MinecraftServer) {
+            return false;
+        }
+        return valCls.getName().startsWith(modPkg);
+    }
+
+    private static void recordDeclaredMembers(Class<?> cur, Set<String> collectedMemberNames) {
+        if (collectedMemberNames == null || collectedMemberNames.size() >= 4096) {
+            return;
+        }
+        try {
+            for (Field f : cur.getDeclaredFields()) {
+                if (collectedMemberNames.size() >= 4096) break;
+                collectedMemberNames.add(f.getName());
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            for (Method m : cur.getDeclaredMethods()) {
+                if (collectedMemberNames.size() >= 4096) break;
+                collectedMemberNames.add(m.getName());
+            }
+        } catch (Throwable ignored) {
+        }
+    }
 
     static {
         System.getProperties().put(PROP_DISARMED_INTERNAL_PREFIXES, DISARMED_INTERNAL_PREFIXES_VIEW);
@@ -977,12 +1072,20 @@ final class StealthDisarmEngine {
     }
 
     static void resetHostileClassStaticState(Class<?> cls, Class<?> targetEntityCls) {
+        String modPkg = cls == null ? null : StealthReflection.modPackagePrefix(cls.getName());
+        resetHostileClassStaticState(cls, targetEntityCls, modPkg, null);
+    }
+
+    static void resetHostileClassStaticState(Class<?> cls, Class<?> targetEntityCls,
+            String modPkg, Set<String> collectedMemberNames) {
         if (cls == null || !StealthReflection.ensureUnsafe()
                 || StealthReflection.mhStaticFieldBase == null || StealthReflection.mhStaticFieldOffset == null) {
             return;
         }
+        Set<Object> visitedContainers = Collections.newSetFromMap(new IdentityHashMap<>());
         for (Class<?> cur = cls; cur != null && cur != Object.class
                 && !StealthReflection.isSystemOrEnginePackage(cur.getName()); cur = cur.getSuperclass()) {
+            recordDeclaredMembers(cur, collectedMemberNames);
             Field[] fields;
             try {
                 fields = cur.getDeclaredFields();
@@ -991,29 +1094,172 @@ final class StealthDisarmEngine {
             }
             for (Field f : fields) {
                 int mod = f.getModifiers();
-                if (!Modifier.isStatic(mod) || Modifier.isFinal(mod) || f.isSynthetic()) continue;
+                if (!Modifier.isStatic(mod) || f.isSynthetic()) continue;
                 try {
                     Object base = StealthReflection.mhStaticFieldBase.invoke(StealthReflection.unsafeInstance, f);
                     long off = (long) StealthReflection.mhStaticFieldOffset.invoke(StealthReflection.unsafeInstance, f);
                     if (base == null || off <= 0L) continue;
                     Class<?> type = f.getType();
-                    if (type == boolean.class && StealthReflection.mhPutBoolean != null) {
-                        StealthReflection.mhPutBoolean.invoke(StealthReflection.unsafeInstance, base, off, false);
-                        CombatHooks.mark("stealth.static_flag_reset");
-                    } else if (!type.isPrimitive() && StealthReflection.mhGetObject != null
-                            && StealthReflection.mhPutObject != null) {
+                    if (!Modifier.isFinal(mod)) {
+                        if (type == boolean.class && StealthReflection.mhPutBoolean != null) {
+                            StealthReflection.mhPutBoolean.invoke(StealthReflection.unsafeInstance, base, off, false);
+                            CombatHooks.mark("stealth.static_flag_reset");
+                        } else if (!type.isPrimitive() && StealthReflection.mhGetObject != null
+                                && StealthReflection.mhPutObject != null) {
+                            Object val = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, base, off);
+                            if (val != null && (val instanceof Entity
+                                    || val instanceof Level
+                                    || val instanceof net.minecraft.server.MinecraftServer
+                                    || (targetEntityCls != null && targetEntityCls.isInstance(val))
+                                    || isEntityRendererClass(val.getClass()))) {
+                                StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, base, off, null);
+                                CombatHooks.mark("stealth.static_ref_cleared");
+                            } else if (shouldTraverseContainerValue(val, modPkg)) {
+                                resetHostileContainerInstance(val, targetEntityCls, modPkg, 0,
+                                        visitedContainers, collectedMemberNames);
+                            }
+                        }
+                    } else if (!type.isPrimitive() && StealthReflection.mhGetObject != null) {
                         Object val = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, base, off);
-                        if (val != null && (val instanceof Entity
-                                || val instanceof Level
-                                || val instanceof net.minecraft.server.MinecraftServer
-                                || (targetEntityCls != null && targetEntityCls.isInstance(val)))) {
-                            StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, base, off, null);
-                            CombatHooks.mark("stealth.static_ref_cleared");
+                        if (shouldTraverseContainerValue(val, modPkg)) {
+                            resetHostileContainerInstance(val, targetEntityCls, modPkg, 0,
+                                    visitedContainers, collectedMemberNames);
                         }
                     }
                 } catch (Throwable ignored) {
                 }
             }
+        }
+    }
+
+    private static void resetHostileContainerInstance(Object obj, Class<?> targetEntityCls, String modPkg,
+            int depth, Set<Object> visited, Set<String> collectedMemberNames) {
+        if (obj == null || depth > 2 || !visited.add(obj)
+                || StealthReflection.mhObjectFieldOffset == null) {
+            return;
+        }
+        for (Class<?> cur = obj.getClass(); cur != null && cur != Object.class
+                && !StealthReflection.isSystemOrEnginePackage(cur.getName()); cur = cur.getSuperclass()) {
+            recordDeclaredMembers(cur, collectedMemberNames);
+            Field[] fields;
+            try {
+                fields = cur.getDeclaredFields();
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (Field f : fields) {
+                int mod = f.getModifiers();
+                if (Modifier.isStatic(mod) || f.isSynthetic()) continue;
+                try {
+                    long off = (long) StealthReflection.mhObjectFieldOffset.invoke(StealthReflection.unsafeInstance, f);
+                    if (off <= 0L) continue;
+                    Class<?> type = f.getType();
+                    if (type == boolean.class && StealthReflection.mhPutBoolean != null) {
+                        StealthReflection.mhPutBoolean.invoke(StealthReflection.unsafeInstance, obj, off, false);
+                        CombatHooks.mark("stealth.static_flag_reset");
+                    } else if (type == long.class && StealthReflection.mhGetLong != null) {
+                        long addr = (long) StealthReflection.mhGetLong.invoke(StealthReflection.unsafeInstance, obj, off);
+                        if (addr >= 0x10000L && addr < 0x00007FFFFFFFFFFFL && (addr & 0x7L) == 0L
+                                && NativeBridge.clearOffHeapFlagByteIfPrivateRw(addr)) {
+                            CombatHooks.mark("stealth.offheap_flag_reset");
+                        }
+                    } else if (!type.isPrimitive() && StealthReflection.mhGetObject != null) {
+                        Object val = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, obj, off);
+                        if (val == null) continue;
+                        if (val instanceof Collection<?> col) {
+                            try {
+                                col.clear();
+                                CombatHooks.mark("stealth.static_ref_cleared");
+                            } catch (Throwable ignored) {
+                            }
+                        } else if (val instanceof Map<?, ?> map) {
+                            try {
+                                map.clear();
+                                CombatHooks.mark("stealth.static_ref_cleared");
+                            } catch (Throwable ignored) {
+                            }
+                        } else if (val instanceof Entity
+                                || val instanceof Level
+                                || val instanceof net.minecraft.server.MinecraftServer
+                                || (targetEntityCls != null && targetEntityCls.isInstance(val))
+                                || isEntityRendererClass(val.getClass())) {
+                            if (StealthReflection.mhPutObject != null) {
+                                StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, obj, off, null);
+                                CombatHooks.mark("stealth.static_ref_cleared");
+                            }
+                        } else if (depth < 2 && shouldTraverseContainerValue(val, modPkg)) {
+                            resetHostileContainerInstance(val, targetEntityCls, modPkg, depth + 1,
+                                    visited, collectedMemberNames);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    static void resetDisarmedPackageLoadedClasses(Class<?> targetEntityCls, String modPkg) {
+        if (modPkg == null || modPkg.isEmpty() || StealthReflection.isSystemOrEnginePackage(modPkg)) {
+            return;
+        }
+        Set<Class<?>> pkgClasses = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (targetEntityCls != null && targetEntityCls.getName().startsWith(modPkg)) {
+            pkgClasses.add(targetEntityCls);
+        }
+        for (Class<?> sus : SUSPICIOUS_CALLERS) {
+            if (pkgClasses.size() >= 512) break;
+            if (sus != null && !sus.isHidden() && sus.getName().startsWith(modPkg)
+                    && !StealthReflection.isSystemOrEnginePackage(sus.getName())) {
+                pkgClasses.add(sus);
+            }
+        }
+        Class<?>[] loaded = NativeBridge.standardLoadedModClasses();
+        if (loaded != null) {
+            for (Class<?> c : loaded) {
+                if (pkgClasses.size() >= 512) break;
+                if (c != null && !c.isHidden() && !c.isArray() && !c.isPrimitive()
+                        && c.getName().startsWith(modPkg)
+                        && !StealthReflection.isSystemOrEnginePackage(c.getName())) {
+                    pkgClasses.add(c);
+                }
+            }
+        }
+        Set<String> modMemberNames = new java.util.HashSet<>();
+        for (Class<?> cls : pkgClasses) {
+            resetHostileClassStaticState(cls, targetEntityCls, modPkg, modMemberNames);
+        }
+        clearDisarmedModSystemProperties(modPkg, modMemberNames);
+    }
+
+    static void clearDisarmedModSystemProperties(String modPkg, Set<String> modMemberNames) {
+        if (modPkg != null) {
+            Set<String> recorded = MOD_SET_SYSPROPS.remove(modPkg);
+            if (recorded != null) {
+                for (String key : recorded) {
+                    if (!isStandardOrProtectedPropertyKey(key) && System.clearProperty(key) != null) {
+                        CombatHooks.mark("stealth.sysprop_flag_cleared");
+                    }
+                }
+            }
+        }
+        if (modMemberNames == null || modMemberNames.isEmpty()) {
+            return;
+        }
+        try {
+            for (String key : System.getProperties().stringPropertyNames()) {
+                if (STARTUP_SYSPROP_KEYS.contains(key) || isStandardOrProtectedPropertyKey(key)) {
+                    continue;
+                }
+                if (!modMemberNames.contains(key)) {
+                    continue;
+                }
+                String val = System.getProperty(key);
+                if (val != null && ("true".equalsIgnoreCase(val) || "1".equals(val))) {
+                    System.clearProperty(key);
+                    CombatHooks.mark("stealth.sysprop_flag_cleared");
+                }
+            }
+        } catch (Throwable ignored) {
         }
     }
 
