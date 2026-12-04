@@ -31,11 +31,13 @@ import scorn.noc.launch.EarlyBridge;
 
 /**
  * Thin noarg ImmediateWindowProvider shell under cpw.mods.earlyext.
- * Claims "fmlearlywindow" to short-circuit third-party providers while delegating
- * strictly to Layer.BOOT's stock DisplayWindow and recovering neutered classes if needed.
+ * Runs early bootstrap during ServiceLoader discovery without claiming "fmlearlywindow"
+ * or short-circuiting other providers, while delegating to Layer.BOOT's stock DisplayWindow
+ * and recovering neutered classes if needed.
  */
 public final class EarlyWindowShell implements ImmediateWindowProvider {
     private static final String STOCK_PROVIDER = "fmlearlywindow";
+    private static final String PROVIDER_NAME = "noc_early_window";
     private static final String SHELL_PAYLOAD = "META-INF/noc/shell.dat";
     private static final int CANARY_SEED = 0x13572468;
     private static final int CANARY_EXPECTED = CANARY_SEED ^ 0x5A3C19E7;
@@ -145,7 +147,7 @@ public final class EarlyWindowShell implements ImmediateWindowProvider {
 
     @Override
     public String name() {
-        return STOCK_PROVIDER;
+        return PROVIDER_NAME;
     }
 
     @Override
