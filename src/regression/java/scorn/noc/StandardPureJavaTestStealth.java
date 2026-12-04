@@ -224,6 +224,7 @@ final class StandardPureJavaTestStealth {
         verifyLookupBootstrapAndAdversarialHardening(lk);
         verifyProtectRetransformClassesCanary();
         verifyControllerClinitSafeContainment();
+        verifyPrimitiveFieldSafety();
     }
 
     static void testEntityGetterIntegrityGuard() throws Throwable {
@@ -725,5 +726,34 @@ final class StandardPureJavaTestStealth {
         } finally {
             sgField.setBoolean(null, prevStandardGuards);
         }
+    }
+
+    private static final class PrimitiveFixture {
+        boolean flagA = true;
+        boolean flagB = true;
+        int num = 42;
+        long wide = 99L;
+        String label = "keep";
+    }
+
+    private static void verifyPrimitiveFieldSafety() {
+        PrimitiveFixture fixture = new PrimitiveFixture();
+        check(StealthEscalation.readBooleanField(fixture, "flagA", null),
+                "readBooleanField must read true boolean field");
+        check(Boolean.TRUE.equals(StealthEscalation.readField(fixture, "flagA", null)),
+                "readField on primitive boolean must safely return Boolean.TRUE");
+        check(StealthEscalation.writeBooleanField(fixture, "flagA", null, false) && !fixture.flagA,
+                "writeBooleanField must update boolean flagA");
+        check(StealthEscalation.writeField(fixture, "flagB", null, Boolean.FALSE) && !fixture.flagB,
+                "writeField on primitive boolean must safely update boolean flagB");
+        check(fixture.num == 42 && fixture.wide == 99L && "keep".equals(fixture.label),
+                "adjacent fields must not be corrupted by primitive boolean writes");
+        check(Integer.valueOf(42).equals(StealthEscalation.readField(fixture, "num", null)),
+                "readField on primitive int must safely return boxed Integer");
+        check(StealthEscalation.writeField(fixture, "num", null, 7)
+                        && fixture.num == 7
+                        && fixture.wide == 99L
+                        && "keep".equals(fixture.label),
+                "writeField on primitive int must update num cleanly without touching adjacent fields");
     }
 }

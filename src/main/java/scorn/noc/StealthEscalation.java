@@ -905,6 +905,10 @@ final class StealthEscalation {
         return StealthReflection.writeFloatField(owner, nameA, nameB, value);
     }
 
+    static boolean readBooleanField(Object owner, String nameA, String nameB) {
+        return StealthReflection.readBooleanField(owner, nameA, nameB);
+    }
+
     static boolean writeBooleanField(Object owner, String nameA, String nameB, boolean value) {
         return StealthReflection.writeBooleanField(owner, nameA, nameB, value);
     }
