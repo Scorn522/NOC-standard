@@ -1,0 +1,1339 @@
+#include "hotspot_structs_internal.hpp"
+#include "noc/direct_syscall.hpp"
+#include "noc/win_guard.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+#include <windows.h>
+
+namespace noc::hotspot {
+
+using noc::hotspot::internal::atomic_cpcache_heals;
+using noc::hotspot::internal::atomic_vtable_heals;
+using noc::hotspot::internal::inside_jvm;
+using noc::hotspot::internal::is_readable_range;
+using noc::hotspot::internal::is_writable_range;
+using noc::hotspot::internal::is_zgc_active;
+using noc::hotspot::internal::metrics;
+using noc::hotspot::internal::read_param_size;
+using noc::hotspot::internal::read_safe;
+using noc::hotspot::internal::resolve_instance_klass_for_jclass;
+using noc::hotspot::internal::resolve_instance_klass_from_method;
+using noc::hotspot::internal::resolve_method_ptr;
+using noc::hotspot::internal::state_mutex;
+int redirect_target_methods(JNIEnv* jni, jvmtiEnv* env, jclass target_cls, jclass template_cls) {
+    if (jni == nullptr || env == nullptr || target_cls == nullptr || template_cls == nullptr) return 0;
+    if (metrics.instance_klass_size == 0 || metrics.klass_vtable_len_offset < 0
+            || metrics.method_vtable_index_offset < 0 || metrics.method_code_offset < 0
+            || metrics.method_i2i_offset < 0 || metrics.method_compiled_offset < 0
+            || metrics.method_interpreted_offset < 0) {
+        return 0;
+    }
+
+    struct Mapping {
+        const char* official;
+        const char* srg;
+        const char* desc;
+        const char* stub_name;
+    };
+    static constexpr Mapping kMappings[] = {
+        {"tick", "m_8119_", "()V", "stubVoid"},
+        {"baseTick", "m_6075_", "()V", "stubVoid"},
+        {"aiStep", "m_8107_", "()V", "stubVoid"},
+        {"serverAiStep", "m_8024_", "()V", "stubVoid"},
+        {"onAddedToWorld", "onAddedToWorld", "()V", "stubVoid"},
+        {"isAlive", "m_6084_", "()Z", "stubFalse"},
+        {"isRemoved", "m_213877_", "()Z", "stubTrue"},
+        {"isDeadOrDying", "m_21224_", "()Z", "stubTrue"},
+        {"getHealth", "m_21223_", "()F", "stubZero"},
+    };
+
+    const std::uintptr_t ik = resolve_instance_klass_for_jclass(jni, env, target_cls);
+    if (ik == 0) return 0;
+    std::int32_t vtable_len = 0;
+    if (!read_safe(ik + static_cast<std::uintptr_t>(metrics.klass_vtable_len_offset), &vtable_len)
+            || vtable_len <= 0 || vtable_len > 4096) {
+        return 0;
+    }
+    const std::uintptr_t vtable_base = ik + static_cast<std::uintptr_t>(metrics.instance_klass_size);
+    if (!is_writable_range(vtable_base, static_cast<std::size_t>(vtable_len) * sizeof(void*))) {
+        return 0;
+    }
+
+    int patched = 0;
+    jmethodID* raw_methods = nullptr;
+    jint method_count = 0;
+    if (env->GetClassMethods(target_cls, &method_count, &raw_methods) != JVMTI_ERROR_NONE || raw_methods == nullptr) {
+        return 0;
+    }
+
+    bool vtable_verified = false;
+    std::lock_guard<std::mutex> lock(state_mutex);
+    for (jint i = 0; i < method_count; ++i) {
+        jmethodID mid = raw_methods[i];
+        jclass decl = nullptr;
+        if (env->GetMethodDeclaringClass(mid, &decl) != JVMTI_ERROR_NONE || decl == nullptr) continue;
+        const bool declared_here = jni->IsSameObject(decl, target_cls) == JNI_TRUE;
+        jni->DeleteLocalRef(decl);
+        if (!declared_here) continue;
+
+        char* mname = nullptr;
+        char* mdesc = nullptr;
+        if (env->GetMethodName(mid, &mname, &mdesc, nullptr) != JVMTI_ERROR_NONE || mname == nullptr || mdesc == nullptr) {
+            if (mname) env->Deallocate(reinterpret_cast<unsigned char*>(mname));
+            if (mdesc) env->Deallocate(reinterpret_cast<unsigned char*>(mdesc));
+            continue;
+        }
+        const Mapping* matched = nullptr;
+        for (const auto& entry : kMappings) {
+            if (std::strcmp(mdesc, entry.desc) == 0
+                    && (std::strcmp(mname, entry.official) == 0 || std::strcmp(mname, entry.srg) == 0)) {
+                matched = &entry;
+                break;
+            }
+        }
+        env->Deallocate(reinterpret_cast<unsigned char*>(mname));
+        env->Deallocate(reinterpret_cast<unsigned char*>(mdesc));
+        if (matched == nullptr) continue;
+
+        jmethodID stub_mid = jni->GetMethodID(template_cls, matched->stub_name, matched->desc);
+        if (stub_mid == nullptr || jni->ExceptionCheck()) {
+            if (jni->ExceptionCheck()) jni->ExceptionClear();
+            continue;
+        }
+
+        const std::uintptr_t target_m = resolve_method_ptr(mid);
+        const std::uintptr_t stub_m = resolve_method_ptr(stub_mid);
+        if (target_m == 0 || stub_m == 0 || target_m == stub_m) continue;
+        const std::uint16_t p_target = read_param_size(target_m);
+        const std::uint16_t p_stub = read_param_size(stub_m);
+        if (p_target == 0xffff || p_target != p_stub) continue;
+
+        std::int32_t vtable_idx = -1;
+        if (read_safe(target_m + static_cast<std::uintptr_t>(metrics.method_vtable_index_offset), &vtable_idx)
+                && vtable_idx >= 0 && vtable_idx < vtable_len) {
+            std::uintptr_t slot_val = 0;
+            const std::uintptr_t slot_addr = vtable_base + static_cast<std::uintptr_t>(vtable_idx) * sizeof(void*);
+            if (read_safe(slot_addr, &slot_val)) {
+                if (slot_val == target_m || vtable_verified) {
+                    vtable_verified = true;
+                    std::memcpy(reinterpret_cast<void*>(slot_addr), &stub_m, sizeof(stub_m));
+                    ++metrics.vtable_redirects;
+                    ++patched;
+                }
+            }
+        }
+        // Also swap Method* interpreter/compiled entries + safely de-enter any compiled nmethod
+        // so final/non-virtual methods and cached callers also route through stub_m cleanly.
+        std::uintptr_t old_code = 0;
+        if (metrics.method_code_offset >= 0 && is_writable_range(target_m + metrics.method_code_offset, sizeof(void*))) {
+            old_code = reinterpret_cast<std::uintptr_t>(InterlockedExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(target_m + metrics.method_code_offset), nullptr));
+        }
+        if (old_code >= 0x10000 && metrics.nm_state_offset >= 0
+                && is_writable_range(old_code + metrics.nm_state_offset, 1)) {
+            volatile char* st = reinterpret_cast<volatile char*>(old_code + metrics.nm_state_offset);
+            const char cur_st = *st;
+            if (cur_st == 0 || cur_st == 1) {
+                *st = 2;  // nmethod::not_entrant
+            }
+        }
+        auto swap_entry = [&](std::int64_t off) {
+            if (off < 0) return false;
+            std::uintptr_t entry_val = 0;
+            if (!read_safe(stub_m + static_cast<std::uintptr_t>(off), &entry_val) || entry_val < 0x10000) return false;
+            const auto slot_ptr = target_m + static_cast<std::uintptr_t>(off);
+            if (!is_writable_range(slot_ptr, sizeof(void*))) return false;
+            InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(slot_ptr),
+                    reinterpret_cast<PVOID>(entry_val));
+            return true;
+        };
+        if (swap_entry(metrics.method_i2i_offset)
+                | swap_entry(metrics.method_interpreted_offset)
+                | swap_entry(metrics.method_compiled_offset)) {
+            ++metrics.method_entry_redirects;
+            ++patched;
+        }
+    }
+    env->Deallocate(reinterpret_cast<unsigned char*>(raw_methods));
+    return patched;
+}
+
+namespace {
+
+struct PinnedNMethod {
+    std::uintptr_t method_ptr{0};
+    std::uintptr_t expected_const{0};
+    std::uintptr_t expected_i2i{0};
+    std::uintptr_t expected_from_interp{0};
+    std::uintptr_t expected_code{0};
+    std::uintptr_t expected_from_compiled{0};
+    std::uintptr_t expected_vep{0};
+    std::array<std::uint8_t, 32> expected_vep_bytes{};
+    std::uint64_t expected_bc_hash{0};
+    std::array<std::uint8_t, 16> expected_bc_head{};
+    std::uint16_t expected_bc_size{0};
+    std::size_t expected_bc_head_len{0};
+    bool has_compiled{false};
+};
+
+std::mutex pin_mutex;
+std::vector<PinnedNMethod> pinned_nmethods;
+std::vector<std::uintptr_t> guarded_interp_entries;
+std::atomic<std::uint32_t> hidden_method_sweeps{0};
+std::atomic<std::uint32_t> pinned_nmethod_heals{0};
+
+bool inside_code_cache(std::uintptr_t addr) {
+    if (addr < 0x10000) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    return (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+}
+
+bool is_detour_prologue(const std::uint8_t* b, std::size_t len) {
+    if (b == nullptr || len == 0) return true;
+    if (b[0] == 0xE9 || b[0] == 0xCC) return true;
+    if (len >= 6 && b[0] == 0xFF && b[1] == 0x25) return true;
+    if (len >= 12 && b[0] == 0x48 && b[1] == 0xB8 && b[10] == 0xFF && b[11] == 0xE0) return true;
+    if (len >= 13 && b[0] == 0x49 && b[1] == 0xBB && b[10] == 0x41 && b[11] == 0xFF && b[12] == 0xE3) return true;
+    if (len >= 6 && b[0] == 0x68 && b[5] == 0xC3) return true;
+    return false;
+}
+
+std::uintptr_t resolve_detour_target(std::uintptr_t addr) {
+    if (addr < 0x10000 || !inside_code_cache(addr)) return 0;
+    std::uint8_t b[16]{};
+    if (!read_mem_safe(addr, b, sizeof(b))) return 0;
+    if (b[0] == 0xE9) {
+        std::int32_t rel = 0;
+        std::memcpy(&rel, b + 1, sizeof(rel));
+        return static_cast<std::uintptr_t>(static_cast<std::intptr_t>(addr + 5) + rel);
+    }
+    if (b[0] == 0x48 && b[1] == 0xB8 && b[10] == 0xFF && b[11] == 0xE0) {
+        std::uintptr_t target = 0;
+        std::memcpy(&target, b + 2, sizeof(target));
+        return target;
+    }
+    if (b[0] == 0x49 && b[1] == 0xBB && b[10] == 0x41 && b[11] == 0xFF && b[12] == 0xE3) {
+        std::uintptr_t target = 0;
+        std::memcpy(&target, b + 2, sizeof(target));
+        return target;
+    }
+    if (b[0] == 0xFF && b[1] == 0x25) {
+        std::int32_t rel = 0;
+        std::memcpy(&rel, b + 2, sizeof(rel));
+        const std::uintptr_t slot = static_cast<std::uintptr_t>(static_cast<std::intptr_t>(addr + 6) + rel);
+        std::uintptr_t target = 0;
+        if (slot >= 0x10000 && read_safe(slot, &target)) {
+            return target;
+        }
+    }
+    if (b[0] == 0x68 && b[5] == 0xC3) {
+        std::uint32_t target32 = 0;
+        std::memcpy(&target32, b + 1, sizeof(target32));
+        return static_cast<std::uintptr_t>(target32);
+    }
+    return 0;
+}
+
+bool is_guarded_interp_entry(std::uintptr_t addr) {
+    if (addr < 0x10000) return false;
+    std::lock_guard<std::mutex> lock(pin_mutex);
+    for (std::uintptr_t base : guarded_interp_entries) {
+        if (addr >= base && addr < base + 32) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void guard_interpreter_entry_once(std::uintptr_t addr) {
+    if (addr < 0x10000 || !inside_code_cache(addr)) return;
+    {
+        std::lock_guard<std::mutex> lock(pin_mutex);
+        if (guarded_interp_entries.size() >= 32) return;
+        for (std::uintptr_t base : guarded_interp_entries) {
+            if (base == addr) return;
+        }
+        std::uint8_t buf[32]{};
+        if (!read_mem_safe(addr, buf, sizeof(buf)) || is_detour_prologue(buf, sizeof(buf))) {
+            return;
+        }
+        guarded_interp_entries.push_back(addr);
+    }
+    platform::register_guarded_region("interp_entry", reinterpret_cast<void*>(addr), 32);
+}
+
+bool hash_const_method_bytecode(std::uintptr_t cm, std::uint64_t* out_hash,
+        std::uint16_t* out_size, std::uint8_t* out_head, std::size_t* out_head_len) {
+    if (cm < 0x10000 || metrics.const_code_size_offset < 0 || metrics.const_size_offset < 0
+            || metrics.const_method_size == 0) {
+        return false;
+    }
+    std::uint16_t code_size = 0;
+    std::uint16_t cm_words = 0;
+    if (!read_safe(cm + static_cast<std::uintptr_t>(metrics.const_code_size_offset), &code_size)
+            || !read_safe(cm + static_cast<std::uintptr_t>(metrics.const_size_offset), &cm_words)
+            || code_size == 0 || code_size > 65535
+            || metrics.const_method_size + code_size > static_cast<std::size_t>(cm_words) * 8ULL) {
+        return false;
+    }
+    const std::uintptr_t bc_addr = cm + metrics.const_method_size;
+    std::uint64_t h = 0xcbf29ce484222325ULL;
+    std::uint8_t chunk[256]{};
+    std::size_t remaining = code_size;
+    std::size_t off = 0;
+    std::size_t head_copied = 0;
+    while (remaining > 0) {
+        const std::size_t take = std::min<std::size_t>(remaining, sizeof(chunk));
+        if (!read_mem_safe(bc_addr + off, chunk, take)) {
+            return false;
+        }
+        if (out_head != nullptr && head_copied < 16) {
+            const std::size_t htake = std::min<std::size_t>(16 - head_copied, take);
+            std::memcpy(out_head + head_copied, chunk, htake);
+            head_copied += htake;
+        }
+        for (std::size_t i = 0; i < take; ++i) {
+            h ^= static_cast<std::uint64_t>(chunk[i]);
+            h *= 0x100000001b3ULL;
+        }
+        off += take;
+        remaining -= take;
+    }
+    if (out_hash != nullptr) *out_hash = h;
+    if (out_size != nullptr) *out_size = code_size;
+    if (out_head_len != nullptr) *out_head_len = head_copied;
+    return true;
+}
+
+bool patch_foreign_trampoline_to_stub(std::uintptr_t addr, std::uintptr_t stub) {
+    if (addr < 0x10000 || stub < 0x10000 || addr == stub || inside_jvm(addr) || is_guarded_interp_entry(addr)) {
+        return false;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    if ((mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) {
+        return false;
+    }
+    unsigned char jmp_code[12]{};
+    jmp_code[0] = 0x48;
+    jmp_code[1] = 0xB8;
+    std::memcpy(jmp_code + 2, &stub, sizeof(stub));
+    jmp_code[10] = 0xFF;
+    jmp_code[11] = 0xE0;
+
+    PVOID base = reinterpret_cast<PVOID>(addr);
+    SIZE_T region = sizeof(jmp_code);
+    ULONG old_prot = 0;
+    if (direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &base, &region,
+                PAGE_EXECUTE_READWRITE, &old_prot) == 0) {
+        std::memcpy(reinterpret_cast<void*>(addr), jmp_code, sizeof(jmp_code));
+        ULONG dummy = 0;
+        base = reinterpret_cast<PVOID>(addr);
+        region = sizeof(jmp_code);
+        direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &base, &region, old_prot, &dummy);
+        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), sizeof(jmp_code));
+        return true;
+    }
+    DWORD win_old = 0;
+    if (!VirtualProtect(reinterpret_cast<LPVOID>(addr), sizeof(jmp_code), PAGE_EXECUTE_READWRITE, &win_old)) {
+        return false;
+    }
+    std::memcpy(reinterpret_cast<void*>(addr), jmp_code, sizeof(jmp_code));
+    DWORD dummy = 0;
+    VirtualProtect(reinterpret_cast<LPVOID>(addr), sizeof(jmp_code), win_old, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), sizeof(jmp_code));
+    return true;
+}
+
+std::uintptr_t pick_leaf_stub_for_sig(const char* sig) {
+    char ret = 'V';
+    if (sig != nullptr) {
+        const char* rp = std::strchr(sig, ')');
+        if (rp != nullptr && rp[1] != '\0') ret = rp[1];
+    }
+    switch (ret) {
+        case 'V':
+            return direct_syscall::acquire_leaf_void_stub();
+        case 'F':
+        case 'D':
+            return direct_syscall::acquire_leaf_float_zero_stub();
+        default:
+            return direct_syscall::acquire_leaf_int_stub(0);
+    }
+}
+
+bool patch_vep_to_stub(std::uintptr_t vep, std::uintptr_t stub) {
+    if (vep < 0x10000 || stub < 0x10000 || !inside_code_cache(vep)) return false;
+    unsigned char jmp_code[12]{};
+    jmp_code[0] = 0x48;
+    jmp_code[1] = 0xB8;  // mov rax, imm64
+    std::memcpy(jmp_code + 2, &stub, sizeof(stub));
+    jmp_code[10] = 0xFF;
+    jmp_code[11] = 0xE0;  // jmp rax
+
+    PVOID base = reinterpret_cast<PVOID>(vep);
+    SIZE_T region = sizeof(jmp_code);
+    ULONG old_prot = 0;
+    if (direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &base, &region,
+                PAGE_EXECUTE_READWRITE, &old_prot) != 0) {
+        DWORD win_old = 0;
+        if (!VirtualProtect(reinterpret_cast<LPVOID>(vep), sizeof(jmp_code), PAGE_EXECUTE_READWRITE, &win_old)) {
+            return false;
+        }
+        std::memcpy(reinterpret_cast<void*>(vep), jmp_code, sizeof(jmp_code));
+        DWORD dummy = 0;
+        VirtualProtect(reinterpret_cast<LPVOID>(vep), sizeof(jmp_code), win_old, &dummy);
+    } else {
+        std::memcpy(reinterpret_cast<void*>(vep), jmp_code, sizeof(jmp_code));
+        ULONG dummy = 0;
+        base = reinterpret_cast<PVOID>(vep);
+        region = sizeof(jmp_code);
+        direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &base, &region, old_prot, &dummy);
+    }
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(vep), sizeof(jmp_code));
+    return true;
+}
+
+bool write_exec_bytes(std::uintptr_t addr, const std::uint8_t* data, std::size_t len) {
+    if (addr < 0x10000 || data == nullptr || len == 0 || !inside_code_cache(addr)) return false;
+    PVOID base = reinterpret_cast<PVOID>(addr);
+    SIZE_T region = len;
+    ULONG old_prot = 0;
+    if (direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &base, &region,
+                PAGE_EXECUTE_READWRITE, &old_prot) == 0) {
+        std::memcpy(reinterpret_cast<void*>(addr), data, len);
+        ULONG dummy = 0;
+        base = reinterpret_cast<PVOID>(addr);
+        region = len;
+        direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &base, &region, old_prot, &dummy);
+        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), len);
+        return true;
+    }
+    DWORD win_old = 0;
+    if (!VirtualProtect(reinterpret_cast<LPVOID>(addr), len, PAGE_EXECUTE_READWRITE, &win_old)) {
+        return false;
+    }
+    std::memcpy(reinterpret_cast<void*>(addr), data, len);
+    DWORD dummy = 0;
+    VirtualProtect(reinterpret_cast<LPVOID>(addr), len, win_old, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), len);
+    return true;
+}
+
+void mark_nmethod_not_entrant_and_patch(std::uintptr_t code, std::uintptr_t orig_from_compiled,
+        std::uintptr_t fallback_stub) {
+    if (code < 0x10000) return;
+    if (metrics.nm_state_offset >= 0 && is_writable_range(code + static_cast<std::uintptr_t>(metrics.nm_state_offset), 1)) {
+        volatile char* st = reinterpret_cast<volatile char*>(code + static_cast<std::uintptr_t>(metrics.nm_state_offset));
+        const char cur = *st;
+        if (cur == 0 || cur == 1) {
+            *st = 2;  // nmethod::not_entrant
+        }
+    }
+    if (fallback_stub < 0x10000) return;
+    std::uintptr_t vep = 0;
+    if (metrics.cm_verified_entry_offset >= 0) {
+        read_safe(code + static_cast<std::uintptr_t>(metrics.cm_verified_entry_offset), &vep);
+    }
+    if (vep < 0x10000 && orig_from_compiled >= code && orig_from_compiled < code + 0x10000
+            && inside_code_cache(orig_from_compiled)) {
+        vep = orig_from_compiled;
+    }
+    if (vep >= 0x10000) {
+        patch_vep_to_stub(vep, fallback_stub);
+    }
+}
+
+bool swap_method_entries_safe(std::uintptr_t target_m, std::uintptr_t stub_m, const char* sig) {
+    if (target_m == 0 || stub_m == 0 || target_m == stub_m) return false;
+    if (!is_readable_range(target_m, 88) || !is_readable_range(stub_m, 88)) return false;
+    const std::uint16_t p_target = read_param_size(target_m);
+    const std::uint16_t p_stub = read_param_size(stub_m);
+    if (p_target == 0xffff || p_target != p_stub) return false;
+
+    std::uintptr_t orig_from_compiled = 0;
+    if (metrics.method_compiled_offset >= 0) {
+        read_safe(target_m + static_cast<std::uintptr_t>(metrics.method_compiled_offset), &orig_from_compiled);
+    }
+    std::uintptr_t old_code = 0;
+    if (metrics.method_code_offset >= 0
+            && is_writable_range(target_m + static_cast<std::uintptr_t>(metrics.method_code_offset), sizeof(void*))) {
+        old_code = reinterpret_cast<std::uintptr_t>(InterlockedExchangePointer(
+                reinterpret_cast<PVOID volatile*>(target_m + static_cast<std::uintptr_t>(metrics.method_code_offset)),
+                nullptr));
+    }
+
+    bool swapped = false;
+    auto copy_entry = [&](std::int64_t off) {
+        if (off < 0) return false;
+        std::uintptr_t val = 0;
+        if (!read_safe(stub_m + static_cast<std::uintptr_t>(off), &val) || val < 0x10000) return false;
+        const auto dst = target_m + static_cast<std::uintptr_t>(off);
+        if (!is_writable_range(dst, sizeof(val))) return false;
+        InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(dst), reinterpret_cast<PVOID>(val));
+        return true;
+    };
+    swapped |= copy_entry(metrics.method_i2i_offset);
+    swapped |= copy_entry(metrics.method_interpreted_offset);
+    swapped |= copy_entry(metrics.method_compiled_offset);
+
+    if (old_code >= 0x10000) {
+        mark_nmethod_not_entrant_and_patch(old_code, orig_from_compiled, pick_leaf_stub_for_sig(sig));
+        swapped = true;
+    }
+    if (swapped) {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        ++metrics.method_entry_redirects;
+    }
+    return swapped;
+}
+
+bool neutralize_method_ptr(std::uintptr_t m, const char* sig) {
+    if (m == 0 || !is_readable_range(m, 88)) return false;
+    bool touched = false;
+
+    // 1. Safely detach any active nmethod and transition its _state -> not_entrant before touching entries,
+    //    and follow/neutralize any external inline-detour trampoline installed on method entry points.
+    const std::uintptr_t stub = pick_leaf_stub_for_sig(sig);
+    auto sweep_trampoline_hops = [&](std::uintptr_t start_addr) {
+        std::uintptr_t cur = start_addr;
+        for (int hop = 0; hop < 2 && cur >= 0x10000; ++hop) {
+            const std::uintptr_t next = resolve_detour_target(cur);
+            if (next < 0x10000 || next == stub || inside_jvm(next) || is_guarded_interp_entry(next)) {
+                break;
+            }
+            if (patch_foreign_trampoline_to_stub(next, stub)) {
+                touched = true;
+            }
+            cur = next;
+        }
+    };
+    if (stub != 0 && metrics.method_i2i_offset >= 0) {
+        std::uintptr_t i2i_entry = 0;
+        if (read_safe(m + static_cast<std::uintptr_t>(metrics.method_i2i_offset), &i2i_entry)) {
+            sweep_trampoline_hops(i2i_entry);
+        }
+    }
+    if (stub != 0 && metrics.method_interpreted_offset >= 0) {
+        std::uintptr_t interp_entry = 0;
+        if (read_safe(m + static_cast<std::uintptr_t>(metrics.method_interpreted_offset), &interp_entry)) {
+            sweep_trampoline_hops(interp_entry);
+        }
+    }
+    if (metrics.method_compiled_offset >= 0) {
+        const std::uintptr_t comp_slot = m + static_cast<std::uintptr_t>(metrics.method_compiled_offset);
+        std::uintptr_t orig_from_compiled = 0;
+        read_safe(comp_slot, &orig_from_compiled);
+        if (stub != 0) {
+            sweep_trampoline_hops(orig_from_compiled);
+        }
+        std::uintptr_t old_code = 0;
+        if (metrics.method_code_offset >= 0
+                && is_writable_range(m + static_cast<std::uintptr_t>(metrics.method_code_offset), sizeof(void*))) {
+            old_code = reinterpret_cast<std::uintptr_t>(InterlockedExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(m + static_cast<std::uintptr_t>(metrics.method_code_offset)),
+                    nullptr));
+        }
+        if (old_code >= 0x10000) {
+            if (stub != 0 && metrics.cm_verified_entry_offset >= 0) {
+                std::uintptr_t vep_addr = 0;
+                if (read_safe(old_code + static_cast<std::uintptr_t>(metrics.cm_verified_entry_offset), &vep_addr)) {
+                    sweep_trampoline_hops(vep_addr);
+                }
+            }
+            mark_nmethod_not_entrant_and_patch(old_code, orig_from_compiled, stub);
+            touched = true;
+        }
+        if (stub != 0 && is_writable_range(comp_slot, sizeof(stub))) {
+            InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(comp_slot),
+                    reinterpret_cast<PVOID>(stub));
+            touched = true;
+        }
+    }
+
+    // 2. Patch ConstMethod bytecode return at entry cleanly (only for non-stub native fallback).
+    if (metrics.method_const_offset >= 0 && metrics.const_code_size_offset >= 0
+            && metrics.const_size_offset >= 0 && metrics.const_method_size > 0) {
+        std::uintptr_t cm = 0;
+        if (read_safe(m + static_cast<std::uintptr_t>(metrics.method_const_offset), &cm) && cm >= 0x10000) {
+            std::uint16_t code_size = 0;
+            std::uint16_t cm_words = 0;
+            if (read_safe(cm + static_cast<std::uintptr_t>(metrics.const_code_size_offset), &code_size)
+                    && read_safe(cm + static_cast<std::uintptr_t>(metrics.const_size_offset), &cm_words)
+                    && code_size > 0 && code_size <= 65535
+                    && metrics.const_method_size + code_size <= static_cast<std::size_t>(cm_words) * 8ULL) {
+                const std::uintptr_t bc_addr = cm + metrics.const_method_size;
+                char ret = 'V';
+                if (sig != nullptr) {
+                    const char* rp = std::strchr(sig, ')');
+                    if (rp != nullptr && rp[1] != '\0') ret = rp[1];
+                }
+                std::uint8_t bc_patch[2]{};
+                std::size_t bc_len = 0;
+                if (ret == 'V') {
+                    bc_patch[0] = 0xB1;  // return
+                    bc_len = 1;
+                } else if (code_size >= 2) {
+                    if (ret == 'J') {
+                        bc_patch[0] = 0x09; bc_patch[1] = 0xAD;  // lconst_0; lreturn
+                    } else if (ret == 'F') {
+                        bc_patch[0] = 0x0B; bc_patch[1] = 0xAE;  // fconst_0; freturn
+                    } else if (ret == 'D') {
+                        bc_patch[0] = 0x0E; bc_patch[1] = 0xAF;  // dconst_0; dreturn
+                    } else if (ret == 'L' || ret == '[') {
+                        bc_patch[0] = 0x01; bc_patch[1] = 0xB0;  // aconst_null; areturn
+                    } else {
+                        bc_patch[0] = 0x03; bc_patch[1] = 0xAC;  // iconst_0; ireturn
+                    }
+                    bc_len = 2;
+                }
+                if (bc_len > 0) {
+                    if (is_writable_range(bc_addr, bc_len)) {
+                        std::memcpy(reinterpret_cast<void*>(bc_addr), bc_patch, bc_len);
+                        touched = true;
+                    } else if (is_readable_range(bc_addr, bc_len)) {
+                        PVOID prot_base = reinterpret_cast<PVOID>(bc_addr);
+                        SIZE_T prot_sz = bc_len;
+                        ULONG old_prot = 0;
+                        if (direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(),
+                                &prot_base, &prot_sz, PAGE_READWRITE, &old_prot) >= 0) {
+                            std::memcpy(reinterpret_cast<void*>(bc_addr), bc_patch, bc_len);
+                            PVOID restore_base = prot_base;
+                            SIZE_T restore_sz = prot_sz;
+                            ULONG dummy_prot = 0;
+                            direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(),
+                                    &restore_base, &restore_sz, old_prot, &dummy_prot);
+                            touched = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return touched;
+}
+
+}  // namespace
+
+int direct_neutralize_klass_methods(JNIEnv* jni, jvmtiEnv* env, jclass target_cls, jboolean include_ctor) {
+    if (jni == nullptr || env == nullptr || target_cls == nullptr) return 0;
+    const std::uintptr_t ik = resolve_instance_klass_for_jclass(jni, env, target_cls);
+    if (ik == 0) return 0;
+
+    struct MethodMeta {
+        std::uintptr_t m_ptr;
+        std::string sig;
+        bool skip;
+    };
+    std::vector<MethodMeta> metas;
+
+    jmethodID* raw_methods = nullptr;
+    jint count = 0;
+    if (env->GetClassMethods(target_cls, &count, &raw_methods) == JVMTI_ERROR_NONE && raw_methods != nullptr) {
+        for (jint i = 0; i < count; ++i) {
+            const std::uintptr_t m = resolve_method_ptr(raw_methods[i]);
+            if (m == 0) continue;
+            char* mname = nullptr;
+            char* msig = nullptr;
+            jint mods = 0;
+            env->GetMethodModifiers(raw_methods[i], &mods);
+            std::string sig_str = "()V";
+            bool skip = (mods & 0x0500) != 0;  // ACC_NATIVE | ACC_ABSTRACT
+            if (env->GetMethodName(raw_methods[i], &mname, &msig, nullptr) == JVMTI_ERROR_NONE) {
+                if (mname != nullptr) {
+                    const bool is_preserved = (!include_ctor
+                                && (std::strcmp(mname, "<init>") == 0 || std::strcmp(mname, "<clinit>") == 0))
+                            || std::strcmp(mname, "equals") == 0 || std::strcmp(mname, "hashCode") == 0
+                            || std::strcmp(mname, "toString") == 0 || std::strcmp(mname, "clone") == 0
+                            || std::strcmp(mname, "finalize") == 0
+                            || std::strcmp(mname, "getId") == 0 || std::strcmp(mname, "m_19879_") == 0
+                            || std::strcmp(mname, "getUUID") == 0 || std::strcmp(mname, "m_20148_") == 0
+                            || std::strcmp(mname, "getStringUUID") == 0 || std::strcmp(mname, "m_20149_") == 0
+                            || std::strcmp(mname, "level") == 0 || std::strcmp(mname, "m_9236_") == 0
+                            || std::strcmp(mname, "getLevel") == 0
+                            || std::strcmp(mname, "getType") == 0 || std::strcmp(mname, "m_6095_") == 0
+                            || std::strcmp(mname, "getRemovalReason") == 0 || std::strcmp(mname, "m_146911_") == 0
+                            || std::strcmp(mname, "position") == 0 || std::strcmp(mname, "m_20182_") == 0
+                            || std::strcmp(mname, "blockPosition") == 0 || std::strcmp(mname, "m_20183_") == 0
+                            || std::strcmp(mname, "chunkPosition") == 0 || std::strcmp(mname, "m_146902_") == 0
+                            || std::strcmp(mname, "getX") == 0 || std::strcmp(mname, "m_20185_") == 0
+                            || std::strcmp(mname, "getY") == 0 || std::strcmp(mname, "m_20186_") == 0
+                            || std::strcmp(mname, "getZ") == 0 || std::strcmp(mname, "m_20189_") == 0
+                            || std::strcmp(mname, "getBoundingBox") == 0 || std::strcmp(mname, "m_20191_") == 0
+                            || std::strcmp(mname, "getBoundingBoxForCulling") == 0 || std::strcmp(mname, "m_6921_") == 0
+                            || std::strcmp(mname, "getDeltaMovement") == 0 || std::strcmp(mname, "m_20184_") == 0
+                            || std::strcmp(mname, "getEntityData") == 0 || std::strcmp(mname, "m_20088_") == 0
+                            || std::strcmp(mname, "getPose") == 0 || std::strcmp(mname, "m_20089_") == 0
+                            || std::strcmp(mname, "getName") == 0 || std::strcmp(mname, "m_7755_") == 0
+                            || std::strcmp(mname, "getDisplayName") == 0 || std::strcmp(mname, "m_5446_") == 0
+                            || std::strcmp(mname, "getPassengers") == 0 || std::strcmp(mname, "m_20197_") == 0
+                            || std::strcmp(mname, "getRootVehicle") == 0 || std::strcmp(mname, "m_20201_") == 0
+                            || std::strcmp(mname, "getVehicle") == 0 || std::strcmp(mname, "m_20202_") == 0
+                            || std::strcmp(mname, "getDimensions") == 0 || std::strcmp(mname, "m_6972_") == 0
+                            || std::strcmp(mname, "getEyePosition") == 0 || std::strcmp(mname, "m_146892_") == 0
+                            || std::strcmp(mname, "getEyeHeight") == 0 || std::strcmp(mname, "m_20192_") == 0
+                            || std::strcmp(mname, "getBbWidth") == 0 || std::strcmp(mname, "m_20205_") == 0
+                            || std::strcmp(mname, "getBbHeight") == 0 || std::strcmp(mname, "m_20206_") == 0
+                            || std::strcmp(mname, "getNavigation") == 0 || std::strcmp(mname, "m_21573_") == 0;
+                    if (is_preserved) {
+                        skip = true;
+                    }
+                }
+                if (msig != nullptr) sig_str = msig;
+                if (mname != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(mname));
+                if (msig != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(msig));
+            }
+            metas.push_back({m, sig_str, skip});
+        }
+        env->Deallocate(reinterpret_cast<unsigned char*>(raw_methods));
+    }
+
+    int patched = 0;
+    std::vector<std::uintptr_t> seen;
+    seen.reserve(metas.size() + 8);
+
+    // Direct walk of InstanceKlass::_methods (Array<Method*>: int32 _length at +0, Method* _data[] at +8).
+    if (metrics.klass_methods_offset >= 0) {
+        std::uintptr_t methods_arr = 0;
+        std::int32_t arr_len = 0;
+        if (read_safe(ik + static_cast<std::uintptr_t>(metrics.klass_methods_offset), &methods_arr)
+                && methods_arr >= 0x10000
+                && read_safe(methods_arr, &arr_len) && arr_len > 0 && arr_len <= 4096) {
+            const std::uintptr_t data_base = methods_arr + sizeof(void*);
+            if (is_readable_range(data_base, static_cast<std::size_t>(arr_len) * sizeof(void*))) {
+                for (std::int32_t i = 0; i < arr_len; ++i) {
+                    std::uintptr_t m = 0;
+                    if (!read_safe(data_base + static_cast<std::size_t>(i) * sizeof(void*), &m) || m == 0) {
+                        continue;
+                    }
+                    if (resolve_instance_klass_from_method(m) != ik) continue;
+                    seen.push_back(m);
+                    const char* sig = nullptr;
+                    bool skip = false;
+                    for (const auto& mm : metas) {
+                        if (mm.m_ptr == m) {
+                            sig = mm.sig.c_str();
+                            skip = mm.skip;
+                            break;
+                        }
+                    }
+                    if (skip) continue;
+                    if (neutralize_method_ptr(m, sig)) {
+                        ++patched;
+                    }
+                }
+            }
+        }
+    }
+
+    for (const auto& mm : metas) {
+        if (mm.skip) continue;
+        if (std::find(seen.begin(), seen.end(), mm.m_ptr) != seen.end()) continue;
+        if (neutralize_method_ptr(mm.m_ptr, mm.sig.c_str())) {
+            ++patched;
+        }
+    }
+
+    if (patched > 0) {
+        hidden_method_sweeps.fetch_add(1, std::memory_order_relaxed);
+    }
+    return patched;
+}
+
+bool direct_neutralize_single_method(JNIEnv*, jvmtiEnv* env, jmethodID mid, const char* sig) {
+    if (mid == nullptr) return false;
+    const std::uintptr_t m = resolve_method_ptr(mid);
+    if (m == 0) return false;
+    std::string resolved_sig;
+    const char* use_sig = sig;
+    if (use_sig == nullptr && env != nullptr) {
+        char* mname = nullptr;
+        char* msig = nullptr;
+        if (env->GetMethodName(mid, &mname, &msig, nullptr) == JVMTI_ERROR_NONE) {
+            if (msig != nullptr) resolved_sig = msig;
+            if (mname != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(mname));
+            if (msig != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(msig));
+        }
+        if (!resolved_sig.empty()) use_sig = resolved_sig.c_str();
+    }
+    const bool ok = neutralize_method_ptr(m, use_sig);
+    if (ok) hidden_method_sweeps.fetch_add(1, std::memory_order_relaxed);
+    return ok;
+}
+
+bool swap_method_with_stub(JNIEnv* jni, jvmtiEnv* env, jobject target_method, jobject stub_method) {
+    if (jni == nullptr || target_method == nullptr || stub_method == nullptr) return false;
+    jmethodID target_mid = jni->FromReflectedMethod(target_method);
+    jmethodID stub_mid = jni->FromReflectedMethod(stub_method);
+    if (jni->ExceptionCheck()) jni->ExceptionClear();
+    const std::uintptr_t target_m = resolve_method_ptr(target_mid);
+    const std::uintptr_t stub_m = resolve_method_ptr(stub_mid);
+    if (target_m == 0 || stub_m == 0) return false;
+    std::string resolved_sig;
+    if (env != nullptr) {
+        char* mname = nullptr;
+        char* msig = nullptr;
+        if (env->GetMethodName(target_mid, &mname, &msig, nullptr) == JVMTI_ERROR_NONE) {
+            if (msig != nullptr) resolved_sig = msig;
+            if (mname != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(mname));
+            if (msig != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(msig));
+        }
+    }
+    const bool ok = swap_method_entries_safe(target_m, stub_m,
+            resolved_sig.empty() ? nullptr : resolved_sig.c_str());
+    if (ok) hidden_method_sweeps.fetch_add(1, std::memory_order_relaxed);
+    return ok;
+}
+
+int pin_compiled_method(JNIEnv*, jmethodID mid) {
+    if (mid == nullptr || metrics.method_code_offset < 0 || metrics.method_compiled_offset < 0) {
+        return -1;
+    }
+    const std::uintptr_t m = resolve_method_ptr(mid);
+    if (m == 0 || !is_readable_range(m, 88)) return -2;
+
+    std::uintptr_t const_ptr = 0;
+    std::uintptr_t i2i = 0;
+    std::uintptr_t from_interp = 0;
+    if (metrics.method_const_offset >= 0) {
+        read_safe(m + static_cast<std::uintptr_t>(metrics.method_const_offset), &const_ptr);
+    }
+    if (metrics.method_i2i_offset >= 0) {
+        read_safe(m + static_cast<std::uintptr_t>(metrics.method_i2i_offset), &i2i);
+    }
+    if (metrics.method_interpreted_offset >= 0) {
+        read_safe(m + static_cast<std::uintptr_t>(metrics.method_interpreted_offset), &from_interp);
+    }
+
+    guard_interpreter_entry_once(i2i);
+    guard_interpreter_entry_once(from_interp);
+
+    std::uint64_t bc_hash = 0;
+    std::uint16_t bc_size = 0;
+    std::array<std::uint8_t, 16> bc_head{};
+    std::size_t bc_head_len = 0;
+    if (const_ptr >= 0x10000) {
+        hash_const_method_bytecode(const_ptr, &bc_hash, &bc_size, bc_head.data(), &bc_head_len);
+    }
+
+    std::uintptr_t code = 0;
+    std::uintptr_t from_compiled = 0;
+    std::uintptr_t vep = 0;
+    std::array<std::uint8_t, 32> bytes{};
+    bool has_compiled = false;
+    if (read_safe(m + static_cast<std::uintptr_t>(metrics.method_code_offset), &code) && code >= 0x10000
+            && read_safe(m + static_cast<std::uintptr_t>(metrics.method_compiled_offset), &from_compiled)
+            && from_compiled >= 0x10000) {
+        if (metrics.cm_verified_entry_offset >= 0) {
+            read_safe(code + static_cast<std::uintptr_t>(metrics.cm_verified_entry_offset), &vep);
+        }
+        if ((vep < 0x10000 || !inside_code_cache(vep))
+                && from_compiled >= code && from_compiled < code + 0x10000
+                && inside_code_cache(from_compiled)) {
+            vep = from_compiled;
+        }
+        if (vep >= 0x10000 && inside_code_cache(vep)
+                && read_mem_safe(vep, bytes.data(), bytes.size())
+                && !is_detour_prologue(bytes.data(), bytes.size())) {
+            has_compiled = true;
+        }
+    }
+
+    if (const_ptr < 0x10000 && i2i < 0x10000 && !has_compiled) {
+        return -3;
+    }
+
+    std::lock_guard<std::mutex> lock(pin_mutex);
+    for (auto& entry : pinned_nmethods) {
+        if (entry.method_ptr == m) {
+            if (const_ptr >= 0x10000) entry.expected_const = const_ptr;
+            if (i2i >= 0x10000) entry.expected_i2i = i2i;
+            if (from_interp >= 0x10000) entry.expected_from_interp = from_interp;
+            if (bc_hash != 0) {
+                entry.expected_bc_hash = bc_hash;
+                entry.expected_bc_size = bc_size;
+                entry.expected_bc_head = bc_head;
+                entry.expected_bc_head_len = bc_head_len;
+            }
+            if (has_compiled) {
+                entry.expected_code = code;
+                entry.expected_from_compiled = from_compiled;
+                entry.expected_vep = vep;
+                entry.expected_vep_bytes = bytes;
+                entry.has_compiled = true;
+            }
+            return has_compiled ? 2 : 1;
+        }
+    }
+    if (pinned_nmethods.size() >= 256) return -8;
+    PinnedNMethod rec{};
+    rec.method_ptr = m;
+    rec.expected_const = const_ptr;
+    rec.expected_i2i = i2i;
+    rec.expected_from_interp = from_interp;
+    rec.expected_code = code;
+    rec.expected_from_compiled = from_compiled;
+    rec.expected_vep = vep;
+    rec.expected_vep_bytes = bytes;
+    rec.expected_bc_hash = bc_hash;
+    rec.expected_bc_head = bc_head;
+    rec.expected_bc_size = bc_size;
+    rec.expected_bc_head_len = bc_head_len;
+    rec.has_compiled = has_compiled;
+    pinned_nmethods.push_back(rec);
+    return has_compiled ? 2 : 1;
+}
+
+int verify_and_heal_pinned_methods(bool restore_cleared_code) {
+    std::lock_guard<std::mutex> lock(pin_mutex);
+    int healed = 0;
+    for (auto& entry : pinned_nmethods) {
+        if (!is_readable_range(entry.method_ptr, 88)) continue;
+        bool changed_here = false;
+
+        std::uintptr_t cur_const = 0;
+        if (metrics.method_const_offset >= 0
+                && read_safe(entry.method_ptr + static_cast<std::uintptr_t>(metrics.method_const_offset), &cur_const)
+                && entry.expected_const >= 0x10000 && cur_const != entry.expected_const) {
+            if (write_mem_safe(entry.method_ptr + static_cast<std::uintptr_t>(metrics.method_const_offset),
+                        &entry.expected_const, sizeof(entry.expected_const))) {
+                changed_here = true;
+            }
+        }
+
+        bool bc_intact = true;
+        if (entry.expected_bc_hash != 0 && entry.expected_const >= 0x10000
+                && (cur_const == entry.expected_const || cur_const == 0)) {
+            std::uint64_t cur_bc_hash = 0;
+            std::uint16_t cur_bc_size = 0;
+            std::array<std::uint8_t, 16> cur_bc_head{};
+            std::size_t cur_bc_head_len = 0;
+            if (hash_const_method_bytecode(entry.expected_const, &cur_bc_hash, &cur_bc_size,
+                        cur_bc_head.data(), &cur_bc_head_len)) {
+                if (cur_bc_size != entry.expected_bc_size || cur_bc_hash != entry.expected_bc_hash) {
+                    bc_intact = false;
+                    if (entry.expected_bc_head_len > 0 && cur_bc_head_len >= entry.expected_bc_head_len
+                            && std::memcmp(cur_bc_head.data(), entry.expected_bc_head.data(),
+                                entry.expected_bc_head_len) != 0
+                            && metrics.const_method_size > 0) {
+                        const std::uintptr_t bc_addr = entry.expected_const + metrics.const_method_size;
+                        if (write_mem_safe(bc_addr, entry.expected_bc_head.data(), entry.expected_bc_head_len)) {
+                            changed_here = true;
+                        } else if (is_readable_range(bc_addr, entry.expected_bc_head_len)) {
+                            PVOID prot_base = reinterpret_cast<PVOID>(bc_addr);
+                            SIZE_T prot_sz = entry.expected_bc_head_len;
+                            ULONG old_prot = 0;
+                            if (direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(),
+                                    &prot_base, &prot_sz, PAGE_READWRITE, &old_prot) >= 0) {
+                                std::memcpy(reinterpret_cast<void*>(bc_addr), entry.expected_bc_head.data(),
+                                        entry.expected_bc_head_len);
+                                PVOID restore_base = prot_base;
+                                SIZE_T restore_sz = prot_sz;
+                                ULONG dummy_prot = 0;
+                                direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(),
+                                        &restore_base, &restore_sz, old_prot, &dummy_prot);
+                                changed_here = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        std::uintptr_t cur_i2i = 0;
+        if (metrics.method_i2i_offset >= 0 && entry.expected_i2i >= 0x10000
+                && read_safe(entry.method_ptr + static_cast<std::uintptr_t>(metrics.method_i2i_offset), &cur_i2i)
+                && cur_i2i != entry.expected_i2i && inside_code_cache(entry.expected_i2i)) {
+            if (write_mem_safe(entry.method_ptr + static_cast<std::uintptr_t>(metrics.method_i2i_offset),
+                        &entry.expected_i2i, sizeof(entry.expected_i2i))) {
+                changed_here = true;
+            }
+        }
+        std::uintptr_t cur_from_interp = 0;
+        if (metrics.method_interpreted_offset >= 0 && entry.expected_from_interp >= 0x10000
+                && read_safe(entry.method_ptr + static_cast<std::uintptr_t>(metrics.method_interpreted_offset),
+                        &cur_from_interp)
+                && cur_from_interp != entry.expected_from_interp && inside_code_cache(entry.expected_from_interp)) {
+            if (write_mem_safe(entry.method_ptr + static_cast<std::uintptr_t>(metrics.method_interpreted_offset),
+                        &entry.expected_from_interp, sizeof(entry.expected_from_interp))) {
+                changed_here = true;
+            }
+        }
+
+        std::uintptr_t cur_code = 0;
+        std::uintptr_t cur_from = 0;
+        if (!read_safe(entry.method_ptr + static_cast<std::uintptr_t>(metrics.method_code_offset), &cur_code)) {
+            if (changed_here) ++healed;
+            continue;
+        }
+        read_safe(entry.method_ptr + static_cast<std::uintptr_t>(metrics.method_compiled_offset), &cur_from);
+
+        // Attach newly compiled nmethod cleanly (only if ConstMethod and its bytecodes were not tampered).
+        const bool const_intact = (entry.expected_const < 0x10000 || cur_const == entry.expected_const) && bc_intact;
+        if (cur_code >= 0x10000 && cur_code != entry.expected_code && const_intact) {
+            std::uintptr_t new_vep = 0;
+            if (metrics.cm_verified_entry_offset >= 0) {
+                read_safe(cur_code + static_cast<std::uintptr_t>(metrics.cm_verified_entry_offset), &new_vep);
+            }
+            if ((new_vep < 0x10000 || !inside_code_cache(new_vep))
+                    && cur_from >= cur_code && cur_from < cur_code + 0x10000
+                    && inside_code_cache(cur_from)) {
+                new_vep = cur_from;
+            }
+            std::array<std::uint8_t, 32> new_bytes{};
+            if (new_vep >= 0x10000 && inside_code_cache(new_vep)
+                    && read_mem_safe(new_vep, new_bytes.data(), new_bytes.size())
+                    && !is_detour_prologue(new_bytes.data(), new_bytes.size())) {
+                entry.expected_code = cur_code;
+                entry.expected_from_compiled = cur_from;
+                entry.expected_vep = new_vep;
+                entry.expected_vep_bytes = new_bytes;
+                entry.has_compiled = true;
+            }
+            if (changed_here) ++healed;
+            continue;
+        }
+
+        if (!entry.has_compiled || (cur_code == 0 && !restore_cleared_code && const_intact)) {
+            if (changed_here) ++healed;
+            continue;
+        }
+        if (!inside_code_cache(entry.expected_vep)) {
+            if (changed_here) ++healed;
+            continue;
+        }
+        std::array<std::uint8_t, 32> cur_vep_bytes{};
+        if (!read_mem_safe(entry.expected_vep, cur_vep_bytes.data(), cur_vep_bytes.size())) {
+            if (changed_here) ++healed;
+            continue;
+        }
+        // Safety invariant: tail bytes [16..31] must match verbatim so we never heal into a swept/reused CodeCache block,
+        // while restoring [0..15] covers 5B E9, 6B/14B FF25, 12B 48B8..FFE0, and 13B 49BB..41FFE3 inline detours.
+        if (std::memcmp(cur_vep_bytes.data() + 16, entry.expected_vep_bytes.data() + 16, 16) != 0) {
+            if (changed_here) ++healed;
+            continue;
+        }
+        if (std::memcmp(cur_vep_bytes.data(), entry.expected_vep_bytes.data(), 16) != 0) {
+            if (write_exec_bytes(entry.expected_vep, entry.expected_vep_bytes.data(), 16)) {
+                changed_here = true;
+            }
+        }
+        if (cur_code == 0 && (restore_cleared_code || !const_intact)) {
+            if (write_mem_safe(entry.method_ptr + static_cast<std::uintptr_t>(metrics.method_code_offset),
+                        &entry.expected_code, sizeof(entry.expected_code))) {
+                changed_here = true;
+            }
+        }
+        if (cur_from != entry.expected_from_compiled
+                && (cur_code == entry.expected_code || (cur_code == 0 && (restore_cleared_code || !const_intact)))) {
+            if (write_mem_safe(entry.method_ptr + static_cast<std::uintptr_t>(metrics.method_compiled_offset),
+                        &entry.expected_from_compiled, sizeof(entry.expected_from_compiled))) {
+                changed_here = true;
+            }
+        }
+        if (changed_here) ++healed;
+    }
+    if (healed > 0) {
+        pinned_nmethod_heals.fetch_add(static_cast<std::uint32_t>(healed), std::memory_order_relaxed);
+    }
+    return healed;
+}
+
+namespace {
+
+struct PinnedVtableSlot {
+    std::uintptr_t slot_addr{0};
+    std::uintptr_t expected_method{0};
+    std::uintptr_t expected_const{0};
+    std::uintptr_t expected_holder{0};
+};
+
+struct PinnedVtable {
+    std::uintptr_t ik{0};
+    std::vector<PinnedVtableSlot> slots;
+};
+
+struct PinnedCpCache {
+    std::uintptr_t ik{0};
+    std::uintptr_t cpc{0};
+    std::vector<PinnedVtableSlot> slots;
+};
+
+std::vector<PinnedVtable> pinned_vtables;
+std::vector<PinnedCpCache> pinned_cpcaches;
+
+std::uintptr_t read_method_const_ptr(std::uintptr_t method_ptr) {
+    if (method_ptr < 0x10000 || metrics.method_const_offset < 0) return 0;
+    std::uintptr_t cm = 0;
+    return read_safe(method_ptr + static_cast<std::uintptr_t>(metrics.method_const_offset), &cm)
+            && cm >= 0x10000 ? cm : 0;
+}
+
+std::uintptr_t read_const_holder_ptr(std::uintptr_t const_method_ptr) {
+    if (const_method_ptr < 0x10000 || metrics.const_constants_offset < 0
+            || metrics.cp_pool_holder_offset < 0) {
+        return 0;
+    }
+    std::uintptr_t cp = 0;
+    if (!read_safe(const_method_ptr + static_cast<std::uintptr_t>(metrics.const_constants_offset), &cp)
+            || cp < 0x10000) {
+        return 0;
+    }
+    std::uintptr_t holder = 0;
+    return read_safe(cp + static_cast<std::uintptr_t>(metrics.cp_pool_holder_offset), &holder)
+            && holder >= 0x10000 ? holder : 0;
+}
+
+bool is_pinned_method_live(const PinnedVtableSlot& slot) {
+    if (!is_readable_range(slot.expected_method, 64)) return false;
+    if (metrics.method_access_flags_offset >= 0) {
+        const std::int64_t af_off = metrics.method_access_flags_offset
+                + (metrics.af_flags_offset > 0 ? metrics.af_flags_offset : 0);
+        std::uint32_t flags = 0;
+        if (!read_safe(slot.expected_method + static_cast<std::uintptr_t>(af_off), &flags)
+                || (flags & 0x00070000U) != 0) {
+            return false;
+        }
+    }
+    if (metrics.method_const_offset >= 0 && slot.expected_const >= 0x10000) {
+        if (read_method_const_ptr(slot.expected_method) != slot.expected_const) {
+            return false;
+        }
+        if (metrics.const_constants_offset >= 0 && metrics.cp_pool_holder_offset >= 0
+                && slot.expected_holder >= 0x10000
+                && read_const_holder_ptr(slot.expected_const) != slot.expected_holder) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+int pin_klass_vtable(JNIEnv* jni, jvmtiEnv* env, jclass cls) {
+    if (jni == nullptr || env == nullptr || cls == nullptr) return 0;
+    if (metrics.instance_klass_size == 0 || metrics.klass_vtable_len_offset < 0) return 0;
+    const std::uintptr_t ik = resolve_instance_klass_for_jclass(jni, env, cls);
+    if (ik == 0) return 0;
+    std::int32_t vtable_len = 0;
+    if (!read_safe(ik + static_cast<std::uintptr_t>(metrics.klass_vtable_len_offset), &vtable_len)
+            || vtable_len <= 0 || vtable_len > 4096) {
+        return 0;
+    }
+    const std::uintptr_t vtable_base = ik + static_cast<std::uintptr_t>(metrics.instance_klass_size);
+    if (!is_readable_range(vtable_base, static_cast<std::size_t>(vtable_len) * sizeof(void*))) {
+        return 0;
+    }
+
+    std::vector<PinnedVtableSlot> slots;
+    slots.reserve(static_cast<std::size_t>(vtable_len));
+    for (std::int32_t i = 0; i < vtable_len; ++i) {
+        const std::uintptr_t slot_addr = vtable_base + static_cast<std::uintptr_t>(i) * sizeof(void*);
+        std::uintptr_t method_ptr = 0;
+        if (read_safe(slot_addr, &method_ptr) && method_ptr >= 0x10000
+                && is_readable_range(method_ptr, 64)) {
+            const std::uintptr_t expected_const = read_method_const_ptr(method_ptr);
+            const std::uintptr_t expected_holder = read_const_holder_ptr(expected_const);
+            slots.push_back({slot_addr, method_ptr, expected_const, expected_holder});
+        }
+    }
+    if (slots.empty()) return 0;
+
+    std::lock_guard<std::mutex> lock(pin_mutex);
+    for (auto& existing : pinned_vtables) {
+        if (existing.ik == ik) {
+            existing.slots = std::move(slots);
+            return static_cast<int>(existing.slots.size());
+        }
+    }
+    pinned_vtables.push_back({ik, std::move(slots)});
+    return static_cast<int>(pinned_vtables.back().slots.size());
+}
+
+int verify_and_heal_pinned_vtables() {
+    std::lock_guard<std::mutex> lock(pin_mutex);
+    int healed = 0;
+    for (const auto& pv : pinned_vtables) {
+        if (!is_readable_range(pv.ik, 64)) continue;
+        for (const auto& slot : pv.slots) {
+            std::uintptr_t cur = 0;
+            if (!read_safe(slot.slot_addr, &cur) || cur == slot.expected_method) continue;
+            if (!is_pinned_method_live(slot)
+                    || !is_writable_range(slot.slot_addr, sizeof(void*))) {
+                continue;
+            }
+            InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(slot.slot_addr),
+                    reinterpret_cast<PVOID>(slot.expected_method));
+            ++healed;
+        }
+    }
+    if (healed > 0) {
+        atomic_vtable_heals.fetch_add(static_cast<std::uint64_t>(healed), std::memory_order_relaxed);
+    }
+    return healed;
+}
+
+int pin_klass_cpcache(JNIEnv* jni, jvmtiEnv* env, jclass cls) {
+    if (jni == nullptr || env == nullptr || cls == nullptr) return 0;
+    if (metrics.klass_constants_offset < 0 || metrics.cp_cache_offset < 0
+            || metrics.cpc_length_offset < 0 || metrics.cpc_entry_indices_offset < 0
+            || metrics.cpc_entry_f1_offset < 0 || metrics.cpc_entry_f2_offset < 0
+            || metrics.cp_cache_size == 0 || metrics.cp_cache_entry_size == 0) {
+        return 0;
+    }
+    const std::uintptr_t ik = resolve_instance_klass_for_jclass(jni, env, cls);
+    if (ik == 0) return 0;
+    std::uintptr_t cp = 0;
+    std::uintptr_t cpc = 0;
+    if (!read_safe(ik + static_cast<std::uintptr_t>(metrics.klass_constants_offset), &cp) || cp < 0x10000) return 0;
+    if (!read_safe(cp + static_cast<std::uintptr_t>(metrics.cp_cache_offset), &cpc) || cpc < 0x10000) return 0;
+    std::int32_t len = 0;
+    if (!read_safe(cpc + static_cast<std::uintptr_t>(metrics.cpc_length_offset), &len)
+            || len <= 0 || len > 16384) {
+        return 0;
+    }
+    const std::uintptr_t base = cpc + static_cast<std::uintptr_t>(metrics.cp_cache_size);
+    const std::size_t bytes_span = static_cast<std::size_t>(len) * metrics.cp_cache_entry_size;
+    if (!is_readable_range(base, bytes_span)) return 0;
+
+    auto is_invoke_bc = [](std::uint8_t bc) -> bool {
+        return bc == 0xB6 || bc == 0xB7 || bc == 0xB8 || bc == 0xB9;
+    };
+    std::vector<PinnedVtableSlot> slots;
+    slots.reserve(static_cast<std::size_t>(len));
+    auto maybe_record_slot = [&](std::uintptr_t slot_addr) {
+        std::uintptr_t method_ptr = 0;
+        if (!read_safe(slot_addr, &method_ptr) || method_ptr < 0x10000
+                || !is_readable_range(method_ptr, 64)) {
+            return;
+        }
+        const std::uintptr_t expected_const = read_method_const_ptr(method_ptr);
+        const std::uintptr_t expected_holder = read_const_holder_ptr(expected_const);
+        if (expected_const < 0x10000 || expected_holder < 0x10000) {
+            return;
+        }
+        slots.push_back({slot_addr, method_ptr, expected_const, expected_holder});
+    };
+    for (std::int32_t i = 0; i < len; ++i) {
+        const std::uintptr_t entry = base + static_cast<std::uintptr_t>(i) * metrics.cp_cache_entry_size;
+        std::uintptr_t indices = 0;
+        if (!read_safe(entry + static_cast<std::uintptr_t>(metrics.cpc_entry_indices_offset), &indices)) {
+            continue;
+        }
+        const std::uint8_t bc1 = static_cast<std::uint8_t>((indices >> 16) & 0xFFU);
+        const std::uint8_t bc2 = static_cast<std::uint8_t>((indices >> 24) & 0xFFU);
+        if (!is_invoke_bc(bc1) && !is_invoke_bc(bc2)) {
+            continue;
+        }
+        if (bc1 == 0xB7 || bc1 == 0xB8 || bc2 == 0xB7 || bc2 == 0xB8) {
+            maybe_record_slot(entry + static_cast<std::uintptr_t>(metrics.cpc_entry_f1_offset));
+        }
+        if (bc1 == 0xB6 || bc2 == 0xB6 || bc1 == 0xB9 || bc2 == 0xB9) {
+            maybe_record_slot(entry + static_cast<std::uintptr_t>(metrics.cpc_entry_f2_offset));
+        }
+    }
+    if (slots.empty()) return 0;
+
+    std::lock_guard<std::mutex> lock(pin_mutex);
+    for (auto& existing : pinned_cpcaches) {
+        if (existing.ik == ik) {
+            if (existing.cpc != cpc) {
+                existing.cpc = cpc;
+                existing.slots = std::move(slots);
+                return static_cast<int>(existing.slots.size());
+            }
+            for (const auto& candidate : slots) {
+                bool found = false;
+                for (const auto& cur : existing.slots) {
+                    if (cur.slot_addr == candidate.slot_addr) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found && existing.slots.size() < 4096) {
+                    existing.slots.push_back(candidate);
+                }
+            }
+            return static_cast<int>(existing.slots.size());
+        }
+    }
+    if (pinned_cpcaches.size() >= 64) return 0;
+    pinned_cpcaches.push_back({ik, cpc, std::move(slots)});
+    return static_cast<int>(pinned_cpcaches.back().slots.size());
+}
+
+int verify_and_heal_pinned_cpcaches() {
+    std::lock_guard<std::mutex> lock(pin_mutex);
+    int healed = 0;
+    for (const auto& pc : pinned_cpcaches) {
+        if (!is_readable_range(pc.ik, 64) || !is_readable_range(pc.cpc, 16)) continue;
+        for (const auto& slot : pc.slots) {
+            std::uintptr_t cur = 0;
+            if (!read_safe(slot.slot_addr, &cur) || cur == slot.expected_method) continue;
+            if (!is_pinned_method_live(slot)
+                    || !is_writable_range(slot.slot_addr, sizeof(void*))) {
+                continue;
+            }
+            InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(slot.slot_addr),
+                    reinterpret_cast<PVOID>(slot.expected_method));
+            ++healed;
+        }
+    }
+    if (healed > 0) {
+        atomic_cpcache_heals.fetch_add(static_cast<std::uint64_t>(healed), std::memory_order_relaxed);
+    }
+    return healed;
+}
+
+std::uintptr_t resolve_oop_field_addr(JNIEnv*, jobject obj, jfieldID fid) {
+    if (is_zgc_active() || obj == nullptr || fid == nullptr) return 0;
+    std::uintptr_t oop = 0;
+    if (!read_safe(reinterpret_cast<std::uintptr_t>(obj), &oop) || oop < 0x10000) return 0;
+    if (!is_readable_range(oop, 16)) return 0;
+    // HotSpot jfieldID encodes (byte_offset << 2) | 2 for instance fields.
+    const std::uintptr_t offset = reinterpret_cast<std::uintptr_t>(fid) >> 2;
+    if (offset < 8 || offset > 4096) return 0;
+    return oop + offset;
+}
+
+void snapshot_pin_and_sweep_metrics(std::uint32_t* hidden_sweeps_out, std::uint32_t* pinned_count_out,
+        std::uint32_t* pinned_heals_out) {
+    if (hidden_sweeps_out != nullptr) *hidden_sweeps_out = hidden_method_sweeps.load(std::memory_order_relaxed);
+    if (pinned_heals_out != nullptr) *pinned_heals_out = pinned_nmethod_heals.load(std::memory_order_relaxed);
+    if (pinned_count_out != nullptr) {
+        std::lock_guard<std::mutex> lock(pin_mutex);
+        *pinned_count_out = static_cast<std::uint32_t>(pinned_nmethods.size());
+    }
+}
+
+bool lock_method_metaspace(jmethodID mid, bool lock) {
+    if (mid == nullptr || metrics.method_const_offset < 0
+            || metrics.const_code_size_offset < 0 || metrics.const_method_size == 0) {
+        return false;
+    }
+    const std::uintptr_t m = resolve_method_ptr(mid);
+    if (m == 0) return false;
+    std::uintptr_t cm = 0;
+    if (!read_safe(m + static_cast<std::uintptr_t>(metrics.method_const_offset), &cm) || cm < 0x10000) {
+        return false;
+    }
+    std::uint16_t code_size = 0;
+    if (!read_safe(cm + static_cast<std::uintptr_t>(metrics.const_code_size_offset), &code_size) || code_size == 0) {
+        return false;
+    }
+    const std::uintptr_t bc_addr = cm + metrics.const_method_size;
+    return platform::lock_metaspace_range(bc_addr, code_size, lock);
+}
+
+}  // namespace noc::hotspot

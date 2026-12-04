@@ -76,7 +76,8 @@ def stage1Output = nativeRoot.map { it.file('native/windows-x86_64/noc_stage1.dl
 def jdk = javaToolchains.compilerFor(java.toolchain).map { it.metadata.installationPath.asFile }
 def nativeSources = files(fileTree('native/src') { include '**/*.cpp' }.files.sort())
 def stage1Sources = files(fileTree('native/stage1') { include '**/*.cpp' }.files.sort())
-def nativeHeaders = files(fileTree('native/include') { include '**/*.hpp' }.files.sort())
+def nativeHeaders = files((fileTree('native/include') { include '**/*.hpp' }.files
+        + fileTree('native/src') { include '**/*.hpp' }.files).sort())
 tasks.register('buildNativeStage1', Exec) {
     inputs.files(stage1Sources, nativeHeaders)
     inputs.property('nativeCompiler', nativeCompiler.orElse(''))

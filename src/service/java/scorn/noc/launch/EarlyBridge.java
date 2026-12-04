@@ -173,7 +173,9 @@ public final class EarlyBridge {
                 throw new IllegalStateException("Nocturne payload digest mismatch audit=" + payloadAudit);
             }
             String[] protectedNames = new String[]{"EarlyBridge", "EarlyBridge$Endpoint", "NocTransformer",
-                    "NocTransformer$SafeClassWriter", "LaunchPipelineReplay", "NocModLocator",
+                    "NocTransformerSupport", "NocTransformerSupport$SafeClassWriter",
+                    "NocTransformerSupport$FieldRefSpec", "NocTransformerEntityWeaves",
+                    "NocTransformerClientWeaves", "NocTransformerGuards", "LaunchPipelineReplay", "NocModLocator",
                     "LaunchPipelineGuard",
                     "LaunchPipelineGuard$IsolatedLaunchPlugin", "NativeEndpoint", "NocMemoryFs",
                     "NocMemoryFs$Provider", "NocMemoryFs$MemPath",
