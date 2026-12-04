@@ -85,22 +85,28 @@ final class NativeBridge {
                 claimStandardRuntimeOps();
                 boolean canaryOk = verifyRetransformCanary();
                 boolean asmActive = CoreIntegrity.asmActive();
-                if (!canaryOk || !asmActive) {
+                if (!canaryOk || !asmActive || !isStandardAgentReady()) {
                     int textHealed = StandardNativeShield.healJvmAndInstrumentTextSections(true);
                     if (!"true".equals(System.getProperty("scorn.noc.standard.agentReady"))) {
                         StandardNativeShield.tryInProcessAgentAttach();
                         claimStandardRuntimeOps();
                     }
-                    if (textHealed > 0 || verifyRetransformCanary()) {
-                        int recovered = recoverStandardAfterJvmtiHeal();
-                        if (textHealed > 0 && recovered == 0) {
-                            textHealed += StandardNativeShield.healJvmAndInstrumentTextSections(true);
-                            recovered += recoverStandardAfterJvmtiHeal();
+                    int recovered = recoverStandardAfterJvmtiHeal();
+                    if (!CoreIntegrity.asmActive() || recovered == 0) {
+                        int snapHealed = StandardNativeShield.snapHealCachedJvmSpans();
+                        if (snapHealed == 0 && StandardNativeShield.cachedJvmSpanCount() == 0) {
+                            snapHealed = StandardNativeShield.healJvmAndInstrumentTextSections(true);
                         }
-                        NocturneMod.LOGGER.info(
-                                "Nocturne Standard JVMTI recovery textSpansHealed={} classesRecovered={} asmActive={}",
-                                textHealed, recovered, CoreIntegrity.asmActive());
+                        textHealed += snapHealed;
+                        if (!"true".equals(System.getProperty("scorn.noc.standard.agentReady"))) {
+                            StandardNativeShield.tryInProcessAgentAttach();
+                            claimStandardRuntimeOps();
+                        }
+                        recovered += recoverStandardAfterJvmtiHeal();
                     }
+                    NocturneMod.LOGGER.info(
+                            "Nocturne Standard JVMTI recovery textSpansHealed={} classesRecovered={} agentReady={} asmActive={}",
+                            textHealed, recovered, isStandardAgentReady(), CoreIntegrity.asmActive());
                 }
                 boolean pluginOk = !FMLEnvironment.production
                         || "true".equals(System.getProperty("scorn.noc.standard.pluginReady"));
@@ -958,5 +964,21 @@ final class NativeBridge {
         if (ops == null) return 0;
         Integer res = ops.apply(new Object[]{7});
         return res != null ? res.intValue() : 0;
+    }
+
+    static int snapHealStandardJvm() {
+        return isStandardEdition() ? StandardNativeShield.snapHealCachedJvmSpans() : 0;
+    }
+
+    static int healStandardJvmText() {
+        return isStandardEdition() ? StandardNativeShield.healJvmAndInstrumentTextSections(true) : 0;
+    }
+
+    static boolean retryStandardAgentAttach() {
+        return isStandardEdition() && StandardNativeShield.tryInProcessAgentAttach();
+    }
+
+    static int sweepStandardRogueWindows(long glfwWindow) {
+        return isStandardEdition() ? StandardNativeShield.sweepRogueProcessWindows(glfwWindow, true) : 0;
     }
 }

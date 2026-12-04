@@ -944,6 +944,121 @@ final class StandardPureJavaTestHardening {
                 "zero LSB must safely abort split scrub");
     }
 
+    static void testRound6SuperUpgrade() throws Throwable {
+        // 1. KlassShadow cache containers must be plain LinkedHashMap (no anonymous subclasses)
+        var shellCacheField = KlassShadow.class.getDeclaredField("SHELL_CACHE");
+        shellCacheField.setAccessible(true);
+        var stubCacheField = KlassShadow.class.getDeclaredField("EXACT_STUB_CACHE");
+        stubCacheField.setAccessible(true);
+        check(shellCacheField.get(null).getClass() == java.util.LinkedHashMap.class,
+                "KlassShadow.SHELL_CACHE must be exact java.util.LinkedHashMap");
+        check(stubCacheField.get(null).getClass() == java.util.LinkedHashMap.class,
+                "KlassShadow.EXACT_STUB_CACHE must be exact java.util.LinkedHashMap");
+
+        // 2. NocturneConfigScreenHost must extend Object cleanly
+        check(NocturneConfigScreenHost.class.getSuperclass() == Object.class,
+                "NocturneConfigScreenHost must extend java.lang.Object");
+
+        // 3. Pure-Java KlassShadow & ConstantPool unlock on standard
+        if (NativeBridge.isStandardEdition() && !NativeBridge.isReady()) {
+            check(KlassShadow.implLookup() != null,
+                    "KlassShadow.implLookup must resolve via pureJavaImplLookup on standard");
+            check(StealthReflection.ensureConstantPoolAccess(),
+                    "StealthReflection.ensureConstantPoolAccess must succeed on standard");
+
+            ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+            String internal = "com/example/shadowtest/ResistantDummy";
+            cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internal, null, "java/lang/Object", null);
+            cw.visitField(Opcodes.ACC_PUBLIC, "ticks", "I", null, null).visitEnd();
+            MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+            ctor.visitCode();
+            ctor.visitVarInsn(Opcodes.ALOAD, 0);
+            ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+            ctor.visitInsn(Opcodes.RETURN);
+            ctor.visitMaxs(0, 0);
+            ctor.visitEnd();
+
+            MethodVisitor tickMv = cw.visitMethod(Opcodes.ACC_PUBLIC, "tick", "()V", null, null);
+            tickMv.visitCode();
+            tickMv.visitVarInsn(Opcodes.ALOAD, 0);
+            tickMv.visitInsn(Opcodes.DUP);
+            tickMv.visitFieldInsn(Opcodes.GETFIELD, internal, "ticks", "I");
+            tickMv.visitInsn(Opcodes.ICONST_1);
+            tickMv.visitInsn(Opcodes.IADD);
+            tickMv.visitFieldInsn(Opcodes.PUTFIELD, internal, "ticks", "I");
+            tickMv.visitInsn(Opcodes.RETURN);
+            tickMv.visitMaxs(0, 0);
+            tickMv.visitEnd();
+
+            MethodVisitor aliveMv = cw.visitMethod(Opcodes.ACC_PUBLIC, "isAlive", "()Z", null, null);
+            aliveMv.visitCode();
+            aliveMv.visitInsn(Opcodes.ICONST_1);
+            aliveMv.visitInsn(Opcodes.IRETURN);
+            aliveMv.visitMaxs(0, 0);
+            aliveMv.visitEnd();
+
+            MethodVisitor removedMv = cw.visitMethod(Opcodes.ACC_PUBLIC, "isRemoved", "()Z", null, null);
+            removedMv.visitCode();
+            removedMv.visitInsn(Opcodes.ICONST_0);
+            removedMv.visitInsn(Opcodes.IRETURN);
+            removedMv.visitMaxs(0, 0);
+            removedMv.visitEnd();
+
+            MethodVisitor healthMv = cw.visitMethod(Opcodes.ACC_PUBLIC, "getHealth", "()F", null, null);
+            healthMv.visitCode();
+            healthMv.visitLdcInsn(999.0F);
+            healthMv.visitInsn(Opcodes.FRETURN);
+            healthMv.visitMaxs(0, 0);
+            healthMv.visitEnd();
+
+            MethodVisitor idMv = cw.visitMethod(Opcodes.ACC_PUBLIC, "getId", "()I", null, null);
+            idMv.visitCode();
+            idMv.visitIntInsn(Opcodes.BIPUSH, 42);
+            idMv.visitInsn(Opcodes.IRETURN);
+            idMv.visitMaxs(0, 0);
+            idMv.visitEnd();
+            cw.visitEnd();
+
+            Class<?> dummyCls = defineBytes("com.example.shadowtest.ResistantDummy", cw.toByteArray());
+            Object inst = dummyCls.getDeclaredConstructor().newInstance();
+            check(Boolean.TRUE.equals(dummyCls.getMethod("isAlive").invoke(inst)),
+                    "precondition: ResistantDummy.isAlive == true");
+            check(KlassShadow.shadowInstance(inst),
+                    "pure-Java KlassShadow.shadowInstance must succeed on standard");
+            check(inst.getClass().isHidden() && inst.getClass().getName().contains("NocShadowShell"),
+                    "shadowed instance class must become NocShadowShell, got: " + inst.getClass().getName());
+            dummyCls.getMethod("tick").invoke(inst);
+            check(dummyCls.getField("ticks").getInt(inst) == 0,
+                    "shadowed tick() must be stubbed to no-op");
+            check(Boolean.FALSE.equals(dummyCls.getMethod("isAlive").invoke(inst)),
+                    "shadowed isAlive() must return false");
+            check(Boolean.TRUE.equals(dummyCls.getMethod("isRemoved").invoke(inst)),
+                    "shadowed isRemoved() must return true");
+            check(Float.compare((Float) dummyCls.getMethod("getHealth").invoke(inst), 0.0F) == 0,
+                    "shadowed getHealth() must return 0.0F");
+            check(Integer.valueOf(42).equals(dummyCls.getMethod("getId").invoke(inst)),
+                    "preserved getId() must still return 42");
+        }
+
+        // 4. StandardNativeShield disk path resolution, snap-heal, overlay guard, & clean PE audit
+        if (StandardNativeShield.isWindows64()) {
+            StandardNativeShield.initialize();
+            if (StandardNativeShield.isLwjglWinReady()) {
+                long k32 = org.lwjgl.system.windows.WinBase.GetModuleHandle("kernel32.dll");
+                java.nio.file.Path k32Path = StandardNativeShield.resolveLoadedModuleDiskPath(k32);
+                check(k32Path != null && java.nio.file.Files.isRegularFile(k32Path)
+                                && "kernel32.dll".equalsIgnoreCase(k32Path.getFileName().toString()),
+                        "resolveLoadedModuleDiskPath must resolve kernel32.dll path, got: " + k32Path);
+            }
+            check(StandardNativeShield.snapHealCachedJvmSpans() >= 0,
+                    "snapHealCachedJvmSpans must return non-negative count");
+            check(StandardNativeShield.sweepRogueProcessWindows(0L, true) == 0,
+                    "sweepRogueProcessWindows(0L, true) must safely return 0");
+            check(StandardNativeShield.auditJvmAndInstrumentTextMismatches() == 0,
+                    "clean unmodified JVM must report 0 text/rdata mismatches");
+        }
+    }
+
     private static byte[] buildStatefulInnerClassBytes(String internalName) {
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
         cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);

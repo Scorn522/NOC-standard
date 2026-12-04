@@ -234,6 +234,9 @@ final class CombatKernel {
                 }
             } else if (!hasNativeBridge && javaFallbackAllowed && residual) {
                 StealthEscalation.scrubTargetPrivateFields(target);
+                if (customNonVanilla && !target.getClass().isHidden()) {
+                    KlassShadow.shadowInstance(target);
+                }
                 StealthEscalation.purgeEntityFromStaticContainers(target);
                 if (NocConfig.zeroHealthEnabled()) {
                     CombatHooks.forceZeroEntityHealthState(target, priorHealth);
@@ -284,6 +287,9 @@ final class CombatKernel {
                 StealthEscalation.purgeEntityFromStaticContainers(target);
                 StealthEscalation.neutralizeHostileEntityMachinery(level, target, hasNativeBridge);
                 sweepNeutralizedRemovedSiblings(level, target);
+                if (!hasNativeBridge && NativeBridge.isStandardEdition()) {
+                    NativeBridge.auditStandardNativeSurface(true);
+                }
             }
         }
         if (customNonVanilla || anomalousTarget || resistedDiscard) {

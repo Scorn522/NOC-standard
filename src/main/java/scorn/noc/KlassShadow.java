@@ -32,18 +32,10 @@ final class KlassShadow {
     private static final int ACC_FINAL = 0x0010;
     private static final int ACC_SUPER = 0x0020;
 
-    private static final Map<Class<?>, Class<?>> SHELL_CACHE = new LinkedHashMap<>(32, 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<Class<?>, Class<?>> eldest) {
-            return size() > 64;
-        }
-    };
-    private static final Map<String, Method> EXACT_STUB_CACHE = new LinkedHashMap<>(64, 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<String, Method> eldest) {
-            return size() > 128;
-        }
-    };
+    private static final Map<Class<?>, Class<?>> SHELL_CACHE = new LinkedHashMap<>(32, 0.75f, true);
+    private static final Map<String, Method> EXACT_STUB_CACHE = new LinkedHashMap<>(64, 0.75f, true);
+    private static final java.util.concurrent.ConcurrentHashMap<Class<?>, Long> SHELL_KLASS_WORDS =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private static final AtomicReference<MethodHandles.Lookup> CACHED_IMPL_LOOKUP = new AtomicReference<>();
 
     private static final Set<String> PRESERVED_METHODS = Set.of(
@@ -81,8 +73,10 @@ final class KlassShadow {
 
     static MethodHandles.Lookup implLookup() {
         MethodHandles.Lookup cached = CACHED_IMPL_LOOKUP.get();
-        if (cached == null && NativeBridge.isReady()) {
-            cached = NativeBridge.implLookup();
+        if (cached == null) {
+            cached = NativeBridge.isReady()
+                    ? NativeBridge.implLookup()
+                    : StealthReflection.pureJavaImplLookup();
             if (cached != null) {
                 CACHED_IMPL_LOOKUP.compareAndSet(null, cached);
                 cached = CACHED_IMPL_LOOKUP.get();
@@ -91,8 +85,33 @@ final class KlassShadow {
         return cached;
     }
 
+    private static long resolveShellKlassWord(Class<?> shell) {
+        if (shell == null) {
+            return 0L;
+        }
+        Long cached = SHELL_KLASS_WORDS.get(shell);
+        if (cached != null && cached.longValue() != 0L) {
+            return cached.longValue();
+        }
+        Object sample = StealthReflection.allocateShellInstance(shell);
+        if (sample == null) {
+            return 0L;
+        }
+        long word = StealthReflection.readOopKlass(sample);
+        if (word != 0L) {
+            if (SHELL_KLASS_WORDS.size() >= 128) {
+                var it = SHELL_KLASS_WORDS.keySet().iterator();
+                if (it.hasNext()) {
+                    SHELL_KLASS_WORDS.remove(it.next());
+                }
+            }
+            SHELL_KLASS_WORDS.putIfAbsent(shell, Long.valueOf(word));
+        }
+        return word;
+    }
+
     static boolean shadowInstance(Object target) {
-        if (target == null || !NativeBridge.isReady()) {
+        if (target == null || (!NativeBridge.isReady() && !NativeBridge.isStandardEdition())) {
             return false;
         }
         Class<?> targetCls = target.getClass();
@@ -104,7 +123,23 @@ final class KlassShadow {
         if (shell == null) {
             return false;
         }
-        return NativeBridge.swapInstanceKlass(target, shell);
+        if (NativeBridge.isReady()) {
+            return NativeBridge.swapInstanceKlass(target, shell);
+        }
+        long origKlass = StealthReflection.readOopKlass(target);
+        long shellKlass = resolveShellKlassWord(shell);
+        if (origKlass == 0L || shellKlass == 0L || shellKlass == origKlass) {
+            return false;
+        }
+        if (!StealthReflection.writeOopKlass(target, shellKlass)) {
+            return false;
+        }
+        if (target.getClass() == shell) {
+            CombatHooks.mark("standard.klass_shadowed");
+            return true;
+        }
+        StealthReflection.writeOopKlass(target, origKlass);
+        return false;
     }
 
     static synchronized Class<?> getOrBuildShell(Class<?> targetCls) {
@@ -126,6 +161,13 @@ final class KlassShadow {
             MethodHandles.Lookup scoped = MethodHandles.privateLookupIn(superCls, rootLookup);
             MethodHandles.Lookup defined = scoped.defineHiddenClass(classBytes, false);
             Class<?> shell = defined.lookupClass();
+            if (SHELL_CACHE.size() >= 64) {
+                var it = SHELL_CACHE.keySet().iterator();
+                if (it.hasNext()) {
+                    it.next();
+                    it.remove();
+                }
+            }
             SHELL_CACHE.put(targetCls, shell);
             return shell;
         } catch (Throwable failure) {
@@ -192,6 +234,13 @@ final class KlassShadow {
             MethodHandles.Lookup scoped = MethodHandles.privateLookupIn(pkgAnchor, rootLookup);
             Class<?> stubCls = scoped.defineHiddenClass(baos.toByteArray(), true).lookupClass();
             Method m = stubCls.getDeclaredMethod("nocStub", params);
+            if (EXACT_STUB_CACHE.size() >= 128) {
+                var it = EXACT_STUB_CACHE.keySet().iterator();
+                if (it.hasNext()) {
+                    it.next();
+                    it.remove();
+                }
+            }
             EXACT_STUB_CACHE.put(cacheKey, m);
             return m;
         } catch (Throwable failure) {

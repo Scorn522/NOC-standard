@@ -37,6 +37,7 @@ public final class StandardPureJavaTest {
         StandardPureJavaTestHardening.testRedTeamHardeningFixes();
         StandardPureJavaTestHardening.testRound4OffenseDefenseUpgrades();
         StandardPureJavaTestHardening.testRound5SymmetryUpgrades();
+        StandardPureJavaTestHardening.testRound6SuperUpgrade();
         System.out.println("verifyStandard: ALL PASSED");
     }
     private static void testStandardBridgeContract() throws Throwable {

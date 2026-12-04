@@ -63,6 +63,7 @@ final class StealthReflection {
     static volatile MethodHandle mhGetLong;
     static volatile MethodHandle mhStaticFieldOffset;
     static volatile MethodHandle mhStaticFieldBase;
+    static volatile MethodHandle mhAllocateInstance;
     private static volatile MethodHandle mhGetDeclaredFields0;
     private static volatile MethodHandle mhGetDeclaredMethods0;
     static volatile long arrayListDataOffset = -1L;
@@ -152,7 +153,7 @@ final class StealthReflection {
     static boolean ensureUnsafe() {
         if (unsafeInitAttempted) return unsafeInstance != null;
         unsafeInitAttempted = true;
-        MethodHandles.Lookup lk = KlassShadow.implLookup();
+        MethodHandles.Lookup lk = NativeBridge.isReady() ? KlassShadow.implLookup() : null;
         Object u = NativeBridge.internalUnsafe();
         if (lk == null || u == null) {
             try {
@@ -209,14 +210,10 @@ final class StealthReflection {
                     MethodType.methodType(long.class, Field.class));
             mhStaticFieldBase = lk.findVirtual(uCls, "staticFieldBase",
                     MethodType.methodType(Object.class, Field.class));
+            mhAllocateInstance = findUnsafeVirtual(lk, uCls, "allocateInstance",
+                    MethodType.methodType(Object.class, Class.class));
             unsafeInstance = u;
             try {
-                arrayListDataOffset = (long) mhObjectFieldOffset.invoke(
-                        u, ArrayList.class.getDeclaredField("elementData"));
-                arrayListSizeOffset = (long) mhObjectFieldOffset.invoke(
-                        u, ArrayList.class.getDeclaredField("size"));
-                classLoaderClassesOffset = (long) mhObjectFieldOffset.invoke(
-                        u, ClassLoader.class.getDeclaredField("classes"));
                 Field implF = MethodHandles.Lookup.class.getDeclaredField("IMPL_LOOKUP");
                 Object implBase = mhStaticFieldBase.invoke(u, implF);
                 long implOff = (long) mhStaticFieldOffset.invoke(u, implF);
@@ -240,6 +237,30 @@ final class StealthReflection {
                             MethodType.methodType(Method[].class, boolean.class));
                 } catch (Throwable ignored) {
                 }
+            }
+            try {
+                arrayListDataOffset = (long) mhObjectFieldOffset.invoke(
+                        u, ArrayList.class.getDeclaredField("elementData"));
+                arrayListSizeOffset = (long) mhObjectFieldOffset.invoke(
+                        u, ArrayList.class.getDeclaredField("size"));
+            } catch (Throwable ignored) {
+            }
+            try {
+                Field clClasses = null;
+                if (mhGetDeclaredFields0 != null) {
+                    Field[] rawClFields = (Field[]) mhGetDeclaredFields0.invoke(ClassLoader.class, false);
+                    for (Field cf : rawClFields) {
+                        if ("classes".equals(cf.getName())) {
+                            clClasses = cf;
+                            break;
+                        }
+                    }
+                }
+                if (clClasses == null) {
+                    clClasses = ClassLoader.class.getDeclaredField("classes");
+                }
+                classLoaderClassesOffset = (long) mhObjectFieldOffset.invoke(u, clClasses);
+            } catch (Throwable ignored) {
             }
             return true;
         } catch (Throwable failure) {
@@ -353,6 +374,22 @@ final class StealthReflection {
         } catch (Throwable ignored) {
         }
         return false;
+    }
+
+    static MethodHandles.Lookup pureJavaImplLookup() {
+        ensureUnsafe();
+        return cachedImplLookup;
+    }
+
+    static Object allocateShellInstance(Class<?> cls) {
+        if (cls == null || !ensureUnsafe() || mhAllocateInstance == null) {
+            return null;
+        }
+        try {
+            return mhAllocateInstance.invoke(unsafeInstance, cls);
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static void ensureEntityFieldOffsets() {

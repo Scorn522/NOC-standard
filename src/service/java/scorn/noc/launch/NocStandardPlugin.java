@@ -55,7 +55,25 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
     private static volatile Map<String, byte[]> activePristineClasses;
     private static volatile boolean jvmtiRecoveryActive;
     private static volatile boolean postHealTransformerRegistered;
+    private static volatile Runnable snapHealFn;
     private static final Set<String> CORE_TARGET_SET = Set.of(NocTransformer.targets());
+
+    private static void runSnapHeal() {
+        Runnable fn = snapHealFn;
+        if (fn == null) {
+            Object raw = System.getProperties().remove("scorn.noc.standard.snapHealFn");
+            if (raw instanceof Runnable r) {
+                fn = r;
+                snapHealFn = r;
+            }
+        }
+        if (fn != null) {
+            try {
+                fn.run();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
 
     @Override
     public boolean getAsBoolean() {
@@ -270,6 +288,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                 return 0;
             }
             jvmtiRecoveryActive = true;
+            runSnapHeal();
             if (activePostPropKey != null) {
                 applyInitialJdkGuards(inst, activePostPropKey);
             }
@@ -314,8 +333,11 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                     }
                 }
             };
+            runSnapHeal();
             inst.addTransformer(oneShot, true);
             try {
+                List<Class<?>> prioritized = new ArrayList<>();
+                List<Class<?>> others = new ArrayList<>();
                 for (Class<?> c : inst.getAllLoadedClasses()) {
                     if (c == null || c.isHidden() || c.isPrimitive() || c.isArray()) {
                         continue;
@@ -328,6 +350,20 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                     boolean isCoreTarget = CORE_TARGET_SET.contains(internalName);
                     boolean isPristineTarget = pristineMap != null && pristineMap.containsKey(internalName);
                     if ((isCoreTarget || isPristineTarget) && inst.isModifiableClass(c)) {
+                        if ("scorn/noc/CoreIntegrity".equals(internalName)) {
+                            prioritized.add(c);
+                        } else {
+                            others.add(c);
+                        }
+                    }
+                }
+                prioritized.addAll(others);
+                for (Class<?> c : prioritized) {
+                    runSnapHeal();
+                    try {
+                        inst.retransformClasses(c);
+                    } catch (Throwable firstFailure) {
+                        runSnapHeal();
                         try {
                             inst.retransformClasses(c);
                         } catch (Throwable ignored) {
@@ -395,6 +431,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                     }
                 }
             };
+            runSnapHeal();
             inst.addTransformer(oneShot, true);
             try {
                 inst.retransformClasses(targetCls);
@@ -442,6 +479,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                     }
                 }
             };
+            runSnapHeal();
             inst.addTransformer(oneShot, true);
             try {
                 inst.retransformClasses(targets.toArray(Class<?>[]::new));
@@ -489,6 +527,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                     }
                 }
             };
+            runSnapHeal();
             inst.addTransformer(oneShot, true);
             try {
                 inst.retransformClasses(callerCls);
@@ -510,6 +549,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             return false;
         }
         try {
+            runSnapHeal();
             long before = CANARY_HITS.get();
             inst.retransformClasses(RetransformCanary.class);
             if (CANARY_HITS.get() > before) {
@@ -517,6 +557,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             }
             ClassFileTransformer canary = canaryTransformer;
             if (canary != null) {
+                runSnapHeal();
                 inst.addTransformer(canary, true);
                 inst.retransformClasses(RetransformCanary.class);
                 return CANARY_HITS.get() > before;
@@ -564,6 +605,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
         try {
             for (Class<?> target : targets) {
                 try {
+                    runSnapHeal();
                     inst.retransformClasses(target);
                 } catch (Throwable failure) {
                     LOGGER.warn("Unable to retransform JDK guard class {}", target.getName(), failure);

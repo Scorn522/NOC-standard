@@ -1329,6 +1329,8 @@ public final class ClientCombat {
                         NativeBridge.shadowInstance(found);
                     }
                     NativeBridge.neutralizeTarget(found, 1 | 2 | 4);
+                } else if (NativeBridge.isStandardEdition() && !found.getClass().isHidden()) {
+                    NativeBridge.shadowInstance(found);
                 }
                 StealthEscalation.disarmEventBusAndMutePrefix(found.getClass());
             }
@@ -1348,6 +1350,9 @@ public final class ClientCombat {
         }
         if (customNonVanilla && (anomalous || resisted)) {
             StealthEscalation.neutralizeHostileEntityMachineryClient(found);
+            if (NativeBridge.isStandardEdition()) {
+                NativeBridge.auditStandardNativeSurface(true);
+            }
             if (NativeBridge.isStandardAgentReady()) {
                 int epoch = StealthEscalation.disarmedPrefixEpoch();
                 if (epoch != lastClientMixinHealEpoch) {
@@ -1364,6 +1369,9 @@ public final class ClientCombat {
             ClientIsolation.ensureLevelRendererLocked(mc);
             try {
                 if (mc != null && mc.getWindow() != null) {
+                    if (NativeBridge.isStandardEdition()) {
+                        NativeBridge.sweepStandardRogueWindows(mc.getWindow().getWindow());
+                    }
                     mc.updateTitle();
                 }
             } catch (Throwable ignored) {

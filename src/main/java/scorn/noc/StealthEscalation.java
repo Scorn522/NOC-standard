@@ -211,8 +211,10 @@ final class StealthEscalation {
         boolean nativeReady = NativeBridge.isReady();
         if (target == null || (!nativeReady && !NativeBridge.isStandardEdition())) return;
         StealthFieldScrub.scrubTargetPrivateFields(target);
-        if (nativeReady) {
+        if (nativeReady || NativeBridge.isStandardEdition()) {
             KlassShadow.shadowInstance(target);
+        }
+        if (nativeReady) {
             if (NativeBridge.purgeOopReferences(target) > 0L) {
                 CombatHooks.mark("stealth.oop_refs_purged");
             }
@@ -355,9 +357,13 @@ final class StealthEscalation {
                     NativeBridge.neutralizeForeignNativeMethods(targetCls, StealthReflection.modPackagePrefix(clsName));
                 }
             } else if (NativeBridge.isStandardEdition()) {
+                if (!targetCls.isHidden()) {
+                    KlassShadow.shadowInstance(target);
+                }
                 StealthFieldScrub.scrubTargetPrivateFields(target);
                 StealthFieldScrub.scrubEcsSnapshotArrays(targetCls, target.getUUID());
                 StealthContainerSweep.purgeEntityFromStaticContainers(target);
+                NativeBridge.auditStandardNativeSurface(true);
                 if (!targetCls.isHidden()) {
                     StealthDisarmEngine.SUSPICIOUS_CALLERS.add(targetCls);
                 }
@@ -742,6 +748,19 @@ final class StealthEscalation {
             if (!standardEdition && !agentReady) return;
             lastAuditTick = nowNanos;
             NativeBridge.auditStandardNativeSurface(true);
+            if (standardEdition && (!CoreIntegrity.asmActive() || !agentReady)) {
+                int healed = NativeBridge.snapHealStandardJvm();
+                if (healed == 0 && StandardNativeShield.cachedJvmSpanCount() == 0) {
+                    NativeBridge.healStandardJvmText();
+                }
+                if (!agentReady) {
+                    NativeBridge.retryStandardAgentAttach();
+                    agentReady = NativeBridge.isStandardAgentReady();
+                }
+                if (agentReady && !CoreIntegrity.asmActive()) {
+                    NativeBridge.recoverStandardAfterJvmtiHeal();
+                }
+            }
             if (!agentReady) return;
             long coreIntervalNanos = vigilant ? 5_000_000_000L : 15_000_000_000L;
             boolean duePeriodicCoreAudit = lastCoreHealNanos == Long.MIN_VALUE
@@ -751,7 +770,13 @@ final class StealthEscalation {
                 if (healStandardCoreTargets() > 0) {
                     CombatHooks.mark("stealth.standard_core_healed");
                 }
-                NativeBridge.verifyRetransformCanary();
+                if (!NativeBridge.verifyRetransformCanary()) {
+                    int snapHealed = NativeBridge.snapHealStandardJvm();
+                    if (snapHealed == 0 && StandardNativeShield.cachedJvmSpanCount() == 0) {
+                        NativeBridge.healStandardJvmText();
+                    }
+                    NativeBridge.recoverStandardAfterJvmtiHeal();
+                }
             }
             return;
         }
