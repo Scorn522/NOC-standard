@@ -42,6 +42,10 @@ final class StealthEscalation {
 
     private static volatile long lastAuditTick = Long.MIN_VALUE;
     private static volatile long lastCoreHealNanos = Long.MIN_VALUE;
+    private static volatile long lastJvmtiRecoveryAttemptNanos = Long.MIN_VALUE;
+    private static volatile int jvmtiRecoveryFailures = 0;
+    private static volatile boolean standardCanaryBlocked = false;
+    private static volatile long lastStandardCanaryProbeNanos = Long.MIN_VALUE;
     private static volatile int lastObservedEnvs = 0;
 
     static {
@@ -320,6 +324,11 @@ final class StealthEscalation {
         StealthDisarmEngine.DISARMED_PREFIX_EPOCH.incrementAndGet();
         NativeBridge.clearCflhMutePrefixes();
         lastAuditTick = Long.MIN_VALUE;
+        lastCoreHealNanos = Long.MIN_VALUE;
+        lastJvmtiRecoveryAttemptNanos = Long.MIN_VALUE;
+        jvmtiRecoveryFailures = 0;
+        standardCanaryBlocked = false;
+        lastStandardCanaryProbeNanos = Long.MIN_VALUE;
         lastObservedEnvs = 0;
         NativeBridge.clearNativeStateMirror();
         NativeBridge.setGlRenderGateArmed(false);
@@ -748,7 +757,11 @@ final class StealthEscalation {
             if (!standardEdition && !agentReady) return;
             lastAuditTick = nowNanos;
             NativeBridge.auditStandardNativeSurface(true);
-            if (standardEdition && (!CoreIntegrity.asmActive() || !agentReady)) {
+            if (standardEdition && (!CoreIntegrity.asmActive() || !agentReady)
+                    && jvmtiRecoveryFailures < 2
+                    && (lastJvmtiRecoveryAttemptNanos == Long.MIN_VALUE
+                            || nowNanos - lastJvmtiRecoveryAttemptNanos >= 30_000_000_000L)) {
+                lastJvmtiRecoveryAttemptNanos = nowNanos;
                 int healed = NativeBridge.snapHealStandardJvm();
                 if (healed == 0 && StandardNativeShield.cachedJvmSpanCount() == 0) {
                     NativeBridge.healStandardJvmText();
@@ -760,22 +773,32 @@ final class StealthEscalation {
                 if (agentReady && !CoreIntegrity.asmActive()) {
                     NativeBridge.recoverStandardAfterJvmtiHeal();
                 }
+                if (!CoreIntegrity.asmActive()) {
+                    jvmtiRecoveryFailures++;
+                }
             }
             if (!agentReady) return;
+            if (lastCoreHealNanos == Long.MIN_VALUE) {
+                lastCoreHealNanos = nowNanos;
+                return;
+            }
             long coreIntervalNanos = vigilant ? 5_000_000_000L : 15_000_000_000L;
-            boolean duePeriodicCoreAudit = lastCoreHealNanos == Long.MIN_VALUE
-                    || nowNanos - lastCoreHealNanos >= coreIntervalNanos;
+            boolean duePeriodicCoreAudit = nowNanos - lastCoreHealNanos >= coreIntervalNanos;
             if (!CoreIntegrity.asmActive() || duePeriodicCoreAudit) {
                 lastCoreHealNanos = nowNanos;
+                if (standardCanaryBlocked
+                        && lastStandardCanaryProbeNanos != Long.MIN_VALUE
+                        && nowNanos - lastStandardCanaryProbeNanos < 60_000_000_000L) {
+                    return;
+                }
+                lastStandardCanaryProbeNanos = nowNanos;
+                if (!NativeBridge.verifyRetransformCanary()) {
+                    standardCanaryBlocked = true;
+                    return;
+                }
+                standardCanaryBlocked = false;
                 if (healStandardCoreTargets() > 0) {
                     CombatHooks.mark("stealth.standard_core_healed");
-                }
-                if (!NativeBridge.verifyRetransformCanary()) {
-                    int snapHealed = NativeBridge.snapHealStandardJvm();
-                    if (snapHealed == 0 && StandardNativeShield.cachedJvmSpanCount() == 0) {
-                        NativeBridge.healStandardJvmText();
-                    }
-                    NativeBridge.recoverStandardAfterJvmtiHeal();
                 }
             }
             return;

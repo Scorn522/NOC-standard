@@ -1057,6 +1057,47 @@ final class StandardPureJavaTestHardening {
             check(StandardNativeShield.auditJvmAndInstrumentTextMismatches() == 0,
                     "clean unmodified JVM must report 0 text/rdata mismatches");
         }
+
+        // 5. NocStandardPlugin op == 7 must abort early on repeated UnmodifiableClassException
+        Class<?> pluginCls = Class.forName("scorn.noc.launch.NocStandardPlugin");
+        Method rtOp = pluginCls.getDeclaredMethod(
+                "handleStandardRuntimeOp", java.lang.instrument.Instrumentation.class, Object[].class);
+        rtOp.setAccessible(true);
+        Class<?>[] fakeLoaded = new Class<?>[]{
+                CoreIntegrity.class,
+                net.minecraft.world.entity.Entity.class,
+                net.minecraft.world.entity.LivingEntity.class,
+                net.minecraft.world.entity.player.Player.class,
+                net.minecraft.server.level.ServerPlayer.class,
+                net.minecraft.server.level.ServerLevel.class,
+                net.minecraft.world.level.Level.class,
+                net.minecraft.world.entity.player.Inventory.class,
+                net.minecraft.network.syncher.SynchedEntityData.class,
+                net.minecraft.server.MinecraftServer.class
+        };
+        AtomicInteger retransformCalls = new AtomicInteger();
+        java.lang.instrument.Instrumentation uceInst = (java.lang.instrument.Instrumentation)
+                java.lang.reflect.Proxy.newProxyInstance(
+                        pluginCls.getClassLoader(),
+                        new Class<?>[]{java.lang.instrument.Instrumentation.class},
+                        (proxy, method, mArgs) -> {
+                            switch (method.getName()) {
+                                case "isRetransformClassesSupported":
+                                case "isModifiableClass":
+                                case "removeTransformer":
+                                    return Boolean.TRUE;
+                                case "getAllLoadedClasses":
+                                    return fakeLoaded;
+                                case "retransformClasses":
+                                    retransformCalls.incrementAndGet();
+                                    throw new java.lang.instrument.UnmodifiableClassException("blocked");
+                                default:
+                                    return null;
+                            }
+                        });
+        int op7Res = (Integer) rtOp.invoke(null, uceInst, new Object[]{7});
+        check(op7Res == 0 && retransformCalls.get() <= 3,
+                "op==7 must abort early on UnmodifiableClassException, calls=" + retransformCalls.get());
     }
 
     private static byte[] buildStatefulInnerClassBytes(String internalName) {

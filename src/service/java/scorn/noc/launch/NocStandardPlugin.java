@@ -56,6 +56,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
     private static volatile boolean jvmtiRecoveryActive;
     private static volatile boolean postHealTransformerRegistered;
     private static volatile Runnable snapHealFn;
+    private static volatile boolean loggedJdkGuardSkip;
     private static final Set<String> CORE_TARGET_SET = Set.of(NocTransformer.targets());
 
     private static void runSnapHeal() {
@@ -358,16 +359,31 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                     }
                 }
                 prioritized.addAll(others);
+                int consecutiveUnmodifiable = 0;
+                boolean retriedFirst = false;
                 for (Class<?> c : prioritized) {
-                    runSnapHeal();
                     try {
                         inst.retransformClasses(c);
-                    } catch (Throwable firstFailure) {
-                        runSnapHeal();
-                        try {
-                            inst.retransformClasses(c);
-                        } catch (Throwable ignored) {
+                        consecutiveUnmodifiable = 0;
+                    } catch (java.lang.instrument.UnmodifiableClassException uce) {
+                        if (!retriedFirst) {
+                            retriedFirst = true;
+                            runSnapHeal();
+                            try {
+                                inst.retransformClasses(c);
+                                consecutiveUnmodifiable = 0;
+                                continue;
+                            } catch (java.lang.instrument.UnmodifiableClassException retryFail) {
+                                break;
+                            } catch (Throwable ignored) {
+                                continue;
+                            }
                         }
+                        consecutiveUnmodifiable++;
+                        if (consecutiveUnmodifiable >= 2) {
+                            break;
+                        }
+                    } catch (Throwable ignored) {
                     }
                 }
                 if (healed[0] > 0) {
@@ -549,7 +565,6 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             return false;
         }
         try {
-            runSnapHeal();
             long before = CANARY_HITS.get();
             inst.retransformClasses(RetransformCanary.class);
             if (CANARY_HITS.get() > before) {
@@ -557,7 +572,6 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             }
             ClassFileTransformer canary = canaryTransformer;
             if (canary != null) {
-                runSnapHeal();
                 inst.addTransformer(canary, true);
                 inst.retransformClasses(RetransformCanary.class);
                 return CANARY_HITS.get() > before;
@@ -601,14 +615,23 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                 return NocTransformer.guardJdkClass(className, bytes, true, true, postPropKey);
             }
         };
+        if (jvmtiRecoveryActive) {
+            runSnapHeal();
+        }
         inst.addTransformer(oneShot, true);
         try {
             for (Class<?> target : targets) {
                 try {
-                    runSnapHeal();
                     inst.retransformClasses(target);
+                } catch (java.lang.instrument.UnmodifiableClassException uce) {
+                    if (!loggedJdkGuardSkip) {
+                        loggedJdkGuardSkip = true;
+                        LOGGER.debug("Skipping JDK guard retransform: JVMTI returned UnmodifiableClassException ({})",
+                                target.getName());
+                    }
+                    break;
                 } catch (Throwable failure) {
-                    LOGGER.warn("Unable to retransform JDK guard class {}", target.getName(), failure);
+                    LOGGER.debug("Unable to retransform JDK guard class {}", target.getName(), failure);
                 }
             }
         } finally {

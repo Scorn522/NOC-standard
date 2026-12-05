@@ -58,6 +58,7 @@ final class StandardNativeShield {
     private static final Unsafe UNSAFE = resolveUnsafe();
     private static final Object INIT_LOCK = new Object();
     private static volatile boolean initialized;
+    private static final Object PROTECT_LOCK = new Object();
     private static final Object PIN_LOCK = new Object();
     private static final List<PinnedKlass> PINNED_KLASSES = new ArrayList<>();
     private static final List<PrologueBaseline> PROLOGUE_BASELINES = new CopyOnWriteArrayList<>();
@@ -712,35 +713,37 @@ final class StandardNativeShield {
 
     private static boolean writeProtectedBytes(long targetAddr, byte[] data) {
         if (targetAddr == 0L || data == null || data.length == 0 || UNSAFE == null) return false;
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            long basePtr = stack.nmalloc(8, 8);
-            long sizePtr = stack.nmalloc(8, 8);
-            long oldProtPtr = stack.nmalloc(4, 4);
-            if (directSyscallReady && stubNtProtectVirtualMemory != 0L) {
-                UNSAFE.putLong(basePtr, targetAddr);
-                UNSAFE.putLong(sizePtr, data.length);
-                int st = JNI.invokePPPPI(KERNEL_CURRENT_PROCESS, basePtr, sizePtr, PAGE_EXECUTE_READWRITE,
-                        oldProtPtr, stubNtProtectVirtualMemory);
-                if (st < 0) return false;
-                writeBytes(targetAddr, data);
-                JNI.invokePPPI(hCurrentProcess, targetAddr, (long) data.length, fnFlushInstructionCache);
-                UNSAFE.putLong(basePtr, targetAddr);
-                UNSAFE.putLong(sizePtr, data.length);
-                int oldProt = UNSAFE.getInt(oldProtPtr);
-                JNI.invokePPPPI(KERNEL_CURRENT_PROCESS, basePtr, sizePtr, oldProt, oldProtPtr,
-                        stubNtProtectVirtualMemory);
-                return true;
+        synchronized (PROTECT_LOCK) {
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                long basePtr = stack.nmalloc(8, 8);
+                long sizePtr = stack.nmalloc(8, 8);
+                long oldProtPtr = stack.nmalloc(4, 4);
+                if (directSyscallReady && stubNtProtectVirtualMemory != 0L) {
+                    UNSAFE.putLong(basePtr, targetAddr);
+                    UNSAFE.putLong(sizePtr, data.length);
+                    int st = JNI.invokePPPPI(KERNEL_CURRENT_PROCESS, basePtr, sizePtr, PAGE_EXECUTE_READWRITE,
+                            oldProtPtr, stubNtProtectVirtualMemory);
+                    if (st < 0) return false;
+                    writeBytes(targetAddr, data);
+                    JNI.invokePPPI(hCurrentProcess, targetAddr, (long) data.length, fnFlushInstructionCache);
+                    UNSAFE.putLong(basePtr, targetAddr);
+                    UNSAFE.putLong(sizePtr, data.length);
+                    int oldProt = UNSAFE.getInt(oldProtPtr);
+                    JNI.invokePPPPI(KERNEL_CURRENT_PROCESS, basePtr, sizePtr, oldProt, oldProtPtr,
+                            stubNtProtectVirtualMemory);
+                    return true;
+                }
+                if (JNI.invokePPPI(targetAddr, (long) data.length, PAGE_EXECUTE_READWRITE, oldProtPtr, fnVirtualProtect) != 0) {
+                    writeBytes(targetAddr, data);
+                    JNI.invokePPPI(hCurrentProcess, targetAddr, (long) data.length, fnFlushInstructionCache);
+                    int oldProt = UNSAFE.getInt(oldProtPtr);
+                    JNI.invokePPPI(targetAddr, (long) data.length, oldProt, oldProtPtr, fnVirtualProtect);
+                    return true;
+                }
+            } catch (Throwable ignored) {
             }
-            if (JNI.invokePPPI(targetAddr, (long) data.length, PAGE_EXECUTE_READWRITE, oldProtPtr, fnVirtualProtect) != 0) {
-                writeBytes(targetAddr, data);
-                JNI.invokePPPI(hCurrentProcess, targetAddr, (long) data.length, fnFlushInstructionCache);
-                int oldProt = UNSAFE.getInt(oldProtPtr);
-                JNI.invokePPPI(targetAddr, (long) data.length, oldProt, oldProtPtr, fnVirtualProtect);
-                return true;
-            }
-        } catch (Throwable ignored) {
+            return false;
         }
-        return false;
     }
 
     static boolean isCleanPrologue(byte[] live, long addr, long modStart, long modEnd) {
@@ -829,8 +832,18 @@ final class StandardNativeShield {
     }
 
     private static void writeBytes(long addr, byte[] data) {
-        for (int i = 0; i < data.length; i++) {
+        int i = 0;
+        while (i + 8 <= data.length) {
+            UNSAFE.putLong(addr + i, leLong(data, i));
+            i += 8;
+        }
+        while (i + 4 <= data.length) {
+            UNSAFE.putInt(addr + i, leInt(data, i));
+            i += 4;
+        }
+        while (i < data.length) {
             UNSAFE.putByte(addr + i, data[i]);
+            i++;
         }
     }
 
