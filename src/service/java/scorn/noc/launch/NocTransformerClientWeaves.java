@@ -295,7 +295,7 @@ final class NocTransformerClientWeaves implements Opcodes {
         }
         if (cameraFieldName != null) {
             guardCameraDistanceMethod(node, cameraFieldName, "distanceToSqr", "m_114471_", "(" + ENTITY + ")D");
-            guardCameraDistanceMethod(node, cameraFieldName, "distanceToSqr", "m_114472_", "(DDD)D");
+            guardCameraDistanceMethod(node, cameraFieldName, "distanceToSqr", "m_114378_", "(DDD)D");
         }
     }
 

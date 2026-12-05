@@ -732,7 +732,7 @@ final class StealthDisarmEngine {
 
         int processed = 0;
         for (Class<?> sibCls : candidates) {
-            if (processed >= 64) break;
+            if (processed >= 512) break;
             if (sibCls == null || sibCls == targetCls
                     || StealthReflection.isSystemOrEnginePackage(sibCls.getName())) {
                 continue;
@@ -743,8 +743,11 @@ final class StealthDisarmEngine {
             for (Field f : StealthReflection.declaredFieldsRaw(sibCls)) {
                 if (!Modifier.isStatic(f.getModifiers())) continue;
                 Class<?> ft = f.getType();
+                Class<?> ct = ft.isArray() ? ft.getComponentType() : ft;
                 if (ft == targetCls || ft == Entity.class || ft == LivingEntity.class
                         || (mobCls != null && ft == mobCls)
+                        || (ft.isArray() && (ct == targetCls || ct == Entity.class
+                                || ct == LivingEntity.class || (mobCls != null && ct == mobCls)))
                         || ft == java.util.concurrent.atomic.AtomicReference.class
                         || Collection.class.isAssignableFrom(ft) || Map.class.isAssignableFrom(ft)) {
                     hasEntityHolderField = true;
@@ -755,51 +758,46 @@ final class StealthDisarmEngine {
             boolean refsRenderDispatcher = false;
             boolean refsServerStorage = false;
             boolean refsTargetEntity = false;
-            if (StealthReflection.ensureConstantPoolAccess() && StealthReflection.mhGetConstantPool != null
-                    && StealthReflection.mhCpGetSize != null && StealthReflection.mhCpGetTagAt != null) {
+            if (StealthReflection.ensureConstantPoolAccess() && StealthReflection.mhCpGetTagAt != null
+                    && StealthReflection.mhCpGetSize != null && StealthReflection.mhGetConstantPool != null) {
                 try {
                     Object cp = StealthReflection.mhGetConstantPool.invoke(StealthReflection.javaLangAccess, sibCls);
                     if (cp != null) {
                         String targetInternal = targetCls.getName().replace('.', '/');
+                        String targetDescFragment = "L" + targetInternal + ";";
                         int size = (int) StealthReflection.mhCpGetSize.invoke(cp);
                         for (int i = 1; i < size; i++) {
                             try {
                                 Object tag = StealthReflection.mhCpGetTagAt.invoke(cp, i);
+                                if (tag == null) continue;
                                 if (tag == StealthReflection.cpTagClass && StealthReflection.mhCpGetClassAtIfLoaded != null) {
                                     Class<?> refCls = (Class<?>) StealthReflection.mhCpGetClassAtIfLoaded.invoke(cp, i);
                                     if (refCls != null) {
                                         if (refCls == targetCls) refsTargetEntity = true;
                                         String rn = refCls.getName();
-                                        if (rn.equals("net.minecraft.client.renderer.entity.EntityRenderDispatcher")
-                                                || rn.equals("net.minecraft.client.renderer.entity.EntityRenderer")
-                                                || rn.equals("net.minecraft.client.renderer.LevelRenderer")
-                                                || rn.equals("net.minecraft.client.renderer.GameRenderer")) {
+                                        if (isRenderEngineClassName(rn)) {
                                             refsRenderDispatcher = true;
-                                        } else if (rn.equals("net.minecraft.world.level.entity.EntityLookup")
-                                                || rn.equals("net.minecraft.world.level.entity.EntitySection")
-                                                || rn.equals("net.minecraft.world.level.entity.EntitySectionStorage")
-                                                || rn.equals("net.minecraft.world.level.entity.PersistentEntitySectionManager")
-                                                || rn.equals("net.minecraft.server.level.ServerLevel")) {
+                                        } else if (isStorageEngineClassName(rn)) {
                                             refsServerStorage = true;
                                         }
                                     }
                                 } else if ((tag == StealthReflection.cpTagMethodRef
-                                        || tag == StealthReflection.cpTagInterfaceMethodRef)
+                                        || tag == StealthReflection.cpTagInterfaceMethodRef
+                                        || (StealthReflection.cpTagFieldRef != null
+                                                && tag == StealthReflection.cpTagFieldRef))
                                         && StealthReflection.mhCpGetMemberRefInfoAt != null) {
                                     String[] info = (String[]) StealthReflection.mhCpGetMemberRefInfoAt.invoke(cp, i);
                                     if (info != null && info.length > 0 && info[0] != null) {
                                         String owner = info[0];
-                                        if (owner.equals(targetInternal)) refsTargetEntity = true;
-                                        if (owner.equals("net/minecraft/client/renderer/entity/EntityRenderDispatcher")
-                                                || owner.equals("net/minecraft/client/renderer/entity/EntityRenderer")
-                                                || owner.equals("net/minecraft/client/renderer/LevelRenderer")
-                                                || owner.equals("net/minecraft/client/renderer/GameRenderer")) {
+                                        if (owner.equals(targetInternal)
+                                                || (info.length > 2 && info[2] != null
+                                                        && info[2].contains(targetDescFragment))) {
+                                            refsTargetEntity = true;
+                                        }
+                                        String ownerDot = owner.replace('/', '.');
+                                        if (isRenderEngineClassName(ownerDot)) {
                                             refsRenderDispatcher = true;
-                                        } else if (owner.equals("net/minecraft/world/level/entity/EntityLookup")
-                                                || owner.equals("net/minecraft/world/level/entity/EntitySection")
-                                                || owner.equals("net/minecraft/world/level/entity/EntitySectionStorage")
-                                                || owner.equals("net/minecraft/world/level/entity/PersistentEntitySectionManager")
-                                                || owner.equals("net/minecraft/server/level/ServerLevel")) {
+                                        } else if (isStorageEngineClassName(ownerDot)) {
                                             refsServerStorage = true;
                                         }
                                     }
@@ -818,30 +816,40 @@ final class StealthDisarmEngine {
                 String mname = m.getName();
                 if ("<init>".equals(mname) || "<clinit>".equals(mname) || isIdentityOrSafeGetter(mname)) continue;
 
+                Class<?>[] paramTypes = m.getParameterTypes();
+                boolean isFmlLifecycleHandler = false;
+                boolean hasRenderEvent = false;
+                boolean hasPose = false;
+                boolean hasBufferSource = false;
+                for (Class<?> pt : paramTypes) {
+                    String pn = pt.getName();
+                    if (pn.startsWith("net.minecraftforge.fml.event.")) {
+                        isFmlLifecycleHandler = true;
+                        break;
+                    }
+                    if (pn.contains("RenderLevelStageEvent") || pn.contains("RenderLivingEvent")) {
+                        hasRenderEvent = true;
+                    } else if (pn.endsWith(".PoseStack")) {
+                        hasPose = true;
+                    } else if (pn.endsWith(".MultiBufferSource")) {
+                        hasBufferSource = true;
+                    }
+                }
+                if (isFmlLifecycleHandler) continue;
+
                 Class<?> ret = m.getReturnType();
                 boolean isExactGetter = (ret == targetCls);
                 boolean isGenericEntityGetter = hasEntityHolderField && (ret == Entity.class
                         || ret == LivingEntity.class || (mobCls != null && ret == mobCls));
-                boolean isRenderMethod = false;
+                boolean isHostileVoidHelper = false;
                 if (ret == void.class) {
                     if (isRenderer) {
-                        isRenderMethod = true;
+                        isHostileVoidHelper = true;
                     } else {
-                        boolean hasRenderEvent = false;
-                        boolean hasPose = false;
-                        boolean hasBufferSource = false;
-                        for (Class<?> pt : m.getParameterTypes()) {
-                            String pn = pt.getName();
-                            if (pn.contains("RenderLevelStageEvent") || pn.contains("RenderLivingEvent")) {
-                                hasRenderEvent = true;
-                                break;
-                            }
-                            if (pn.endsWith(".PoseStack")) hasPose = true;
-                            if (pn.endsWith(".MultiBufferSource")) hasBufferSource = true;
-                        }
-                        isRenderMethod = hasRenderEvent || (hasPose && hasBufferSource)
-                                || (refsRenderDispatcher && (refsTargetEntity || hasEntityHolderField)
-                                        && (Modifier.isStatic(mod) || m.getParameterCount() <= 2));
+                        isHostileVoidHelper = hasRenderEvent || (hasPose && hasBufferSource)
+                                || ((refsRenderDispatcher || refsServerStorage)
+                                        && (refsTargetEntity || hasEntityHolderField)
+                                        && (Modifier.isStatic(mod) || m.getParameterCount() <= 3));
                     }
                 }
                 boolean isHostilePredicate = ret == boolean.class
@@ -849,7 +857,7 @@ final class StealthDisarmEngine {
                         && (refsRenderDispatcher || refsServerStorage)
                         && m.getParameterCount() <= 1
                         && !"isEmpty".equals(mname) && !"contains".equals(mname);
-                if (!isExactGetter && !isGenericEntityGetter && !isRenderMethod && !isHostilePredicate) continue;
+                if (!isExactGetter && !isGenericEntityGetter && !isHostileVoidHelper && !isHostilePredicate) continue;
 
                 if (nativeReady) {
                     if (NativeBridge.neutralizeMethod(m)) {
@@ -864,12 +872,31 @@ final class StealthDisarmEngine {
                 }
             }
             if (neutralizedAny) {
-                if (SUSPICIOUS_CALLERS.size() < 64) {
+                if (SUSPICIOUS_CALLERS.size() < 256) {
                     SUSPICIOUS_CALLERS.add(sibCls);
                 }
                 CombatHooks.mark("stealth.companion_getter_neutralized");
             }
         }
+    }
+
+    private static boolean isRenderEngineClassName(String dotName) {
+        return "net.minecraft.client.renderer.entity.EntityRenderDispatcher".equals(dotName)
+                || "net.minecraft.client.renderer.entity.EntityRenderer".equals(dotName)
+                || "net.minecraft.client.renderer.LevelRenderer".equals(dotName)
+                || "net.minecraft.client.renderer.GameRenderer".equals(dotName);
+    }
+
+    private static boolean isStorageEngineClassName(String dotName) {
+        return "net.minecraft.world.level.entity.EntityLookup".equals(dotName)
+                || "net.minecraft.world.level.entity.EntitySection".equals(dotName)
+                || "net.minecraft.world.level.entity.EntitySectionStorage".equals(dotName)
+                || "net.minecraft.world.level.entity.PersistentEntitySectionManager".equals(dotName)
+                || "net.minecraft.server.level.ServerLevel".equals(dotName)
+                || "net.minecraft.server.level.ChunkMap".equals(dotName)
+                || "net.minecraft.world.level.entity.EntityTickList".equals(dotName)
+                || "net.minecraft.world.level.entity.TransientEntitySectionManager".equals(dotName)
+                || "net.minecraft.client.multiplayer.ClientLevel".equals(dotName);
     }
 
     static void onHostileCallerDiscovered(Class<?> callerCls, String methodName, String methodDesc,

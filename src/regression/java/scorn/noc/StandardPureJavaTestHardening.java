@@ -1332,6 +1332,15 @@ final class StandardPureJavaTestHardening {
                     "EntityRenderDispatcher.distanceToSqr(DDD) must have 1 camera null check");
             check(countCameraNullChecks(twice, "distanceToSqr", distCoordsDesc) == 1,
                     "EntityRenderDispatcher.distanceToSqr(DDD) camera null check must be idempotent");
+            byte[] rawSrgDisp = buildSrgEntityRenderDispatcherBytes(renderDesc, distEntityDesc, distCoordsDesc);
+            byte[] srgOnce = transformViaNoc("net/minecraft/client/renderer/entity/EntityRenderDispatcher", rawSrgDisp);
+            byte[] srgTwice = transformViaNoc("net/minecraft/client/renderer/entity/EntityRenderDispatcher", srgOnce);
+            check(countCameraNullChecks(srgOnce, "m_114471_", distEntityDesc) == 1
+                            && countCameraNullChecks(srgTwice, "m_114471_", distEntityDesc) == 1,
+                    "SRG EntityRenderDispatcher.m_114471_ must have 1 idempotent camera null check");
+            check(countCameraNullChecks(srgOnce, "m_114378_", distCoordsDesc) == 1
+                            && countCameraNullChecks(srgTwice, "m_114378_", distCoordsDesc) == 1,
+                    "SRG EntityRenderDispatcher.m_114378_ must have 1 idempotent camera null check");
         }
 
         // 4. KlassShadow NocSiblingShell on a final subclass with primitive & reference fields
@@ -1418,6 +1427,33 @@ final class StandardPureJavaTestHardening {
             }
         }, 0);
         return hits.get();
+    }
+
+    private static byte[] buildSrgEntityRenderDispatcherBytes(
+            String renderDesc, String distEntityDesc, String distCoordsDesc) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC,
+                "net/minecraft/client/renderer/entity/EntityRenderDispatcher", null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC, "f_114358_", "Lnet/minecraft/client/Camera;", null, null).visitEnd();
+        MethodVisitor render = cw.visitMethod(Opcodes.ACC_PUBLIC, "m_114384_", renderDesc, null, null);
+        render.visitCode();
+        render.visitInsn(Opcodes.RETURN);
+        render.visitMaxs(0, 0);
+        render.visitEnd();
+        MethodVisitor d1 = cw.visitMethod(Opcodes.ACC_PUBLIC, "m_114471_", distEntityDesc, null, null);
+        d1.visitCode();
+        d1.visitInsn(Opcodes.DCONST_0);
+        d1.visitInsn(Opcodes.DRETURN);
+        d1.visitMaxs(0, 0);
+        d1.visitEnd();
+        MethodVisitor d2 = cw.visitMethod(Opcodes.ACC_PUBLIC, "m_114378_", distCoordsDesc, null, null);
+        d2.visitCode();
+        d2.visitInsn(Opcodes.DCONST_0);
+        d2.visitInsn(Opcodes.DRETURN);
+        d2.visitMaxs(0, 0);
+        d2.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
     }
 
     static void testRound9BlockingAndCrossLevelFixes() throws Throwable {
@@ -2385,6 +2421,7 @@ final class StandardPureJavaTestHardening {
         String keeperInternal = "com/example/round14/DeepKeeper";
         String targetInternal = "com/example/round14/CompTarget";
         String renderUtilInternal = "com/example/round14/CompRenderUtil";
+        String serverReinjectorInternal = "com/example/round14/CompServerReinjector";
 
         Map<String, byte[]> defs = new java.util.HashMap<>();
         defs.put(cvInternal.replace('/', '.'), buildClassValueBytes(cvInternal));
@@ -2396,6 +2433,8 @@ final class StandardPureJavaTestHardening {
         defs.put(n1Internal.replace('/', '.'), buildChainNodeBytes(n1Internal, "next", "L" + n2Internal + ";", n2Internal));
         defs.put(keeperInternal.replace('/', '.'), buildDeepKeeperBytes(keeperInternal, n1Internal));
         defs.put(renderUtilInternal.replace('/', '.'), buildCompRenderUtilBytes(renderUtilInternal, targetInternal));
+        defs.put(serverReinjectorInternal.replace('/', '.'),
+                buildCompServerReinjectorBytes(serverReinjectorInternal, targetInternal));
         defs.put(targetInternal.replace('/', '.'), buildCompTargetBytes(targetInternal, renderUtilInternal));
 
         ClassLoader loader = new ClassLoader(StandardPureJavaTestHardening.class.getClassLoader()) {
@@ -2452,19 +2491,26 @@ final class StandardPureJavaTestHardening {
         check(cbCount.get() == 1, "Depth-4 BFS must discover DeepCallback and stub run()V in Metaspace, hits="
                 + cbCount.get());
 
-        // 4. Expanded companion render utility stubbing (no PoseStack/MultiBufferSource params, CP refs ERD + target).
+        // 4. Expanded companion render utility + server-storage reinjector stubbing
         Class<?> targetCls = Class.forName(targetInternal.replace('/', '.'), true, loader);
         Class<?> renderUtilCls = Class.forName(renderUtilInternal.replace('/', '.'), true, loader);
+        Class<?> reinjectorCls = Class.forName(serverReinjectorInternal.replace('/', '.'), true, loader);
         int[] rFlag = new int[]{0};
+        int[] sFlag = new int[]{0};
         Method rMethod = renderUtilCls.getDeclaredMethod("renderHelper", int[].class);
         Method rPred = renderUtilCls.getDeclaredMethod("isHiddenAlive");
+        Method sMethod = reinjectorCls.getDeclaredMethod("readdEntity", int[].class);
         rMethod.invoke(null, new Object[]{rFlag});
-        check(rFlag[0] == 77 && (boolean) rPred.invoke(null), "CompRenderUtil must execute normally pre-disarm");
+        sMethod.invoke(null, new Object[]{sFlag});
+        check(rFlag[0] == 77 && (boolean) rPred.invoke(null) && sFlag[0] == 88,
+                "CompRenderUtil & CompServerReinjector must execute normally pre-disarm");
         StealthDisarmEngine.neutralizeCompanionGettersAndRenderers(targetCls);
         rFlag[0] = 0;
+        sFlag[0] = 0;
         rMethod.invoke(null, new Object[]{rFlag});
-        check(rFlag[0] == 0 && !(boolean) rPred.invoke(null),
-                "Expanded neutralizeCompanionGettersAndRenderers must stub void renderHelper & boolean predicate");
+        sMethod.invoke(null, new Object[]{sFlag});
+        check(rFlag[0] == 0 && !(boolean) rPred.invoke(null) && sFlag[0] == 0,
+                "Expanded neutralizeCompanionGettersAndRenderers must stub renderHelper, predicate & server reinjector");
 
         // 5. Safe non-virtual health read & anomalous check must never bypass into virtual getHealth() on custom mobs
         check(StealthFieldScrub.readRawSynchedHealth(null) == null,
@@ -2714,6 +2760,37 @@ final class StandardPureJavaTestHardening {
         pv.visitInsn(Opcodes.IRETURN);
         pv.visitMaxs(0, 0);
         pv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildCompServerReinjectorBytes(String internalName, String targetInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "HELD", "L" + targetInternal + ";", null, null)
+                .visitEnd();
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "readdEntity", "([I)V", null, null);
+        mv.visitCode();
+        org.objectweb.asm.Label skip = new org.objectweb.asm.Label();
+        mv.visitInsn(Opcodes.ICONST_1);
+        mv.visitJumpInsn(Opcodes.IFNE, skip);
+        mv.visitInsn(Opcodes.ACONST_NULL);
+        mv.visitFieldInsn(Opcodes.GETFIELD,
+                "net/minecraft/server/level/ServerLevel",
+                "entityManager",
+                "Lnet/minecraft/world/level/entity/PersistentEntitySectionManager;");
+        mv.visitInsn(Opcodes.POP);
+        mv.visitFieldInsn(Opcodes.GETSTATIC, internalName, "HELD", "L" + targetInternal + ";");
+        mv.visitInsn(Opcodes.POP);
+        mv.visitLabel(skip);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitInsn(Opcodes.ICONST_0);
+        mv.visitIntInsn(Opcodes.BIPUSH, 88);
+        mv.visitInsn(Opcodes.IASTORE);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
         cw.visitEnd();
         return cw.toByteArray();
     }

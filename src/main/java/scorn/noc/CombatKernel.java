@@ -123,6 +123,17 @@ final class CombatKernel {
         boolean liveInLevelSlots = indexedByKey
                 || !EntitySlots.read(level, target, rawId, uuid).empty();
         boolean customNonVanillaCandidate = !StealthEscalation.isTrustedVanillaClass(originalTargetCls);
+        if (!liveInLevelSlots && customNonVanillaCandidate) {
+            try {
+                for (Entity e : level.getAllEntities()) {
+                    if (e == target) {
+                        liveInLevelSlots = true;
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         boolean levelMatches = target.level() == level || StealthEscalation.rawEntityLevel(target) == level;
         if (!levelMatches && !(customNonVanillaCandidate && (allowOffTable || liveInLevelSlots))) {
             CombatHooks.mark("attack.reject_live_identity");

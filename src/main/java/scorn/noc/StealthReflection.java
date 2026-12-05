@@ -120,6 +120,7 @@ final class StealthReflection {
     static volatile Object cpTagClass;
     static volatile Object cpTagMethodRef;
     static volatile Object cpTagInterfaceMethodRef;
+    static volatile Object cpTagFieldRef;
 
     private static volatile MethodHandle mhEventBusListeners;
     private static volatile long eventBusListenersOffset = -1L;
@@ -313,6 +314,8 @@ final class StealthReflection {
                     cpTagMethodRef = c;
                 } else if ("INTERFACEMETHODREF".equals(label)) {
                     cpTagInterfaceMethodRef = c;
+                } else if ("FIELDREF".equals(label)) {
+                    cpTagFieldRef = c;
                 }
             }
             javaLangAccess = jla;
