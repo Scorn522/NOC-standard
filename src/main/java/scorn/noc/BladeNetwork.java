@@ -13,7 +13,7 @@ import net.minecraftforge.network.PacketDistributor;
 import net.minecraftforge.network.simple.SimpleChannel;
 
 final class BladeNetwork {
-    private static final String VERSION = "5";
+    private static final String VERSION = "6";
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
             new ResourceLocation(NocturneMod.ID, "combat"), () -> VERSION, VERSION::equals, VERSION::equals);
 
@@ -60,6 +60,11 @@ final class BladeNetwork {
                 .encoder(RangeSync::encode).decoder(RangeSync::decode)
                 .consumerMainThread((message, context) ->
                         DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> () -> ClientCombat.onRangeSync(message))).add();
+        CHANNEL.messageBuilder(DeathExecSync.class, 6, NetworkDirection.PLAY_TO_CLIENT)
+                .encoder(DeathExecSync::encode).decoder(DeathExecSync::decode)
+                .consumerMainThread((message, context) ->
+                        DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> () ->
+                                DeathExecutionClient.onServerSync(message.active(), message.targetUuid()))).add();
     }
 
     static void sendAttack(Attack message) {
@@ -101,6 +106,17 @@ final class BladeNetwork {
         }
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             syncRangeToPlayer(player);
+        }
+    }
+
+    static void syncDeathExec(ServerPlayer player, boolean active) {
+        if (player == null || player.connection == null) {
+            return;
+        }
+        try {
+            CHANNEL.send(PacketDistributor.PLAYER.with(() -> player),
+                    new DeathExecSync(active, player.getUUID()));
+        } catch (RuntimeException ignored) {
         }
     }
 
@@ -343,6 +359,33 @@ final class BladeNetwork {
         static RangeSync decode(FriendlyByteBuf buffer) {
             return new RangeSync(buffer.readDouble(), buffer.readDouble(),
                     buffer.readBoolean(), buffer.readBoolean());
+        }
+    }
+
+    static final class DeathExecSync {
+        private final boolean active;
+        private final UUID targetUuid;
+
+        DeathExecSync(boolean active, UUID targetUuid) {
+            this.active = active;
+            this.targetUuid = targetUuid;
+        }
+
+        boolean active() { return active; }
+        UUID targetUuid() { return targetUuid; }
+
+        void encode(FriendlyByteBuf buffer) {
+            buffer.writeBoolean(active);
+            buffer.writeBoolean(targetUuid != null);
+            if (targetUuid != null) {
+                buffer.writeUUID(targetUuid);
+            }
+        }
+
+        static DeathExecSync decode(FriendlyByteBuf buffer) {
+            boolean active = buffer.readBoolean();
+            UUID uuid = buffer.readBoolean() ? buffer.readUUID() : null;
+            return new DeathExecSync(active, uuid);
         }
     }
 }

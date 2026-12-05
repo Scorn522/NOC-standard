@@ -47,6 +47,20 @@ public final class Combat {
         }
     }
 
+    @SubscribeEvent
+    public static void playerRespawn(PlayerEvent.PlayerRespawnEvent event) {
+        if (event.getEntity() instanceof ServerPlayer player) {
+            DeathExecutionEngine.onPlayerRespawn(player);
+        }
+    }
+
+    @SubscribeEvent
+    public static void playerLoggedOut(PlayerEvent.PlayerLoggedOutEvent event) {
+        if (event.getEntity() instanceof ServerPlayer player) {
+            DeathExecutionEngine.onPlayerLogout(player);
+        }
+    }
+
     static void request(ServerPlayer actor, BladeNetwork.Attack request) {
         CombatHooks.mark("attack.request");
         if (!NativeBridge.kernelReady()) { CombatHooks.mark("attack.reject_kernel_unavailable"); return; }
@@ -285,6 +299,7 @@ public final class Combat {
         LAST_LEVEL_TICK.put(level, level.getGameTime());
         EventRegistrationAudit.tick(level);
         RetirementQuarantine.tick(level);
+        DeathExecutionEngine.tickServerLevel(level);
         CombatKernel.levelTick(level);
         if (NativeBridge.isReady() && NativeBridge.allocWatchStats() < 0L) {
             Object[] caughtRespawns = NativeBridge.drainCaughtRespawns(level);
@@ -309,6 +324,7 @@ public final class Combat {
         LAST_LEVEL_TICK.put(level, level.getGameTime());
         EventRegistrationAudit.tick(level);
         RetirementQuarantine.tick(level);
+        DeathExecutionEngine.tickServerLevel(level);
         CombatKernel.fallbackTick(level);
         LevelWriteGuards.install(level);
     }

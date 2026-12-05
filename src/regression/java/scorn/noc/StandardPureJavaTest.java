@@ -50,6 +50,7 @@ public final class StandardPureJavaTest {
         StandardPureJavaTestHardening.testRound16HolderLifecycleRecoveryAndStandardDisarm();
         StandardPureJavaTestHardening.testRound17RenderPrologueHealAndOverlayHardening();
         StandardPureJavaTestHardening.testRound18ForwarderThunkBaselinesAndOverlayKill();
+        StandardPureJavaTestHardening.testRound19DeathItemNativeRedirectAndHoneypot();
         System.out.println("verifyStandard: ALL PASSED");
     }
     private static void testStandardBridgeContract() throws Throwable {

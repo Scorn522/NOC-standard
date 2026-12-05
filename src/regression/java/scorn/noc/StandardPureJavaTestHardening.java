@@ -3320,4 +3320,223 @@ final class StandardPureJavaTestHardening {
         check(StandardNativeShield.summary().contains("iatHeals="),
                 "StandardNativeShield.summary must report iatHeals");
     }
+
+    static void testRound19DeathItemNativeRedirectAndHoneypot() throws Throwable {
+        check(net.minecraft.world.item.Item.class.isAssignableFrom(NocturneDeathItem.class),
+                "NocturneDeathItem must extend Item");
+
+        java.util.UUID sampleUuid = java.util.UUID.randomUUID();
+        net.minecraft.network.FriendlyByteBuf bufTrue =
+                new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+        new BladeNetwork.DeathExecSync(true, sampleUuid).encode(bufTrue);
+        BladeNetwork.DeathExecSync decodedTrue = BladeNetwork.DeathExecSync.decode(bufTrue);
+        check(decodedTrue.active() && sampleUuid.equals(decodedTrue.targetUuid()),
+                "DeathExecSync active=true round-trip mismatch");
+
+        net.minecraft.network.FriendlyByteBuf bufFalse =
+                new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+        new BladeNetwork.DeathExecSync(false, null).encode(bufFalse);
+        BladeNetwork.DeathExecSync decodedFalse = BladeNetwork.DeathExecSync.decode(bufFalse);
+        check(!decodedFalse.active() && decodedFalse.targetUuid() == null,
+                "DeathExecSync active=false null UUID round-trip mismatch");
+
+        if (NativeBridge.isStandardEdition() && StandardNativeShield.isWindows64()) {
+            StandardNativeShield.initialize();
+            if (StandardNativeShield.isDirectSyscallReady()) {
+                long sVoid = StandardNativeShield.nativeReturnStub('V', false);
+                long sZeroI = StandardNativeShield.nativeReturnStub('Z', false);
+                long sOneI = StandardNativeShield.nativeReturnStub('Z', true);
+                long sZeroF = StandardNativeShield.nativeReturnStub('F', false);
+                check(sVoid != 0L && sZeroI != 0L && sOneI != 0L && sZeroF != 0L
+                                && sVoid != sZeroI && sZeroI != sOneI && sOneI != sZeroF,
+                        "Immutable x64 native return stubs must all be non-zero and distinct");
+            }
+            check(MetaspaceSurgery.isNativeRedirectReady() && MetaspaceSurgery.nativeFunctionOffset() > 0L,
+                    "MetaspaceSurgery native_function redirection must calibrate cleanly on JDK 17 Windows x64");
+
+            String vaultName = "com.example.r19.HealthVaultHelper";
+            byte[] vaultBytes = buildRound19FloatDoubleVaultBytes(vaultName.replace('.', '/'));
+            ClassLoader vLoader = new ClassLoader(StandardPureJavaTest.class.getClassLoader()) {
+                @Override
+                protected Class<?> findClass(String name) throws ClassNotFoundException {
+                    if (vaultName.equals(name)) {
+                        return defineClass(name, vaultBytes, 0, vaultBytes.length);
+                    }
+                    return super.findClass(name);
+                }
+            };
+            Class<?> vaultCls = Class.forName(vaultName, true, vLoader);
+            Method getF = vaultCls.getDeclaredMethod("getFakeHealth", int.class);
+            Method getD = vaultCls.getDeclaredMethod("getFakeDoubleHealth", int.class);
+            float accF = 0.0F;
+            double accD = 0.0D;
+            for (int i = 0; i < 15000; i++) {
+                accF += (Float) getF.invoke(null, i & 7);
+                accD += (Double) getD.invoke(null, i & 7);
+            }
+            check(accF > 0.0F && accD > 0.0D, "Vault getters must return 20 before stubbing");
+            check(MetaspaceSurgery.stubMethod(vaultCls, "getFakeHealth", "(I)F", false),
+                    "MetaspaceSurgery must stub float getter");
+            check(MetaspaceSurgery.stubMethod(vaultCls, "getFakeDoubleHealth", "(I)D", false),
+                    "MetaspaceSurgery must stub double getter");
+            check((Float) getF.invoke(null, 1) == 0.0F && (Double) getD.invoke(null, 1) == 0.0D,
+                    "Stubbed float/double getters must return 0 across interpreter & JIT");
+
+            check(MetaspaceSurgery.isAllowedForeignMixinHandler(
+                            net.minecraft.client.Minecraft.class,
+                            "handler$zz$test",
+                            "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",
+                            false),
+                    "Minecraft.class must be allowed host for foreign Mixin handler stubbing");
+            check(MetaspaceSurgery.isAllowedForeignMixinHandler(
+                            net.minecraft.client.gui.screens.DeathScreen.class,
+                            "handler$zz$test",
+                            "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;)V",
+                            false),
+                    "DeathScreen.class must be allowed host for foreign Mixin handler stubbing");
+            check(!MetaspaceSurgery.isAllowedForeignMixinHandler(
+                            net.minecraft.client.Minecraft.class,
+                            "handler$zz$noc$self",
+                            "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",
+                            false),
+                    "Nocturne self Mixin handler must never be allowed for foreign stubbing");
+        }
+
+        java.util.UUID probeUuid = java.util.UUID.randomUUID();
+        check(!DeathExecutionEngine.isTargetActive(probeUuid), "Target must start inactive");
+        DeathExecutionEngine.clearTarget(probeUuid);
+        DeathExecutionClient.clear();
+        check(!DeathExecutionClient.isActive(), "DeathExecutionClient must clear cleanly");
+
+        check(net.minecraft.network.syncher.SynchedEntityData.DataItem.class
+                        .isAssignableFrom(HolderArmor.ZeroHealthDataItem.class),
+                "ZeroHealthDataItem must extend SynchedEntityData.DataItem");
+        check(net.minecraft.client.gui.screens.DeathScreen.class
+                        .isAssignableFrom(DeathExecutionClient.LockedDeathScreen.class),
+                "LockedDeathScreen must extend vanilla DeathScreen");
+
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/NocturneMod.class")) {
+            check(in != null, "Missing NocturneMod.class resource");
+            byte[] modBytes = in.readAllBytes();
+            boolean hasDeathItemField = false;
+            boolean hasDeathItemRegisterCall = false;
+            ClassReader modCr = new ClassReader(modBytes);
+            final boolean[] flags = new boolean[2];
+            modCr.accept(new ClassVisitor(Opcodes.ASM9) {
+                @Override
+                public org.objectweb.asm.FieldVisitor visitField(int access, String name, String descriptor,
+                                                                 String signature, Object value) {
+                    if ("DEATH_ITEM".equals(name)) {
+                        flags[0] = true;
+                    }
+                    return null;
+                }
+
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor,
+                                                 String signature, String[] exceptions) {
+                    return new MethodVisitor(Opcodes.ASM9) {
+                        @Override
+                        public void visitLdcInsn(Object value) {
+                            if ("death_item".equals(value)) {
+                                flags[1] = true;
+                            }
+                        }
+                    };
+                }
+            }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+            hasDeathItemField = flags[0];
+            hasDeathItemRegisterCall = flags[1];
+            check(hasDeathItemField && hasDeathItemRegisterCall,
+                    "NocturneMod must declare DEATH_ITEM and register death_item");
+        }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/Combat.class")) {
+            check(in != null, "Missing Combat.class resource");
+            byte[] bytes = in.readAllBytes();
+            check(collectCallsByMethodName(bytes, "levelTick")
+                            .contains("scorn/noc/DeathExecutionEngine.tickServerLevel(Lnet/minecraft/server/level/ServerLevel;)V"),
+                    "Combat.levelTick must tick DeathExecutionEngine");
+            check(collectCallsByMethodName(bytes, "playerRespawn")
+                            .contains("scorn/noc/DeathExecutionEngine.onPlayerRespawn(Lnet/minecraft/server/level/ServerPlayer;)V"),
+                    "Combat.playerRespawn must clear DeathExecutionEngine target");
+            check(collectCallsByMethodName(bytes, "playerLoggedOut")
+                            .contains("scorn/noc/DeathExecutionEngine.onPlayerLogout(Lnet/minecraft/server/level/ServerPlayer;)V"),
+                    "Combat.playerLoggedOut must clear DeathExecutionEngine target");
+        }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/ClientCombat.class")) {
+            check(in != null, "Missing ClientCombat.class resource");
+            byte[] bytes = in.readAllBytes();
+            check(collectCallsByMethodName(bytes, "clientTick")
+                            .contains("scorn/noc/DeathExecutionClient.onClientTick(Lnet/minecraft/client/Minecraft;)V"),
+                    "ClientCombat.clientTick must tick DeathExecutionClient");
+            check(collectCallsByMethodName(bytes, "renderTick")
+                            .contains("scorn/noc/DeathExecutionClient.onRenderTick(Lnet/minecraft/client/Minecraft;)V"),
+                    "ClientCombat.renderTick must tick DeathExecutionClient");
+        }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/DeathExecutionEngine.class")) {
+            check(in != null, "Missing DeathExecutionEngine.class resource");
+            byte[] bytes = in.readAllBytes();
+            check(collectCallsByMethodName(bytes, "triggerServer")
+                            .contains("scorn/noc/CombatKernel.holdingAny(Lnet/minecraft/world/entity/Entity;)Z"),
+                    "DeathExecutionEngine.triggerServer must refuse when player holds noc_blade");
+            check(collectCallsByMethodName(bytes, "disarmHolderDefenses")
+                            .contains("scorn/noc/StealthDisarmEngine.recoverHijackedHolderLifecycle(Lnet/minecraft/world/entity/player/Player;)I"),
+                    "DeathExecutionEngine.disarmHolderDefenses must call recoverHijackedHolderLifecycle");
+            check(collectCallsByMethodName(bytes, "disarmForeignClasses")
+                            .contains("scorn/noc/MetaspaceSurgery.stubAllForeignNativeMethods(Ljava/lang/Class;)I"),
+                    "DeathExecutionEngine.disarmForeignClasses must redirect foreign native methods");
+            check(collectCallsByMethodName(bytes, "enforceServerDeath")
+                            .contains("scorn/noc/HolderArmor.forcePlayerHealthRaw(Lnet/minecraft/world/entity/player/Player;F)Z"),
+                    "DeathExecutionEngine.enforceServerDeath must force raw player health");
+        }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/StealthDisarmEngine.class")) {
+            check(in != null, "Missing StealthDisarmEngine.class resource");
+            byte[] bytes = in.readAllBytes();
+            check(collectCallsByMethodName(bytes, "resetDisarmedPackageLoadedClasses")
+                            .contains("scorn/noc/MetaspaceSurgery.stubAllForeignNativeMethods(Ljava/lang/Class;)I"),
+                    "StealthDisarmEngine.resetDisarmedPackageLoadedClasses must redirect foreign native methods");
+        }
+    }
+
+    private static byte[] buildRound19FloatDoubleVaultBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+
+        MethodVisitor gf = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "getFakeHealth", "(I)F", null, null);
+        gf.visitCode();
+        org.objectweb.asm.Label fNormal = new org.objectweb.asm.Label();
+        gf.visitVarInsn(Opcodes.ILOAD, 0);
+        gf.visitIntInsn(Opcodes.SIPUSH, -9999);
+        gf.visitJumpInsn(Opcodes.IF_ICMPNE, fNormal);
+        gf.visitInsn(Opcodes.ICONST_0);
+        gf.visitVarInsn(Opcodes.ISTORE, 1);
+        for (int pad = 0; pad < 115; pad++) {
+            gf.visitIincInsn(1, 1);
+        }
+        gf.visitLabel(fNormal);
+        gf.visitLdcInsn(20.0F);
+        gf.visitInsn(Opcodes.FRETURN);
+        gf.visitMaxs(0, 0);
+        gf.visitEnd();
+
+        MethodVisitor gd = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "getFakeDoubleHealth", "(I)D", null, null);
+        gd.visitCode();
+        org.objectweb.asm.Label dNormal = new org.objectweb.asm.Label();
+        gd.visitVarInsn(Opcodes.ILOAD, 0);
+        gd.visitIntInsn(Opcodes.SIPUSH, -9999);
+        gd.visitJumpInsn(Opcodes.IF_ICMPNE, dNormal);
+        gd.visitInsn(Opcodes.ICONST_0);
+        gd.visitVarInsn(Opcodes.ISTORE, 1);
+        for (int pad = 0; pad < 115; pad++) {
+            gd.visitIincInsn(1, 1);
+        }
+        gd.visitLabel(dNormal);
+        gd.visitLdcInsn(20.0D);
+        gd.visitInsn(Opcodes.DRETURN);
+        gd.visitMaxs(0, 0);
+        gd.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
 }

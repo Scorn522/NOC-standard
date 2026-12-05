@@ -36,6 +36,7 @@ final class MetaspaceSurgery {
 
     private static volatile boolean initialized;
     private static volatile boolean ready;
+    private static volatile boolean nativeRedirectReady;
     private static volatile String initStatus = "uninitialized";
 
     private static long javaLangClassKlassOffset = -1L;
@@ -46,6 +47,7 @@ final class MetaspaceSurgery {
     private static long offMethodFromInterpreted = -1L;
     private static long offMethodI2iEntry = -1L;
     private static long offMethodAccessFlags = -1L;
+    private static long sizeofMethod = -1L;
     private static long offConstMethodConstants = -1L;
     private static long offConstMethodCodeSize = -1L;
     private static long offConstMethodNameIndex = -1L;
@@ -95,6 +97,15 @@ final class MetaspaceSurgery {
     static boolean isReady() {
         ensureInitialized();
         return ready;
+    }
+
+    static boolean isNativeRedirectReady() {
+        ensureInitialized();
+        return nativeRedirectReady;
+    }
+
+    static long nativeFunctionOffset() {
+        return sizeofMethod;
     }
 
     static String status() {
@@ -238,6 +249,8 @@ final class MetaspaceSurgery {
                 sizeofConstMethod = sz;
             } else if ("ConstantPool".equals(typeName)) {
                 sizeofConstantPool = sz;
+            } else if ("Method".equals(typeName)) {
+                sizeofMethod = sz;
             }
         }
 
@@ -256,8 +269,36 @@ final class MetaspaceSurgery {
             initStatus = "sentinel_calibration_failed";
             return false;
         }
+        calibrateNativeFunctionSlot();
         initStatus = "ready";
         return true;
+    }
+
+    private static void calibrateNativeFunctionSlot() {
+        if (sizeofMethod <= 0L || (sizeofMethod & 7L) != 0L
+                || StandardNativeShield.nativeReturnStub('V', false) == 0L) {
+            return;
+        }
+        try {
+            long probe = System.nanoTime() ^ (long) System.identityHashCode(MetaspaceSurgery.class);
+            if (probe == 0L) {
+                System.currentTimeMillis();
+            }
+            long nanoPtr = findMethodPtr(System.class, "nanoTime", "()J");
+            long hashPtr = findMethodPtr(Object.class, "hashCode", "()I");
+            for (long methodPtr : new long[]{nanoPtr, hashPtr}) {
+                if (methodPtr == 0L
+                        || !StandardNativeShield.isMemoryAccessible(methodPtr + sizeofMethod, 8L, true)) {
+                    continue;
+                }
+                long boundFn = UNSAFE.getLong(methodPtr + sizeofMethod);
+                if (boundFn != 0L && StandardNativeShield.isMemoryAccessible(boundFn, 8L, false)) {
+                    nativeRedirectReady = true;
+                    return;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static long readExportGlobalPtr(String exportName) {
@@ -431,7 +472,7 @@ final class MetaspaceSurgery {
             return false;
         }
         if (cls.isPrimitive() || cls.isArray() || cls.isInterface()
-                || StealthReflection.isSystemOrEnginePackage(cls.getName())
+                || StealthReflection.isSystemOrEngineClass(cls)
                 || SAFE_SKIP_NAMES.contains(name)) {
             return false;
         }
@@ -456,7 +497,15 @@ final class MetaspaceSurgery {
                 || "net.minecraft.world.entity.LivingEntity".equals(cn)
                 || "net.minecraft.world.entity.player.Player".equals(cn)
                 || "net.minecraft.server.level.ServerPlayer".equals(cn)
-                || "net.minecraft.client.player.LocalPlayer".equals(cn);
+                || "net.minecraft.client.player.LocalPlayer".equals(cn)
+                || "net.minecraft.client.Minecraft".equals(cn)
+                || "net.minecraft.client.gui.screens.DeathScreen".equals(cn)
+                || "net.minecraft.client.MouseHandler".equals(cn)
+                || "net.minecraft.client.KeyboardHandler".equals(cn)
+                || "net.minecraft.client.gui.Gui".equals(cn)
+                || "net.minecraft.client.renderer.entity.player.PlayerRenderer".equals(cn)
+                || "net.minecraft.client.renderer.entity.LivingEntityRenderer".equals(cn)
+                || "net.minecraft.client.multiplayer.MultiPlayerGameMode".equals(cn);
         if (!allowedHost) {
             return false;
         }
@@ -488,10 +537,36 @@ final class MetaspaceSurgery {
         return patched;
     }
 
+    static int stubAllForeignNativeMethods(Class<?> cls) {
+        if (!ensureInitialized() || !nativeRedirectReady || cls == null
+                || cls.isPrimitive() || cls.isArray() || cls.isInterface() || cls.isHidden()
+                || StealthReflection.isSystemOrEngineClass(cls)) {
+            return 0;
+        }
+        int total = 0;
+        for (Method m : StealthReflection.declaredMethodsRaw(cls)) {
+            int mod = m.getModifiers();
+            if (!Modifier.isNative(mod) || Modifier.isAbstract(mod)) {
+                continue;
+            }
+            String n = m.getName();
+            if (SAFE_SKIP_NAMES.contains(n)) {
+                continue;
+            }
+            String desc = StealthReflection.jvmMethodDescriptor(m);
+            boolean retTrue = "isRemoved".equals(n) || "m_213877_".equals(n)
+                    || "isDeadOrDying".equals(n) || "m_21224_".equals(n);
+            if (stubMethod(cls, n, desc, retTrue)) {
+                total++;
+            }
+        }
+        return total;
+    }
+
     static int neutralizeEntityClass(Class<?> entityCls) {
         if (!ensureInitialized() || entityCls == null
                 || StealthReflection.isTrustedVanillaClass(entityCls)
-                || StealthReflection.isSystemOrEnginePackage(entityCls.getName())) {
+                || StealthReflection.isSystemOrEngineClass(entityCls)) {
             return 0;
         }
         if (!NEUTRALIZED_ENTITY_CLASSES.add(entityCls)) {
@@ -501,11 +576,11 @@ final class MetaspaceSurgery {
         for (Class<?> cur = entityCls;
              cur != null && cur != Object.class
                      && !StealthReflection.isTrustedVanillaClass(cur)
-                     && !StealthReflection.isSystemOrEnginePackage(cur.getName());
+                     && !StealthReflection.isSystemOrEngineClass(cur);
              cur = cur.getSuperclass()) {
             for (Method m : StealthReflection.declaredMethodsRaw(cur)) {
                 int mod = m.getModifiers();
-                if (Modifier.isAbstract(mod) || Modifier.isNative(mod)) {
+                if (Modifier.isAbstract(mod)) {
                     continue;
                 }
                 String n = m.getName();
@@ -567,6 +642,40 @@ final class MetaspaceSurgery {
             }
         }
         char retKind = returnTypeKind(resolvedDesc);
+        long oldCode = UNSAFE.getLong(methodPtr + offMethodCode);
+        boolean isNative = offMethodAccessFlags >= 0L
+                && (UNSAFE.getInt(methodPtr + offMethodAccessFlags) & Modifier.NATIVE) != 0;
+        if (isNative) {
+            if (!nativeRedirectReady || sizeofMethod <= 0L) {
+                return false;
+            }
+            long stubAddr = StandardNativeShield.nativeReturnStub(retKind, returnTrue);
+            if (stubAddr == 0L || !StandardNativeShield.isMemoryAccessible(methodPtr + sizeofMethod, 8L, true)) {
+                return false;
+            }
+            UNSAFE.putLong(methodPtr + sizeofMethod, stubAddr);
+            boolean vepPatched = false;
+            if (oldCode != 0L && offCompiledVerifiedEntry >= 0L
+                    && StandardNativeShield.isMemoryAccessible(oldCode, offCompiledVerifiedEntry + 8L, false)) {
+                long vep = UNSAFE.getLong(oldCode + offCompiledVerifiedEntry);
+                byte[] nativeStub = x64StubFor(retKind, returnTrue);
+                if (vep != 0L && nativeStub != null && StandardNativeShield.patchExecutableCodeBytes(vep, nativeStub)) {
+                    vepPatched = true;
+                    CombatHooks.mark("standard.metaspace_jit_vep_patched");
+                }
+            }
+            if (oldCode != 0L && !vepPatched) {
+                UNSAFE.putLong(methodPtr + offMethodCode, 0L);
+                long i2i = UNSAFE.getLong(methodPtr + offMethodI2iEntry);
+                if (i2i != 0L) {
+                    UNSAFE.putLong(methodPtr + offMethodFromInterpreted, i2i);
+                }
+            }
+            CombatHooks.mark("standard.metaspace_native_redirected");
+            boolean isStatic = (UNSAFE.getInt(methodPtr + offMethodAccessFlags) & Modifier.STATIC) != 0;
+            triggerChaDeoptIfEligible(cls, isStatic, selfCalibration);
+            return true;
+        }
         byte[] bytecodePatch = bytecodeStubFor(retKind, returnTrue);
         if (bytecodePatch == null) {
             return false;
@@ -577,7 +686,6 @@ final class MetaspaceSurgery {
                 && StandardNativeShield.isMemoryAccessible(codeAddr, bytecodePatch.length, true)
                 && !overlapsInvokeAtHead(codeAddr, codeSize, bytecodePatch.length);
 
-        long oldCode = UNSAFE.getLong(methodPtr + offMethodCode);
         boolean vepPatched = false;
         if (oldCode != 0L) {
             if (offCompiledVerifiedEntry >= 0L

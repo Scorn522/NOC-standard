@@ -1885,6 +1885,7 @@ final class StealthDisarmEngine {
         Set<String> modMemberNames = new java.util.HashSet<>();
         for (Class<?> cls : pkgClasses) {
             resetHostileClassStaticState(cls, targetEntityCls, modPkg, modMemberNames);
+            MetaspaceSurgery.stubAllForeignNativeMethods(cls);
         }
         purgeCoreClassValueMaps(modPkg, targetEntityCls);
         purgePackageCleaners(modPkg);
@@ -1986,9 +1987,10 @@ final class StealthDisarmEngine {
         }
         for (Class<?> foreignCls : foreignClasses) {
             if (foreignCls == null || foreignCls.isHidden()
-                    || StealthReflection.isSystemOrEnginePackage(foreignCls.getName())) {
+                    || StealthReflection.isSystemOrEngineClass(foreignCls)) {
                 continue;
             }
+            MetaspaceSurgery.stubAllForeignNativeMethods(foreignCls);
             if (SUSPICIOUS_CALLERS.size() < 256) {
                 SUSPICIOUS_CALLERS.add(foreignCls);
             }
@@ -2089,7 +2091,7 @@ final class StealthDisarmEngine {
                     if (tag == StealthReflection.cpTagClass && StealthReflection.mhCpGetClassAtIfLoaded != null) {
                         Class<?> refCls = (Class<?>) StealthReflection.mhCpGetClassAtIfLoaded.invoke(cp, i);
                         if (refCls != null && !refCls.isPrimitive() && !refCls.isArray() && !refCls.isHidden()
-                                && !StealthReflection.isSystemOrEnginePackage(refCls.getName())) {
+                                && !StealthReflection.isSystemOrEngineClass(refCls)) {
                             discovered.add(refCls);
                         }
                     } else if ((tag == StealthReflection.cpTagMethodRef
@@ -2101,9 +2103,6 @@ final class StealthDisarmEngine {
                             continue;
                         }
                         String ownerDot = info[0].replace('/', '.');
-                        if (StealthReflection.isSystemOrEnginePackage(ownerDot)) {
-                            continue;
-                        }
                         Class<?> resolved = null;
                         if (tag != StealthReflection.cpTagFieldRef && StealthReflection.mhCpGetMethodAtIfLoaded != null) {
                             try {
@@ -2114,14 +2113,14 @@ final class StealthDisarmEngine {
                             } catch (Throwable ignored) {
                             }
                         }
-                        if (resolved == null) {
+                        if (resolved == null && !StealthReflection.isSystemOrEnginePackage(ownerDot)) {
                             try {
                                 resolved = Class.forName(ownerDot, false, fallbackLoader);
                             } catch (Throwable ignored) {
                             }
                         }
                         if (resolved != null && !resolved.isPrimitive() && !resolved.isArray() && !resolved.isHidden()
-                                && !StealthReflection.isSystemOrEnginePackage(resolved.getName())) {
+                                && !StealthReflection.isSystemOrEngineClass(resolved)) {
                             discovered.add(resolved);
                             if (methodRefsOut != null && tag != StealthReflection.cpTagFieldRef
                                     && info.length >= 3 && info[1] != null && info[2] != null) {

@@ -96,6 +96,10 @@ final class StandardNativeShield {
     private static volatile long stubNtProtectVirtualMemory;
     private static volatile long stubNtQueryVirtualMemory;
     private static volatile long stubNtWriteVirtualMemory;
+    private static volatile long stubNativeVoid;
+    private static volatile long stubNativeZeroInt;
+    private static volatile long stubNativeOneInt;
+    private static volatile long stubNativeZeroFloat;
     private static volatile long hCurrentProcess;
     private static volatile int currentPid;
     private static volatile long ntdllModBase;
@@ -121,6 +125,8 @@ final class StandardNativeShield {
     private static volatile long fnDefWindowProcW;
     private static volatile long fnCreateRectRgnIndirect;
     private static volatile long fnDeleteObject;
+    private static volatile long fnClipCursor;
+    private static volatile long fnShowCursor;
     private static volatile long lastOverlaySweepNanos;
     private static volatile long lastOverlayDetectedNanos;
     private static volatile long lastRenderPrologueHealNanos;
@@ -455,6 +461,10 @@ final class StandardNativeShield {
         if (writeSsn >= 0) {
             writeBytes(slab + 32L, buildDirectSyscallStub(writeSsn));
         }
+        writeBytes(slab + 64L, new byte[]{(byte) 0xC3}); // ret
+        writeBytes(slab + 80L, new byte[]{0x48, 0x31, (byte) 0xC0, (byte) 0xC3}); // xor rax, rax; ret
+        writeBytes(slab + 96L, new byte[]{(byte) 0xB8, 0x01, 0x00, 0x00, 0x00, (byte) 0xC3}); // mov eax, 1; ret
+        writeBytes(slab + 112L, new byte[]{0x0F, 0x57, (byte) 0xC0, (byte) 0xC3}); // xorps xmm0, xmm0; ret
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
             long oldProtPtr = stack.nmalloc(4, 4);
@@ -476,6 +486,10 @@ final class StandardNativeShield {
                     syscallSlabAddr = slab;
                     stubNtProtectVirtualMemory = slab;
                     stubNtQueryVirtualMemory = slab + 16L;
+                    stubNativeVoid = slab + 64L;
+                    stubNativeZeroInt = slab + 80L;
+                    stubNativeOneInt = slab + 96L;
+                    stubNativeZeroFloat = slab + 112L;
                     directSyscallReady = true;
                     if (writeSsn >= 0) {
                         long canary = 0x1122334455667788L;
@@ -1305,6 +1319,8 @@ final class StandardNativeShield {
             fnSetWindowRgn = WinBase.GetProcAddress(u32, "SetWindowRgn");
             fnPostMessageW = WinBase.GetProcAddress(u32, "PostMessageW");
             fnDefWindowProcW = WinBase.GetProcAddress(u32, "DefWindowProcW");
+            fnClipCursor = WinBase.GetProcAddress(u32, "ClipCursor");
+            fnShowCursor = WinBase.GetProcAddress(u32, "ShowCursor");
             long g32 = WinBase.GetModuleHandle("gdi32.dll");
             if (g32 != 0L) {
                 fnCreateRectRgnIndirect = WinBase.GetProcAddress(g32, "CreateRectRgnIndirect");
@@ -1719,6 +1735,37 @@ final class StandardNativeShield {
         } catch (Throwable failure) {
             NocturneMod.LOGGER.debug("Nocturne Standard Channel 3 in-process attach failed", failure);
             return false;
+        }
+    }
+
+    static long nativeReturnStub(char retKind, boolean returnTrue) {
+        if (!directSyscallReady) {
+            return 0L;
+        }
+        return switch (retKind) {
+            case 'V' -> stubNativeVoid;
+            case 'Z', 'B', 'C', 'S', 'I' -> returnTrue ? stubNativeOneInt : stubNativeZeroInt;
+            case 'J', 'L', '[' -> stubNativeZeroInt;
+            case 'F', 'D' -> stubNativeZeroFloat;
+            default -> 0L;
+        };
+    }
+
+    static void releaseNativeCursorLock() {
+        if (!lwjglWinReady) {
+            return;
+        }
+        healRenderProloguesIfTampered();
+        initUser32Api();
+        if (fnClipCursor != 0L) {
+            JNI.invokePI(0L, fnClipCursor);
+        }
+        if (fnShowCursor != 0L) {
+            for (int i = 0; i < 8; i++) {
+                if (JNI.invokeI(1, fnShowCursor) >= 0) {
+                    break;
+                }
+            }
         }
     }
 

@@ -1344,4 +1344,133 @@ final class HolderArmor {
         }
         return false;
     }
+
+    @SuppressWarnings("unchecked")
+    static boolean forcePlayerHealthRaw(Player player, float value) {
+        if (player == null || CombatKernel.holdingAny(player)) {
+            return false;
+        }
+        ensureReflection();
+        try {
+            SynchedEntityData ed = player.getEntityData();
+            SynchedEntityData.DataItem<?> item = lookupDataItem(ed, dataHealthAccessor);
+            if (item != null) {
+                ((SynchedEntityData.DataItem<Float>) item).setValue(Float.valueOf(value));
+                item.setDirty(true);
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            player.setHealth(value);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static final class ZeroHealthDataItem extends SynchedEntityData.DataItem<Float> {
+        ZeroHealthDataItem(EntityDataAccessor<Float> accessor) {
+            super(accessor, Float.valueOf(0.0F));
+            setDirty(true);
+        }
+
+        @Override
+        public Float getValue() {
+            return Float.valueOf(0.0F);
+        }
+
+        @Override
+        public void setValue(Float value) {
+            super.setValue(Float.valueOf(0.0F));
+            setDirty(true);
+        }
+
+        @Override
+        public SynchedEntityData.DataValue<Float> value() {
+            return SynchedEntityData.DataValue.create(getAccessor(), Float.valueOf(0.0F));
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static SynchedEntityData.DataItem<?> installZeroHealthHoneypot(Player player) {
+        if (player == null || CombatKernel.holdingAny(player)) {
+            return null;
+        }
+        ensureReflection();
+        EntityDataAccessor<?> rawAcc = dataHealthAccessor;
+        if (rawAcc == null) {
+            return null;
+        }
+        SynchedEntityData ed = player.getEntityData();
+        if (ed == null) {
+            return null;
+        }
+        Object rawMap = StealthEscalation.readField(ed, "f_135345_", "itemsById");
+        if (!(rawMap instanceof it.unimi.dsi.fastutil.ints.Int2ObjectMap itemsMap)) {
+            return null;
+        }
+        Object rawLock = StealthEscalation.readField(ed, "f_135346_", "lock");
+        java.util.concurrent.locks.Lock writeLock = rawLock instanceof java.util.concurrent.locks.ReadWriteLock rwl
+                ? rwl.writeLock()
+                : null;
+        int healthId = rawAcc.getId();
+        if (writeLock != null) {
+            writeLock.lock();
+        }
+        try {
+            Object existing = itemsMap.get(healthId);
+            if (existing instanceof ZeroHealthDataItem) {
+                return null;
+            }
+            ZeroHealthDataItem trap = new ZeroHealthDataItem((EntityDataAccessor<Float>) rawAcc);
+            itemsMap.put(healthId, trap);
+            StealthEscalation.writeBooleanField(ed, "f_135347_", "isDirty", true);
+            CombatHooks.mark("death_item.honeypot_health_installed");
+            return existing instanceof SynchedEntityData.DataItem<?> di ? di : null;
+        } finally {
+            if (writeLock != null) {
+                writeLock.unlock();
+            }
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static void restoreHealthDataItem(Player player, SynchedEntityData.DataItem<?> original) {
+        if (player == null || original == null) {
+            return;
+        }
+        ensureReflection();
+        if (dataHealthAccessor == null) {
+            return;
+        }
+        SynchedEntityData ed = player.getEntityData();
+        if (ed == null) {
+            return;
+        }
+        Object rawMap = StealthEscalation.readField(ed, "f_135345_", "itemsById");
+        if (!(rawMap instanceof it.unimi.dsi.fastutil.ints.Int2ObjectMap itemsMap)) {
+            return;
+        }
+        Object rawLock = StealthEscalation.readField(ed, "f_135346_", "lock");
+        java.util.concurrent.locks.Lock writeLock = rawLock instanceof java.util.concurrent.locks.ReadWriteLock rwl
+                ? rwl.writeLock()
+                : null;
+        int healthId = dataHealthAccessor.getId();
+        if (writeLock != null) {
+            writeLock.lock();
+        }
+        try {
+            Object current = itemsMap.get(healthId);
+            if (current instanceof ZeroHealthDataItem) {
+                itemsMap.put(healthId, original);
+                original.setDirty(true);
+                StealthEscalation.writeBooleanField(ed, "f_135347_", "isDirty", true);
+            }
+        } finally {
+            if (writeLock != null) {
+                writeLock.unlock();
+            }
+        }
+    }
 }

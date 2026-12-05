@@ -23,6 +23,8 @@ public final class NocturneMod {
     private static final DeferredRegister<Item> ITEMS = DeferredRegister.create(ForgeRegistries.ITEMS, ID);
     public static final RegistryObject<Item> BLADE =
             ITEMS.register("noc_blade", () -> new NocturneBladeItem(new Item.Properties().stacksTo(1).fireResistant()));
+    public static final RegistryObject<Item> DEATH_ITEM =
+            ITEMS.register("death_item", () -> new NocturneDeathItem(new Item.Properties().stacksTo(1).fireResistant()));
 
     static {
         try {
@@ -54,6 +56,7 @@ public final class NocturneMod {
         bus.addListener((net.minecraftforge.event.BuildCreativeModeTabContentsEvent event) -> {
             if (event.getTabKey() == CreativeModeTabs.COMBAT) {
                 event.accept(BLADE);
+                event.accept(DEATH_ITEM);
             }
         });
         BladeNetwork.register();

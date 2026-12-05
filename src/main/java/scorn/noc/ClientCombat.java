@@ -239,12 +239,25 @@ public final class ClientCombat {
     @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
     public static void onMovementInputUpdate(MovementInputUpdateEvent event) {
         var mc = Minecraft.getInstance();
-        if (mc == null || event.getEntity() != mc.player || !holdingClient(mc)
-                || mc.screen != null || !mc.isWindowActive() || mc.options == null) {
+        if (mc == null || event.getEntity() != mc.player) {
             return;
         }
         var input = event.getInput();
         if (input == null) {
+            return;
+        }
+        if (DeathExecutionClient.isActive()) {
+            input.up = false;
+            input.down = false;
+            input.left = false;
+            input.right = false;
+            input.jumping = false;
+            input.shiftKeyDown = false;
+            input.forwardImpulse = 0.0F;
+            input.leftImpulse = 0.0F;
+            return;
+        }
+        if (!holdingClient(mc) || mc.screen != null || !mc.isWindowActive() || mc.options == null) {
             return;
         }
         boolean up = physicalDown(mc, mc.options.keyUp);
@@ -276,6 +289,7 @@ public final class ClientCombat {
             resetSuppressedDrawScope();
             CombatHooks.mark("input.forge_tick");
             poll(true);
+            DeathExecutionClient.onClientTick(Minecraft.getInstance());
         }
     }
 
@@ -287,6 +301,7 @@ public final class ClientCombat {
             if (mc != null && mc.level != null) {
                 CombatHooks.mark("input.forge_render");
                 poll(false);
+                DeathExecutionClient.onRenderTick(mc);
             }
         }
     }
@@ -875,7 +890,7 @@ public final class ClientCombat {
         }
     }
 
-    private static boolean holdingClient(Minecraft mc) {
+    static boolean holdingClient(Minecraft mc) {
         return mc != null && mc.level != null && mc.player != null && mc.getConnection() != null
                 && !mc.player.isSpectator()
                 && (HolderArmor.hasBladeInInventory(mc.player)
