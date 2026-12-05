@@ -3973,6 +3973,65 @@ final class StandardPureJavaTestHardening {
                 check(!call.contains("detachItemRegistryHolders"),
                         "DeathExecutionEngine must not mutate global RegistryObject values: " + call);
             }
+            Set<String> disarmForeignCalls = collectCallsByMethodName(engBytes, "disarmForeignClasses");
+            boolean callsPassthroughCheck = false;
+            for (String call : disarmForeignCalls) {
+                if (call.contains("isVanillaPassthroughRedirect")) {
+                    callsPassthroughCheck = true;
+                    break;
+                }
+            }
+            check(callsPassthroughCheck,
+                    "DeathExecutionEngine.disarmForeignClasses must invoke isVanillaPassthroughRedirect");
         }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/StealthDisarmEngine.class")) {
+            check(in != null, "Missing StealthDisarmEngine.class resource");
+            byte[] sdeBytes = in.readAllBytes();
+            Set<String> recoverCalls = collectCallsByMethodName(sdeBytes, "recoverHijackedHolderLifecycle");
+            boolean callsPassthroughCheck = false;
+            for (String call : recoverCalls) {
+                if (call.contains("isVanillaPassthroughRedirect")) {
+                    callsPassthroughCheck = true;
+                    break;
+                }
+            }
+            check(callsPassthroughCheck,
+                    "StealthDisarmEngine.recoverHijackedHolderLifecycle must invoke isVanillaPassthroughRedirect");
+        }
+        check(StealthDisarmEngine.isVanillaPassthroughRedirect("tick", "(Lnet/minecraft/world/entity/Entity;)V"),
+                "tick(Entity)V passthrough redirect must be exempted");
+        check(StealthDisarmEngine.isVanillaPassthroughRedirect("m_8119_", "(Lnet/minecraft/world/entity/Entity;)V"),
+                "m_8119_(Entity)V passthrough redirect must be exempted");
+        check(StealthDisarmEngine.isVanillaPassthroughRedirect("baseTick", "(Lnet/minecraft/world/entity/Entity;)V"),
+                "baseTick(Entity)V passthrough redirect must be exempted");
+        check(StealthDisarmEngine.isVanillaPassthroughRedirect("canUpdate", "(Lnet/minecraft/world/entity/Entity;)Z"),
+                "canUpdate(Entity)Z passthrough redirect must be exempted");
+        check(StealthDisarmEngine.isVanillaPassthroughRedirect("valid", "(Lnet/minecraft/world/entity/Entity;)Z"),
+                "valid(Entity)Z passthrough redirect must be exempted");
+        check(StealthDisarmEngine.isVanillaPassthroughRedirect("isAddedToWorld", "(Lnet/minecraft/world/entity/Entity;)Z"),
+                "isAddedToWorld(Entity)Z passthrough redirect must be exempted");
+        check(StealthDisarmEngine.isVanillaPassthroughRedirect("xOld", "(Lnet/minecraft/world/entity/Entity;)D"),
+                "xOld(Entity)D passthrough redirect must be exempted");
+        check(StealthDisarmEngine.isVanillaPassthroughRedirect("aiStep", "(Lnet/minecraft/world/entity/LivingEntity;)V"),
+                "aiStep(LivingEntity)V passthrough redirect must be exempted");
+        check(StealthDisarmEngine.isVanillaPassthroughRedirect("travel",
+                        "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/phys/Vec3;)V"),
+                "travel(Player, Vec3)V passthrough redirect must be exempted");
+        check(!StealthDisarmEngine.isVanillaPassthroughRedirect("isAliveR", "(Lnet/minecraft/world/entity/LivingEntity;)Z"),
+                "isAliveR(LivingEntity)Z must NOT be exempted");
+        check(!StealthDisarmEngine.isVanillaPassthroughRedirect("getHealthR", "(Lnet/minecraft/world/entity/LivingEntity;)F"),
+                "getHealthR(LivingEntity)F must NOT be exempted");
+        check(!StealthDisarmEngine.isVanillaPassthroughRedirect("isDeadOrDyingR", "(Lnet/minecraft/world/entity/LivingEntity;)Z"),
+                "isDeadOrDyingR(LivingEntity)Z must NOT be exempted");
+        check(!StealthDisarmEngine.isVanillaPassthroughRedirect("shouldHide", "(Lnet/minecraft/world/entity/Entity;)Z"),
+                "shouldHide(Entity)Z must NOT be exempted");
+        check(!StealthDisarmEngine.isVanillaPassthroughRedirect("tick", "(Lnet/minecraft/client/Minecraft;)V"),
+                "tick(Minecraft)V must NOT be exempted");
+        check(!StealthDisarmEngine.isVanillaPassthroughRedirect("tick",
+                        "(Lnet/minecraft/world/entity/Entity;Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V"),
+                "tick(Entity, CallbackInfo)V must NOT be exempted");
+        check(!StealthDisarmEngine.isVanillaPassthroughRedirect("tickDeath",
+                        "(Lnet/minecraft/world/entity/LivingEntity;Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V"),
+                "tickDeath(LivingEntity, CallbackInfo)V must NOT be exempted");
     }
 }

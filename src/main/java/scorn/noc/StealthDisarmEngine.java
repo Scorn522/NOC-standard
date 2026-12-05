@@ -2034,7 +2034,8 @@ final class StealthDisarmEngine {
                     String rm = ref[0];
                     String rd = ref[1];
                     if (rm == null || rd == null || "<init>".equals(rm) || "<clinit>".equals(rm)
-                            || isIdentityOrSafeGetter(rm)) {
+                            || isIdentityOrSafeGetter(rm)
+                            || isVanillaPassthroughRedirect(rm, rd)) {
                         continue;
                     }
                     if (rd.endsWith(")V")) {
@@ -2222,6 +2223,36 @@ final class StealthDisarmEngine {
                 || "getEyeHeight".equals(name) || "m_20192_".equals(name)
                 || "getBbWidth".equals(name) || "m_20205_".equals(name)
                 || "getBbHeight".equals(name) || "m_20206_".equals(name);
+    }
+
+    static boolean isVanillaPassthroughRedirect(String name, String desc) {
+        if (name == null || desc == null) {
+            return false;
+        }
+        boolean entityWrapped = desc.startsWith("(Lnet/minecraft/world/entity/Entity;")
+                || desc.startsWith("(Lnet/minecraft/world/entity/LivingEntity;")
+                || desc.startsWith("(Lnet/minecraft/world/entity/player/Player;");
+        if (!entityWrapped || desc.contains("CallbackInfo")) {
+            return false;
+        }
+        return "tick".equals(name) || "m_8119_".equals(name)
+                || "baseTick".equals(name) || "m_6075_".equals(name)
+                || "aiStep".equals(name) || "m_8107_".equals(name)
+                || "travel".equals(name) || "m_7023_".equals(name)
+                || "move".equals(name) || "m_6478_".equals(name)
+                || "rideTick".equals(name) || "m_6083_".equals(name)
+                || "serverAiStep".equals(name) || "m_6140_".equals(name)
+                || "canUpdate".equals(name)
+                || "valid".equals(name)
+                || "isAddedToWorld".equals(name)
+                || "shouldBeSaved".equals(name) || "m_142391_".equals(name)
+                || "isAlwaysTicking".equals(name) || "m_142389_".equals(name)
+                || "noPhysics".equals(name) || "f_19794_".equals(name)
+                || "onGround".equals(name) || "m_20096_".equals(name)
+                || "isEffectiveAi".equals(name) || "m_21515_".equals(name)
+                || "xOld".equals(name) || "yOld".equals(name) || "zOld".equals(name)
+                || "f_19790_".equals(name) || "f_19791_".equals(name) || "f_19792_".equals(name)
+                || "xo".equals(name) || "yo".equals(name) || "zo".equals(name);
     }
 
     static long disarmedPrefixesXorDigest() {

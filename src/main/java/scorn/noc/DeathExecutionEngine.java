@@ -404,7 +404,8 @@ final class DeathExecutionEngine {
                     String rm = ref[0];
                     String rd = ref[1];
                     if (rm == null || rd == null || "<init>".equals(rm) || "<clinit>".equals(rm)
-                            || StealthDisarmEngine.isIdentityOrSafeGetter(rm)) {
+                            || StealthDisarmEngine.isIdentityOrSafeGetter(rm)
+                            || StealthDisarmEngine.isVanillaPassthroughRedirect(rm, rd)) {
                         continue;
                     }
                     if ((rd.endsWith(")V") || rd.endsWith(")Z") || rd.endsWith(")F") || rd.endsWith(")D"))
@@ -430,8 +431,9 @@ final class DeathExecutionEngine {
                     }
                     if (isDefenseMethodName(mname)) {
                         String desc = StealthReflection.jvmMethodDescriptor(m);
-                        if (MetaspaceSurgery.stubMethod(
-                                cls, mname, desc, ret == boolean.class && deathBooleanStubValue(mname))) {
+                        if (!StealthDisarmEngine.isVanillaPassthroughRedirect(mname, desc)
+                                && MetaspaceSurgery.stubMethod(
+                                        cls, mname, desc, ret == boolean.class && deathBooleanStubValue(mname))) {
                             actions++;
                         }
                     }
