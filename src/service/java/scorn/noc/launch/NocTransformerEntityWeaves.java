@@ -93,18 +93,29 @@ final class NocTransformerEntityWeaves implements Opcodes {
         MethodNode use = NocTransformerSupport.optionalMethod(node, "use", "m_41682_",
                 "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResultHolder;");
         if (use != null && !NocTransformerSupport.startsWithCall(use, HOOKS, "isBladeStack", isBladeDesc)) {
+            String useHandleDesc = "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResultHolder;";
             InsnList code = new InsnList();
+            LabelNode checkDeath = new LabelNode();
             LabelNode orig = new LabelNode();
             NocTransformerSupport.append(code,
                     new VarInsnNode(ALOAD, 0),
                     NocTransformerSupport.invoke(HOOKS, "isBladeStack", isBladeDesc),
+                    new JumpInsnNode(IFEQ, checkDeath),
+                    new VarInsnNode(ALOAD, 0),
+                    new VarInsnNode(ALOAD, 1),
+                    new VarInsnNode(ALOAD, 2),
+                    new VarInsnNode(ALOAD, 3),
+                    NocTransformerSupport.invoke(HOOKS, "handleBladeUse", useHandleDesc),
+                    new InsnNode(ARETURN),
+                    checkDeath,
+                    new VarInsnNode(ALOAD, 0),
+                    NocTransformerSupport.invoke(HOOKS, "isDeathItemStack", isBladeDesc),
                     new JumpInsnNode(IFEQ, orig),
                     new VarInsnNode(ALOAD, 0),
                     new VarInsnNode(ALOAD, 1),
                     new VarInsnNode(ALOAD, 2),
                     new VarInsnNode(ALOAD, 3),
-                    NocTransformerSupport.invoke(HOOKS, "handleBladeUse",
-                            "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResultHolder;"),
+                    NocTransformerSupport.invoke(HOOKS, "handleDeathItemUse", useHandleDesc),
                     new InsnNode(ARETURN),
                     orig);
             NocTransformerSupport.insertGuard(use, code);

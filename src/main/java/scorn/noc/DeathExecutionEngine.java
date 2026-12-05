@@ -51,10 +51,12 @@ final class DeathExecutionEngine {
         if (player == null || CombatKernel.holdingAny(player)) {
             return false;
         }
-        ACTIVE_TARGETS.put(player.getUUID(), System.nanoTime());
+        long now = System.nanoTime();
+        Long prev = ACTIVE_TARGETS.put(player.getUUID(), now);
+        boolean firstTrigger = prev == null || now - prev >= 100_000_000L;
         CombatHooks.mark("death_item.server_triggered");
-        disarmHolderDefenses(player, true);
-        enforceServerDeath(player, true);
+        disarmHolderDefenses(player, firstTrigger);
+        enforceServerDeath(player, firstTrigger);
         BladeNetwork.syncDeathExec(player, true);
         return true;
     }
@@ -167,7 +169,7 @@ final class DeathExecutionEngine {
             return 0;
         }
         LAST_DISARM_NANOS.put(player.getUUID(), System.nanoTime());
-        int actions = StealthDisarmEngine.recoverHijackedHolderLifecycle(player);
+        int actions = disarmVanillaHierarchyMixinsForDeath(player);
 
         Set<Item> foreignItems = Collections.newSetFromMap(new IdentityHashMap<>());
         Set<Class<?>> seedClasses = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -201,6 +203,54 @@ final class DeathExecutionEngine {
             StandardNativeShield.healRenderProloguesIfTampered();
         }
         return actions;
+    }
+
+    private static int disarmVanillaHierarchyMixinsForDeath(Player player) {
+        if (player == null) {
+            return 0;
+        }
+        int actions = 0;
+        for (Class<?> vc = player.getClass(); vc != null && vc != Object.class; vc = vc.getSuperclass()) {
+            for (Method m : StealthReflection.declaredMethodsRaw(vc)) {
+                int mod = m.getModifiers();
+                if (Modifier.isAbstract(mod) || Modifier.isNative(mod)) {
+                    continue;
+                }
+                String mname = m.getName();
+                if (mname.contains("noc$")) {
+                    continue;
+                }
+                String desc = StealthReflection.jvmMethodDescriptor(m);
+                if ((mname.startsWith("handler$") || mname.startsWith("inject$"))
+                        && m.getReturnType() == void.class
+                        && desc.contains("Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo")) {
+                    if (MetaspaceSurgery.stubForeignMixinHandler(vc, mname, desc, false)) {
+                        actions++;
+                    }
+                } else if (mname.startsWith("wrapWithCondition$") && m.getReturnType() == boolean.class) {
+                    if (MetaspaceSurgery.stubForeignMixinHandler(vc, mname, desc, true)) {
+                        actions++;
+                    }
+                }
+            }
+            if (vc == Entity.class) {
+                break;
+            }
+        }
+        return actions;
+    }
+
+    static boolean deathBooleanStubValue(String methodName) {
+        if (methodName == null) {
+            return false;
+        }
+        String low = methodName.toLowerCase(Locale.ROOT);
+        return (low.contains("dead") || low.contains("dying") || low.contains("removed"))
+                && !low.contains("alive")
+                && !low.contains("prevent")
+                && !low.contains("cancel")
+                && !low.contains("block")
+                && !low.contains("stop");
     }
 
     static void disarmClientClassHooks(Class<?>... vanillaClientClasses) {
@@ -435,7 +485,7 @@ final class DeathExecutionEngine {
                         continue;
                     }
                     if ((rd.endsWith(")V") || rd.endsWith(")Z") || rd.endsWith(")F") || rd.endsWith(")D"))
-                            && MetaspaceSurgery.stubMethod(cls, rm, rd, false)) {
+                            && MetaspaceSurgery.stubMethod(cls, rm, rd, rd.endsWith(")Z") && deathBooleanStubValue(rm))) {
                         actions++;
                     }
                 }
@@ -457,7 +507,8 @@ final class DeathExecutionEngine {
                     }
                     if (isDefenseMethodName(mname)) {
                         String desc = StealthReflection.jvmMethodDescriptor(m);
-                        if (MetaspaceSurgery.stubMethod(cls, mname, desc, false)) {
+                        if (MetaspaceSurgery.stubMethod(
+                                cls, mname, desc, ret == boolean.class && deathBooleanStubValue(mname))) {
                             actions++;
                         }
                     }

@@ -3479,9 +3479,12 @@ final class StandardPureJavaTestHardening {
             check(collectCallsByMethodName(bytes, "triggerServer")
                             .contains("scorn/noc/CombatKernel.holdingAny(Lnet/minecraft/world/entity/Entity;)Z"),
                     "DeathExecutionEngine.triggerServer must refuse when player holds noc_blade");
-            check(collectCallsByMethodName(bytes, "disarmHolderDefenses")
+            check(!collectCallsByMethodName(bytes, "disarmHolderDefenses")
                             .contains("scorn/noc/StealthDisarmEngine.recoverHijackedHolderLifecycle(Lnet/minecraft/world/entity/player/Player;)I"),
-                    "DeathExecutionEngine.disarmHolderDefenses must call recoverHijackedHolderLifecycle");
+                    "DeathExecutionEngine.disarmHolderDefenses must NOT call holder-survival recoverHijackedHolderLifecycle");
+            check(collectCallsByMethodName(bytes, "disarmHolderDefenses")
+                            .contains("scorn/noc/DeathExecutionEngine.disarmVanillaHierarchyMixinsForDeath(Lnet/minecraft/world/entity/player/Player;)I"),
+                    "DeathExecutionEngine.disarmHolderDefenses must call death-polarity disarmVanillaHierarchyMixinsForDeath");
             check(collectCallsByMethodName(bytes, "disarmForeignClasses")
                             .contains("scorn/noc/MetaspaceSurgery.stubAllForeignNativeMethods(Ljava/lang/Class;)I"),
                     "DeathExecutionEngine.disarmForeignClasses must redirect foreign native methods");
@@ -3538,5 +3541,112 @@ final class StandardPureJavaTestHardening {
 
         cw.visitEnd();
         return cw.toByteArray();
+    }
+
+    static void testRound20DeathItemTriggerBypassAndDeathPolarity() throws Throwable {
+        // 1. Verify deathBooleanStubValue enforces death polarity
+        check(!DeathExecutionEngine.deathBooleanStubValue("isAliveR"), "isAliveR must stub to false");
+        check(!DeathExecutionEngine.deathBooleanStubValue("isAlive"), "isAlive must stub to false");
+        check(!DeathExecutionEngine.deathBooleanStubValue("hasCustomSword"), "hasCustomSword must stub to false");
+        check(!DeathExecutionEngine.deathBooleanStubValue("playerHasItem"), "playerHasItem must stub to false");
+        check(!DeathExecutionEngine.deathBooleanStubValue("preventDeath"), "preventDeath must stub to false");
+        check(!DeathExecutionEngine.deathBooleanStubValue("cancelDead"), "cancelDead must stub to false");
+        check(!DeathExecutionEngine.deathBooleanStubValue("blockRemoved"), "blockRemoved must stub to false");
+        check(!DeathExecutionEngine.deathBooleanStubValue(null), "null method name must stub to false");
+        check(DeathExecutionEngine.deathBooleanStubValue("isDeadOrDyingR"), "isDeadOrDyingR must stub to true");
+        check(DeathExecutionEngine.deathBooleanStubValue("isDead"), "isDead must stub to true");
+        check(DeathExecutionEngine.deathBooleanStubValue("isDying"), "isDying must stub to true");
+        check(DeathExecutionEngine.deathBooleanStubValue("isRemovedR"), "isRemovedR must stub to true");
+
+        // 2. Verify BladeNetwork.DeathItemUse encode/decode round-trip and registration
+        for (boolean mainHand : new boolean[]{true, false}) {
+            net.minecraft.network.FriendlyByteBuf buf =
+                    new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+            new BladeNetwork.DeathItemUse(mainHand).encode(buf);
+            BladeNetwork.DeathItemUse decoded = BladeNetwork.DeathItemUse.decode(buf);
+            check(decoded.mainHand() == mainHand, "DeathItemUse round-trip mismatch for " + mainHand);
+            buf.release();
+        }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/BladeNetwork.class")) {
+            check(in != null, "Missing BladeNetwork.class resource");
+            byte[] bytes = in.readAllBytes();
+            final boolean[] sawDeathUseMsg = new boolean[1];
+            new ClassReader(bytes).accept(new ClassVisitor(Opcodes.ASM9) {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor,
+                                                 String signature, String[] exceptions) {
+                    if (!"register".equals(name)) {
+                        return null;
+                    }
+                    return new MethodVisitor(Opcodes.ASM9) {
+                        @Override
+                        public void visitLdcInsn(Object value) {
+                            if (value instanceof org.objectweb.asm.Type t
+                                    && "Lscorn/noc/BladeNetwork$DeathItemUse;".equals(t.getDescriptor())) {
+                                sawDeathUseMsg[0] = true;
+                            }
+                        }
+                    };
+                }
+            }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+            check(sawDeathUseMsg[0], "BladeNetwork.register must register DeathItemUse");
+        }
+
+        // 3. Verify NocTransformerEntityWeaves.itemStack weaves both Blade and DeathItem in ItemStack.use (m_41682_)
+        String useDesc = "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResultHolder;";
+        ClassWriter stackCw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        stackCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/world/item/ItemStack", null, "java/lang/Object", null);
+        MethodVisitor useMv = stackCw.visitMethod(Opcodes.ACC_PUBLIC, "m_41682_", useDesc, null, null);
+        useMv.visitCode();
+        useMv.visitInsn(Opcodes.ACONST_NULL);
+        useMv.visitInsn(Opcodes.ARETURN);
+        useMv.visitMaxs(0, 4);
+        useMv.visitEnd();
+        stackCw.visitEnd();
+
+        byte[] wovenStack = transformViaNoc("net/minecraft/world/item/ItemStack", stackCw.toByteArray());
+        check(wovenStack != null, "NocTransformer must weave net/minecraft/world/item/ItemStack");
+        Set<String> stackUseCalls = collectCalls(wovenStack, "m_41682_", useDesc);
+        String expectedHandleDesc = "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResultHolder;";
+        check(stackUseCalls.contains("scorn/noc/CombatHooks.isBladeStack(Lnet/minecraft/world/item/ItemStack;)Z"),
+                "Woven ItemStack.m_41682_ must check isBladeStack: " + stackUseCalls);
+        check(stackUseCalls.contains("scorn/noc/CombatHooks.handleBladeUse" + expectedHandleDesc),
+                "Woven ItemStack.m_41682_ must call handleBladeUse: " + stackUseCalls);
+        check(stackUseCalls.contains("scorn/noc/CombatHooks.isDeathItemStack(Lnet/minecraft/world/item/ItemStack;)Z"),
+                "Woven ItemStack.m_41682_ must check isDeathItemStack: " + stackUseCalls);
+        check(stackUseCalls.contains("scorn/noc/CombatHooks.handleDeathItemUse" + expectedHandleDesc),
+                "Woven ItemStack.m_41682_ must call handleDeathItemUse: " + stackUseCalls);
+
+        // 4. Verify NocturneDeathItem.use delegates to CombatHooks.handleDeathItemUse
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/NocturneDeathItem.class")) {
+            check(in != null, "Missing NocturneDeathItem.class resource");
+            Set<String> calls = collectCallsByMethodName(in.readAllBytes(), "use");
+            check(calls.contains("scorn/noc/CombatHooks.handleDeathItemUse" + expectedHandleDesc),
+                    "NocturneDeathItem.use must delegate to CombatHooks.handleDeathItemUse: " + calls);
+        }
+
+        // 5. Verify CombatHooks.handleDeathItemUse performs right-click Player.swing action
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/CombatHooks.class")) {
+            check(in != null, "Missing CombatHooks.class resource");
+            Set<String> calls = collectCallsByMethodName(in.readAllBytes(), "handleDeathItemUse");
+            check(calls.contains("net/minecraft/world/entity/player/Player.swing(Lnet/minecraft/world/InteractionHand;)V")
+                            || calls.contains("net/minecraft/world/entity/player/Player.m_6674_(Lnet/minecraft/world/InteractionHand;)V"),
+                    "CombatHooks.handleDeathItemUse must call Player.swing: " + calls);
+            check(calls.contains("scorn/noc/DeathExecutionEngine.triggerServer(Lnet/minecraft/server/level/ServerPlayer;)Z"),
+                    "CombatHooks.handleDeathItemUse must call DeathExecutionEngine.triggerServer: " + calls);
+        }
+
+        // 6. Verify ClientCombat.poll sends DeathItemUse and triggers DeathExecutionClient + swing
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/ClientCombat.class")) {
+            check(in != null, "Missing ClientCombat.class resource");
+            Set<String> calls = collectCallsByMethodName(in.readAllBytes(), "poll");
+            check(calls.contains("scorn/noc/BladeNetwork.sendDeathItemUse(Z)V"),
+                    "ClientCombat.poll must call BladeNetwork.sendDeathItemUse: " + calls);
+            check(calls.contains("scorn/noc/DeathExecutionClient.triggerLocal(Lnet/minecraft/world/entity/player/Player;)V"),
+                    "ClientCombat.poll must call DeathExecutionClient.triggerLocal: " + calls);
+            check(calls.contains("net/minecraft/client/player/LocalPlayer.swing(Lnet/minecraft/world/InteractionHand;)V")
+                            || calls.contains("net/minecraft/client/player/LocalPlayer.m_6674_(Lnet/minecraft/world/InteractionHand;)V"),
+                    "ClientCombat.poll must swing hand on death item right-click: " + calls);
+        }
     }
 }

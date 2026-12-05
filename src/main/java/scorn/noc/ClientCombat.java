@@ -116,6 +116,8 @@ public final class ClientCombat {
     private static boolean interactionPressed;
     private static boolean sweepPressed;
     private static boolean clearDropsPressed;
+    private static boolean deathItemPressed;
+    private static boolean deathItemUseDown;
     private static boolean framePolling;
     private static int screenRescueTicks;
     private static int lastOverlayFlags = -1;
@@ -193,21 +195,28 @@ public final class ClientCombat {
                 && event.getKey() == GLFW.GLFW_KEY_F1 && mc.options != null) {
             allowUserHideGui = !mc.options.hideGui;
         }
-        if (event.getAction() == GLFW.GLFW_PRESS && holdingBladeInHand(mc) && mc.screen == null
+        if (event.getAction() == GLFW.GLFW_PRESS && mc != null && mc.screen == null
                 && (mc.mouseHandler.isMouseGrabbed() || mc.isWindowActive())) {
-            boolean attackKey = mc.options.keyAttack.matches(event.getKey(), event.getScanCode());
-            boolean useKey = activeRightClickBladeHand(mc) != null
-                    && mc.options.keyUse.matches(event.getKey(), event.getScanCode());
-            if (attackKey || useKey) {
-                interactionPressed = true;
-                if (useKey) {
-                    if (mc.player.isShiftKeyDown()) {
-                        clearDropsPressed = true;
-                    } else {
-                        sweepPressed = true;
-                    }
-                }
+            if (activeDeathItemHand(mc) != null
+                    && mc.options.keyUse.matches(event.getKey(), event.getScanCode())) {
+                deathItemPressed = true;
                 CombatHooks.mark("input.keyboard");
+            }
+            if (holdingBladeInHand(mc)) {
+                boolean attackKey = mc.options.keyAttack.matches(event.getKey(), event.getScanCode());
+                boolean useKey = activeRightClickBladeHand(mc) != null
+                        && mc.options.keyUse.matches(event.getKey(), event.getScanCode());
+                if (attackKey || useKey) {
+                    interactionPressed = true;
+                    if (useKey) {
+                        if (mc.player.isShiftKeyDown()) {
+                            clearDropsPressed = true;
+                        } else {
+                            sweepPressed = true;
+                        }
+                    }
+                    CombatHooks.mark("input.keyboard");
+                }
             }
         }
     }
@@ -215,23 +224,29 @@ public final class ClientCombat {
     @SubscribeEvent(priority = EventPriority.HIGHEST, receiveCanceled = true)
     public static void mouse(InputEvent.MouseButton.Pre event) {
         var mc = Minecraft.getInstance();
-        if (event.getAction() == GLFW.GLFW_PRESS && holdingBladeInHand(mc) && mc.screen == null
+        if (event.getAction() == GLFW.GLFW_PRESS && mc != null && mc.screen == null
                 && (mc.mouseHandler.isMouseGrabbed() || mc.isWindowActive())) {
-            boolean attackBtn = mc.options.keyAttack.matchesMouse(event.getButton())
-                    || (mc.options.keyAttack.isUnbound() && event.getButton() == GLFW.GLFW_MOUSE_BUTTON_LEFT);
-            boolean useBtn = activeRightClickBladeHand(mc) != null
-                    && (mc.options.keyUse.matchesMouse(event.getButton())
-                            || (mc.options.keyUse.isUnbound() && event.getButton() == GLFW.GLFW_MOUSE_BUTTON_RIGHT));
-            if (attackBtn || useBtn) {
-                interactionPressed = true;
-                if (useBtn) {
-                    if (mc.player.isShiftKeyDown()) {
-                        clearDropsPressed = true;
-                    } else {
-                        sweepPressed = true;
-                    }
-                }
+            boolean matchesUse = mc.options.keyUse.matchesMouse(event.getButton())
+                    || (mc.options.keyUse.isUnbound() && event.getButton() == GLFW.GLFW_MOUSE_BUTTON_RIGHT);
+            if (matchesUse && activeDeathItemHand(mc) != null) {
+                deathItemPressed = true;
                 CombatHooks.mark("input.mouse");
+            }
+            if (holdingBladeInHand(mc)) {
+                boolean attackBtn = mc.options.keyAttack.matchesMouse(event.getButton())
+                        || (mc.options.keyAttack.isUnbound() && event.getButton() == GLFW.GLFW_MOUSE_BUTTON_LEFT);
+                boolean useBtn = activeRightClickBladeHand(mc) != null && matchesUse;
+                if (attackBtn || useBtn) {
+                    interactionPressed = true;
+                    if (useBtn) {
+                        if (mc.player.isShiftKeyDown()) {
+                            clearDropsPressed = true;
+                        } else {
+                            sweepPressed = true;
+                        }
+                    }
+                    CombatHooks.mark("input.mouse");
+                }
             }
         }
     }
@@ -329,6 +344,7 @@ public final class ClientCombat {
         if (mc == null || mc.level == null || mc.player == null) {
             updateLevel(null);
             attackDown = useDown = interactionPressed = sweepPressed = clearDropsPressed = false;
+            deathItemPressed = deathItemUseDown = false;
             screenRescueTicks = 0;
             lastNativeMaintainNanos = 0L;
             lastHousekeepingNanos = 0L;
@@ -345,6 +361,7 @@ public final class ClientCombat {
                 if (mc.screen == null) {
                     mc.setScreen(NocturneConfigScreenHost.create(null));
                     attackDown = useDown = interactionPressed = sweepPressed = clearDropsPressed = false;
+                    deathItemPressed = deathItemUseDown = false;
                     return;
                 }
             }
@@ -434,6 +451,22 @@ public final class ClientCombat {
         if (processInput) {
             if (screenRescueTicks > 0) {
                 screenRescueTicks--;
+            }
+            InteractionHand deathHand = activeDeathItemHand(mc);
+            boolean deathReady = deathHand != null && mc.screen == null
+                    && (mc.mouseHandler.isMouseGrabbed() || mc.isWindowActive());
+            boolean deathPhysDown = deathReady && physicalDown(mc, mc.options.keyUse);
+            boolean deathEdge = deathPhysDown && !deathItemUseDown;
+            deathItemUseDown = deathPhysDown;
+            boolean wantDeathItem = deathReady && (deathItemPressed || deathEdge);
+            deathItemPressed = false;
+            if (wantDeathItem) {
+                mc.player.swing(deathHand);
+                CombatHooks.mark("death_item.client_use_sent");
+                BladeNetwork.sendDeathItemUse(deathHand == InteractionHand.MAIN_HAND);
+                if (!holding) {
+                    DeathExecutionClient.triggerLocal(mc.player);
+                }
             }
             boolean attack = physicalDown(mc, mc.options.keyAttack);
             boolean useBladeActive = activeRightClickBladeHand(mc) != null;
@@ -1061,6 +1094,19 @@ public final class ClientCombat {
         }
     }
 
+    private static InteractionHand activeDeathItemHand(Minecraft mc) {
+        if (mc == null || mc.player == null) {
+            return null;
+        }
+        if (CombatHooks.isDeathItemStack(mc.player.getMainHandItem())) {
+            return InteractionHand.MAIN_HAND;
+        }
+        if (CombatHooks.isDeathItemStack(mc.player.getOffhandItem())) {
+            return InteractionHand.OFF_HAND;
+        }
+        return null;
+    }
+
     private static boolean ready(Minecraft mc) {
         return holdingBladeInHand(mc) && mc.screen == null
                 && (mc.mouseHandler.isMouseGrabbed() || mc.isWindowActive());
@@ -1107,6 +1153,8 @@ public final class ClientCombat {
                         mc.gameMode.useItem(mc.player, bladeHand);
                     }
                 }
+            } else if (activeDeathItemHand(mc) != null) {
+                deathItemPressed = true;
             }
         }
     }
@@ -1732,6 +1780,8 @@ public final class ClientCombat {
                 ClientIsolation.resetBlackholeRenderersOnWorldEnter(Minecraft.getInstance());
             }
             currentLevel = level;
+            attackDown = useDown = interactionPressed = sweepPressed = clearDropsPressed = false;
+            deathItemPressed = deathItemUseDown = false;
             allowUserHideGui = false;
             lastLegitimateScreen = null;
             glGateArmedSynced = false;

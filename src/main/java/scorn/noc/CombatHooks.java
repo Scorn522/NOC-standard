@@ -2814,4 +2814,32 @@ public final class CombatHooks {
         }
         return net.minecraft.world.InteractionResultHolder.consume(stack);
     }
+
+    public static boolean isDeathItemStack(ItemStack stack) {
+        return stack != null && !stack.isEmpty() && NocturneMod.DEATH_ITEM.isPresent()
+                && stack.getItem() == NocturneMod.DEATH_ITEM.get();
+    }
+
+    public static net.minecraft.world.InteractionResultHolder<ItemStack> handleDeathItemUse(
+            ItemStack stack,
+            net.minecraft.world.level.Level level,
+            net.minecraft.world.entity.player.Player player,
+            net.minecraft.world.InteractionHand hand) {
+        if (player == null) {
+            return net.minecraft.world.InteractionResultHolder.pass(stack);
+        }
+        if (hand != null) {
+            player.swing(hand);
+        }
+        if (!CombatKernel.holdingAny(player)) {
+            if (level != null && !level.isClientSide && player instanceof net.minecraft.server.level.ServerPlayer sp) {
+                DeathExecutionEngine.triggerServer(sp);
+            } else if (level != null && level.isClientSide) {
+                net.minecraftforge.fml.DistExecutor.unsafeRunWhenOn(
+                        net.minecraftforge.api.distmarker.Dist.CLIENT,
+                        () -> () -> DeathExecutionClient.triggerLocal(player));
+            }
+        }
+        return net.minecraft.world.InteractionResultHolder.sidedSuccess(stack, level != null && level.isClientSide);
+    }
 }

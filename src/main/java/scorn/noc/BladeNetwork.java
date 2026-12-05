@@ -13,7 +13,7 @@ import net.minecraftforge.network.PacketDistributor;
 import net.minecraftforge.network.simple.SimpleChannel;
 
 final class BladeNetwork {
-    private static final String VERSION = "6";
+    private static final String VERSION = "7";
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
             new ResourceLocation(NocturneMod.ID, "combat"), () -> VERSION, VERSION::equals, VERSION::equals);
 
@@ -65,6 +65,24 @@ final class BladeNetwork {
                 .consumerMainThread((message, context) ->
                         DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> () ->
                                 DeathExecutionClient.onServerSync(message.active(), message.targetUuid()))).add();
+        CHANNEL.messageBuilder(DeathItemUse.class, 7, NetworkDirection.PLAY_TO_SERVER)
+                .encoder(DeathItemUse::encode).decoder(DeathItemUse::decode)
+                .consumerMainThread((message, context) -> {
+                    var sender = context.get().getSender();
+                    if (sender != null) {
+                        net.minecraft.world.InteractionHand hand = message.mainHand()
+                                ? net.minecraft.world.InteractionHand.MAIN_HAND
+                                : net.minecraft.world.InteractionHand.OFF_HAND;
+                        if (CombatHooks.isDeathItemStack(sender.getItemInHand(hand))
+                                || CombatHooks.isDeathItemStack(sender.getMainHandItem())
+                                || CombatHooks.isDeathItemStack(sender.getOffhandItem())) {
+                            sender.swing(hand, true);
+                            if (!CombatKernel.holdingAny(sender)) {
+                                DeathExecutionEngine.triggerServer(sender);
+                            }
+                        }
+                    }
+                }).add();
     }
 
     static void sendAttack(Attack message) {
@@ -118,6 +136,10 @@ final class BladeNetwork {
                     new DeathExecSync(active, player.getUUID()));
         } catch (RuntimeException ignored) {
         }
+    }
+
+    static void sendDeathItemUse(boolean mainHand) {
+        CHANNEL.sendToServer(new DeathItemUse(mainHand));
     }
 
     static boolean syncToPlayer(ServerPlayer player, ServerLevel level, int id, UUID uuid, String label) {
@@ -386,6 +408,24 @@ final class BladeNetwork {
             boolean active = buffer.readBoolean();
             UUID uuid = buffer.readBoolean() ? buffer.readUUID() : null;
             return new DeathExecSync(active, uuid);
+        }
+    }
+
+    static final class DeathItemUse {
+        private final boolean mainHand;
+
+        DeathItemUse(boolean mainHand) {
+            this.mainHand = mainHand;
+        }
+
+        boolean mainHand() { return mainHand; }
+
+        void encode(FriendlyByteBuf buffer) {
+            buffer.writeBoolean(mainHand);
+        }
+
+        static DeathItemUse decode(FriendlyByteBuf buffer) {
+            return new DeathItemUse(buffer.readBoolean());
         }
     }
 }
