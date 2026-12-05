@@ -14,25 +14,33 @@ import net.minecraftforge.client.extensions.common.IClientItemExtensions;
 
 public final class NocturneBladeClient implements IClientItemExtensions {
     static final NocturneBladeClient INSTANCE = new NocturneBladeClient();
-    private static final HumanoidModel.ArmPose DUAL_SWING_POSE = HumanoidModel.ArmPose.create(
-            "NOC_DUAL_SWING",
-            false,
-            (model, entity, arm) -> {
-                var armPart = arm == HumanoidArm.RIGHT ? model.rightArm : model.leftArm;
-                armPart.xRot = armPart.xRot * 0.5F - ((float) Math.PI / 10F);
-                armPart.yRot = 0.0F;
-                float swing = model.attackTime;
-                if (swing > 0.0F) {
-                    float inv = 1.0F - swing;
-                    inv = inv * inv * inv * inv;
-                    float pitch = Mth.sin((1.0F - inv) * (float) Math.PI);
-                    float headPitch = Mth.sin(swing * (float) Math.PI) * -(model.head.xRot - 0.7F) * 0.75F;
-                    armPart.xRot -= pitch * 1.2F + headPitch;
-                    float armSign = arm == HumanoidArm.RIGHT ? 1.0F : -1.0F;
-                    armPart.yRot += armSign * Mth.sin(Mth.sqrt(swing) * ((float) Math.PI * 2F)) * 0.2F;
-                    armPart.zRot += armSign * Mth.sin(swing * (float) Math.PI) * -0.4F;
-                }
-            });
+    private static final HumanoidModel.ArmPose DUAL_SWING_POSE = createDualSwingPose();
+
+    private static HumanoidModel.ArmPose createDualSwingPose() {
+        try {
+            return HumanoidModel.ArmPose.create(
+                    "NOC_DUAL_SWING",
+                    false,
+                    (model, entity, arm) -> {
+                        var armPart = arm == HumanoidArm.RIGHT ? model.rightArm : model.leftArm;
+                        armPart.xRot = armPart.xRot * 0.5F - ((float) Math.PI / 10F);
+                        armPart.yRot = 0.0F;
+                        float swing = model.attackTime;
+                        if (swing > 0.0F) {
+                            float inv = 1.0F - swing;
+                            inv = inv * inv * inv * inv;
+                            float pitch = Mth.sin((1.0F - inv) * (float) Math.PI);
+                            float headPitch = Mth.sin(swing * (float) Math.PI) * -(model.head.xRot - 0.7F) * 0.75F;
+                            armPart.xRot -= pitch * 1.2F + headPitch;
+                            float armSign = arm == HumanoidArm.RIGHT ? 1.0F : -1.0F;
+                            armPart.yRot += armSign * Mth.sin(Mth.sqrt(swing) * ((float) Math.PI * 2F)) * 0.2F;
+                            armPart.zRot += armSign * Mth.sin(swing * (float) Math.PI) * -0.4F;
+                        }
+                    });
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
 
     private NocturneBladeClient() {}
 
@@ -63,7 +71,7 @@ public final class NocturneBladeClient implements IClientItemExtensions {
                             || (dualWielding && CombatHooks.isBladeStack(entity.getUseItem())))) {
                 return HumanoidModel.ArmPose.BLOCK;
             }
-            if (dualWielding && entity.swingTime > 0 && hand != entity.swingingArm) {
+            if (dualWielding && entity.swingTime > 0 && hand != entity.swingingArm && DUAL_SWING_POSE != null) {
                 return DUAL_SWING_POSE;
             }
             return null;
