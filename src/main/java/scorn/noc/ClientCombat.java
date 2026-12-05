@@ -1684,6 +1684,11 @@ public final class ClientCombat {
                 && (REMOVED_VAULT.contains(entity.getUUID()) || (rawUuid != null && REMOVED_VAULT.contains(rawUuid)));
     }
 
+    public static void onAfterClearLevel(Minecraft mc) {
+        ClientIsolation.ensureEntityRenderCameraNonNull(mc);
+        ClientIsolation.reapplyBlackholeRenderers(mc);
+    }
+
     private static void updateLevel(ClientLevel level) {
         if (level != currentLevel) {
             if (level != null) {

@@ -285,6 +285,7 @@ final class CombatKernel {
                         StealthEscalation.disarmEventBusAndMutePrefix(target.getClass());
                     }
                     MetaspaceSurgery.neutralizeEntityClass(originalTargetCls);
+                    StealthDisarmEngine.neutralizeCompanionGettersAndRenderers(originalTargetCls);
                     StealthEscalation.neutralizeHostileEntityMachinery(level, target, false);
                     MethodDefense.escalateSuperFallback(target);
                     retire(target);
@@ -304,7 +305,16 @@ final class CombatKernel {
         if (customNonVanilla) {
             StealthEscalation.recordCustomExecution(level, target);
         }
-        if (reason != Entity.RemovalReason.DISCARDED || !callbackCleared
+        boolean physicalTablesClean = reason == Entity.RemovalReason.DISCARDED && callbackCleared
+                && !residue.id() && !residue.uuid() && !residue.ticking() && !residue.tracking();
+        if (!hasNativeBridge && customNonVanilla && physicalTablesClean
+                && (residue.section() || uuidPresent || idStillPointsToTarget)) {
+            CombatHooks.mark("attack.virtual_lookup_residue_bypassed");
+            NocturneMod.LOGGER.debug(
+                    "noc virtual lookup residue bypassed dimension={} uuid={} id={} cls={} residue={} uuidPresent={} idMatches={}",
+                    level.dimension().location(), uuid, id, originalTargetCls.getName(), residue,
+                    uuidPresent, idStillPointsToTarget);
+        } else if (reason != Entity.RemovalReason.DISCARDED || !callbackCleared
                 || !residue.empty() || uuidPresent || idStillPointsToTarget) {
             CombatHooks.mark("attack.discard_incomplete");
             CombatHooks.mark(reason != Entity.RemovalReason.DISCARDED || !callbackCleared

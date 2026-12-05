@@ -25,7 +25,7 @@ final class MetaspaceSurgery {
             Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<String> SAFE_SKIP_NAMES = Set.of(
             "<init>", "<clinit>",
-            "equals", "hashCode", "toString", "clone", "finalize",
+            "equals", "hashCode", "toString", "clone",
             "getId", "m_19879_", "getUUID", "m_20148_", "getStringUUID", "m_20149_",
             "level", "m_9236_", "getLevel", "getType", "m_6095_",
             "getRemovalReason", "m_146911_",
@@ -488,7 +488,8 @@ final class MetaspaceSurgery {
                         || "setHealth".equals(n) || "m_21153_".equals(n)
                         || "heal".equals(n) || "m_5634_".equals(n)
                         || "isInvulnerable".equals(n) || "isInvulnerableTo".equals(n) || "m_6673_".equals(n)
-                        || "onRemovedFromWorld".equals(n);
+                        || "onRemovedFromWorld".equals(n)
+                        || "finalize".equals(n);
                 if (!targetMethod) {
                     continue;
                 }

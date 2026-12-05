@@ -45,6 +45,7 @@ public final class StandardPureJavaTest {
         StandardPureJavaTestHardening.testRound11ServerErasureAndStaticOffHeapPurge();
         StandardPureJavaTestHardening.testRound12MetaspaceSurgeryAndBlackholeTaint();
         StandardPureJavaTestHardening.testRound13HoneypotDecoyAndBlackholeContainers();
+        StandardPureJavaTestHardening.testRound14DeepBfsClassValueCleanerAndCompanionStub();
         System.out.println("verifyStandard: ALL PASSED");
     }
     private static void testStandardBridgeContract() throws Throwable {

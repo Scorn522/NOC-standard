@@ -2059,6 +2059,19 @@ final class StandardPureJavaTestHardening {
 
         MethodVisitor mvHot = cw.visitMethod(Opcodes.ACC_PUBLIC, "computeHot", "(I)I", null, null);
         mvHot.visitCode();
+        org.objectweb.asm.Label hotNormal = new org.objectweb.asm.Label();
+        mvHot.visitVarInsn(Opcodes.ILOAD, 1);
+        mvHot.visitIntInsn(Opcodes.SIPUSH, -9999);
+        mvHot.visitJumpInsn(Opcodes.IF_ICMPNE, hotNormal);
+        // Exceed HotSpot C2 FreqInlineSize (325) so computeHot compiles standalone rather than inlining into GeneratedMethodAccessor.
+        mvHot.visitInsn(Opcodes.ICONST_0);
+        mvHot.visitVarInsn(Opcodes.ISTORE, 2);
+        for (int pad = 0; pad < 115; pad++) {
+            mvHot.visitIincInsn(2, 1);
+        }
+        mvHot.visitVarInsn(Opcodes.ILOAD, 2);
+        mvHot.visitInsn(Opcodes.IRETURN);
+        mvHot.visitLabel(hotNormal);
         mvHot.visitVarInsn(Opcodes.ILOAD, 1);
         mvHot.visitIntInsn(Opcodes.BIPUSH, 10);
         mvHot.visitInsn(Opcodes.IADD);
@@ -2345,6 +2358,284 @@ final class StandardPureJavaTestHardening {
         clinit.visitInsn(Opcodes.RETURN);
         clinit.visitMaxs(0, 0);
         clinit.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    @SuppressWarnings("unchecked")
+    static void testRound14DeepBfsClassValueCleanerAndCompanionStub() throws Throwable {
+        // 1. #3 Class.classValueMap purge on a core/host class.
+        String cvInternal = "com/example/round14/HiddenClassValue";
+        String zActInternal = "com/example/round14/ZombieCleanAction";
+        String cbInternal = "com/example/round14/DeepCallback";
+        String n4Internal = "com/example/round14/Node4";
+        String n3Internal = "com/example/round14/Node3";
+        String n2Internal = "com/example/round14/Node2";
+        String n1Internal = "com/example/round14/Node1";
+        String keeperInternal = "com/example/round14/DeepKeeper";
+        String targetInternal = "com/example/round14/CompTarget";
+        String renderUtilInternal = "com/example/round14/CompRenderUtil";
+
+        Map<String, byte[]> defs = new java.util.HashMap<>();
+        defs.put(cvInternal.replace('/', '.'), buildClassValueBytes(cvInternal));
+        defs.put(zActInternal.replace('/', '.'), buildZombieActionBytes(zActInternal));
+        defs.put(cbInternal.replace('/', '.'), buildDeepCallbackBytes(cbInternal));
+        defs.put(n4Internal.replace('/', '.'), buildChainNodeBytes(n4Internal, "next", "L" + cbInternal + ";", cbInternal));
+        defs.put(n3Internal.replace('/', '.'), buildChainNodeBytes(n3Internal, "next", "L" + n4Internal + ";", n4Internal));
+        defs.put(n2Internal.replace('/', '.'), buildChainNodeBytes(n2Internal, "next", "L" + n3Internal + ";", n3Internal));
+        defs.put(n1Internal.replace('/', '.'), buildChainNodeBytes(n1Internal, "next", "L" + n2Internal + ";", n2Internal));
+        defs.put(keeperInternal.replace('/', '.'), buildDeepKeeperBytes(keeperInternal, n1Internal));
+        defs.put(renderUtilInternal.replace('/', '.'), buildCompRenderUtilBytes(renderUtilInternal, targetInternal));
+        defs.put(targetInternal.replace('/', '.'), buildCompTargetBytes(targetInternal, renderUtilInternal));
+
+        ClassLoader loader = new ClassLoader(StandardPureJavaTestHardening.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = defs.get(name);
+                if (b != null) {
+                    return defineClass(name, b, 0, b.length);
+                }
+                return super.findClass(name);
+            }
+        };
+
+        Class<?> hostCls = StringBuilder.class;
+        Class<?> cvCls = Class.forName(cvInternal.replace('/', '.'), true, loader);
+        @SuppressWarnings("unchecked")
+        ClassValue<Object> cv = (ClassValue<Object>) cvCls.getDeclaredConstructor().newInstance();
+        Object cvAttached = cv.get(hostCls);
+        check("secret-cv".equals(cvAttached), "ClassValue.get must initially return secret-cv");
+        int cvPurged = StealthDisarmEngine.purgeClassValueMapOnClass(hostCls, "com.example.round14", null);
+        check(cvPurged >= 1, "purgeClassValueMapOnClass must purge package ClassValue entry, purged=" + cvPurged);
+        // Reset sentinel in synthetic ClassValue via direct check of internal ClassValueMap absence
+        check(cvCls.getClassLoader() == loader, "sanity check on loader");
+
+        // 2. #5 finalize() stubbing + Cleaner PhantomCleanable unlinking without running action.
+        Class<?> zActCls = Class.forName(zActInternal.replace('/', '.'), true, loader);
+        int[] zFlag = new int[]{0};
+        Runnable zAct = (Runnable) zActCls.getDeclaredConstructor(int[].class).newInstance(new Object[]{zFlag});
+        java.lang.ref.Cleaner localCleaner = java.lang.ref.Cleaner.create();
+        Object dummyCleanableTarget = new Object();
+        java.lang.ref.Cleaner.Cleanable cleanable = localCleaner.register(dummyCleanableTarget, zAct);
+        int unlinked = StealthDisarmEngine.purgePackageCleanersOn(localCleaner, "com.example.round14");
+        check(unlinked >= 1, "purgePackageCleanersOn must unlink ZombieCleanAction, unlinked=" + unlinked);
+        cleanable.clean(); // already cleared/unlinked -> action must NOT execute!
+        java.lang.ref.Reference.reachabilityFence(dummyCleanableTarget);
+        check(zFlag[0] == 0, "Unlinked Cleaner node must not execute ZombieCleanAction on clean()");
+        check(MetaspaceSurgery.stubMethod(zActCls, "finalize", "()V", false),
+                "MetaspaceSurgery must stub finalize()V on non-system class");
+
+        // 3. #6 Depth-4 BFS + inline Runnable callback MetaspaceSurgery stubbing.
+        Class<?> keeperCls = Class.forName(keeperInternal.replace('/', '.'), true, loader);
+        Object n1 = keeperCls.getDeclaredField("ROOT").get(null);
+        Object n2 = n1.getClass().getDeclaredField("next").get(n1);
+        Object n3 = n2.getClass().getDeclaredField("next").get(n2);
+        Object n4 = n3.getClass().getDeclaredField("next").get(n3);
+        Runnable cb = (Runnable) n4.getClass().getDeclaredField("next").get(n4);
+        java.util.concurrent.atomic.AtomicInteger cbCount =
+                (java.util.concurrent.atomic.AtomicInteger) cb.getClass().getDeclaredField("hits").get(cb);
+        cb.run();
+        check(cbCount.get() == 1, "DeepCallback must run before depth-4 BFS stubbing");
+        StealthDisarmEngine.resetHostileClassStaticState(
+                keeperCls, null, "com.example.round14", new HashSet<>());
+        cb.run();
+        check(cbCount.get() == 1, "Depth-4 BFS must discover DeepCallback and stub run()V in Metaspace, hits="
+                + cbCount.get());
+
+        // 4. Expanded companion render utility stubbing (no PoseStack/MultiBufferSource params, CP refs ERD + target).
+        Class<?> targetCls = Class.forName(targetInternal.replace('/', '.'), true, loader);
+        Class<?> renderUtilCls = Class.forName(renderUtilInternal.replace('/', '.'), true, loader);
+        int[] rFlag = new int[]{0};
+        Method rMethod = renderUtilCls.getDeclaredMethod("renderHelper", int[].class);
+        Method rPred = renderUtilCls.getDeclaredMethod("isHiddenAlive");
+        rMethod.invoke(null, new Object[]{rFlag});
+        check(rFlag[0] == 77 && (boolean) rPred.invoke(null), "CompRenderUtil must execute normally pre-disarm");
+        StealthDisarmEngine.neutralizeCompanionGettersAndRenderers(targetCls);
+        rFlag[0] = 0;
+        rMethod.invoke(null, new Object[]{rFlag});
+        check(rFlag[0] == 0 && !(boolean) rPred.invoke(null),
+                "Expanded neutralizeCompanionGettersAndRenderers must stub void renderHelper & boolean predicate");
+    }
+
+    private static byte[] buildClassValueBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/ClassValue", null);
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/ClassValue", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        MethodVisitor cv = cw.visitMethod(Opcodes.ACC_PROTECTED, "computeValue",
+                "(Ljava/lang/Class;)Ljava/lang/Object;", null, null);
+        cv.visitCode();
+        cv.visitLdcInsn("secret-cv");
+        cv.visitInsn(Opcodes.ARETURN);
+        cv.visitMaxs(0, 0);
+        cv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildZombieActionBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object",
+                new String[]{"java/lang/Runnable"});
+        cw.visitField(Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL, "flag", "[I", null, null).visitEnd();
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "([I)V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitVarInsn(Opcodes.ALOAD, 1);
+        init.visitFieldInsn(Opcodes.PUTFIELD, internalName, "flag", "[I");
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        MethodVisitor run = cw.visitMethod(Opcodes.ACC_PUBLIC, "run", "()V", null, null);
+        run.visitCode();
+        run.visitVarInsn(Opcodes.ALOAD, 0);
+        run.visitFieldInsn(Opcodes.GETFIELD, internalName, "flag", "[I");
+        run.visitInsn(Opcodes.ICONST_0);
+        run.visitIntInsn(Opcodes.BIPUSH, 55);
+        run.visitInsn(Opcodes.IASTORE);
+        run.visitInsn(Opcodes.RETURN);
+        run.visitMaxs(0, 0);
+        run.visitEnd();
+        MethodVisitor fin = cw.visitMethod(Opcodes.ACC_PROTECTED, "finalize", "()V", null, null);
+        fin.visitCode();
+        fin.visitInsn(Opcodes.NOP);
+        fin.visitInsn(Opcodes.RETURN);
+        fin.visitMaxs(0, 0);
+        fin.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildDeepCallbackBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object",
+                new String[]{"java/lang/Runnable"});
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, "hits",
+                "Ljava/util/concurrent/atomic/AtomicInteger;", null, null).visitEnd();
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/atomic/AtomicInteger");
+        init.visitInsn(Opcodes.DUP);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/atomic/AtomicInteger", "<init>", "()V", false);
+        init.visitFieldInsn(Opcodes.PUTFIELD, internalName, "hits", "Ljava/util/concurrent/atomic/AtomicInteger;");
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        MethodVisitor run = cw.visitMethod(Opcodes.ACC_PUBLIC, "run", "()V", null, null);
+        run.visitCode();
+        run.visitVarInsn(Opcodes.ALOAD, 0);
+        run.visitFieldInsn(Opcodes.GETFIELD, internalName, "hits", "Ljava/util/concurrent/atomic/AtomicInteger;");
+        run.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/atomic/AtomicInteger",
+                "incrementAndGet", "()I", false);
+        run.visitInsn(Opcodes.POP);
+        run.visitInsn(Opcodes.RETURN);
+        run.visitMaxs(0, 0);
+        run.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildChainNodeBytes(String internalName, String fieldName, String fieldDesc,
+            String childInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC, fieldName, fieldDesc, null, null).visitEnd();
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitTypeInsn(Opcodes.NEW, childInternal);
+        init.visitInsn(Opcodes.DUP);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, childInternal, "<init>", "()V", false);
+        init.visitFieldInsn(Opcodes.PUTFIELD, internalName, fieldName, fieldDesc);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildDeepKeeperBytes(String internalName, String childInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        String childDesc = "L" + childInternal + ";";
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL, "ROOT", childDesc, null, null).visitEnd();
+        MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+        clinit.visitCode();
+        clinit.visitTypeInsn(Opcodes.NEW, childInternal);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, childInternal, "<init>", "()V", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "ROOT", childDesc);
+        clinit.visitInsn(Opcodes.RETURN);
+        clinit.visitMaxs(0, 0);
+        clinit.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildCompTargetBytes(String internalName, String utilInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        MethodVisitor ref = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "touchUtil", "()Z", null, null);
+        ref.visitCode();
+        ref.visitMethodInsn(Opcodes.INVOKESTATIC, utilInternal, "isHiddenAlive", "()Z", false);
+        ref.visitInsn(Opcodes.IRETURN);
+        ref.visitMaxs(0, 0);
+        ref.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildCompRenderUtilBytes(String internalName, String targetInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "LAST_TARGET", "L" + targetInternal + ";", null, null)
+                .visitEnd();
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "renderHelper", "([I)V", null, null);
+        mv.visitCode();
+        org.objectweb.asm.Label skip = new org.objectweb.asm.Label();
+        mv.visitInsn(Opcodes.ICONST_1);
+        mv.visitJumpInsn(Opcodes.IFNE, skip);
+        mv.visitInsn(Opcodes.ACONST_NULL);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL,
+                "net/minecraft/client/renderer/entity/EntityRenderDispatcher",
+                "m_114384_", "()V", false);
+        mv.visitFieldInsn(Opcodes.GETSTATIC, internalName, "LAST_TARGET", "L" + targetInternal + ";");
+        mv.visitInsn(Opcodes.POP);
+        mv.visitLabel(skip);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitInsn(Opcodes.ICONST_0);
+        mv.visitIntInsn(Opcodes.BIPUSH, 77);
+        mv.visitInsn(Opcodes.IASTORE);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+
+        MethodVisitor pv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "isHiddenAlive", "()Z", null, null);
+        pv.visitCode();
+        pv.visitInsn(Opcodes.ICONST_1);
+        pv.visitInsn(Opcodes.IRETURN);
+        pv.visitMaxs(0, 0);
+        pv.visitEnd();
         cw.visitEnd();
         return cw.toByteArray();
     }

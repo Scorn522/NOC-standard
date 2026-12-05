@@ -266,11 +266,29 @@ final class AuthoritativeTopology {
             }
             Object sectionsObj = sectionStorage == null ? null
                     : StealthEscalation.readField(sectionStorage, "f_156852_", "sections");
-            if (sectionsObj instanceof it.unimi.dsi.fastutil.longs.Long2ObjectMap<?> sectionsMap && target != null) {
+            java.util.Set<net.minecraft.world.level.entity.EntitySection> candidateSections =
+                    java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            if (sectionsObj instanceof it.unimi.dsi.fastutil.longs.Long2ObjectMap<?> sectionsMap) {
                 for (Object val : sectionsMap.values()) {
-                    if (!(val instanceof net.minecraft.world.level.entity.EntitySection sec)) {
-                        continue;
+                    if (val instanceof net.minecraft.world.level.entity.EntitySection sec) {
+                        candidateSections.add(sec);
                     }
+                }
+            }
+            if (sectionStorage instanceof net.minecraft.world.level.entity.EntitySectionStorage<?> ess) {
+                try {
+                    for (long chunkKey : ess.getAllChunksWithExistingSections().toLongArray()) {
+                        ess.getExistingSectionsInChunk(chunkKey).forEach(sec -> {
+                            if (sec != null) {
+                                candidateSections.add(sec);
+                            }
+                        });
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!candidateSections.isEmpty() && target != null) {
+                for (net.minecraft.world.level.entity.EntitySection sec : candidateSections) {
                     Object secStorage = LevelWriteGuards.unwrapAny(
                             StealthEscalation.readField(sec, "f_156827_", "storage"));
                     Object all = secStorage == null ? null
@@ -279,10 +297,40 @@ final class AuthoritativeTopology {
                     if (all instanceof java.util.Collection<?> col) {
                         try {
                             for (Object elem : col) {
-                                if (elem == target) {
+                                if (elem == target
+                                        || (uuid != null && elem instanceof Entity e && uuid.equals(e.getUUID()))) {
                                     containsTarget = true;
                                     break;
                                 }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (!containsTarget && secStorage != null) {
+                        Object byClass = StealthEscalation.readField(secStorage, "f_13527_", "byClass");
+                        if (byClass instanceof java.util.Map<?, ?> byClassMap) {
+                            try {
+                                for (Object listObj : byClassMap.values()) {
+                                    if (listObj instanceof java.util.Collection<?> col) {
+                                        for (Object elem : col) {
+                                            if (elem == target || (uuid != null && elem instanceof Entity e
+                                                    && uuid.equals(e.getUUID()))) {
+                                                containsTarget = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (containsTarget) break;
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                    if (!containsTarget) {
+                        try {
+                            if (sec.getEntities().anyMatch(elem -> elem == target
+                                    || (uuid != null && elem instanceof Entity e && uuid.equals(e.getUUID())))) {
+                                containsTarget = true;
                             }
                         } catch (Throwable ignored) {
                         }
