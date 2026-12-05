@@ -1034,6 +1034,10 @@ final class StealthEscalation {
         return StealthFieldScrub.resolveLivingHealthAccessor();
     }
 
+    static float safeReadEntityHealth(Entity target) {
+        return StealthReflection.safeReadEntityHealth(target);
+    }
+
     static boolean forceZeroSynchedFloatHealth(LivingEntity target, float priorHealth) {
         return StealthFieldScrub.forceZeroSynchedFloatHealth(target, priorHealth);
     }

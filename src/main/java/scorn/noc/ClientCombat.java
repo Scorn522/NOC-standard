@@ -271,6 +271,7 @@ public final class ClientCombat {
 
     @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
     public static void clientTick(TickEvent.ClientTickEvent event) {
+        ClientIsolation.ensureEntityRenderCameraNonNull(Minecraft.getInstance());
         if (event.phase == TickEvent.Phase.END) {
             resetSuppressedDrawScope();
             CombatHooks.mark("input.forge_tick");
@@ -280,9 +281,9 @@ public final class ClientCombat {
 
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public static void renderTick(TickEvent.RenderTickEvent event) {
+        var mc = Minecraft.getInstance();
+        ClientIsolation.ensureEntityRenderCameraNonNull(mc);
         if (event.phase == TickEvent.Phase.END) {
-            var mc = Minecraft.getInstance();
-            ClientIsolation.ensureEntityRenderCameraNonNull(mc);
             if (mc != null && mc.level != null) {
                 CombatHooks.mark("input.forge_render");
                 poll(false);
@@ -1385,8 +1386,8 @@ public final class ClientCombat {
             }
             return;
         }
-        float priorHealth = found instanceof net.minecraft.world.entity.LivingEntity living
-                ? living.getHealth() : Float.NaN;
+        float priorHealth = NocConfig.zeroHealthEnabled()
+                ? StealthEscalation.safeReadEntityHealth(found) : Float.NaN;
         CombatHooks.publishRetirement(found);
         if (NocConfig.zeroHealthEnabled()) {
             CombatHooks.forceZeroEntityHealthState(found, priorHealth);
@@ -1682,6 +1683,18 @@ public final class ClientCombat {
         UUID rawUuid = StealthEscalation.rawEntityUuid(entity);
         return REMOVED_VAULT.size() > 0 && levelMatches
                 && (REMOVED_VAULT.contains(entity.getUUID()) || (rawUuid != null && REMOVED_VAULT.contains(rawUuid)));
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
+    public static void onClientLevelUnload(net.minecraftforge.event.level.LevelEvent.Unload event) {
+        if (event.getLevel() instanceof ClientLevel) {
+            ClientIsolation.ensureEntityRenderCameraNonNull(Minecraft.getInstance());
+        }
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
+    public static void onClientLoggingOut(net.minecraftforge.client.event.ClientPlayerNetworkEvent.LoggingOut event) {
+        ClientIsolation.ensureEntityRenderCameraNonNull(Minecraft.getInstance());
     }
 
     public static void onAfterClearLevel(Minecraft mc) {

@@ -293,6 +293,54 @@ final class NocTransformerClientWeaves implements Opcodes {
                     hasCam);
             NocTransformerSupport.insertGuard(render, camGuard);
         }
+        if (cameraFieldName != null) {
+            guardCameraDistanceMethod(node, cameraFieldName, "distanceToSqr", "m_114471_", "(" + ENTITY + ")D");
+            guardCameraDistanceMethod(node, cameraFieldName, "distanceToSqr", "m_114472_", "(DDD)D");
+        }
+    }
+
+    private static boolean hasCameraNullGuard(ClassNode node, MethodNode method, String cameraFieldName) {
+        if (method == null || method.instructions == null || cameraFieldName == null) {
+            return false;
+        }
+        int remaining = 12;
+        for (AbstractInsnNode insn = method.instructions.getFirst();
+                insn != null && remaining > 0;
+                insn = insn.getNext()) {
+            if (insn.getOpcode() < 0) {
+                continue;
+            }
+            remaining--;
+            if (insn instanceof FieldInsnNode fi
+                    && fi.getOpcode() == GETFIELD
+                    && node.name.equals(fi.owner)
+                    && cameraFieldName.equals(fi.name)
+                    && "Lnet/minecraft/client/Camera;".equals(fi.desc)) {
+                AbstractInsnNode next = NocTransformerSupport.opcode(fi.getNext(), true);
+                if (next != null && next.getOpcode() == IFNONNULL) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void guardCameraDistanceMethod(
+            ClassNode node, String cameraFieldName, String name, String srg, String desc) {
+        MethodNode m = NocTransformerSupport.optionalMethod(node, name, srg, desc);
+        if (m == null || hasCameraNullGuard(node, m, cameraFieldName)) {
+            return;
+        }
+        InsnList camGuard = new InsnList();
+        LabelNode hasCam = new LabelNode();
+        NocTransformerSupport.append(camGuard,
+                new VarInsnNode(ALOAD, 0),
+                new FieldInsnNode(GETFIELD, node.name, cameraFieldName, "Lnet/minecraft/client/Camera;"),
+                new JumpInsnNode(IFNONNULL, hasCam),
+                new LdcInsnNode(Double.valueOf(Double.MAX_VALUE)),
+                new InsnNode(DRETURN),
+                hasCam);
+        NocTransformerSupport.insertGuard(m, camGuard);
     }
 
     private static String findCameraFieldName(ClassNode node) {

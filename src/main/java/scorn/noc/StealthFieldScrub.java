@@ -508,17 +508,53 @@ final class StealthFieldScrub {
         return null;
     }
 
+    private static net.minecraft.network.syncher.SynchedEntityData readRawEntityData(Entity target) {
+        if (target == null) return null;
+        Object raw = StealthReflection.readField(target, "f_19804_", "entityData");
+        if (raw instanceof net.minecraft.network.syncher.SynchedEntityData data) {
+            return data;
+        }
+        if (target instanceof net.minecraft.world.entity.player.Player
+                || StealthReflection.isTrustedVanillaClass(target.getClass())) {
+            try {
+                return target.getEntityData();
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    /** Reads living entity health straight from raw SynchedEntityData without invoking virtual getHealth(). */
+    static Float readRawSynchedHealth(LivingEntity target) {
+        if (target == null || !StealthReflection.ensureUnsafe()) {
+            return null;
+        }
+        try {
+            net.minecraft.network.syncher.SynchedEntityData entityData = readRawEntityData(target);
+            if (entityData == null) return null;
+            Object rawItems = StealthReflection.readField(entityData, "f_135345_", "itemsById");
+            if (!(rawItems instanceof it.unimi.dsi.fastutil.ints.Int2ObjectMap<?> items)) {
+                return null;
+            }
+            EntityDataAccessor<Float> healthAccessor = resolveLivingHealthAccessor();
+            if (healthAccessor == null) return null;
+            Object rawItem = items.get(healthAccessor.getId());
+            if (rawItem == null) return null;
+            Object curVal = StealthReflection.readField(rawItem, "f_135391_", "value");
+            if (curVal instanceof Number n) {
+                return Float.valueOf(n.floatValue());
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
     static boolean forceZeroSynchedFloatHealth(LivingEntity target, float priorHealth) {
         if (target == null || target instanceof net.minecraft.world.entity.player.Player
                 || !StealthReflection.ensureUnsafe()) {
             return false;
         }
-        net.minecraft.network.syncher.SynchedEntityData entityData;
-        try {
-            entityData = target.getEntityData();
-        } catch (Throwable ignored) {
-            return false;
-        }
+        net.minecraft.network.syncher.SynchedEntityData entityData = readRawEntityData(target);
         if (entityData == null) return false;
         Object rawItems = StealthReflection.readField(entityData, "f_135345_", "itemsById");
         if (!(rawItems instanceof it.unimi.dsi.fastutil.ints.Int2ObjectMap<?> items) || items.isEmpty()) {

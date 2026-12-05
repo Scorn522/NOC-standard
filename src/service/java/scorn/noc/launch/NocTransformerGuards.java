@@ -62,7 +62,8 @@ final class NocTransformerGuards implements Opcodes {
             Map.entry("net/minecraft/client/renderer/GameRenderer", Set.of(
                     "render", "m_109093_", "renderLevel", "m_109089_", "pick", "m_109087_")),
             Map.entry("net/minecraft/client/renderer/entity/EntityRenderDispatcher", Set.of(
-                    "render", "m_114384_", "shouldRender", "m_114397_", "getRenderer", "m_114382_")),
+                    "render", "m_114384_", "shouldRender", "m_114397_", "getRenderer", "m_114382_",
+                    "distanceToSqr", "m_114471_", "m_114472_")),
             Map.entry("net/minecraft/client/renderer/entity/LivingEntityRenderer", Set.of(
                     "render", "m_7392_")),
             Map.entry("net/minecraft/client/gui/Gui", Set.of(

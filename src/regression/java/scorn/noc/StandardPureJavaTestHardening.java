@@ -1322,6 +1322,16 @@ final class StandardPureJavaTestHardening {
                     "EntityRenderDispatcher.render must have 1 camera null check");
             check(countCameraNullChecks(twice, "render", renderDesc) == 1,
                     "EntityRenderDispatcher.render camera null check must be idempotent");
+            String distEntityDesc = "(Lnet/minecraft/world/entity/Entity;)D";
+            String distCoordsDesc = "(DDD)D";
+            check(countCameraNullChecks(once, "distanceToSqr", distEntityDesc) == 1,
+                    "EntityRenderDispatcher.distanceToSqr(Entity) must have 1 camera null check");
+            check(countCameraNullChecks(twice, "distanceToSqr", distEntityDesc) == 1,
+                    "EntityRenderDispatcher.distanceToSqr(Entity) camera null check must be idempotent");
+            check(countCameraNullChecks(once, "distanceToSqr", distCoordsDesc) == 1,
+                    "EntityRenderDispatcher.distanceToSqr(DDD) must have 1 camera null check");
+            check(countCameraNullChecks(twice, "distanceToSqr", distCoordsDesc) == 1,
+                    "EntityRenderDispatcher.distanceToSqr(DDD) camera null check must be idempotent");
         }
 
         // 4. KlassShadow NocSiblingShell on a final subclass with primitive & reference fields
@@ -2455,6 +2465,74 @@ final class StandardPureJavaTestHardening {
         rMethod.invoke(null, new Object[]{rFlag});
         check(rFlag[0] == 0 && !(boolean) rPred.invoke(null),
                 "Expanded neutralizeCompanionGettersAndRenderers must stub void renderHelper & boolean predicate");
+
+        // 5. Safe non-virtual health read & anomalous check must never bypass into virtual getHealth() on custom mobs
+        check(StealthFieldScrub.readRawSynchedHealth(null) == null,
+                "readRawSynchedHealth(null) must return null");
+        check(Float.isNaN(StealthEscalation.safeReadEntityHealth(null)),
+                "safeReadEntityHealth(null) must return NaN");
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/CombatKernel.class")) {
+            check(in != null, "Missing CombatKernel.class resource");
+            byte[] bytes = in.readAllBytes();
+            for (String m : new String[]{"executeInternal", "zeroHealthOnly", "purgeCaughtRespawn"}) {
+                Set<String> calls = collectCallsByMethodName(bytes, m);
+                check(!calls.isEmpty(), "Missing bytecode for CombatKernel." + m);
+                check(!calls.contains("net/minecraft/world/entity/LivingEntity.getHealth()F")
+                                && !calls.contains("net/minecraft/world/entity/LivingEntity.m_21223_()F"),
+                        "CombatKernel." + m + " must not call virtual LivingEntity.getHealth()");
+                check(calls.contains("scorn/noc/StealthEscalation.safeReadEntityHealth(Lnet/minecraft/world/entity/Entity;)F"),
+                        "CombatKernel." + m + " must call StealthEscalation.safeReadEntityHealth");
+            }
+        }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/ClientCombat.class")) {
+            check(in != null, "Missing ClientCombat.class resource");
+            Set<String> calls = collectCallsByMethodName(in.readAllBytes(), "forceClearClientEntity");
+            check(!calls.isEmpty(), "Missing bytecode for ClientCombat.forceClearClientEntity");
+            check(!calls.contains("net/minecraft/world/entity/LivingEntity.getHealth()F")
+                            && !calls.contains("net/minecraft/world/entity/LivingEntity.m_21223_()F"),
+                    "ClientCombat.forceClearClientEntity must not call virtual LivingEntity.getHealth()");
+            check(calls.contains("scorn/noc/StealthEscalation.safeReadEntityHealth(Lnet/minecraft/world/entity/Entity;)F"),
+                    "ClientCombat.forceClearClientEntity must call StealthEscalation.safeReadEntityHealth");
+        }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/StealthFieldScrub.class")) {
+            check(in != null, "Missing StealthFieldScrub.class resource");
+            byte[] bytes = in.readAllBytes();
+            for (String m : new String[]{"readRawSynchedHealth", "forceZeroSynchedFloatHealth"}) {
+                Set<String> calls = collectCallsByMethodName(bytes, m);
+                check(!calls.isEmpty(), "Missing bytecode for StealthFieldScrub." + m);
+                check(!calls.contains("net/minecraft/world/entity/LivingEntity.getHealth()F")
+                                && !calls.contains("net/minecraft/world/entity/LivingEntity.m_21223_()F"),
+                        "StealthFieldScrub." + m + " must not call virtual LivingEntity.getHealth()");
+            }
+        }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/StealthReflection.class")) {
+            check(in != null, "Missing StealthReflection.class resource");
+            byte[] bytes = in.readAllBytes();
+            for (String m : new String[]{"hasAnomalousIdentityOrBounds", "safeReadEntityHealth"}) {
+                Set<String> calls = collectCallsByMethodName(bytes, m);
+                check(!calls.isEmpty(), "Missing bytecode for StealthReflection." + m);
+                check(calls.contains("scorn/noc/StealthFieldScrub.readRawSynchedHealth(Lnet/minecraft/world/entity/LivingEntity;)Ljava/lang/Float;")
+                                && calls.contains("scorn/noc/StealthReflection.isTrustedVanillaClass(Ljava/lang/Class;)Z"),
+                        "StealthReflection." + m + " must guard virtual health reads with isTrustedVanillaClass + readRawSynchedHealth");
+            }
+        }
+    }
+
+    private static Set<String> collectCallsByMethodName(byte[] classBytes, String methodName) {
+        Set<String> calls = new java.util.HashSet<>();
+        new ClassReader(classBytes).accept(new org.objectweb.asm.ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                if (!methodName.equals(name)) return null;
+                return new MethodVisitor(Opcodes.ASM9) {
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean itf) {
+                        calls.add(owner + "." + mName + mDesc);
+                    }
+                };
+            }
+        }, 0);
+        return calls;
     }
 
     private static byte[] buildClassValueBytes(String internalName) {

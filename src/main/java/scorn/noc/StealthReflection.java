@@ -485,6 +485,22 @@ final class StealthReflection {
         return e.level();
     }
 
+    /** Reads entity health without invoking virtual getHealth() on untrusted non-vanilla subclasses. */
+    static float safeReadEntityHealth(Entity e) {
+        if (!(e instanceof LivingEntity living)) {
+            return Float.NaN;
+        }
+        if (e instanceof net.minecraft.world.entity.player.Player || isTrustedVanillaClass(e.getClass())) {
+            try {
+                return living.getHealth();
+            } catch (Throwable ignored) {
+                return Float.NaN;
+            }
+        }
+        Float raw = StealthFieldScrub.readRawSynchedHealth(living);
+        return raw != null ? raw.floatValue() : Float.NaN;
+    }
+
     static boolean hasAnomalousIdentityOrBounds(Entity e) {
         if (e == null) return false;
         try {
@@ -508,8 +524,17 @@ final class StealthReflection {
                     || !Double.isFinite(box.maxY) || !Double.isFinite(box.maxZ)) {
                 return true;
             }
-            if (e instanceof LivingEntity living && !Float.isFinite(living.getHealth())) {
-                return true;
+            if (e instanceof LivingEntity living) {
+                if (e instanceof net.minecraft.world.entity.player.Player || isTrustedVanillaClass(e.getClass())) {
+                    if (!Float.isFinite(living.getHealth())) {
+                        return true;
+                    }
+                } else {
+                    Float rawHp = StealthFieldScrub.readRawSynchedHealth(living);
+                    if (rawHp != null && !Float.isFinite(rawHp.floatValue())) {
+                        return true;
+                    }
+                }
             }
         } catch (Throwable ignored) {
             return true;

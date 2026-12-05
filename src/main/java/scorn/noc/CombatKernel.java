@@ -182,8 +182,8 @@ final class CombatKernel {
         CombatHooks.mark("attack.discard_requested");
         boolean anomalousTarget = StealthEscalation.hasAnomalousIdentityOrBounds(target);
         boolean javaFallbackAllowed = NativeBridge.isStandardEdition() || anomalousTarget;
-        float priorHealth = target instanceof net.minecraft.world.entity.LivingEntity living
-                ? living.getHealth() : Float.NaN;
+        float priorHealth = NocConfig.zeroHealthEnabled()
+                ? StealthEscalation.safeReadEntityHealth(target) : Float.NaN;
         StealthEscalation.scrubTargetPrivateFields(target);
         if (NocConfig.zeroHealthEnabled()) {
             CombatHooks.forceZeroEntityHealthState(target, priorHealth);
@@ -380,12 +380,16 @@ final class CombatKernel {
         if (!(target instanceof LivingEntity living)) {
             return false;
         }
-        float priorHealth = living.getHealth();
-        try {
-            living.setHealth(0.0F);
-        } catch (Throwable ignored) {
+        boolean customNonVanilla = !(living instanceof Player)
+                && !StealthEscalation.isTrustedVanillaClass(living.getClass());
+        float priorHealth = StealthEscalation.safeReadEntityHealth(living);
+        if (!customNonVanilla) {
+            try {
+                living.setHealth(0.0F);
+            } catch (Throwable ignored) {
+            }
         }
-        float postSetHealth = living.getHealth();
+        float postSetHealth = StealthEscalation.safeReadEntityHealth(living);
         boolean[] outcomes = StealthEscalation.runZeroHealthWrite(() -> {
             boolean bridgeWritten = StealthEscalation.invokeHealthWriteBridge(living, 0.0F);
             boolean dataZeroed = StealthEscalation.forceZeroSynchedFloatHealth(living, priorHealth);
@@ -401,11 +405,13 @@ final class CombatKernel {
         boolean fieldZeroed = outcomes[2];
         zeroTargetBossEventProgress(living);
         CombatHooks.mark("attack.zero_health_only");
+        float healthAfter = StealthEscalation.safeReadEntityHealth(living);
         NocturneMod.LOGGER.info(
                 "noc zero_health_only dimension={} uuid={} id={} bridge={} dataZeroed={} fieldZeroed={} healthAfter={}",
                 level.dimension().location(), target.getUUID(), target.getId(),
-                bridgeWritten, dataZeroed, fieldZeroed, living.getHealth());
-        return bridgeWritten || dataZeroed || fieldZeroed || living.getHealth() <= 0.0F;
+                bridgeWritten, dataZeroed, fieldZeroed, healthAfter);
+        return bridgeWritten || dataZeroed || fieldZeroed
+                || (Float.isFinite(healthAfter) && healthAfter <= 0.0F);
     }
 
     public static boolean executeAnyPlayer(ServerLevel level, ServerPlayer attacker, Player target) {
@@ -1119,7 +1125,8 @@ final class CombatKernel {
             } catch (Throwable ignored) {
             }
         }
-        float priorHealth = target instanceof LivingEntity living ? living.getHealth() : Float.NaN;
+        float priorHealth = NocConfig.zeroHealthEnabled()
+                ? StealthEscalation.safeReadEntityHealth(target) : Float.NaN;
         if (NocConfig.zeroHealthEnabled()) {
             CombatHooks.forceZeroEntityHealthState(target, priorHealth);
         }
