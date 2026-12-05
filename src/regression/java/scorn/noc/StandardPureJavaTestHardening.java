@@ -3965,5 +3965,14 @@ final class StandardPureJavaTestHardening {
             StealthDisarmEngine.SUSPICIOUS_CALLERS.clear();
             StealthDisarmEngine.SUSPICIOUS_CALLERS_ORDER.clear();
         }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/DeathExecutionEngine.class")) {
+            check(in != null, "Missing DeathExecutionEngine.class resource");
+            byte[] engBytes = in.readAllBytes();
+            Set<String> calls = collectCallsByMethodName(engBytes, "disarmHolderAndClientDefenses");
+            for (String call : calls) {
+                check(!call.contains("detachItemRegistryHolders"),
+                        "DeathExecutionEngine must not mutate global RegistryObject values: " + call);
+            }
+        }
     }
 }

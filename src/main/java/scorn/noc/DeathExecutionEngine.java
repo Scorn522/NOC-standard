@@ -1,6 +1,5 @@
 package scorn.noc;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -26,7 +25,6 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
-import net.minecraftforge.registries.RegistryObject;
 
 /**
  * Generic server-side execution and holder-defense disarm engine for the right-click death item.
@@ -36,16 +34,10 @@ final class DeathExecutionEngine {
     private static final ConcurrentHashMap<UUID, Long> LAST_DISARM_NANOS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<UUID, SynchedEntityData.DataItem<?>> DISPLACED_HEALTH_ITEMS =
             new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<UUID, List<DetachedRegField>> DETACHED_REGISTRY_OBJECTS =
-            new ConcurrentHashMap<>();
     private static final Set<Class<?>> DISARMED_EXEC_CLASSES =
             Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final long DISARM_INTERVAL_NANOS = 2_000_000_000L;
     private static final int MAX_HOP_CLASSES = 256;
-    private static volatile Field regObjectValueField;
-    private static volatile boolean regObjectFieldResolved;
-
-    private record DetachedRegField(RegistryObject<?> holder, Object originalValue) {}
 
     private DeathExecutionEngine() {}
 
@@ -137,24 +129,6 @@ final class DeathExecutionEngine {
         if (origHealth != null && player != null) {
             HolderArmor.restoreHealthDataItem(player, origHealth);
         }
-        List<DetachedRegField> detached = DETACHED_REGISTRY_OBJECTS.remove(uuid);
-        if (detached != null && !detached.isEmpty()) {
-            Field valField = resolveRegistryValueField();
-            for (DetachedRegField entry : detached) {
-                if (entry == null || entry.holder() == null || entry.originalValue() == null) {
-                    continue;
-                }
-                if (valField != null) {
-                    try {
-                        valField.set(entry.holder(), entry.originalValue());
-                    } catch (Throwable ignored) {
-                        StealthEscalation.writeField(entry.holder(), "value", "value", entry.originalValue());
-                    }
-                } else {
-                    StealthEscalation.writeField(entry.holder(), "value", "value", entry.originalValue());
-                }
-            }
-        }
     }
 
     static void tickServerLevel(ServerLevel level) {
@@ -202,17 +176,16 @@ final class DeathExecutionEngine {
         }
         int actions = player != null ? disarmVanillaHierarchyMixinsForDeath(player) : 0;
 
-        Set<Item> foreignItems = Collections.newSetFromMap(new IdentityHashMap<>());
         Set<Class<?>> seedClasses = Collections.newSetFromMap(new IdentityHashMap<>());
         if (player != null) {
             Inventory inv = player.getInventory();
             if (inv != null) {
-                collectInventoryItemClasses(inv.items, seedClasses, foreignItems);
-                collectInventoryItemClasses(inv.armor, seedClasses, foreignItems);
-                collectInventoryItemClasses(inv.offhand, seedClasses, foreignItems);
+                collectInventoryItemClasses(inv.items, seedClasses);
+                collectInventoryItemClasses(inv.armor, seedClasses);
+                collectInventoryItemClasses(inv.offhand, seedClasses);
             }
             if (player.containerMenu != null) {
-                collectStackClass(player.containerMenu.getCarried(), seedClasses, foreignItems);
+                collectStackClass(player.containerMenu.getCarried(), seedClasses);
             }
         }
 
@@ -243,9 +216,6 @@ final class DeathExecutionEngine {
 
         Map<Class<?>, List<String[]>> methodRefs = new IdentityHashMap<>();
         Set<Class<?>> allTargets = collectForeignClassesTwoHops(roots, seedClasses, methodRefs);
-        if (player != null && !foreignItems.isEmpty() && !allTargets.isEmpty()) {
-            detachItemRegistryHolders(player.getUUID(), foreignItems, allTargets);
-        }
         actions += disarmForeignClasses(
                 allTargets,
                 methodRefs,
@@ -389,91 +359,6 @@ final class DeathExecutionEngine {
                 && !StealthReflection.isSystemOrEngineClass(cls);
     }
 
-    private static boolean makeAccessible(Field f) {
-        if (f == null) {
-            return false;
-        }
-        try {
-            f.setAccessible(true);
-            return true;
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    private static Field resolveRegistryValueField() {
-        if (!regObjectFieldResolved) {
-            regObjectFieldResolved = true;
-            try {
-                Field f = RegistryObject.class.getDeclaredField("value");
-                if (makeAccessible(f)) {
-                    regObjectValueField = f;
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-        return regObjectValueField;
-    }
-
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private static void detachItemRegistryHolders(
-            UUID playerUuid, Set<Item> foreignItems, Set<Class<?>> sameModClasses) {
-        if (playerUuid == null || foreignItems.isEmpty() || sameModClasses.isEmpty()) {
-            return;
-        }
-        Field valField = resolveRegistryValueField();
-        List<DetachedRegField> detached = DETACHED_REGISTRY_OBJECTS.computeIfAbsent(
-                playerUuid, ignored -> Collections.synchronizedList(new ArrayList<>(4)));
-        for (Class<?> cls : sameModClasses) {
-            if (!isEligibleForeignTarget(cls)) {
-                continue;
-            }
-            for (Field f : StealthReflection.declaredFieldsRaw(cls)) {
-                if (!Modifier.isStatic(f.getModifiers())) {
-                    continue;
-                }
-                if (!RegistryObject.class.isAssignableFrom(f.getType())) {
-                    continue;
-                }
-                try {
-                    if (!makeAccessible(f)) {
-                        continue;
-                    }
-                    Object raw = f.get(null);
-                    if (!(raw instanceof RegistryObject regObj)) {
-                        continue;
-                    }
-                    Object val = valField != null ? valField.get(regObj) : regObj.orElse(null);
-                    if (val instanceof Item item
-                            && item != Items.AIR
-                            && !(item instanceof NocturneBladeItem)
-                            && !(item instanceof NocturneDeathItem)
-                            && foreignItems.contains(item)) {
-                        boolean alreadyTracked = false;
-                        synchronized (detached) {
-                            for (DetachedRegField existing : detached) {
-                                if (existing.holder() == regObj) {
-                                    alreadyTracked = true;
-                                    break;
-                                }
-                            }
-                            if (!alreadyTracked) {
-                                detached.add(new DetachedRegField(regObj, val));
-                            }
-                        }
-                        if (valField != null) {
-                            valField.set(regObj, Items.AIR);
-                        } else {
-                            StealthEscalation.writeField(regObj, "value", "value", Items.AIR);
-                        }
-                        CombatHooks.mark("death_item.registry_item_decoupled");
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-    }
-
     private static int disarmForeignClasses(
             Set<Class<?>> classes,
             Map<Class<?>, List<String[]>> methodRefs,
@@ -606,16 +491,16 @@ final class DeathExecutionEngine {
                 || low.contains("health") || low.contains("death") || low.contains("screen");
     }
 
-    private static void collectInventoryItemClasses(List<ItemStack> stacks, Set<Class<?>> outCls, Set<Item> outItems) {
+    private static void collectInventoryItemClasses(List<ItemStack> stacks, Set<Class<?>> outCls) {
         if (stacks == null) {
             return;
         }
         for (ItemStack stack : stacks) {
-            collectStackClass(stack, outCls, outItems);
+            collectStackClass(stack, outCls);
         }
     }
 
-    private static void collectStackClass(ItemStack stack, Set<Class<?>> outCls, Set<Item> outItems) {
+    private static void collectStackClass(ItemStack stack, Set<Class<?>> outCls) {
         if (stack == null || stack.isEmpty()) {
             return;
         }
@@ -626,7 +511,6 @@ final class DeathExecutionEngine {
         Class<?> cls = item.getClass();
         if (!StealthReflection.isSystemOrEngineClass(cls)) {
             outCls.add(cls);
-            outItems.add(item);
         }
     }
 
