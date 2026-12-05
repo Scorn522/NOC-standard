@@ -56,6 +56,9 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
     private static volatile boolean jvmtiRecoveryActive;
     private static volatile boolean postHealTransformerRegistered;
     private static volatile Runnable snapHealFn;
+    private static final java.util.concurrent.atomic.AtomicLong LAST_SNAP_HEAL_NANOS =
+            new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);
+    private static final long SNAP_HEAL_COOLDOWN_NANOS = 150_000_000L;
     private static volatile boolean loggedJdkGuardSkip;
     private static volatile Unsafe cachedUnsafe;
     private static volatile Object cachedLpHandler;
@@ -66,6 +69,22 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
     private static final Set<String> CORE_TARGET_SET = Set.of(NocTransformer.targets());
 
     private static void runSnapHeal() {
+        runSnapHeal(true);
+    }
+
+    private static void runSnapHeal(boolean force) {
+        long now = System.nanoTime();
+        if (!force) {
+            long prev = LAST_SNAP_HEAL_NANOS.get();
+            if (prev != Long.MIN_VALUE && now - prev < SNAP_HEAL_COOLDOWN_NANOS) {
+                return;
+            }
+            if (!LAST_SNAP_HEAL_NANOS.compareAndSet(prev, now)) {
+                return;
+            }
+        } else {
+            LAST_SNAP_HEAL_NANOS.set(now);
+        }
         Runnable fn = snapHealFn;
         if (fn == null) {
             Object raw = System.getProperties().remove("scorn.noc.standard.snapHealFn");
@@ -520,10 +539,15 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                     }
                 }
             };
-            runSnapHeal();
+            runSnapHeal(false);
             inst.addTransformer(oneShot, true);
             try {
-                inst.retransformClasses(targetCls);
+                try {
+                    inst.retransformClasses(targetCls);
+                } catch (java.lang.instrument.UnmodifiableClassException uce) {
+                    runSnapHeal(true);
+                    inst.retransformClasses(targetCls);
+                }
                 if (NEUTRALIZED_STANDARD_KEYS.size() < 2048) {
                     NEUTRALIZED_STANDARD_KEYS.add(key);
                 }
@@ -568,10 +592,16 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                     }
                 }
             };
-            runSnapHeal();
+            runSnapHeal(false);
             inst.addTransformer(oneShot, true);
             try {
-                inst.retransformClasses(targets.toArray(Class<?>[]::new));
+                Class<?>[] targetArr = targets.toArray(Class<?>[]::new);
+                try {
+                    inst.retransformClasses(targetArr);
+                } catch (java.lang.instrument.UnmodifiableClassException uce) {
+                    runSnapHeal(true);
+                    inst.retransformClasses(targetArr);
+                }
                 return healed[0];
             } catch (Throwable ignored) {
                 return 0;
@@ -616,10 +646,15 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                     }
                 }
             };
-            runSnapHeal();
+            runSnapHeal(false);
             inst.addTransformer(oneShot, true);
             try {
-                inst.retransformClasses(callerCls);
+                try {
+                    inst.retransformClasses(callerCls);
+                } catch (java.lang.instrument.UnmodifiableClassException uce) {
+                    runSnapHeal(true);
+                    inst.retransformClasses(callerCls);
+                }
                 if (REWRITTEN_CALLSITE_KEYS.size() < 2048) {
                     REWRITTEN_CALLSITE_KEYS.add(key);
                 }

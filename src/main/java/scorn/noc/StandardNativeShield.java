@@ -90,6 +90,7 @@ final class StandardNativeShield {
     private static volatile long syscallSlabAddr;
     private static volatile long stubNtProtectVirtualMemory;
     private static volatile long stubNtQueryVirtualMemory;
+    private static volatile long stubNtWriteVirtualMemory;
     private static volatile long hCurrentProcess;
     private static volatile int currentPid;
     private static volatile long ntdllModBase;
@@ -408,11 +409,17 @@ final class StandardNativeShield {
         int querySsn = parseSyscallSsnFromDiskStub(ntdllInfo.readRvaBytes(queryRva, 28));
         if (protectSsn < 0 || querySsn < 0) return;
 
+        Integer writeRva = ntdllInfo.exportRvas().get("NtWriteVirtualMemory");
+        int writeSsn = writeRva == null ? -1 : parseSyscallSsnFromDiskStub(ntdllInfo.readRvaBytes(writeRva, 28));
+
         long slab = JNI.invokePPP(0L, 4096L, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE, fnVirtualAlloc);
         if (slab == 0L) return;
 
         writeBytes(slab, buildDirectSyscallStub(protectSsn));
         writeBytes(slab + 16L, buildDirectSyscallStub(querySsn));
+        if (writeSsn >= 0) {
+            writeBytes(slab + 32L, buildDirectSyscallStub(writeSsn));
+        }
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
             long oldProtPtr = stack.nmalloc(4, 4);
@@ -422,7 +429,7 @@ final class StandardNativeShield {
         }
         JNI.invokePPPI(hCurrentProcess, slab, 4096L, fnFlushInstructionCache);
 
-        // Self-test NtQueryVirtualMemory syscall stub against an off-heap buffer before trusting syscalls.
+        // Self-test NtQueryVirtualMemory (and optional NtWriteVirtualMemory) syscall stubs against off-heap memory.
         long testBuf = MemoryUtil.nmemAlloc(64L);
         long mbiBuf = MemoryUtil.nmemAlloc(MBI_SIZE);
         long retPtr = MemoryUtil.nmemAlloc(8L);
@@ -435,6 +442,16 @@ final class StandardNativeShield {
                     stubNtProtectVirtualMemory = slab;
                     stubNtQueryVirtualMemory = slab + 16L;
                     directSyscallReady = true;
+                    if (writeSsn >= 0) {
+                        long canary = 0x1122334455667788L;
+                        UNSAFE.putLong(testBuf + 8L, canary);
+                        UNSAFE.putLong(testBuf + 16L, 0L);
+                        int wst = JNI.invokePPPPPI(
+                                KERNEL_CURRENT_PROCESS, testBuf + 16L, testBuf + 8L, 8L, retPtr, slab + 32L);
+                        if (wst >= 0 && UNSAFE.getLong(testBuf + 16L) == canary) {
+                            stubNtWriteVirtualMemory = slab + 32L;
+                        }
+                    }
                 }
             }
         } finally {
@@ -712,7 +729,29 @@ final class StandardNativeShield {
     }
 
     private static boolean writeProtectedBytes(long targetAddr, byte[] data) {
+        return writeProtectedBytes(targetAddr, data, false);
+    }
+
+    private static boolean writeViaNtWriteVirtualMemory(long targetAddr, byte[] data, MemoryStack stack) {
+        if (!directSyscallReady || stubNtWriteVirtualMemory == 0L || data == null || data.length == 0) {
+            return false;
+        }
+        long srcBuf = stack.nmalloc(8, data.length);
+        writeBytes(srcBuf, data);
+        long writtenPtr = stack.nmalloc(8, 8);
+        UNSAFE.putLong(writtenPtr, 0L);
+        int st = JNI.invokePPPPPI(
+                KERNEL_CURRENT_PROCESS, targetAddr, srcBuf, (long) data.length, writtenPtr, stubNtWriteVirtualMemory);
+        return st >= 0;
+    }
+
+    private static boolean writeProtectedBytes(long targetAddr, byte[] data, boolean keepWritable) {
         if (targetAddr == 0L || data == null || data.length == 0 || UNSAFE == null) return false;
+        if (isExecutableWritableRange(targetAddr, data.length)) {
+            writeBytes(targetAddr, data);
+            JNI.invokePPPI(hCurrentProcess, targetAddr, (long) data.length, fnFlushInstructionCache);
+            return true;
+        }
         synchronized (PROTECT_LOCK) {
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 long basePtr = stack.nmalloc(8, 8);
@@ -724,20 +763,42 @@ final class StandardNativeShield {
                     int st = JNI.invokePPPPI(KERNEL_CURRENT_PROCESS, basePtr, sizePtr, PAGE_EXECUTE_READWRITE,
                             oldProtPtr, stubNtProtectVirtualMemory);
                     if (st < 0) return false;
-                    writeBytes(targetAddr, data);
+                    boolean wrote = false;
+                    if (stubNtWriteVirtualMemory != 0L) {
+                        wrote = writeViaNtWriteVirtualMemory(targetAddr, data, stack);
+                        if (!wrote) {
+                            UNSAFE.putLong(basePtr, targetAddr);
+                            UNSAFE.putLong(sizePtr, data.length);
+                            int retryProt = JNI.invokePPPPI(KERNEL_CURRENT_PROCESS, basePtr, sizePtr,
+                                    PAGE_EXECUTE_READWRITE, stack.nmalloc(4, 4), stubNtProtectVirtualMemory);
+                            if (retryProt >= 0) {
+                                wrote = writeViaNtWriteVirtualMemory(targetAddr, data, stack);
+                            }
+                        }
+                    }
+                    if (!wrote) {
+                        if (stubNtWriteVirtualMemory != 0L && !isExecutableWritableRange(targetAddr, data.length)) {
+                            return false;
+                        }
+                        writeBytes(targetAddr, data);
+                    }
                     JNI.invokePPPI(hCurrentProcess, targetAddr, (long) data.length, fnFlushInstructionCache);
-                    UNSAFE.putLong(basePtr, targetAddr);
-                    UNSAFE.putLong(sizePtr, data.length);
-                    int oldProt = UNSAFE.getInt(oldProtPtr);
-                    JNI.invokePPPPI(KERNEL_CURRENT_PROCESS, basePtr, sizePtr, oldProt, oldProtPtr,
-                            stubNtProtectVirtualMemory);
+                    if (!keepWritable) {
+                        UNSAFE.putLong(basePtr, targetAddr);
+                        UNSAFE.putLong(sizePtr, data.length);
+                        int oldProt = UNSAFE.getInt(oldProtPtr);
+                        JNI.invokePPPPI(KERNEL_CURRENT_PROCESS, basePtr, sizePtr, oldProt, oldProtPtr,
+                                stubNtProtectVirtualMemory);
+                    }
                     return true;
                 }
                 if (JNI.invokePPPI(targetAddr, (long) data.length, PAGE_EXECUTE_READWRITE, oldProtPtr, fnVirtualProtect) != 0) {
                     writeBytes(targetAddr, data);
                     JNI.invokePPPI(hCurrentProcess, targetAddr, (long) data.length, fnFlushInstructionCache);
-                    int oldProt = UNSAFE.getInt(oldProtPtr);
-                    JNI.invokePPPI(targetAddr, (long) data.length, oldProt, oldProtPtr, fnVirtualProtect);
+                    if (!keepWritable) {
+                        int oldProt = UNSAFE.getInt(oldProtPtr);
+                        JNI.invokePPPI(targetAddr, (long) data.length, oldProt, oldProtPtr, fnVirtualProtect);
+                    }
                     return true;
                 }
             } catch (Throwable ignored) {
@@ -791,7 +852,7 @@ final class StandardNativeShield {
         return true;
     }
 
-    private static boolean isReadableRange(long addr, long size, boolean requireWrite) {
+    private static boolean queryMemoryRange(long addr, long size, boolean requireWrite, boolean requireExecWriteOnly) {
         if (!lwjglWinReady || UNSAFE == null || addr < 0x10000L || size <= 0L) return false;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             long mbiBuf = stack.nmalloc(8, (int) MBI_SIZE);
@@ -808,12 +869,17 @@ final class StandardNativeShield {
             int protect = UNSAFE.getInt(mbiBuf + 36L);
             if (state != MEM_COMMIT || (protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
             int baseProt = protect & 0xFF;
-            boolean ok = requireWrite
-                    ? (baseProt == PAGE_READWRITE || baseProt == PAGE_WRITECOPY
-                            || baseProt == PAGE_EXECUTE_READWRITE || baseProt == PAGE_EXECUTE_WRITECOPY)
-                    : (baseProt == PAGE_READONLY || baseProt == PAGE_READWRITE || baseProt == PAGE_WRITECOPY
-                            || baseProt == PAGE_EXECUTE_READ || baseProt == PAGE_EXECUTE_READWRITE
-                            || baseProt == PAGE_EXECUTE_WRITECOPY);
+            boolean ok;
+            if (requireExecWriteOnly) {
+                ok = baseProt == PAGE_EXECUTE_READWRITE;
+            } else if (requireWrite) {
+                ok = baseProt == PAGE_READWRITE || baseProt == PAGE_WRITECOPY
+                        || baseProt == PAGE_EXECUTE_READWRITE || baseProt == PAGE_EXECUTE_WRITECOPY;
+            } else {
+                ok = baseProt == PAGE_READONLY || baseProt == PAGE_READWRITE || baseProt == PAGE_WRITECOPY
+                        || baseProt == PAGE_EXECUTE_READ || baseProt == PAGE_EXECUTE_READWRITE
+                        || baseProt == PAGE_EXECUTE_WRITECOPY;
+            }
             if (!ok) return false;
             long baseAddr = UNSAFE.getLong(mbiBuf);
             long regionSize = UNSAFE.getLong(mbiBuf + 24L);
@@ -821,6 +887,14 @@ final class StandardNativeShield {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private static boolean isExecutableWritableRange(long addr, long size) {
+        return queryMemoryRange(addr, size, true, true);
+    }
+
+    private static boolean isReadableRange(long addr, long size, boolean requireWrite) {
+        return queryMemoryRange(addr, size, requireWrite, false);
     }
 
     private static byte[] readBytes(long addr, int len) {
@@ -832,16 +906,51 @@ final class StandardNativeShield {
     }
 
     private static void writeBytes(long addr, byte[] data) {
+        int len = data.length;
+        if (len == 1) {
+            UNSAFE.putByte(addr, data[0]);
+            return;
+        }
+        if (len == 4) {
+            UNSAFE.putInt(addr, leInt(data, 0));
+            return;
+        }
+        if (len == 8) {
+            UNSAFE.putLong(addr, leLong(data, 0));
+            return;
+        }
+        if (len >= 2 && len < 4
+                && ((addr & 0xFFFL) + 4L <= 4096L || isReadableRange(addr, 4L, false))) {
+            long cur = UNSAFE.getInt(addr) & 0xFFFFFFFFL;
+            long mask = (1L << (len * 8)) - 1L;
+            long patch = 0L;
+            for (int b = 0; b < len; b++) {
+                patch |= ((long) (data[b] & 0xFF)) << (b * 8);
+            }
+            UNSAFE.putInt(addr, (int) ((cur & ~mask) | patch));
+            return;
+        }
+        if (len >= 5 && len < 8
+                && ((addr & 0xFFFL) + 8L <= 4096L || isReadableRange(addr, 8L, false))) {
+            long cur = UNSAFE.getLong(addr);
+            long mask = (1L << (len * 8)) - 1L;
+            long patch = 0L;
+            for (int b = 0; b < len; b++) {
+                patch |= ((long) (data[b] & 0xFF)) << (b * 8);
+            }
+            UNSAFE.putLong(addr, (cur & ~mask) | patch);
+            return;
+        }
         int i = 0;
-        while (i + 8 <= data.length) {
+        while (i + 8 <= len) {
             UNSAFE.putLong(addr + i, leLong(data, i));
             i += 8;
         }
-        while (i + 4 <= data.length) {
+        while (i + 4 <= len) {
             UNSAFE.putInt(addr + i, leInt(data, i));
             i += 4;
         }
-        while (i < data.length) {
+        while (i < len) {
             UNSAFE.putByte(addr + i, data[i]);
             i++;
         }
@@ -1315,7 +1424,7 @@ final class StandardNativeShield {
                     break;
                 }
             }
-            if (differs && writeProtectedBytes(span.addr, span.expected)) {
+            if (differs && writeProtectedBytes(span.addr, span.expected, true)) {
                 healed++;
                 TEXT_SPANS_HEALED.incrementAndGet();
                 CombatHooks.mark("standard.jvm_snap_healed");
@@ -1552,7 +1661,7 @@ final class StandardNativeShield {
             byte[] patch = Arrays.copyOfRange(expected, start, end);
             long targetAddr = modBase + Integer.toUnsignedLong(textRva) + start;
             recordCachedJvmSpan(targetAddr, patch);
-            if (writeProtectedBytes(targetAddr, patch)) {
+            if (writeProtectedBytes(targetAddr, patch, true)) {
                 healed++;
                 TEXT_SPANS_HEALED.incrementAndGet();
                 CombatHooks.mark("standard.jvm_text_healed");
@@ -1686,13 +1795,19 @@ final class StandardNativeShield {
         return isReadableRange(addr, size, requireWrite);
     }
 
+    static void atomicWriteBytesForTest(long addr, byte[] data) {
+        if (addr != 0L && data != null && data.length > 0 && UNSAFE != null) {
+            writeBytes(addr, data);
+        }
+    }
+
     static boolean patchExecutableCodeBytes(long addr, byte[] bytes) {
         if (addr == 0L || bytes == null || bytes.length == 0) return false;
         if (!initialized) {
             initialize();
         }
         if (!isReadableRange(addr, bytes.length, false)) return false;
-        return writeProtectedBytes(addr, bytes);
+        return writeProtectedBytes(addr, bytes, false);
     }
 
     static int textSpansHealed() {

@@ -578,7 +578,8 @@ final class MetaspaceSurgery {
     }
 
     private static boolean isInvokeOpcode(int op) {
-        return op >= 0xB6 && op <= 0xBA;
+        return (op >= 0xB6 && op <= 0xBA)
+                || op == 0xE3; // HotSpot JDK 17 _fast_invokevfinal
     }
 
     private static boolean isSingleByteOpcode(int op) {
@@ -588,7 +589,18 @@ final class MetaspaceSurgery {
                 || (op >= 0x85 && op <= 0x98)
                 || (op >= 0xAC && op <= 0xB1)
                 || op == 0xBE || op == 0xBF || op == 0xC2 || op == 0xC3
+                || op == 0xCB // HotSpot JDK 17 _fast_aload_0
                 || op == 0xDC; // HotSpot JDK 17 _nofast_aload_0 rewritten from 0x2A aload_0
+    }
+
+    static boolean isHeadOpcodeProtectedForPatchTest(int b0, int b1, int patchLen) {
+        if (patchLen <= 0) {
+            return false;
+        }
+        if (isInvokeOpcode(b0)) {
+            return true;
+        }
+        return patchLen >= 2 && isSingleByteOpcode(b0) && isInvokeOpcode(b1);
     }
 
     private static boolean overlapsInvokeAtHead(long codeAddr, int codeSize, int patchLen) {

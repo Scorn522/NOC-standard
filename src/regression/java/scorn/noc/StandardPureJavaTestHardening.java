@@ -2655,6 +2655,170 @@ final class StandardPureJavaTestHardening {
                 "Two-segment root companion discovery must neutralize sibling .util. subpackage drawTarget");
     }
 
+    static void testRound15AtomicPatchAndNativeBufferExclusion() throws Throwable {
+        // 1. MetaspaceSurgery recognizes HotSpot rewritten _fast_invokevfinal (0xE3) and _fast_aload_0 (0xCB)
+        check(MetaspaceSurgery.isHeadOpcodeProtectedForPatchTest(0xE3, 0x00, 1),
+                "_fast_invokevfinal (0xE3) at bci=0 must be protected");
+        check(MetaspaceSurgery.isHeadOpcodeProtectedForPatchTest(0xCB, 0xE3, 2),
+                "_fast_aload_0 (0xCB) + _fast_invokevfinal (0xE3) must be protected for 2-byte patch");
+        check(MetaspaceSurgery.isHeadOpcodeProtectedForPatchTest(0xCB, 0xB8, 2),
+                "_fast_aload_0 (0xCB) + invokestatic (0xB8) must be protected for 2-byte patch");
+        check(!MetaspaceSurgery.isHeadOpcodeProtectedForPatchTest(0xCB, 0x10, 2),
+                "_fast_aload_0 (0xCB) + non-invoke (0x10) must allow 2-byte patch");
+
+        // 2. Atomic small-span writeBytes + patchExecutableCodeBytes preserve adjacent bytes
+        var unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+        unsafeField.setAccessible(true);
+        sun.misc.Unsafe unsafe = (sun.misc.Unsafe) unsafeField.get(null);
+        long buf = unsafe.allocateMemory(32L);
+        try {
+            byte[][] payloads = new byte[][]{
+                    new byte[]{(byte) 0xC3},
+                    new byte[]{0x31, (byte) 0xC0, (byte) 0xC3},
+                    new byte[]{0x48, 0x31, (byte) 0xC0, (byte) 0xC3},
+                    new byte[]{(byte) 0xB8, 0x01, 0x00, 0x00, 0x00, (byte) 0xC3}
+            };
+            for (byte[] p : payloads) {
+                for (int i = 0; i < 16; i++) {
+                    unsafe.putByte(buf + i, (byte) 0xAA);
+                }
+                StandardNativeShield.atomicWriteBytesForTest(buf + 1L, p);
+                check(unsafe.getByte(buf) == (byte) 0xAA,
+                        "atomicWriteBytesForTest must preserve leading sentinel byte for len=" + p.length);
+                for (int i = 0; i < p.length; i++) {
+                    check(unsafe.getByte(buf + 1L + i) == p[i],
+                            "atomicWriteBytesForTest mismatch at +" + i + " for len=" + p.length);
+                }
+                for (int i = 1 + p.length; i < 16; i++) {
+                    check(unsafe.getByte(buf + i) == (byte) 0xAA,
+                            "atomicWriteBytesForTest corrupted trailing byte +" + i + " for len=" + p.length);
+                }
+            }
+            if (NativeBridge.isStandardEdition() && StandardNativeShield.isWindows64()
+                    && StandardNativeShield.isLwjglWinReady()) {
+                for (byte[] p : payloads) {
+                    for (int i = 0; i < 16; i++) {
+                        unsafe.putByte(buf + i, (byte) 0x55);
+                    }
+                    check(StandardNativeShield.patchExecutableCodeBytes(buf + 2L, p),
+                            "patchExecutableCodeBytes must succeed for len=" + p.length);
+                    check(unsafe.getByte(buf) == (byte) 0x55 && unsafe.getByte(buf + 1L) == (byte) 0x55,
+                            "patchExecutableCodeBytes must preserve leading bytes for len=" + p.length);
+                    for (int i = 0; i < p.length; i++) {
+                        check(unsafe.getByte(buf + 2L + i) == p[i],
+                                "patchExecutableCodeBytes mismatch at +" + i + " for len=" + p.length);
+                    }
+                    for (int i = 2 + p.length; i < 16; i++) {
+                        check(unsafe.getByte(buf + i) == (byte) 0x55,
+                                "patchExecutableCodeBytes corrupted trailing byte +" + i + " for len=" + p.length);
+                    }
+                }
+            }
+        } finally {
+            unsafe.freeMemory(buf);
+        }
+
+        // 3. StealthDisarmEngine skips native buffer/pointer handles without weakening regular mod off-heap resets
+        check(StealthDisarmEngine.isNativeBufferOrHandleOwner(java.nio.ByteBuffer.class),
+                "ByteBuffer must be excluded from off-heap boolean byte clearing");
+        check(StealthDisarmEngine.isNativeBufferOrHandleOwner(org.lwjgl.system.Pointer.Default.class),
+                "LWJGL Pointer.Default must be excluded from off-heap boolean byte clearing");
+        check(StealthDisarmEngine.isNativeBufferOrHandleOwner(org.lwjgl.system.MemoryStack.class),
+                "LWJGL MemoryStack must be excluded from off-heap boolean byte clearing");
+
+        String pkg = "com.example.round15.";
+        String nativeHandleClsName = pkg + "NativePointerOwner";
+        String regularHolderClsName = pkg + "RegularFlagHolder";
+        byte[] nativeOwnerBytes = buildRound15PointerOwnerBytes(nativeHandleClsName.replace('.', '/'));
+        byte[] regularHolderBytes = buildRound15RegularHolderBytes(
+                regularHolderClsName.replace('.', '/'), nativeHandleClsName.replace('.', '/'));
+        Map<String, byte[]> defs = Map.of(
+                nativeHandleClsName, nativeOwnerBytes,
+                regularHolderClsName, regularHolderBytes);
+        ClassLoader r15Loader = new ClassLoader(StandardPureJavaTestHardening.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = defs.get(name);
+                return b != null ? defineClass(name, b, 0, b.length) : super.findClass(name);
+            }
+        };
+        Class<?> nativeOwnerCls = Class.forName(nativeHandleClsName, true, r15Loader);
+        Class<?> regularHolderCls = Class.forName(regularHolderClsName, true, r15Loader);
+        check(StealthDisarmEngine.isNativeBufferOrHandleOwner(nativeOwnerCls),
+                "Subclass of LWJGL Pointer.Default must be recognized as native handle owner");
+        check(!StealthDisarmEngine.isNativeBufferOrHandleOwner(regularHolderCls),
+                "Plain mod holder class must remain eligible for off-heap flag clearing");
+
+        long offHeapMem = unsafe.allocateMemory(16L);
+        try {
+            for (int i = 0; i < 16; i++) {
+                unsafe.putByte(offHeapMem + i, (byte) 0);
+            }
+            if (NativeBridge.isStandardEdition() && StandardNativeShield.isWindows64()
+                    && StandardNativeShield.isLwjglWinReady()) {
+                unsafe.putByte(offHeapMem + 1L, (byte) 1);
+                unsafe.putByte(offHeapMem + 5L, (byte) 1);
+                Object ptrOwnerObj = regularHolderCls.getField("NATIVE_OWNER").get(null);
+                nativeOwnerCls.getMethod("setRawAddr", long.class).invoke(ptrOwnerObj, offHeapMem + 1L);
+                regularHolderCls.getField("REGULAR_FLAG_PTR").setLong(null, offHeapMem + 5L);
+
+                StealthDisarmEngine.resetHostileClassStaticState(regularHolderCls, regularHolderCls, pkg, null);
+
+                check(unsafe.getByte(offHeapMem + 1L) == (byte) 1,
+                        "Pointer.Default subclass off-heap address byte must stay untouched");
+                check(unsafe.getByte(offHeapMem + 5L) == (byte) 0,
+                        "Regular static long off-heap flag must still be cleared to 0");
+            }
+        } finally {
+            unsafe.freeMemory(offHeapMem);
+        }
+    }
+
+    private static byte[] buildRound15PointerOwnerBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null,
+                "org/lwjgl/system/Pointer$Default", null);
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitInsn(Opcodes.LCONST_1);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "org/lwjgl/system/Pointer$Default", "<init>", "(J)V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        MethodVisitor setAddr = cw.visitMethod(Opcodes.ACC_PUBLIC, "setRawAddr", "(J)V", null, null);
+        setAddr.visitCode();
+        setAddr.visitVarInsn(Opcodes.ALOAD, 0);
+        setAddr.visitVarInsn(Opcodes.LLOAD, 1);
+        setAddr.visitFieldInsn(Opcodes.PUTFIELD, internalName, "address", "J");
+        setAddr.visitInsn(Opcodes.RETURN);
+        setAddr.visitMaxs(0, 0);
+        setAddr.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildRound15RegularHolderBytes(String internalName, String ownerInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        String ownerDesc = "L" + ownerInternal + ";";
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "NATIVE_OWNER", ownerDesc, null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "REGULAR_FLAG_PTR", "J", null, null).visitEnd();
+        MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+        clinit.visitCode();
+        clinit.visitTypeInsn(Opcodes.NEW, ownerInternal);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, ownerInternal, "<init>", "()V", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "NATIVE_OWNER", ownerDesc);
+        clinit.visitInsn(Opcodes.RETURN);
+        clinit.visitMaxs(0, 0);
+        clinit.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
     private static Set<String> collectCallsByMethodName(byte[] classBytes, String methodName) {
         Set<String> calls = new java.util.HashSet<>();
         new ClassReader(classBytes).accept(new org.objectweb.asm.ClassVisitor(Opcodes.ASM9) {

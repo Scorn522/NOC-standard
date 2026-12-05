@@ -1211,6 +1211,33 @@ final class StealthDisarmEngine {
         resetHostileClassStaticState(cls, targetEntityCls, modPkg, null);
     }
 
+    static boolean isNativeBufferOrHandleOwner(Class<?> cls) {
+        if (cls == null) {
+            return false;
+        }
+        if (java.nio.Buffer.class.isAssignableFrom(cls)) {
+            return true;
+        }
+        try {
+            if (org.lwjgl.system.Pointer.class.isAssignableFrom(cls)
+                    || org.lwjgl.system.NativeResource.class.isAssignableFrom(cls)) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            if ("com.sun.jna.Pointer".equals(cur.getName())) {
+                return true;
+            }
+            for (Class<?> iface : cur.getInterfaces()) {
+                if ("com.sun.jna.Pointer".equals(iface.getName())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     static void resetHostileClassStaticState(Class<?> cls, Class<?> targetEntityCls,
             String modPkg, Set<String> collectedMemberNames) {
         if (cls == null || !StealthReflection.ensureUnsafe()
@@ -1225,6 +1252,7 @@ final class StealthDisarmEngine {
                 break;
             }
             recordDeclaredMembers(cur, collectedMemberNames);
+            boolean skipOffHeapFlags = isNativeBufferOrHandleOwner(cur);
             Field[] fields;
             try {
                 fields = cur.getDeclaredFields();
@@ -1243,10 +1271,12 @@ final class StealthDisarmEngine {
                     if (base == null || off <= 0L) continue;
                     Class<?> type = f.getType();
                     if (type == long.class && StealthReflection.mhGetLong != null) {
-                        long addr = (long) StealthReflection.mhGetLong.invoke(StealthReflection.unsafeInstance, base, off);
-                        if (addr >= 0x10000L && addr < 0x00007FFFFFFFFFFFL
-                                && NativeBridge.clearOffHeapFlagByteIfPrivateRw(addr)) {
-                            CombatHooks.mark("stealth.offheap_flag_reset");
+                        if (!skipOffHeapFlags) {
+                            long addr = (long) StealthReflection.mhGetLong.invoke(StealthReflection.unsafeInstance, base, off);
+                            if (addr >= 0x10000L && addr < 0x00007FFFFFFFFFFFL
+                                    && NativeBridge.clearOffHeapFlagByteIfPrivateRw(addr)) {
+                                CombatHooks.mark("stealth.offheap_flag_reset");
+                            }
                         }
                     } else if (!Modifier.isFinal(mod)) {
                         if (type == boolean.class && StealthReflection.mhPutBoolean != null) {
@@ -1293,12 +1323,14 @@ final class StealthDisarmEngine {
             return;
         }
         tryStubInlineCallback(obj, modPkg);
+        boolean skipObjOffHeapFlags = isNativeBufferOrHandleOwner(obj.getClass());
         for (Class<?> cur = obj.getClass(); cur != null && cur != Object.class
                 && !StealthReflection.isSystemOrEnginePackage(cur.getName()); cur = cur.getSuperclass()) {
             if (visited.size() >= MAX_BFS_VISITED_NODES || (depth >= 2 && System.nanoTime() > deadlineNanos)) {
                 break;
             }
             recordDeclaredMembers(cur, collectedMemberNames);
+            boolean skipCurOffHeapFlags = skipObjOffHeapFlags || isNativeBufferOrHandleOwner(cur);
             Field[] fields;
             try {
                 fields = cur.getDeclaredFields();
@@ -1319,10 +1351,12 @@ final class StealthDisarmEngine {
                         StealthReflection.mhPutBoolean.invoke(StealthReflection.unsafeInstance, obj, off, false);
                         CombatHooks.mark("stealth.static_flag_reset");
                     } else if (type == long.class && StealthReflection.mhGetLong != null) {
-                        long addr = (long) StealthReflection.mhGetLong.invoke(StealthReflection.unsafeInstance, obj, off);
-                        if (addr >= 0x10000L && addr < 0x00007FFFFFFFFFFFL
-                                && NativeBridge.clearOffHeapFlagByteIfPrivateRw(addr)) {
-                            CombatHooks.mark("stealth.offheap_flag_reset");
+                        if (!skipCurOffHeapFlags) {
+                            long addr = (long) StealthReflection.mhGetLong.invoke(StealthReflection.unsafeInstance, obj, off);
+                            if (addr >= 0x10000L && addr < 0x00007FFFFFFFFFFFL
+                                    && NativeBridge.clearOffHeapFlagByteIfPrivateRw(addr)) {
+                                CombatHooks.mark("stealth.offheap_flag_reset");
+                            }
                         }
                     } else if (!type.isPrimitive() && StealthReflection.mhGetObject != null) {
                         Object val = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, obj, off);
