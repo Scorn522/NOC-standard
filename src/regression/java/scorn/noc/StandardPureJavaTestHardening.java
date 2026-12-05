@@ -1100,6 +1100,175 @@ final class StandardPureJavaTestHardening {
                 "op==7 must abort early on UnmodifiableClassException, calls=" + retransformCalls.get());
     }
 
+    static void testRound7GuardHardening() throws Throwable {
+        // 1. Netty PlatformDependent weave & runtime block on object header
+        String nettyInt = "com/example/nettybypass/NettyEscape";
+        ClassWriter nettyCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        nettyCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, nettyInt, null, "java/lang/Object", null);
+        MethodVisitor nPutObj = nettyCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "putObj", "(Ljava/lang/Object;JLjava/lang/Object;)V", null, null);
+        nPutObj.visitCode();
+        nPutObj.visitVarInsn(Opcodes.ALOAD, 0);
+        nPutObj.visitVarInsn(Opcodes.LLOAD, 1);
+        nPutObj.visitVarInsn(Opcodes.ALOAD, 3);
+        nPutObj.visitMethodInsn(Opcodes.INVOKESTATIC, "io/netty/util/internal/PlatformDependent",
+                "putObject", "(Ljava/lang/Object;JLjava/lang/Object;)V", false);
+        nPutObj.visitInsn(Opcodes.RETURN);
+        nPutObj.visitMaxs(0, 0);
+        nPutObj.visitEnd();
+
+        MethodVisitor nPutByte = nettyCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "putByteObj", "(Ljava/lang/Object;JB)V", null, null);
+        nPutByte.visitCode();
+        nPutByte.visitVarInsn(Opcodes.ALOAD, 0);
+        nPutByte.visitVarInsn(Opcodes.LLOAD, 1);
+        nPutByte.visitVarInsn(Opcodes.ILOAD, 3);
+        nPutByte.visitMethodInsn(Opcodes.INVOKESTATIC, "io/netty/util/internal/PlatformDependent",
+                "putByte", "(Ljava/lang/Object;JB)V", false);
+        nPutByte.visitInsn(Opcodes.RETURN);
+        nPutByte.visitMaxs(0, 0);
+        nPutByte.visitEnd();
+
+        MethodVisitor nPutRaw = nettyCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "putRawInt", "(JI)V", null, null);
+        nPutRaw.visitCode();
+        nPutRaw.visitVarInsn(Opcodes.LLOAD, 0);
+        nPutRaw.visitVarInsn(Opcodes.ILOAD, 2);
+        nPutRaw.visitMethodInsn(Opcodes.INVOKESTATIC, "io/netty/util/internal/PlatformDependent",
+                "putInt", "(JI)V", false);
+        nPutRaw.visitInsn(Opcodes.RETURN);
+        nPutRaw.visitMaxs(0, 0);
+        nPutRaw.visitEnd();
+        nettyCw.visitEnd();
+
+        byte[] wovenNetty = transformViaNoc(nettyInt, nettyCw.toByteArray());
+        check(collectCalls(wovenNetty, "putObj", "(Ljava/lang/Object;JLjava/lang/Object;)V")
+                        .contains("scorn/noc/CombatHooks.guardedNettyPutObject(Ljava/lang/Object;JLjava/lang/Object;)V"),
+                "PlatformDependent.putObject must be rewritten to guardedNettyPutObject");
+        check(collectCalls(wovenNetty, "putByteObj", "(Ljava/lang/Object;JB)V")
+                        .contains("scorn/noc/CombatHooks.guardedNettyPutByte(Ljava/lang/Object;JB)V"),
+                "PlatformDependent.putByte must be rewritten to guardedNettyPutByte");
+        check(collectCalls(wovenNetty, "putRawInt", "(JI)V")
+                        .contains("scorn/noc/CombatHooks.guardNettyRawMemoryWrite()V"),
+                "PlatformDependent.putInt must be prefixed with guardNettyRawMemoryWrite");
+
+        Class<?> nettyCls = defineBytes("com.example.nettybypass.NettyEscape", wovenNetty);
+        Object dummyObj = new java.util.ArrayList<>();
+        nettyCls.getMethod("putByteObj", Object.class, long.class, byte.class)
+                .invoke(null, dummyObj, 8L, (byte) 0x7F);
+        check(dummyObj.getClass() == java.util.ArrayList.class,
+                "Netty putByte at offset 8 must not corrupt object Klass*");
+
+        // 2. Gson UnsafeAllocator & ReflectionHelper weave + runtime block
+        String gsonInt = "com/example/gsonbypass/GsonEscape";
+        ClassWriter gsonCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        gsonCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, gsonInt, null, "java/lang/Object", null);
+        MethodVisitor gAlloc = gsonCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "alloc", "(Lcom/google/gson/internal/UnsafeAllocator;Ljava/lang/Class;)Ljava/lang/Object;",
+                null, new String[]{"java/lang/Exception"});
+        gAlloc.visitCode();
+        gAlloc.visitVarInsn(Opcodes.ALOAD, 0);
+        gAlloc.visitVarInsn(Opcodes.ALOAD, 1);
+        gAlloc.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "com/google/gson/internal/UnsafeAllocator",
+                "newInstance", "(Ljava/lang/Class;)Ljava/lang/Object;", false);
+        gAlloc.visitInsn(Opcodes.ARETURN);
+        gAlloc.visitMaxs(0, 0);
+        gAlloc.visitEnd();
+
+        MethodVisitor gAcc = gsonCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "open", "(Ljava/lang/reflect/AccessibleObject;)V", null, null);
+        gAcc.visitCode();
+        gAcc.visitVarInsn(Opcodes.ALOAD, 0);
+        gAcc.visitMethodInsn(Opcodes.INVOKESTATIC, "com/google/gson/internal/reflect/ReflectionHelper",
+                "makeAccessible", "(Ljava/lang/reflect/AccessibleObject;)V", false);
+        gAcc.visitInsn(Opcodes.RETURN);
+        gAcc.visitMaxs(0, 0);
+        gAcc.visitEnd();
+        gsonCw.visitEnd();
+
+        byte[] wovenGson = transformViaNoc(gsonInt, gsonCw.toByteArray());
+        check(collectCalls(wovenGson, "alloc", "(Lcom/google/gson/internal/UnsafeAllocator;Ljava/lang/Class;)Ljava/lang/Object;")
+                        .contains("scorn/noc/CombatHooks.guardedGsonUnsafeAllocate(Ljava/lang/Object;Ljava/lang/Class;)Ljava/lang/Object;"),
+                "Gson UnsafeAllocator.newInstance must be rewritten to guardedGsonUnsafeAllocate");
+        check(collectCalls(wovenGson, "open", "(Ljava/lang/reflect/AccessibleObject;)V")
+                        .contains("scorn/noc/CombatHooks.guardProtectedAccessibleObject(Ljava/lang/reflect/AccessibleObject;)V"),
+                "Gson ReflectionHelper.makeAccessible must be prefixed with guardProtectedAccessibleObject");
+
+        boolean allocBlocked = false;
+        try {
+            CombatHooks.guardedGsonUnsafeAllocate(com.google.gson.internal.UnsafeAllocator.INSTANCE, CombatHooks.class);
+        } catch (InstantiationException expected) {
+            allocBlocked = true;
+        }
+        check(allocBlocked, "guardedGsonUnsafeAllocate targeting CombatHooks must throw InstantiationException");
+
+        java.lang.reflect.Field hooksField = CombatHooks.class.getDeclaredField("OBSERVED");
+        expectSecurityBlock(() -> CombatHooks.guardProtectedAccessibleObject(hooksField),
+                "guardProtectedAccessibleObject targeting CombatHooks field must throw SecurityException");
+
+        // 3. JNA & LWJGL User32 weave checks
+        String nativeInt = "com/example/jnabypass/NativeEscape";
+        ClassWriter nativeCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        nativeCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, nativeInt, null, "java/lang/Object", null);
+        MethodVisitor jnaLoad = nativeCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "loadJna", "(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;", null, null);
+        jnaLoad.visitCode();
+        jnaLoad.visitVarInsn(Opcodes.ALOAD, 0);
+        jnaLoad.visitVarInsn(Opcodes.ALOAD, 1);
+        jnaLoad.visitMethodInsn(Opcodes.INVOKESTATIC, "com/sun/jna/Native",
+                "load", "(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;", false);
+        jnaLoad.visitInsn(Opcodes.ARETURN);
+        jnaLoad.visitMaxs(0, 0);
+        jnaLoad.visitEnd();
+
+        MethodVisitor jnaPtr = nativeCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "writePtr", "(Lcom/sun/jna/Pointer;JI)V", null, null);
+        jnaPtr.visitCode();
+        jnaPtr.visitVarInsn(Opcodes.ALOAD, 0);
+        jnaPtr.visitVarInsn(Opcodes.LLOAD, 1);
+        jnaPtr.visitVarInsn(Opcodes.ILOAD, 3);
+        jnaPtr.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "com/sun/jna/Pointer",
+                "setInt", "(JI)V", false);
+        jnaPtr.visitInsn(Opcodes.RETURN);
+        jnaPtr.visitMaxs(0, 0);
+        jnaPtr.visitEnd();
+
+        MethodVisitor u32Hide = nativeCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "hideWin", "(JI)Z", null, null);
+        u32Hide.visitCode();
+        u32Hide.visitVarInsn(Opcodes.LLOAD, 0);
+        u32Hide.visitVarInsn(Opcodes.ILOAD, 2);
+        u32Hide.visitMethodInsn(Opcodes.INVOKESTATIC, "org/lwjgl/system/windows/User32",
+                "ShowWindow", "(JI)Z", false);
+        u32Hide.visitInsn(Opcodes.IRETURN);
+        u32Hide.visitMaxs(0, 0);
+        u32Hide.visitEnd();
+        nativeCw.visitEnd();
+
+        byte[] wovenNative = transformViaNoc(nativeInt, nativeCw.toByteArray());
+        check(collectCalls(wovenNative, "loadJna", "(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;")
+                        .contains("scorn/noc/CombatHooks.guardNativeLibraryLoad(Ljava/lang/String;)V"),
+                "Native.load(String, Class) must be prefixed with guardNativeLibraryLoad");
+        check(collectCalls(wovenNative, "writePtr", "(Lcom/sun/jna/Pointer;JI)V")
+                        .contains("scorn/noc/CombatHooks.guardLwjglMemoryWrite()V"),
+                "JNA Pointer.setInt must be prefixed with guardLwjglMemoryWrite");
+        check(collectCalls(wovenNative, "hideWin", "(JI)Z")
+                        .contains("scorn/noc/CombatHooks.guardLwjglNativeEscape(Ljava/lang/String;)V"),
+                "User32.ShowWindow must be prefixed with guardLwjglNativeEscape");
+
+        // 4. Expanded core singleton Klass* pin labels must survive 140 transient pins
+        if (StandardNativeShield.isWindows64() && StandardNativeShield.isLwjglWinReady()) {
+            Method isCoreLabel = StandardNativeShield.class.getDeclaredMethod("isCoreSingletonLabel", String.class);
+            isCoreLabel.setAccessible(true);
+            for (String lbl : new String[]{
+                    "mouse_handler", "keyboard_handler", "window",
+                    "minecraft_server", "server_level", "server_entity_tick_list", "server_chunk_map"}) {
+                check(Boolean.TRUE.equals(isCoreLabel.invoke(null, lbl)),
+                        "isCoreSingletonLabel must include " + lbl);
+            }
+        }
+    }
+
     private static byte[] buildStatefulInnerClassBytes(String internalName) {
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
         cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);

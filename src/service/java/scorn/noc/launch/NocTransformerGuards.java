@@ -687,6 +687,111 @@ final class NocTransformerGuards implements Opcodes {
             return NocTransformerSupport.insertStackArgGuard(m, call, true, false,
                     "guardRandomAccessFile", "(Ljava/lang/Object;Ljava/lang/String;)V");
         }
+        if (call.getOpcode() == INVOKESTATIC
+                && ("io/netty/util/internal/PlatformDependent".equals(call.owner)
+                        || "io/netty/util/internal/PlatformDependent0".equals(call.owner))) {
+            if ("putObject".equals(call.name) && "(Ljava/lang/Object;JLjava/lang/Object;)V".equals(call.desc)) {
+                m.instructions.set(call, NocTransformerSupport.invoke(
+                        HOOKS, "guardedNettyPutObject", "(Ljava/lang/Object;JLjava/lang/Object;)V"));
+                return true;
+            }
+            if ("putByte".equals(call.name) && "(Ljava/lang/Object;JB)V".equals(call.desc)) {
+                m.instructions.set(call, NocTransformerSupport.invoke(
+                        HOOKS, "guardedNettyPutByte", "(Ljava/lang/Object;JB)V"));
+                return true;
+            }
+            if ("copyMemory".equals(call.name)
+                    && "(Ljava/lang/Object;JLjava/lang/Object;JJ)V".equals(call.desc)) {
+                m.instructions.set(call, NocTransformerSupport.invoke(
+                        HOOKS, "guardedNettyCopyMemoryObj", "(Ljava/lang/Object;JLjava/lang/Object;JJ)V"));
+                return true;
+            }
+            if ("setMemory".equals(call.name) && "(Ljava/lang/Object;JJB)V".equals(call.desc)) {
+                m.instructions.set(call, NocTransformerSupport.invoke(
+                        HOOKS, "guardedNettySetMemoryObj", "(Ljava/lang/Object;JJB)V"));
+                return true;
+            }
+            if (("putByte".equals(call.name) && "(JB)V".equals(call.desc))
+                    || ("putShort".equals(call.name) && "(JS)V".equals(call.desc))
+                    || ("putInt".equals(call.name) && "(JI)V".equals(call.desc))
+                    || ("putIntOrdered".equals(call.name) && "(JI)V".equals(call.desc))
+                    || ("putLong".equals(call.name) && "(JJ)V".equals(call.desc))
+                    || ("copyMemory".equals(call.name) && "(JJJ)V".equals(call.desc))
+                    || ("setMemory".equals(call.name) && "(JJB)V".equals(call.desc))
+                    || ("freeMemory".equals(call.name) && "(J)V".equals(call.desc))) {
+                AbstractInsnNode prev = NocTransformerSupport.previousOpcodeInsn(call);
+                if (prev == null || !NocTransformerSupport.calls(prev, HOOKS, "guardNettyRawMemoryWrite", "()V")) {
+                    m.instructions.insertBefore(call,
+                            NocTransformerSupport.invoke(HOOKS, "guardNettyRawMemoryWrite", "()V"));
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (call.getOpcode() == INVOKEVIRTUAL
+                && "com/google/gson/internal/UnsafeAllocator".equals(call.owner)
+                && "newInstance".equals(call.name)
+                && "(Ljava/lang/Class;)Ljava/lang/Object;".equals(call.desc)) {
+            m.instructions.set(call, NocTransformerSupport.invoke(
+                    HOOKS, "guardedGsonUnsafeAllocate", "(Ljava/lang/Object;Ljava/lang/Class;)Ljava/lang/Object;"));
+            return true;
+        }
+        if (call.getOpcode() == INVOKESTATIC
+                && "com/google/gson/internal/reflect/ReflectionHelper".equals(call.owner)
+                && (("makeAccessible".equals(call.name) && "(Ljava/lang/reflect/AccessibleObject;)V".equals(call.desc))
+                        || ("tryMakeAccessible".equals(call.name)
+                                && "(Ljava/lang/reflect/Constructor;)Ljava/lang/String;".equals(call.desc)))) {
+            return NocTransformerSupport.insertStackArgGuard(m, call, false, false,
+                    "guardProtectedAccessibleObject", "(Ljava/lang/reflect/AccessibleObject;)V");
+        }
+        if (call.getOpcode() == INVOKESTATIC && "com/sun/jna/Native".equals(call.owner)) {
+            if (("load".equals(call.name) || "loadLibrary".equals(call.name))
+                    && ("(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;".equals(call.desc)
+                            || "(Ljava/lang/String;Ljava/lang/Class;)Lcom/sun/jna/Library;".equals(call.desc))) {
+                return NocTransformerSupport.insertStackArgGuard(m, call, true, true,
+                        "guardNativeLibraryLoad", "(Ljava/lang/String;)V");
+            }
+            if ("register".equals(call.name)
+                    && ("(Ljava/lang/String;)V".equals(call.desc)
+                            || "(Ljava/lang/Class;Ljava/lang/String;)V".equals(call.desc))) {
+                return NocTransformerSupport.insertStackArgGuard(m, call, false, false,
+                        "guardNativeLibraryLoad", "(Ljava/lang/String;)V");
+            }
+        }
+        if (call.getOpcode() == INVOKEVIRTUAL
+                && ("com/sun/jna/Pointer".equals(call.owner) || "com/sun/jna/Memory".equals(call.owner))
+                && ("setByte".equals(call.name) || "setShort".equals(call.name)
+                        || "setInt".equals(call.name) || "setLong".equals(call.name)
+                        || "setFloat".equals(call.name) || "setDouble".equals(call.name)
+                        || "setPointer".equals(call.name) || "setMemory".equals(call.name)
+                        || "write".equals(call.name))) {
+            AbstractInsnNode prev = NocTransformerSupport.previousOpcodeInsn(call);
+            if (prev == null || !NocTransformerSupport.calls(prev, HOOKS, "guardLwjglMemoryWrite", "()V")) {
+                m.instructions.insertBefore(call, NocTransformerSupport.invoke(HOOKS, "guardLwjglMemoryWrite", "()V"));
+                return true;
+            }
+            return false;
+        }
+        if (call.getOpcode() == INVOKESTATIC && "org/lwjgl/system/windows/User32".equals(call.owner)
+                && ("ShowWindow".equals(call.name) || "SetWindowPos".equals(call.name)
+                        || "SetWindowLongPtr".equals(call.name) || "nSetWindowLongPtr".equals(call.name)
+                        || "SetLayeredWindowAttributes".equals(call.name)
+                        || "nSetLayeredWindowAttributes".equals(call.name)
+                        || "DestroyWindow".equals(call.name) || "PostMessage".equals(call.name)
+                        || "SendMessage".equals(call.name) || "PostQuitMessage".equals(call.name)
+                        || "ShowCursor".equals(call.name) || "ClipCursor".equals(call.name)
+                        || "SetCursor".equals(call.name) || "SetWindowDisplayAffinity".equals(call.name))) {
+            AbstractInsnNode prev = NocTransformerSupport.previousOpcodeInsn(call);
+            if (prev == null || !NocTransformerSupport.calls(prev, HOOKS, "guardLwjglNativeEscape",
+                    "(Ljava/lang/String;)V")) {
+                InsnList pre = new InsnList();
+                pre.add(new LdcInsnNode("User32." + call.name));
+                pre.add(NocTransformerSupport.invoke(HOOKS, "guardLwjglNativeEscape", "(Ljava/lang/String;)V"));
+                m.instructions.insertBefore(call, pre);
+                return true;
+            }
+            return false;
+        }
         return false;
     }
 

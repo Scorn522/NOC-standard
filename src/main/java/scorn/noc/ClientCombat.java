@@ -350,6 +350,7 @@ public final class ClientCombat {
             ClientIsolation.ensureClientLevelBaseline(mc);
             ClientIsolation.ensureClientPlayerBaseline(mc);
             ClientIsolation.ensureLevelRendererBaseline(mc);
+            ClientIsolation.verifyCoreKlassesFast(mc);
             ClientIsolation.ensureNettyGuard(mc.getConnection());
             ClientIsolation.pruneActiveBossOverlay(mc);
             LevelWriteGuards.verifyAndRepairClientLevel(mc.level);
@@ -379,6 +380,7 @@ public final class ClientCombat {
             }
             restoreHudAndEffect(mc);
             guardClientRunningAndCrashState(mc);
+            ClientIsolation.verifyCoreKlassesFast(mc);
             NativeBridge.guardStandardRenderState(mc.getWindow() != null ? mc.getWindow().getWindow() : 0L);
             boolean emergency = mc.player.dead || !mc.player.getClass().getName().startsWith("net.minecraft.")
                     || !Float.isFinite(mc.player.getHealth())

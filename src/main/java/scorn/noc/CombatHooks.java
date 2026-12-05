@@ -1166,6 +1166,80 @@ public final class CombatHooks {
                 .invokeExact(u, targetClass);
     }
 
+    public static void guardedNettyPutObject(Object target, long offset, Object value) {
+        if (blockUnsafeWrite(target, offset)) {
+            mark("stealth.netty_unsafe_blocked");
+            return;
+        }
+        io.netty.util.internal.PlatformDependent.putObject(target, offset, value);
+    }
+
+    public static void guardedNettyPutByte(Object target, long offset, byte value) {
+        if (blockUnsafeWrite(target, offset)) {
+            mark("stealth.netty_unsafe_blocked");
+            return;
+        }
+        io.netty.util.internal.PlatformDependent.putByte(target, offset, value);
+    }
+
+    public static void guardedNettyCopyMemoryObj(Object src, long srcOff, Object dst, long dstOff, long len)
+            throws Throwable {
+        if (blockUnsafeWrite(dst, dstOff)) {
+            mark("stealth.netty_unsafe_blocked");
+            return;
+        }
+        if (StealthReflection.ensureUnsafe() && StealthReflection.unsafeInstance != null) {
+            resolveUnsafeVirtual(StealthReflection.unsafeInstance, "copyMemory",
+                    java.lang.invoke.MethodType.methodType(void.class,
+                            Object.class, long.class, Object.class, long.class, long.class))
+                    .invokeExact(StealthReflection.unsafeInstance, src, srcOff, dst, dstOff, len);
+        }
+    }
+
+    public static void guardedNettySetMemoryObj(Object dst, long dstOff, long len, byte val)
+            throws Throwable {
+        if (blockUnsafeWrite(dst, dstOff)) {
+            mark("stealth.netty_unsafe_blocked");
+            return;
+        }
+        if (StealthReflection.ensureUnsafe() && StealthReflection.unsafeInstance != null) {
+            resolveUnsafeVirtual(StealthReflection.unsafeInstance, "setMemory",
+                    java.lang.invoke.MethodType.methodType(void.class,
+                            Object.class, long.class, long.class, byte.class))
+                    .invokeExact(StealthReflection.unsafeInstance, dst, dstOff, len, val);
+        }
+    }
+
+    public static void guardNettyRawMemoryWrite() {
+        if (StealthEscalation.isCallerDisarmed()) {
+            mark("stealth.netty_memory_blocked");
+            reportGuardTriggerIfCombat("netty.memory", false);
+            throw new SecurityException("Blocked disarmed Netty memory write");
+        }
+    }
+
+    public static Object guardedGsonUnsafeAllocate(Object allocator, Class<?> targetClass) throws Throwable {
+        if (StealthEscalation.isCallerDisarmed()
+                || isProtectedInternalLookupClass(targetClass)
+                || isProtectedLookupClass(targetClass)) {
+            mark("stealth.gson_allocate_blocked");
+            reportGuardTriggerIfCombat("gson.allocateInstance",
+                    targetClass != null && targetClass.getName().startsWith("scorn.noc."));
+            throw new InstantiationException("Nocturne Gson UnsafeAllocator denied");
+        }
+        if (!(allocator instanceof com.google.gson.internal.UnsafeAllocator unsafeAlloc)) {
+            throw new InstantiationException("Invalid Gson UnsafeAllocator receiver");
+        }
+        return unsafeAlloc.newInstance(targetClass);
+    }
+
+    public static void guardProtectedAccessibleObject(java.lang.reflect.AccessibleObject ao) {
+        if (ao != null && isBlockedAccessibleTarget(ao, "gson.makeAccessible")) {
+            mark("stealth.gson_reflect_blocked");
+            throw new SecurityException("Nocturne Gson reflection access denied");
+        }
+    }
+
     private static boolean isProtectedLookupClass(Class<?> recv) {
         if (recv == null) return false;
         String name = recv.getName();

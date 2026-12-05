@@ -865,7 +865,16 @@ final class StandardNativeShield {
                 || "entity_render_dispatcher".equals(label)
                 || "gui".equals(label)
                 || "main_render_target".equals(label)
-                || "render_buffers".equals(label);
+                || "render_buffers".equals(label)
+                || "mouse_handler".equals(label)
+                || "keyboard_handler".equals(label)
+                || "window".equals(label)
+                || "minecraft_server".equals(label)
+                || "server_level".equals(label)
+                || "server_entity_manager".equals(label)
+                || "server_entity_lookup".equals(label)
+                || "server_entity_tick_list".equals(label)
+                || "server_chunk_map".equals(label);
     }
 
     private static boolean isTransientLabel(String label) {

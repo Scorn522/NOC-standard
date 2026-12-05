@@ -611,6 +611,37 @@ final class ClientIsolation {
                 baselineRenderBuffers = mc.renderBuffers();
                 NativeBridge.pinStandardObjectKlass(baselineRenderBuffers, "render_buffers");
             }
+            if (isFriendlyRenderComponent(mc.mouseHandler)) {
+                NativeBridge.pinStandardObjectKlass(mc.mouseHandler, "mouse_handler");
+            }
+            if (isFriendlyRenderComponent(mc.keyboardHandler)) {
+                NativeBridge.pinStandardObjectKlass(mc.keyboardHandler, "keyboard_handler");
+            }
+            if (isFriendlyRenderComponent(mc.getWindow())) {
+                NativeBridge.pinStandardObjectKlass(mc.getWindow(), "window");
+            }
+        }
+    }
+
+    static void verifyCoreKlassesFast(Minecraft mc) {
+        if (mc == null) {
+            return;
+        }
+        NativeBridge.verifyStandardObjectKlass(mc, "minecraft");
+        NativeBridge.verifyStandardObjectKlass(baselineLevelRenderer, "level_renderer");
+        NativeBridge.verifyStandardObjectKlass(baselineGameRenderer, "game_renderer");
+        NativeBridge.verifyStandardObjectKlass(baselineEntityRenderDispatcher, "entity_render_dispatcher");
+        NativeBridge.verifyStandardObjectKlass(baselineGui, "gui");
+        NativeBridge.verifyStandardObjectKlass(baselineMainRenderTarget, "main_render_target");
+        NativeBridge.verifyStandardObjectKlass(baselineRenderBuffers, "render_buffers");
+        NativeBridge.verifyStandardObjectKlass(mc.mouseHandler, "mouse_handler");
+        NativeBridge.verifyStandardObjectKlass(mc.keyboardHandler, "keyboard_handler");
+        NativeBridge.verifyStandardObjectKlass(mc.getWindow(), "window");
+        if (mc.level != null && mc.level == baselineClientLevel) {
+            NativeBridge.verifyStandardObjectKlass(mc.level, "client_level");
+        }
+        if (mc.player != null && mc.player == baselineClientPlayer) {
+            NativeBridge.verifyStandardObjectKlass(mc.player, "client_player");
         }
     }
 
@@ -698,13 +729,7 @@ final class ClientIsolation {
                 "f_91042_", "mainRenderTarget", "holder.render_target_restored");
         restoreRenderComponentIfTampered(mc, mc.renderBuffers(), baselineRenderBuffers,
                 "f_90993_", "renderBuffers", "holder.render_buffers_restored");
-        NativeBridge.verifyStandardObjectKlass(mc, "minecraft");
-        NativeBridge.verifyStandardObjectKlass(baselineLevelRenderer, "level_renderer");
-        NativeBridge.verifyStandardObjectKlass(baselineGameRenderer, "game_renderer");
-        NativeBridge.verifyStandardObjectKlass(baselineEntityRenderDispatcher, "entity_render_dispatcher");
-        NativeBridge.verifyStandardObjectKlass(baselineGui, "gui");
-        NativeBridge.verifyStandardObjectKlass(baselineMainRenderTarget, "main_render_target");
-        NativeBridge.verifyStandardObjectKlass(baselineRenderBuffers, "render_buffers");
+        verifyCoreKlassesFast(mc);
         if (StealthEscalation.readBooleanField(mc, "f_91079_", "noRender")) {
             StealthEscalation.writeBooleanField(mc, "f_91079_", "noRender", false);
             CombatHooks.mark("holder.no_render_cleared");

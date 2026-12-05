@@ -38,12 +38,15 @@ final class LevelWriteGuards {
 
     static void install(ServerLevel level) {
         requireThread(level);
+        NativeBridge.verifyStandardObjectKlass(level.getServer(), "minecraft_server");
         NativeBridge.verifyStandardObjectKlass(level, "server_level");
         NativeBridge.verifyStandardObjectKlass(level.entityManager, "server_entity_manager");
         var lookup = level.entityManager.visibleEntityStorage;
         NativeBridge.verifyStandardObjectKlass(lookup, "server_entity_lookup");
         var ticks = level.entityTickList;
+        NativeBridge.verifyStandardObjectKlass(ticks, "server_entity_tick_list");
         var chunkMap = level.getChunkSource().chunkMap;
+        NativeBridge.verifyStandardObjectKlass(chunkMap, "server_chunk_map");
         chunkMap.entityMap = wrapTracked(level, chunkMap.entityMap);
         var oldActive = ticks.active;
         var oldPassive = ticks.passive;
