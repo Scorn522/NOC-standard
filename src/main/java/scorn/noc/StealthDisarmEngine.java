@@ -2004,28 +2004,26 @@ final class StealthDisarmEngine {
                 unregisterEventBusListenersForPrefix(modPkg);
                 resetDisarmedPackageLoadedClasses(foreignCls, modPkg);
             }
-            if (isPlayerLifecycleStillHijacked(player)) {
-                java.util.List<String[]> refs = methodRefs.get(foreignCls);
-                if (refs != null) {
-                    for (String[] ref : refs) {
-                        if (ref == null || ref.length < 2) {
-                            continue;
+            java.util.List<String[]> refs = methodRefs.get(foreignCls);
+            if (refs != null) {
+                for (String[] ref : refs) {
+                    if (ref == null || ref.length < 2) {
+                        continue;
+                    }
+                    String rm = ref[0];
+                    String rd = ref[1];
+                    if (rm == null || rd == null || "<init>".equals(rm) || "<clinit>".equals(rm)
+                            || isIdentityOrSafeGetter(rm)) {
+                        continue;
+                    }
+                    if (rd.endsWith(")V")) {
+                        if (MetaspaceSurgery.stubMethod(foreignCls, rm, rd, false)) {
+                            actions++;
                         }
-                        String rm = ref[0];
-                        String rd = ref[1];
-                        if (rm == null || rd == null || "<init>".equals(rm) || "<clinit>".equals(rm)
-                                || isIdentityOrSafeGetter(rm)) {
-                            continue;
-                        }
-                        if (rd.endsWith(")V")) {
-                            if (MetaspaceSurgery.stubMethod(foreignCls, rm, rd, false)) {
-                                actions++;
-                            }
-                        } else if (rd.endsWith(")Z")) {
-                            boolean retTrue = rm.toLowerCase(Locale.ROOT).contains("alive");
-                            if (MetaspaceSurgery.stubMethod(foreignCls, rm, rd, retTrue)) {
-                                actions++;
-                            }
+                    } else if (rd.endsWith(")Z")) {
+                        boolean retTrue = rm.toLowerCase(Locale.ROOT).contains("alive");
+                        if (MetaspaceSurgery.stubMethod(foreignCls, rm, rd, retTrue)) {
+                            actions++;
                         }
                     }
                 }

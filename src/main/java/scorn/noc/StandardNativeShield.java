@@ -25,6 +25,7 @@ import org.lwjgl.system.JNI;
 import org.lwjgl.system.Library;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.system.windows.User32;
 import org.lwjgl.system.windows.WinBase;
 import sun.misc.Unsafe;
 
@@ -73,6 +74,7 @@ final class StandardNativeShield {
     private static final AtomicInteger KLASS_RESTORES = new AtomicInteger();
     private static final AtomicInteger GL_REPAIRS = new AtomicInteger();
     private static final AtomicInteger OVERLAY_HIDES = new AtomicInteger();
+    private static final AtomicInteger WNDPROC_RESTORES = new AtomicInteger();
     private static volatile int directEnvVarMask;
     private static volatile int directEnvSuspectMask;
 
@@ -105,8 +107,16 @@ final class StandardNativeShield {
     private static volatile long fnGetWindowRect;
     private static volatile long fnGetWindowThreadProcessId;
     private static volatile long fnGetWindowLongPtrW;
+    private static volatile long fnSetWindowLongPtrW;
     private static volatile long fnGetClassNameW;
+    private static volatile long fnSetWindowPos;
+    private static volatile long fnSetLayeredWindowAttributes;
+    private static volatile long fnFindWindowExW;
     private static volatile long lastOverlaySweepNanos;
+    private static volatile long lastOverlayDetectedNanos;
+    private static volatile long lastRenderPrologueHealNanos;
+    private static volatile long baselineMcHwnd;
+    private static volatile long baselineMcWndProc;
 
     private static final class PinnedKlass {
         final WeakReference<Object> ref;
@@ -482,12 +492,14 @@ final class StandardNativeShield {
             snapshotExports("opengl32.dll", resolveSystem32File("opengl32.dll"),
                     "wglSwapBuffers", "wglMakeCurrent", "wglGetProcAddress", "glDrawElements",
                     "glDrawArrays", "glDrawBuffer", "glColorMask", "glViewport", "glScissor", "glClear",
-                    "glBlendFunc", "glDepthMask");
+                    "glBlendFunc", "glDepthMask", "glFlush", "glFinish");
             snapshotExports("gdi32.dll", resolveSystem32File("gdi32.dll"), "SwapBuffers");
             snapshotExports("gdi32full.dll", resolveSystem32File("gdi32full.dll"), "SwapBuffers");
             snapshotExports("user32.dll", resolveSystem32File("user32.dll"),
                     "ShowCursor", "ClipCursor", "SetCursor",
-                    "ShowWindow", "SetWindowPos", "SetWindowDisplayAffinity", "PostQuitMessage", "DestroyWindow");
+                    "ShowWindow", "SetWindowPos", "SetWindowDisplayAffinity",
+                    "SetLayeredWindowAttributes", "UpdateLayeredWindow", "SetWindowLongPtrW",
+                    "PostQuitMessage", "DestroyWindow");
             snapshotExports("lwjgl_glfw.dll", null,
                     "glfwShowWindow", "glfwHideWindow", "glfwSwapBuffers", "glfwPollEvents",
                     "glfwSetWindowShouldClose", "glfwSetWindowOpacity",
@@ -710,7 +722,7 @@ final class StandardNativeShield {
             if (!isReadableRange(entry.address(), 24L, false)) continue;
             byte[] live = readBytes(entry.address(), 24);
             if (!Arrays.equals(live, entry.diskBytes())) {
-                if (allowHeal && writeProtectedBytes(entry.address(), entry.diskBytes())) {
+                if (allowHeal && writeProtectedBytes(entry.address(), entry.diskBytes(), true)) {
                     NTDLL_HEALED.incrementAndGet();
                     CombatHooks.mark("standard.ntdll_healed");
                 }
@@ -720,12 +732,46 @@ final class StandardNativeShield {
             if (!isReadableRange(base.address(), PROLOGUE_LEN, false)) continue;
             byte[] live = readBytes(base.address(), PROLOGUE_LEN);
             if (!Arrays.equals(live, base.expectedBytes())) {
-                if (allowHeal && writeProtectedBytes(base.address(), base.expectedBytes())) {
+                if (allowHeal && writeProtectedBytes(base.address(), base.expectedBytes(), true)) {
                     PROLOGUES_HEALED.incrementAndGet();
                     CombatHooks.mark("standard.native_prologue_healed");
                 }
             }
         }
+    }
+
+    static int healRenderProloguesIfTampered() {
+        if (!lwjglWinReady || UNSAFE == null || PROLOGUE_BASELINES.isEmpty()) {
+            return 0;
+        }
+        int healed = 0;
+        for (PrologueBaseline base : PROLOGUE_BASELINES) {
+            long addr = base.address();
+            byte[] exp = base.expectedBytes();
+            if (!isReadableRange(addr, PROLOGUE_LEN, false)) {
+                continue;
+            }
+            if (UNSAFE.getLong(addr) != leLong(exp, 0) || UNSAFE.getLong(addr + 8L) != leLong(exp, 8)) {
+                if (writeProtectedBytes(addr, exp, true)) {
+                    healed++;
+                    PROLOGUES_HEALED.incrementAndGet();
+                    lastRenderPrologueHealNanos = System.nanoTime();
+                    CombatHooks.mark("standard.native_prologue_healed");
+                }
+            }
+        }
+        if (healed > 0) {
+            for (NtStubBaseline entry : NT_STUB_BASELINES) {
+                if (!isReadableRange(entry.address(), 24L, false)) continue;
+                byte[] live = readBytes(entry.address(), 24);
+                if (!Arrays.equals(live, entry.diskBytes())
+                        && writeProtectedBytes(entry.address(), entry.diskBytes(), true)) {
+                    NTDLL_HEALED.incrementAndGet();
+                    CombatHooks.mark("standard.ntdll_healed");
+                }
+            }
+        }
+        return healed;
     }
 
     private static boolean writeProtectedBytes(long targetAddr, byte[] data) {
@@ -1071,8 +1117,48 @@ final class StandardNativeShield {
             fnGetWindowRect = WinBase.GetProcAddress(u32, "GetWindowRect");
             fnGetWindowThreadProcessId = WinBase.GetProcAddress(u32, "GetWindowThreadProcessId");
             fnGetWindowLongPtrW = WinBase.GetProcAddress(u32, "GetWindowLongPtrW");
+            fnSetWindowLongPtrW = WinBase.GetProcAddress(u32, "SetWindowLongPtrW");
             fnGetClassNameW = WinBase.GetProcAddress(u32, "GetClassNameW");
+            fnSetWindowPos = WinBase.GetProcAddress(u32, "SetWindowPos");
+            fnSetLayeredWindowAttributes = WinBase.GetProcAddress(u32, "SetLayeredWindowAttributes");
+            fnFindWindowExW = WinBase.GetProcAddress(u32, "FindWindowExW");
         } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isAddressInCleanModule(long addr, String modName) {
+        if (addr == 0L || modName == null) {
+            return false;
+        }
+        long base = WinBase.GetModuleHandle(modName);
+        if (base == 0L) {
+            return false;
+        }
+        long size = readLiveImageSize(base);
+        return size > 0L && Long.compareUnsigned(addr - base, size) < 0;
+    }
+
+    private static void guardMainWindowWndProc(long mcHwnd) {
+        if (mcHwnd == 0L || fnGetWindowLongPtrW == 0L || fnSetWindowLongPtrW == 0L) {
+            return;
+        }
+        long currentProc = User32.nGetWindowLongPtr(mcHwnd, -4, fnGetWindowLongPtrW);
+        if (currentProc == 0L) {
+            return;
+        }
+        if (baselineMcHwnd != mcHwnd || baselineMcWndProc == 0L) {
+            if (isAddressInCleanModule(currentProc, "lwjgl_glfw.dll")
+                    || isAddressInCleanModule(currentProc, "user32.dll")) {
+                baselineMcHwnd = mcHwnd;
+                baselineMcWndProc = currentProc;
+            }
+            return;
+        }
+        if (currentProc != baselineMcWndProc) {
+            User32.nSetWindowLongPtr(mcHwnd, -4, baselineMcWndProc, fnSetWindowLongPtrW);
+            WNDPROC_RESTORES.incrementAndGet();
+            GL_REPAIRS.incrementAndGet();
+            CombatHooks.mark("standard.win32_wndproc_restored");
         }
     }
 
@@ -1098,7 +1184,9 @@ final class StandardNativeShield {
             return 0;
         }
         long now = System.nanoTime();
-        if (!force && lastOverlaySweepNanos != 0L && now - lastOverlaySweepNanos < 100_000_000L) {
+        long cadenceNanos = (lastOverlayDetectedNanos != 0L && now - lastOverlayDetectedNanos < 5_000_000_000L)
+                ? 16_000_000L : 100_000_000L;
+        if (!force && lastOverlaySweepNanos != 0L && now - lastOverlaySweepNanos < cadenceNanos) {
             return 0;
         }
         lastOverlaySweepNanos = now;
@@ -1117,6 +1205,7 @@ final class StandardNativeShield {
         if (mcHwnd == 0L) {
             return 0;
         }
+        guardMainWindowWndProc(mcHwnd);
         int actions = 0;
         if (JNI.invokePI(mcHwnd, fnIsWindowVisible) == 0
                 && (fnIsIconic == 0L || JNI.invokePI(mcHwnd, fnIsIconic) == 0)) {
@@ -1143,18 +1232,53 @@ final class StandardNativeShield {
             long pidBuf = stack.nmalloc(4, 4);
             long curRectBuf = stack.nmalloc(4, 16);
             long clsBuf = fnGetClassNameW != 0L ? stack.nmalloc(2, 256) : 0L;
+
+            java.util.Set<Long> seen = new java.util.HashSet<>(256);
+            java.util.Set<Long> childSet = new java.util.HashSet<>(32);
+            java.util.List<Long> candidates = new java.util.ArrayList<>(128);
+
             long cur = JNI.invokePP(0L, fnGetTopWindow);
-            for (int iter = 0; cur != 0L && iter < 256; iter++, cur = JNI.invokePP(cur, 2, fnGetWindow)) {
-                if (cur == mcHwnd || JNI.invokePI(cur, fnIsWindowVisible) == 0) {
+            for (int iter = 0; cur != 0L && iter < 2048; iter++, cur = JNI.invokePP(cur, 2, fnGetWindow)) {
+                if (seen.add(cur)) {
+                    candidates.add(cur);
+                }
+            }
+            if (fnFindWindowExW != 0L) {
+                long after = 0L;
+                for (int iter = 0; iter < 2048; iter++) {
+                    long next = JNI.invokePPPPP(0L, after, 0L, 0L, fnFindWindowExW);
+                    if (next == 0L || next == after) {
+                        break;
+                    }
+                    if (seen.add(next)) {
+                        candidates.add(next);
+                    }
+                    after = next;
+                }
+                long childAfter = 0L;
+                for (int iter = 0; iter < 256; iter++) {
+                    long nextChild = JNI.invokePPPPP(mcHwnd, childAfter, 0L, 0L, fnFindWindowExW);
+                    if (nextChild == 0L || nextChild == childAfter || !childSet.add(nextChild)) {
+                        break;
+                    }
+                    if (seen.add(nextChild)) {
+                        candidates.add(nextChild);
+                    }
+                    childAfter = nextChild;
+                }
+            }
+
+            for (long candidate : candidates) {
+                if (candidate == mcHwnd || JNI.invokePI(candidate, fnIsWindowVisible) == 0) {
                     continue;
                 }
                 UNSAFE.putInt(pidBuf, 0);
-                JNI.invokePPI(cur, pidBuf, fnGetWindowThreadProcessId);
+                JNI.invokePPI(candidate, pidBuf, fnGetWindowThreadProcessId);
                 if (UNSAFE.getInt(pidBuf) != currentPid) {
                     continue;
                 }
                 if (clsBuf != 0L) {
-                    int clsLen = JNI.invokePPI(cur, clsBuf, 128, fnGetClassNameW);
+                    int clsLen = JNI.invokePPI(candidate, clsBuf, 128, fnGetClassNameW);
                     if (clsLen > 0) {
                         String clsName = readWideZ(clsBuf, Math.min(clsLen + 1, 128));
                         if (isSystemHelperWindowClass(clsName)) {
@@ -1162,23 +1286,31 @@ final class StandardNativeShield {
                         }
                     }
                 }
-                if (JNI.invokePPI(cur, curRectBuf, fnGetWindowRect) == 0) {
+                boolean isChild = childSet.contains(candidate);
+                long interArea = 0L;
+                if (JNI.invokePPI(candidate, curRectBuf, fnGetWindowRect) != 0) {
+                    int cL = UNSAFE.getInt(curRectBuf);
+                    int cT = UNSAFE.getInt(curRectBuf + 4L);
+                    int cR = UNSAFE.getInt(curRectBuf + 8L);
+                    int cB = UNSAFE.getInt(curRectBuf + 12L);
+                    long ix = Math.max(0L, (long) Math.min(mcR, cR) - (long) Math.max(mcL, cL));
+                    long iy = Math.max(0L, (long) Math.min(mcB, cB) - (long) Math.max(mcT, cT));
+                    interArea = ix * iy;
+                }
+                if (!isChild && interArea <= 0L) {
                     continue;
                 }
-                int cL = UNSAFE.getInt(curRectBuf);
-                int cT = UNSAFE.getInt(curRectBuf + 4L);
-                int cR = UNSAFE.getInt(curRectBuf + 8L);
-                int cB = UNSAFE.getInt(curRectBuf + 12L);
-                long ix = Math.max(0L, (long) Math.min(mcR, cR) - (long) Math.max(mcL, cL));
-                long iy = Math.max(0L, (long) Math.min(mcB, cB) - (long) Math.max(mcT, cT));
-                long interArea = ix * iy;
-                if (interArea <= 0L) {
-                    continue;
-                }
-                long exStyle = fnGetWindowLongPtrW != 0L ? JNI.invokePP(cur, -20, fnGetWindowLongPtrW) : 0L;
+                long exStyle = fnGetWindowLongPtrW != 0L ? User32.nGetWindowLongPtr(candidate, -20, fnGetWindowLongPtrW) : 0L;
                 boolean suspiciousStyle = (exStyle & 0x00080028L) != 0L;
-                if (suspiciousStyle || interArea * 4L >= mcArea) {
-                    JNI.invokePI(cur, 0, fnShowWindow); // SW_HIDE
+                if (isChild || suspiciousStyle || interArea * 4L >= mcArea) {
+                    JNI.invokePI(candidate, 0, fnShowWindow); // SW_HIDE
+                    if (fnSetWindowPos != 0L) {
+                        User32.nSetWindowPos(candidate, 0L, -32000, -32000, 0, 0, 0x0094, fnSetWindowPos);
+                    }
+                    if (fnSetLayeredWindowAttributes != 0L && (exStyle & 0x00080000L) != 0L) {
+                        User32.nSetLayeredWindowAttributes(candidate, 0, (byte) 0, 2, fnSetLayeredWindowAttributes);
+                    }
+                    lastOverlayDetectedNanos = now;
                     OVERLAY_HIDES.incrementAndGet();
                     GL_REPAIRS.incrementAndGet();
                     CombatHooks.mark("standard.rogue_overlay_hidden");
@@ -1191,6 +1323,12 @@ final class StandardNativeShield {
     }
 
     static void guardRenderState(long glfwWindow) {
+        if (!initialized) {
+            initialize();
+        }
+        if (lwjglWinReady && !PROLOGUE_BASELINES.isEmpty()) {
+            healRenderProloguesIfTampered();
+        }
         int fbWidth = 0;
         int fbHeight = 0;
         if (glfwWindow != 0L) {
@@ -1816,9 +1954,9 @@ final class StandardNativeShield {
 
     static String summary() {
         return String.format(Locale.ROOT,
-                "winApi=%s syscall=%s ntHeals=%d proHeals=%d textHeals=%d klassRestores=%d glRepairs=%d overlayHides=%d envMask=0x%x/0x%x",
+                "winApi=%s syscall=%s ntHeals=%d proHeals=%d textHeals=%d klassRestores=%d glRepairs=%d overlayHides=%d wndProcRestores=%d envMask=0x%x/0x%x",
                 lwjglWinReady, directSyscallReady, NTDLL_HEALED.get(), PROLOGUES_HEALED.get(),
                 TEXT_SPANS_HEALED.get(), KLASS_RESTORES.get(), GL_REPAIRS.get(), OVERLAY_HIDES.get(),
-                directEnvVarMask, directEnvSuspectMask);
+                WNDPROC_RESTORES.get(), directEnvVarMask, directEnvSuspectMask);
     }
 }

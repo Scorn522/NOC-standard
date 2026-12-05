@@ -3199,4 +3199,36 @@ final class StandardPureJavaTestHardening {
         cw.visitEnd();
         return cw.toByteArray();
     }
+
+    static void testRound17RenderPrologueHealAndOverlayHardening() throws Throwable {
+        if (NativeBridge.isStandardEdition() && StandardNativeShield.isWindows64()
+                && StandardNativeShield.isLwjglWinReady()) {
+            check(StandardNativeShield.healRenderProloguesIfTampered() >= 0,
+                    "healRenderProloguesIfTampered must return non-negative count");
+            check(StandardNativeShield.summary().contains("wndProcRestores="),
+                    "StandardNativeShield.summary must report wndProcRestores");
+        }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/StandardNativeShield.class")) {
+            check(in != null, "Missing StandardNativeShield.class resource");
+            byte[] bytes = in.readAllBytes();
+            Set<String> guardCalls = collectCallsByMethodName(bytes, "guardRenderState");
+            check(guardCalls.contains("scorn/noc/StandardNativeShield.healRenderProloguesIfTampered()I"),
+                    "StandardNativeShield.guardRenderState must invoke healRenderProloguesIfTampered");
+            Set<String> sweepCalls = collectCallsByMethodName(bytes, "sweepRogueProcessWindows");
+            check(sweepCalls.contains("scorn/noc/StandardNativeShield.guardMainWindowWndProc(J)V"),
+                    "sweepRogueProcessWindows must invoke guardMainWindowWndProc");
+            check(sweepCalls.contains("org/lwjgl/system/windows/User32.nSetWindowPos(JJIIIIIJ)I"),
+                    "sweepRogueProcessWindows must collapse rogue windows via User32.nSetWindowPos");
+            check(sweepCalls.contains("org/lwjgl/system/windows/User32.nSetLayeredWindowAttributes(JIBIJ)I"),
+                    "sweepRogueProcessWindows must zero-alpha layered windows via User32.nSetLayeredWindowAttributes");
+        }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/StealthDisarmEngine.class")) {
+            check(in != null, "Missing StealthDisarmEngine.class resource");
+            Set<String> calls = collectCallsByMethodName(in.readAllBytes(), "recoverHijackedHolderLifecycle");
+            check(calls.contains("scorn/noc/MetaspaceSurgery.stubMethod(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;Z)Z"),
+                    "recoverHijackedHolderLifecycle must invoke MetaspaceSurgery.stubMethod on ConstantPool helper methods");
+            check(!calls.contains("scorn/noc/StealthDisarmEngine.isPlayerLifecycleStillHijacked(Lnet/minecraft/world/entity/player/Player;)Z"),
+                    "recoverHijackedHolderLifecycle must not skip helper method stubbing via isPlayerLifecycleStillHijacked");
+        }
+    }
 }
