@@ -43,6 +43,7 @@ public final class StandardPureJavaTest {
         StandardPureJavaTestHardening.testRound9BlockingAndCrossLevelFixes();
         StandardPureJavaTestHardening.testRound10TailOrderAndDiscardReentry();
         StandardPureJavaTestHardening.testRound11ServerErasureAndStaticOffHeapPurge();
+        StandardPureJavaTestHardening.testRound12MetaspaceSurgeryAndBlackholeTaint();
         System.out.println("verifyStandard: ALL PASSED");
     }
     private static void testStandardBridgeContract() throws Throwable {

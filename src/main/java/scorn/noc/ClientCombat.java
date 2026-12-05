@@ -280,14 +280,20 @@ public final class ClientCombat {
 
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public static void renderTick(TickEvent.RenderTickEvent event) {
-        if (event.phase == TickEvent.Phase.END && Minecraft.getInstance().level != null) {
-            CombatHooks.mark("input.forge_render");
-            poll(false);
+        if (event.phase == TickEvent.Phase.END) {
+            var mc = Minecraft.getInstance();
+            ClientIsolation.ensureEntityRenderCameraNonNull(mc);
+            if (mc != null && mc.level != null) {
+                CombatHooks.mark("input.forge_render");
+                poll(false);
+            }
         }
     }
 
     public static void pollFrame() {
-        if (Minecraft.getInstance().level == null) {
+        var mc = Minecraft.getInstance();
+        ClientIsolation.ensureEntityRenderCameraNonNull(mc);
+        if (mc == null || mc.level == null) {
             return;
         }
         if (!framePolling) {
@@ -303,7 +309,8 @@ public final class ClientCombat {
 
     private static void poll(boolean processInput) {
         var mc = Minecraft.getInstance();
-        if (mc.level == null || mc.player == null) {
+        ClientIsolation.ensureEntityRenderCameraNonNull(mc);
+        if (mc == null || mc.level == null || mc.player == null) {
             updateLevel(null);
             attackDown = useDown = interactionPressed = sweepPressed = clearDropsPressed = false;
             screenRescueTicks = 0;
@@ -352,6 +359,7 @@ public final class ClientCombat {
             ClientIsolation.ensureClientPlayerBaseline(mc);
             ClientIsolation.ensureLevelRendererBaseline(mc);
             ClientIsolation.verifyCoreKlassesFast(mc);
+            ClientIsolation.reapplyBlackholeRenderers(mc);
             ClientIsolation.ensureNettyGuard(mc.getConnection());
             ClientIsolation.pruneActiveBossOverlay(mc);
             LevelWriteGuards.verifyAndRepairClientLevel(mc.level);
@@ -1359,6 +1367,7 @@ public final class ClientCombat {
             boolean clientResisted = level.getEntity(id) == found;
             if (customNonVanilla) {
                 sweepClientEntityRendererCaches(found, uuid);
+                ClientIsolation.installBlackholeRenderer(Minecraft.getInstance(), found.getType(), found.getClass());
             }
             if (customNonVanilla && (anomalous || clientResisted)) {
                 Minecraft mc = Minecraft.getInstance();
@@ -1412,6 +1421,7 @@ public final class ClientCombat {
         }
         if (customNonVanilla) {
             sweepClientEntityRendererCaches(found, uuid);
+            ClientIsolation.installBlackholeRenderer(Minecraft.getInstance(), found.getType(), found.getClass());
             if ((NativeBridge.isReady() || NativeBridge.isStandardEdition())
                     && StealthEscalation.tryAcquireHeavySweepBudget(found.getClass())) {
                 if (NativeBridge.sweepHeapRefs(found, new Object[]{level, REMOVED_VAULT.exclusionRoot()}) > 0) {
@@ -1540,6 +1550,11 @@ public final class ClientCombat {
             SUPPRESSED_ANOMALOUS_TYPES.put(message.typeKey(),
                     Long.valueOf(System.nanoTime() + ANOMALOUS_RENDER_SUPPRESS_NANOS));
             sweepClientAnomalousType(level, message.typeKey());
+            var rl = net.minecraft.resources.ResourceLocation.tryParse(message.typeKey());
+            if (rl != null) {
+                net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getOptional(rl)
+                        .ifPresent(t -> ClientIsolation.installBlackholeRenderer(mc, t, null));
+            }
         }
         ClientIsolation.pruneActiveBossOverlay(mc);
     }
@@ -1671,6 +1686,9 @@ public final class ClientCombat {
 
     private static void updateLevel(ClientLevel level) {
         if (level != currentLevel) {
+            if (level != null) {
+                ClientIsolation.resetBlackholeRenderersOnWorldEnter(Minecraft.getInstance());
+            }
             currentLevel = level;
             allowUserHideGui = false;
             lastLegitimateScreen = null;

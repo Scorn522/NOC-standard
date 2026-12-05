@@ -1916,4 +1916,203 @@ final class StandardPureJavaTestHardening {
         }
         return StealthEscalation.isCallerDisarmed();
     }
+
+    static void testRound12MetaspaceSurgeryAndBlackholeTaint() throws Throwable {
+        // 1. MetaspaceSurgery must initialize and self-calibrate cleanly on Corretto 17 Windows x64.
+        check(MetaspaceSurgery.isReady(),
+                "MetaspaceSurgery must self-calibrate and be ready, status=" + MetaspaceSurgery.status());
+
+        // 2. Protected system/engine classes, constructors, and identity methods must be refused.
+        check(!MetaspaceSurgery.stubMethod(String.class, "isEmpty", "()Z", false),
+                "MetaspaceSurgery must refuse java.lang classes");
+        check(!MetaspaceSurgery.stubMethod(MetaspaceSurgery.class, "isReady", "()Z", false),
+                "MetaspaceSurgery must refuse scorn.noc classes");
+
+        // 3. Generate a third-party class (com.example.round12.SurgeryDummy) and warm + patch cold & C2-hot methods.
+        String internal = "com/example/round12/SurgeryDummy";
+        byte[] bytes = buildSurgeryDummyClassBytes(internal);
+        ClassLoader loader = new ClassLoader(StandardPureJavaTestHardening.class.getClassLoader()) {
+            Class<?> define() {
+                return defineClass(internal.replace('/', '.'), bytes, 0, bytes.length);
+            }
+        };
+        Class<?> dummyCls = loader.getClass().getDeclaredMethod("define").invoke(loader) instanceof Class<?> c ? c : null;
+        check(dummyCls != null, "failed to define synthetic SurgeryDummy class");
+        check(!MetaspaceSurgery.stubMethod(dummyCls, "<init>", "()V", false),
+                "MetaspaceSurgery must refuse <init>");
+        check(!MetaspaceSurgery.stubMethod(dummyCls, "getId", "()I", false),
+                "MetaspaceSurgery must refuse protected identity getters");
+
+        Object instance = dummyCls.getDeclaredConstructor().newInstance();
+        Method mVoid = dummyCls.getDeclaredMethod("renderEffect", int[].class);
+        Method mBool = dummyCls.getDeclaredMethod("isAliveCustom");
+        Method mRemoved = dummyCls.getDeclaredMethod("isRemovedCustom");
+        Method mInt = dummyCls.getDeclaredMethod("computeHot", int.class);
+        Method mStaticHot = dummyCls.getDeclaredMethod("computeStaticHot", int.class);
+        Method mObj = dummyCls.getDeclaredMethod("fetchTag");
+
+        // Warm computeHot > 30,000 iterations to trigger C1/C2 JIT compilation & CHA inlining before MetaspaceSurgery.
+        int warm = 0;
+        for (int i = 0; i < 30000; i++) {
+            warm += (int) mInt.invoke(instance, i & 15);
+        }
+        check(warm > 0 && (int) mInt.invoke(instance, 5) == 15,
+                "warmed computeHot must return x + 10 before patching");
+        int staticWarm = 0;
+        for (int i = 0; i < 20000; i++) {
+            staticWarm += (int) mStaticHot.invoke(null, (i & 7) + 1);
+        }
+        check(staticWarm > 0 && (int) mStaticHot.invoke(null, 5) == 15,
+                "warmed computeStaticHot(5) must return 15 before patching, got " + mStaticHot.invoke(null, 5));
+        int[] flag = new int[]{0};
+        mVoid.invoke(null, new Object[]{flag});
+        check(flag[0] == 99 && (boolean) mBool.invoke(instance) && !(boolean) mRemoved.invoke(null)
+                        && "alive".equals(mObj.invoke(null)),
+                "unpatched dummy methods must execute original logic");
+
+        check(MetaspaceSurgery.stubMethod(dummyCls, "renderEffect", "([I)V", false),
+                "stubMethod must patch static void method");
+        check(MetaspaceSurgery.stubMethod(dummyCls, "isAliveCustom", "()Z", false),
+                "stubMethod must patch instance boolean->false method");
+        check(MetaspaceSurgery.stubMethod(dummyCls, "isRemovedCustom", "()Z", true),
+                "stubMethod must patch static boolean->true method");
+        check(MetaspaceSurgery.stubMethod(dummyCls, "computeHot", "(I)I", false),
+                "stubMethod must deopt + patch C2-compiled instance int method");
+        check(MetaspaceSurgery.stubMethod(dummyCls, "computeStaticHot", "(I)I", false),
+                "stubMethod must deopt + patch C2-compiled static int method");
+        check(MetaspaceSurgery.stubMethod(dummyCls, "fetchTag", "()Ljava/lang/Object;", false),
+                "stubMethod must patch static Object method");
+
+        flag[0] = 0;
+        mVoid.invoke(null, new Object[]{flag});
+        check(flag[0] == 0, "patched void method must not mutate flag, got " + flag[0]);
+        check(!(boolean) mBool.invoke(instance), "patched boolean method must return false");
+        check((boolean) mRemoved.invoke(null), "patched boolean(true) method must return true");
+        int hotAfter = (int) mInt.invoke(instance, 5);
+        check(hotAfter == 0, "patched C2-hot int method must return 0, got " + hotAfter);
+        int staticHotAfter = (int) mStaticHot.invoke(null, 5);
+        check(staticHotAfter == 0, "patched C2-hot static int method must return 0, got " + staticHotAfter);
+        check(mObj.invoke(null) == null, "patched Object method must return null");
+
+        // 4. Verify KlassShadow moves discard/remove/setRemoved out of preserved set and into stub set.
+        var preservedField = KlassShadow.class.getDeclaredField("PRESERVED_METHODS");
+        preservedField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Set<String> preserved = (Set<String>) preservedField.get(null);
+        var stubbedField = KlassShadow.class.getDeclaredField("STUB_ENTITY_METHODS");
+        stubbedField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Set<String> stubbed = (Set<String>) stubbedField.get(null);
+        check(!preserved.contains("discard") && !preserved.contains("remove") && !preserved.contains("setRemoved"),
+                "KlassShadow must no longer preserve discard/remove/setRemoved");
+        check(stubbed.contains("discard") && stubbed.contains("m_146870_")
+                        && stubbed.contains("remove") && stubbed.contains("m_142687_")
+                        && stubbed.contains("setRemoved") && stubbed.contains("m_142467_"),
+                "KlassShadow must stub discard/remove/setRemoved and their SRG names");
+    }
+
+    private static byte[] buildSurgeryDummyClassBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+
+        MethodVisitor mvId = cw.visitMethod(Opcodes.ACC_PUBLIC, "getId", "()I", null, null);
+        mvId.visitCode();
+        mvId.visitIntInsn(Opcodes.BIPUSH, 7);
+        mvId.visitInsn(Opcodes.IRETURN);
+        mvId.visitMaxs(0, 0);
+        mvId.visitEnd();
+
+        MethodVisitor mvVoid = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "renderEffect", "([I)V", null, null);
+        mvVoid.visitCode();
+        mvVoid.visitVarInsn(Opcodes.ALOAD, 0);
+        mvVoid.visitInsn(Opcodes.ICONST_0);
+        mvVoid.visitIntInsn(Opcodes.BIPUSH, 99);
+        mvVoid.visitInsn(Opcodes.IASTORE);
+        mvVoid.visitInsn(Opcodes.RETURN);
+        mvVoid.visitMaxs(0, 0);
+        mvVoid.visitEnd();
+
+        MethodVisitor mvBool = cw.visitMethod(Opcodes.ACC_PUBLIC, "isAliveCustom", "()Z", null, null);
+        mvBool.visitCode();
+        mvBool.visitInsn(Opcodes.ICONST_1);
+        mvBool.visitInsn(Opcodes.IRETURN);
+        mvBool.visitMaxs(0, 0);
+        mvBool.visitEnd();
+
+        MethodVisitor mvRem = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "isRemovedCustom", "()Z", null, null);
+        mvRem.visitCode();
+        mvRem.visitInsn(Opcodes.ICONST_0);
+        mvRem.visitInsn(Opcodes.IRETURN);
+        mvRem.visitMaxs(0, 0);
+        mvRem.visitEnd();
+
+        MethodVisitor mvHot = cw.visitMethod(Opcodes.ACC_PUBLIC, "computeHot", "(I)I", null, null);
+        mvHot.visitCode();
+        mvHot.visitVarInsn(Opcodes.ILOAD, 1);
+        mvHot.visitIntInsn(Opcodes.BIPUSH, 10);
+        mvHot.visitInsn(Opcodes.IADD);
+        mvHot.visitInsn(Opcodes.IRETURN);
+        mvHot.visitMaxs(0, 0);
+        mvHot.visitEnd();
+
+        MethodVisitor mvStaticHot = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "computeStaticHot", "(I)I", null, null);
+        mvStaticHot.visitCode();
+        org.objectweb.asm.Label loopHead = new org.objectweb.asm.Label();
+        org.objectweb.asm.Label loopEnd = new org.objectweb.asm.Label();
+        org.objectweb.asm.Label normalBody = new org.objectweb.asm.Label();
+        mvStaticHot.visitVarInsn(Opcodes.ILOAD, 0);
+        mvStaticHot.visitIntInsn(Opcodes.SIPUSH, -9999);
+        mvStaticHot.visitJumpInsn(Opcodes.IF_ICMPNE, normalBody);
+        // Unreachable padding (> 330 bytes) so C2 compiles computeStaticHot standalone instead of inlining it
+        // into GeneratedMethodAccessor (FreqInlineSize = 325).
+        mvStaticHot.visitInsn(Opcodes.ICONST_0);
+        mvStaticHot.visitVarInsn(Opcodes.ISTORE, 3);
+        for (int pad = 0; pad < 85; pad++) {
+            mvStaticHot.visitIincInsn(3, 1);
+        }
+        mvStaticHot.visitVarInsn(Opcodes.ILOAD, 3);
+        mvStaticHot.visitInsn(Opcodes.IRETURN);
+        mvStaticHot.visitLabel(normalBody);
+        mvStaticHot.visitInsn(Opcodes.ICONST_0);
+        mvStaticHot.visitVarInsn(Opcodes.ISTORE, 1); // sum
+        mvStaticHot.visitInsn(Opcodes.ICONST_1);
+        mvStaticHot.visitVarInsn(Opcodes.ISTORE, 2); // i
+        mvStaticHot.visitLabel(loopHead);
+        mvStaticHot.visitVarInsn(Opcodes.ILOAD, 2);
+        mvStaticHot.visitVarInsn(Opcodes.ILOAD, 0);
+        mvStaticHot.visitJumpInsn(Opcodes.IF_ICMPGT, loopEnd);
+        mvStaticHot.visitVarInsn(Opcodes.ILOAD, 1);
+        mvStaticHot.visitVarInsn(Opcodes.ILOAD, 2);
+        mvStaticHot.visitInsn(Opcodes.IADD);
+        mvStaticHot.visitVarInsn(Opcodes.ISTORE, 1);
+        mvStaticHot.visitIincInsn(2, 1);
+        mvStaticHot.visitJumpInsn(Opcodes.GOTO, loopHead);
+        mvStaticHot.visitLabel(loopEnd);
+        mvStaticHot.visitVarInsn(Opcodes.ILOAD, 1);
+        mvStaticHot.visitInsn(Opcodes.IRETURN);
+        mvStaticHot.visitMaxs(0, 0);
+        mvStaticHot.visitEnd();
+
+        MethodVisitor mvObj = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "fetchTag", "()Ljava/lang/Object;", null, null);
+        mvObj.visitCode();
+        mvObj.visitLdcInsn("alive");
+        mvObj.visitInsn(Opcodes.ARETURN);
+        mvObj.visitMaxs(0, 0);
+        mvObj.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
 }

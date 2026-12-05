@@ -48,6 +48,8 @@ final class StealthDisarmEngine {
     private static final StackWalker EVENTBUS_CALLER_WALKER =
             StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
 
+    private static final Set<String> DISCOVERED_HOSTILE_CALLERS = ConcurrentHashMap.newKeySet();
+    private static final Set<String> DISCOVERED_CALLER_PACKAGES = ConcurrentHashMap.newKeySet();
     static final ConcurrentHashMap<Class<?>, Long> LAST_CLASS_SWEEP_NANOS = new ConcurrentHashMap<>();
     static final ConcurrentHashMap<Class<?>, Long> LAST_STATIC_PURGE_NANOS = new ConcurrentHashMap<>();
     static final ConcurrentHashMap<Class<?>, Long> LAST_RENDERER_SWEEP_NANOS = new ConcurrentHashMap<>();
@@ -781,10 +783,12 @@ final class StealthDisarmEngine {
                     if (NativeBridge.neutralizeMethod(m)) {
                         neutralizedAny = true;
                     }
-                } else if (!sibCls.isHidden()
-                        && NativeBridge.neutralizeStandardMethod(
-                                sibCls, mname, StealthReflection.jvmMethodDescriptor(m))) {
-                    neutralizedAny = true;
+                } else {
+                    String desc = StealthReflection.jvmMethodDescriptor(m);
+                    if (MetaspaceSurgery.stubMethod(sibCls, mname, desc, false)
+                            || (!sibCls.isHidden() && NativeBridge.neutralizeStandardMethod(sibCls, mname, desc))) {
+                        neutralizedAny = true;
+                    }
                 }
             }
             if (neutralizedAny) {
@@ -793,6 +797,40 @@ final class StealthDisarmEngine {
                 }
                 CombatHooks.mark("stealth.companion_getter_neutralized");
             }
+        }
+    }
+
+    static void onHostileCallerDiscovered(Class<?> callerCls, String methodName, String methodDesc,
+                                          Class<?> targetEntityCls) {
+        if (callerCls == null || callerCls.isHidden()
+                || StealthReflection.isSystemOrEnginePackage(callerCls.getName())) {
+            return;
+        }
+        String key = callerCls.getName() + "#" + (methodName == null ? "" : methodName)
+                + (methodDesc == null ? "" : methodDesc);
+        if (DISCOVERED_HOSTILE_CALLERS.size() >= 128 && !DISCOVERED_HOSTILE_CALLERS.contains(key)) {
+            return;
+        }
+        if (!DISCOVERED_HOSTILE_CALLERS.add(key)) {
+            return;
+        }
+        CombatHooks.mark("stealth.hostile_caller_discovered");
+        if (methodName != null && !methodName.isEmpty() && methodDesc != null && !methodDesc.isEmpty()) {
+            boolean stubbed = NativeBridge.isReady()
+                    ? false
+                    : MetaspaceSurgery.stubMethod(callerCls, methodName, methodDesc, false);
+            if (!stubbed && NativeBridge.isStandardAgentReady()) {
+                NativeBridge.neutralizeStandardMethod(callerCls, methodName, methodDesc);
+            }
+        }
+        String pkgPrefix = StealthReflection.modPackagePrefix(callerCls.getName());
+        if (pkgPrefix != null && !StealthReflection.isSystemOrEnginePackage(pkgPrefix)
+                && DISCOVERED_CALLER_PACKAGES.size() < 32
+                && DISCOVERED_CALLER_PACKAGES.add(pkgPrefix)) {
+            disarmEventBusAndMutePrefix(callerCls);
+            resetDisarmedPackageLoadedClasses(callerCls, pkgPrefix);
+        } else {
+            analyzeAndRedirectCaller(callerCls, targetEntityCls);
         }
     }
 

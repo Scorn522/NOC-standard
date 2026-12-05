@@ -1,0 +1,722 @@
+package scorn.noc;
+
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import sun.misc.Unsafe;
+
+/**
+ * Pure-Java HotSpot JDK 17 x64 Metaspace ConstMethod, Method, and CompiledMethod patcher.
+ * Uses jvm.dll VMStructs exports and self-calibrates on an internal sentinel class
+ * before mutating any non-system third-party target methods, completely bypassing JVMTI.
+ */
+final class MetaspaceSurgery {
+    private static final Unsafe UNSAFE = resolveUnsafe();
+    private static final Object INIT_LOCK = new Object();
+    private static final Set<String> STUBBED_KEYS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Set<Class<?>> NEUTRALIZED_ENTITY_CLASSES =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Set<Class<?>> CHA_DEOPTED_CLASSES =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Set<String> SAFE_SKIP_NAMES = Set.of(
+            "<init>", "<clinit>",
+            "equals", "hashCode", "toString", "clone", "finalize",
+            "getId", "m_19879_", "getUUID", "m_20148_", "getStringUUID", "m_20149_",
+            "level", "m_9236_", "getLevel", "getType", "m_6095_",
+            "getRemovalReason", "m_146911_",
+            "position", "m_20182_", "blockPosition", "m_20183_",
+            "getName", "m_7755_", "getDisplayName", "m_5446_",
+            "getEntityData", "m_20088_"
+    );
+
+    private static volatile boolean initialized;
+    private static volatile boolean ready;
+    private static volatile String initStatus = "uninitialized";
+
+    private static long javaLangClassKlassOffset = -1L;
+    private static long offInstanceKlassMethods = -1L;
+    private static long offMethodConstMethod = -1L;
+    private static long offMethodCode = -1L;
+    private static long offMethodFromCompiled = -1L;
+    private static long offMethodFromInterpreted = -1L;
+    private static long offMethodI2iEntry = -1L;
+    private static long offMethodAccessFlags = -1L;
+    private static long offConstMethodConstants = -1L;
+    private static long offConstMethodCodeSize = -1L;
+    private static long offConstMethodNameIndex = -1L;
+    private static long offConstMethodSigIndex = -1L;
+    private static long offSymbolLength = -1L;
+    private static long offSymbolBody = -1L;
+    private static long offCompiledVerifiedEntry = -1L;
+    private static long sizeofConstMethod = -1L;
+    private static long sizeofConstantPool = -1L;
+    private static long arrayMethodDataOffset = 8L;
+
+    private MetaspaceSurgery() {}
+
+    private static Unsafe resolveUnsafe() {
+        try {
+            var f = Unsafe.class.getDeclaredField("theUnsafe");
+            f.setAccessible(true);
+            return (Unsafe) f.get(null);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Self-test target used once at init to validate VMStructs offsets and JIT deoptimization. */
+    private static final class SentinelTarget {
+        static void sentinelVoid(int[] flag) {
+            flag[0] = 42;
+        }
+
+        static boolean sentinelBool() {
+            return true;
+        }
+
+        static int sentinelInt() {
+            return 12345;
+        }
+
+        static Object sentinelObj() {
+            return "alive";
+        }
+
+        int sentinelHot(int x) {
+            return x + 7;
+        }
+    }
+
+    static boolean isReady() {
+        ensureInitialized();
+        return ready;
+    }
+
+    static String status() {
+        return initStatus;
+    }
+
+    static boolean ensureInitialized() {
+        if (initialized) {
+            return ready;
+        }
+        synchronized (INIT_LOCK) {
+            if (initialized) {
+                return ready;
+            }
+            try {
+                ready = initializeAndCalibrate();
+            } catch (Throwable failure) {
+                ready = false;
+                initStatus = "error:" + failure.getClass().getSimpleName();
+                NocturneMod.LOGGER.debug("MetaspaceSurgery init failed cleanly", failure);
+            } finally {
+                initialized = true;
+            }
+            return ready;
+        }
+    }
+
+    private static boolean initializeAndCalibrate() {
+        if (UNSAFE == null || !StandardNativeShield.isWindows64() || StealthReflection.ZGC_ACTIVE) {
+            initStatus = "unsupported_env";
+            return false;
+        }
+        long pStructs = readExportGlobalPtr("gHotSpotVMStructs");
+        long pTypes = readExportGlobalPtr("gHotSpotVMTypes");
+        if (pStructs == 0L || pTypes == 0L) {
+            initStatus = "missing_vmstructs_exports";
+            return false;
+        }
+        int sTypeNameOff = readExportSmallInt("gHotSpotVMStructEntryTypeNameOffset");
+        int sFieldNameOff = readExportSmallInt("gHotSpotVMStructEntryFieldNameOffset");
+        int sIsStaticOff = readExportSmallInt("gHotSpotVMStructEntryIsStaticOffset");
+        int sOffsetOff = readExportSmallInt("gHotSpotVMStructEntryOffsetOffset");
+        int sAddrOff = readExportSmallInt("gHotSpotVMStructEntryAddressOffset");
+        int sStride = readExportSmallInt("gHotSpotVMStructEntryArrayStride");
+        int tTypeNameOff = readExportSmallInt("gHotSpotVMTypeEntryTypeNameOffset");
+        int tSizeOff = readExportSmallInt("gHotSpotVMTypeEntrySizeOffset");
+        int tStride = readExportSmallInt("gHotSpotVMTypeEntryArrayStride");
+        if (sTypeNameOff < 0 || sFieldNameOff < 0 || sIsStaticOff < 0 || sOffsetOff < 0
+                || sAddrOff < 0 || sStride <= 0 || tTypeNameOff < 0 || tSizeOff < 0 || tStride <= 0) {
+            initStatus = "invalid_vmstructs_layout";
+            return false;
+        }
+
+        long nmethodVerifiedEntry = -1L;
+        for (int i = 0; i < 16384; i++) {
+            long entry = pStructs + (long) i * sStride;
+            if (!StandardNativeShield.isMemoryAccessible(entry, sStride, false)) {
+                break;
+            }
+            long fieldNamePtr = UNSAFE.getLong(entry + sFieldNameOff);
+            if (fieldNamePtr == 0L) {
+                break;
+            }
+            long typeNamePtr = UNSAFE.getLong(entry + sTypeNameOff);
+            String typeName = readCString(typeNamePtr);
+            String fieldName = readCString(fieldNamePtr);
+            if (typeName == null || fieldName == null) {
+                continue;
+            }
+            boolean isStatic = UNSAFE.getInt(entry + sIsStaticOff) != 0;
+            long val = isStatic ? UNSAFE.getLong(entry + sAddrOff) : UNSAFE.getLong(entry + sOffsetOff);
+            if ("java_lang_Class".equals(typeName) && "_klass_offset".equals(fieldName) && isStatic) {
+                if (val != 0L && StandardNativeShield.isMemoryAccessible(val, 4L, false)) {
+                    javaLangClassKlassOffset = UNSAFE.getInt(val);
+                }
+            } else if (!isStatic) {
+                switch (typeName) {
+                    case "InstanceKlass" -> {
+                        if ("_methods".equals(fieldName)) offInstanceKlassMethods = val;
+                    }
+                    case "Method" -> {
+                        switch (fieldName) {
+                            case "_constMethod" -> offMethodConstMethod = val;
+                            case "_code" -> offMethodCode = val;
+                            case "_from_compiled_entry" -> offMethodFromCompiled = val;
+                            case "_from_interpreted_entry" -> offMethodFromInterpreted = val;
+                            case "_i2i_entry" -> offMethodI2iEntry = val;
+                            case "_access_flags" -> offMethodAccessFlags = val;
+                            default -> {}
+                        }
+                    }
+                    case "ConstMethod" -> {
+                        switch (fieldName) {
+                            case "_constants" -> offConstMethodConstants = val;
+                            case "_code_size" -> offConstMethodCodeSize = val;
+                            case "_name_index" -> offConstMethodNameIndex = val;
+                            case "_signature_index" -> offConstMethodSigIndex = val;
+                            default -> {}
+                        }
+                    }
+                    case "Symbol" -> {
+                        if ("_length".equals(fieldName)) {
+                            offSymbolLength = val;
+                        } else if ("_body".equals(fieldName)) {
+                            offSymbolBody = val;
+                        }
+                    }
+                    case "CompiledMethod" -> {
+                        if ("_verified_entry_point".equals(fieldName)) {
+                            offCompiledVerifiedEntry = val;
+                        }
+                    }
+                    case "nmethod" -> {
+                        if ("_verified_entry_point".equals(fieldName)) {
+                            nmethodVerifiedEntry = val;
+                        }
+                    }
+                    default -> {}
+                }
+            }
+        }
+        if (offCompiledVerifiedEntry < 0L) {
+            offCompiledVerifiedEntry = nmethodVerifiedEntry;
+        }
+
+        for (int i = 0; i < 8192; i++) {
+            long entry = pTypes + (long) i * tStride;
+            if (!StandardNativeShield.isMemoryAccessible(entry, tStride, false)) {
+                break;
+            }
+            long typeNamePtr = UNSAFE.getLong(entry + tTypeNameOff);
+            if (typeNamePtr == 0L) {
+                break;
+            }
+            String typeName = readCString(typeNamePtr);
+            if (typeName == null) {
+                continue;
+            }
+            long sz = UNSAFE.getLong(entry + tSizeOff);
+            if ("ConstMethod".equals(typeName)) {
+                sizeofConstMethod = sz;
+            } else if ("ConstantPool".equals(typeName)) {
+                sizeofConstantPool = sz;
+            }
+        }
+
+        if (javaLangClassKlassOffset <= 0L || offInstanceKlassMethods < 0L
+                || offMethodConstMethod < 0L || offMethodCode < 0L
+                || offMethodFromCompiled < 0L || offMethodFromInterpreted < 0L || offMethodI2iEntry < 0L
+                || offConstMethodConstants < 0L || offConstMethodCodeSize < 0L
+                || offConstMethodNameIndex < 0L || offConstMethodSigIndex < 0L
+                || offSymbolLength < 0L || offSymbolBody < 0L
+                || sizeofConstMethod <= 0L || sizeofConstantPool <= 0L) {
+            initStatus = "incomplete_vmstructs_offsets";
+            return false;
+        }
+
+        if (!calibrateOnSentinel()) {
+            initStatus = "sentinel_calibration_failed";
+            return false;
+        }
+        initStatus = "ready";
+        return true;
+    }
+
+    private static long readExportGlobalPtr(String exportName) {
+        long addr = StandardNativeShield.resolveJvmExport(exportName);
+        if (addr == 0L || !StandardNativeShield.isMemoryAccessible(addr, 8L, false)) {
+            return 0L;
+        }
+        long val = UNSAFE.getLong(addr);
+        return StandardNativeShield.isMemoryAccessible(val, 8L, false) ? val : 0L;
+    }
+
+    private static int readExportSmallInt(String exportName) {
+        long addr = StandardNativeShield.resolveJvmExport(exportName);
+        if (addr == 0L || !StandardNativeShield.isMemoryAccessible(addr, 8L, false)) {
+            return -1;
+        }
+        long raw = UNSAFE.getLong(addr);
+        if (raw >= 0L && raw <= 512L) {
+            return (int) raw;
+        }
+        int raw32 = UNSAFE.getInt(addr);
+        return (raw32 >= 0 && raw32 <= 512) ? raw32 : -1;
+    }
+
+    private static String readCString(long ptr) {
+        if (ptr == 0L || !StandardNativeShield.isMemoryAccessible(ptr, 1L, false)) {
+            return null;
+        }
+        byte[] buf = new byte[128];
+        int len = 0;
+        for (int i = 0; i < 256; i++) {
+            if ((i & 63) == 0 && !StandardNativeShield.isMemoryAccessible(ptr + i, 1L, false)) {
+                return null;
+            }
+            byte b = UNSAFE.getByte(ptr + i);
+            if (b == 0) {
+                return new String(buf, 0, len, StandardCharsets.UTF_8);
+            }
+            if (len == buf.length) {
+                buf = java.util.Arrays.copyOf(buf, buf.length * 2);
+            }
+            buf[len++] = b;
+        }
+        return null;
+    }
+
+    private static String readSymbolUtf8(long symbolPtr) {
+        if (symbolPtr == 0L || !StandardNativeShield.isMemoryAccessible(symbolPtr, offSymbolBody + 1L, false)) {
+            return null;
+        }
+        int len = UNSAFE.getShort(symbolPtr + offSymbolLength) & 0xFFFF;
+        if (len <= 0 || len > 4096) {
+            return len == 0 ? "" : null;
+        }
+        long bodyAddr = symbolPtr + offSymbolBody;
+        if (!StandardNativeShield.isMemoryAccessible(bodyAddr, len, false)) {
+            return null;
+        }
+        byte[] bytes = new byte[len];
+        for (int i = 0; i < len; i++) {
+            bytes[i] = UNSAFE.getByte(bodyAddr + i);
+        }
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    private static long resolveInstanceKlass(Class<?> cls) {
+        if (cls == null || javaLangClassKlassOffset <= 0L) {
+            return 0L;
+        }
+        long ik = UNSAFE.getLong(cls, javaLangClassKlassOffset);
+        return StandardNativeShield.isMemoryAccessible(ik, offInstanceKlassMethods + 8L, false) ? ik : 0L;
+    }
+
+    private static long findMethodPtr(Class<?> cls, String methodName, String methodDescriptor) {
+        long ik = resolveInstanceKlass(cls);
+        if (ik == 0L) {
+            return 0L;
+        }
+        long methodsArray = UNSAFE.getLong(ik + offInstanceKlassMethods);
+        if (methodsArray == 0L || !StandardNativeShield.isMemoryAccessible(methodsArray, 16L, false)) {
+            return 0L;
+        }
+        int count = UNSAFE.getInt(methodsArray);
+        if (count <= 0 || count > 16384) {
+            return 0L;
+        }
+        long dataBase = methodsArray + arrayMethodDataOffset;
+        if (!StandardNativeShield.isMemoryAccessible(dataBase, (long) count * 8L, false)) {
+            return 0L;
+        }
+        for (int i = 0; i < count; i++) {
+            long methodPtr = UNSAFE.getLong(dataBase + (long) i * 8L);
+            if (methodPtr == 0L || !StandardNativeShield.isMemoryAccessible(methodPtr, offMethodI2iEntry + 8L, false)) {
+                continue;
+            }
+            long cm = UNSAFE.getLong(methodPtr + offMethodConstMethod);
+            if (cm == 0L || !StandardNativeShield.isMemoryAccessible(cm, sizeofConstMethod, false)) {
+                continue;
+            }
+            long cp = UNSAFE.getLong(cm + offConstMethodConstants);
+            if (cp == 0L || !StandardNativeShield.isMemoryAccessible(cp, sizeofConstantPool, false)) {
+                continue;
+            }
+            int nameIdx = UNSAFE.getShort(cm + offConstMethodNameIndex) & 0xFFFF;
+            int sigIdx = UNSAFE.getShort(cm + offConstMethodSigIndex) & 0xFFFF;
+            if (nameIdx <= 0 || sigIdx <= 0) {
+                continue;
+            }
+            long nameSlotAddr = cp + sizeofConstantPool + (long) nameIdx * 8L;
+            long sigSlotAddr = cp + sizeofConstantPool + (long) sigIdx * 8L;
+            if (!StandardNativeShield.isMemoryAccessible(nameSlotAddr, 8L, false)
+                    || !StandardNativeShield.isMemoryAccessible(sigSlotAddr, 8L, false)) {
+                continue;
+            }
+            long nameSym = UNSAFE.getLong(nameSlotAddr) & ~1L;
+            long sigSym = UNSAFE.getLong(sigSlotAddr) & ~1L;
+            String mName = readSymbolUtf8(nameSym);
+            if (!methodName.equals(mName)) {
+                continue;
+            }
+            if (methodDescriptor == null || methodDescriptor.equals(readSymbolUtf8(sigSym))) {
+                return methodPtr;
+            }
+        }
+        return 0L;
+    }
+
+    private static boolean calibrateOnSentinel() {
+        // Verify arrayMethodDataOffset (8 vs 4) on SentinelTarget before writing anything.
+        long testMethod = findMethodPtr(SentinelTarget.class, "sentinelInt", "()I");
+        if (testMethod == 0L) {
+            arrayMethodDataOffset = 4L;
+            testMethod = findMethodPtr(SentinelTarget.class, "sentinelInt", "()I");
+            if (testMethod == 0L) {
+                arrayMethodDataOffset = 8L;
+                return false;
+            }
+        }
+        SentinelTarget hotInstance = new SentinelTarget();
+        int warmAcc = 0;
+        for (int i = 0; i < 25000; i++) {
+            warmAcc += hotInstance.sentinelHot(i & 31);
+        }
+        if (warmAcc == 0) {
+            return false;
+        }
+        int[] flag = new int[]{0};
+        SentinelTarget.sentinelVoid(flag);
+        if (flag[0] != 42 || !SentinelTarget.sentinelBool() || SentinelTarget.sentinelInt() != 12345
+                || !"alive".equals(SentinelTarget.sentinelObj()) || hotInstance.sentinelHot(5) != 12) {
+            return false;
+        }
+        if (!patchMethodInternal(SentinelTarget.class, "sentinelVoid", "([I)V", false, true)
+                || !patchMethodInternal(SentinelTarget.class, "sentinelBool", "()Z", false, true)
+                || !patchMethodInternal(SentinelTarget.class, "sentinelInt", "()I", false, true)
+                || !patchMethodInternal(SentinelTarget.class, "sentinelObj", "()Ljava/lang/Object;", false, true)
+                || !patchMethodInternal(SentinelTarget.class, "sentinelHot", "(I)I", false, true)) {
+            return false;
+        }
+        flag[0] = 0;
+        SentinelTarget.sentinelVoid(flag);
+        return flag[0] == 0
+                && !SentinelTarget.sentinelBool()
+                && SentinelTarget.sentinelInt() == 0
+                && SentinelTarget.sentinelObj() == null
+                && hotInstance.sentinelHot(5) == 0;
+    }
+
+    static boolean stubMethod(Class<?> cls, String name, String descriptor, boolean returnTrue) {
+        if (!ensureInitialized() || cls == null || name == null || name.isEmpty()) {
+            return false;
+        }
+        if (cls.isPrimitive() || cls.isArray() || cls.isInterface()
+                || StealthReflection.isSystemOrEnginePackage(cls.getName())
+                || SAFE_SKIP_NAMES.contains(name)) {
+            return false;
+        }
+        String key = cls.getName() + "#" + name + (descriptor == null ? "" : descriptor) + "#" + returnTrue;
+        if (STUBBED_KEYS.contains(key)) {
+            return true;
+        }
+        boolean patched = patchMethodInternal(cls, name, descriptor, returnTrue, false);
+        if (patched && STUBBED_KEYS.size() < 4096) {
+            STUBBED_KEYS.add(key);
+            CombatHooks.mark("standard.metaspace_method_stubbed");
+        }
+        return patched;
+    }
+
+    static int neutralizeEntityClass(Class<?> entityCls) {
+        if (!ensureInitialized() || entityCls == null
+                || StealthReflection.isTrustedVanillaClass(entityCls)
+                || StealthReflection.isSystemOrEnginePackage(entityCls.getName())) {
+            return 0;
+        }
+        if (!NEUTRALIZED_ENTITY_CLASSES.add(entityCls)) {
+            return 0;
+        }
+        int total = 0;
+        for (Class<?> cur = entityCls;
+             cur != null && cur != Object.class
+                     && !StealthReflection.isTrustedVanillaClass(cur)
+                     && !StealthReflection.isSystemOrEnginePackage(cur.getName());
+             cur = cur.getSuperclass()) {
+            for (Method m : StealthReflection.declaredMethodsRaw(cur)) {
+                int mod = m.getModifiers();
+                if (Modifier.isAbstract(mod) || Modifier.isNative(mod)) {
+                    continue;
+                }
+                String n = m.getName();
+                if (SAFE_SKIP_NAMES.contains(n)) {
+                    continue;
+                }
+                boolean returnTrue = "isRemoved".equals(n) || "m_213877_".equals(n)
+                        || "isDeadOrDying".equals(n) || "m_21224_".equals(n);
+                boolean targetMethod = returnTrue
+                        || "tick".equals(n) || "m_8119_".equals(n)
+                        || "baseTick".equals(n) || "m_6075_".equals(n)
+                        || "aiStep".equals(n) || "m_8107_".equals(n)
+                        || "customServerAiStep".equals(n) || "m_8024_".equals(n)
+                        || "discard".equals(n) || "m_146870_".equals(n)
+                        || "remove".equals(n) || "m_142687_".equals(n)
+                        || "setRemoved".equals(n) || "m_142467_".equals(n)
+                        || "kill".equals(n) || "m_6074_".equals(n)
+                        || "hurt".equals(n) || "m_6469_".equals(n)
+                        || "isAlive".equals(n) || "m_6084_".equals(n)
+                        || "getHealth".equals(n) || "m_21223_".equals(n)
+                        || "setHealth".equals(n) || "m_21153_".equals(n)
+                        || "heal".equals(n) || "m_5634_".equals(n)
+                        || "isInvulnerable".equals(n) || "isInvulnerableTo".equals(n) || "m_6673_".equals(n)
+                        || "onRemovedFromWorld".equals(n);
+                if (!targetMethod) {
+                    continue;
+                }
+                String desc = StealthReflection.jvmMethodDescriptor(m);
+                if (stubMethod(cur, n, desc, returnTrue)) {
+                    total++;
+                }
+            }
+        }
+        return total;
+    }
+
+    private static boolean patchMethodInternal(Class<?> cls, String methodName, String methodDescriptor,
+            boolean returnTrue, boolean selfCalibration) {
+        if (!selfCalibration && cls == SentinelTarget.class) {
+            return false;
+        }
+        long methodPtr = findMethodPtr(cls, methodName, methodDescriptor);
+        if (methodPtr == 0L) {
+            return false;
+        }
+        long cm = UNSAFE.getLong(methodPtr + offMethodConstMethod);
+        if (cm == 0L || !StandardNativeShield.isMemoryAccessible(cm, sizeofConstMethod, false)) {
+            return false;
+        }
+        String resolvedDesc = methodDescriptor;
+        if (resolvedDesc == null) {
+            long cp = UNSAFE.getLong(cm + offConstMethodConstants);
+            int sigIdx = UNSAFE.getShort(cm + offConstMethodSigIndex) & 0xFFFF;
+            long sigSym = UNSAFE.getLong(cp + sizeofConstantPool + (long) sigIdx * 8L) & ~1L;
+            resolvedDesc = readSymbolUtf8(sigSym);
+            if (resolvedDesc == null) {
+                return false;
+            }
+        }
+        char retKind = returnTypeKind(resolvedDesc);
+        byte[] bytecodePatch = bytecodeStubFor(retKind, returnTrue);
+        if (bytecodePatch == null) {
+            return false;
+        }
+        int codeSize = UNSAFE.getShort(cm + offConstMethodCodeSize) & 0xFFFF;
+        if (codeSize < bytecodePatch.length) {
+            return false;
+        }
+        long codeAddr = cm + sizeofConstMethod;
+        if (!StandardNativeShield.isMemoryAccessible(codeAddr, bytecodePatch.length, true)) {
+            return false;
+        }
+        for (int i = 0; i < bytecodePatch.length; i++) {
+            UNSAFE.putByte(codeAddr + i, bytecodePatch[i]);
+        }
+
+        // Neutralize existing JIT CompiledMethod/nmethod and re-bind _from_compiled_entry via valid c2i adapter.
+        long oldCode = UNSAFE.getLong(methodPtr + offMethodCode);
+        if (oldCode != 0L) {
+            if (offCompiledVerifiedEntry >= 0L
+                    && StandardNativeShield.isMemoryAccessible(oldCode, offCompiledVerifiedEntry + 8L, false)) {
+                long vep = UNSAFE.getLong(oldCode + offCompiledVerifiedEntry);
+                byte[] nativeStub = x64StubFor(retKind, returnTrue);
+                if (vep != 0L && nativeStub != null && StandardNativeShield.patchExecutableCodeBytes(vep, nativeStub)) {
+                    CombatHooks.mark("standard.metaspace_jit_vep_patched");
+                }
+            }
+            long i2i = UNSAFE.getLong(methodPtr + offMethodI2iEntry);
+            long stubC2i = resolveCompatibleC2iEntry(cls, methodPtr, resolvedDesc);
+            UNSAFE.putLong(methodPtr + offMethodCode, 0L);
+            if (stubC2i != 0L) {
+                UNSAFE.putLong(methodPtr + offMethodFromCompiled, stubC2i);
+            }
+            if (i2i != 0L) {
+                UNSAFE.putLong(methodPtr + offMethodFromInterpreted, i2i);
+            }
+        }
+        boolean isStatic = offMethodAccessFlags >= 0L
+                && (UNSAFE.getInt(methodPtr + offMethodAccessFlags) & Modifier.STATIC) != 0;
+        triggerChaDeoptIfEligible(cls, isStatic, selfCalibration);
+        return true;
+    }
+
+    private static void triggerChaDeoptIfEligible(Class<?> cls, boolean isStatic, boolean selfCalibration) {
+        if (selfCalibration || isStatic || cls == null || cls.isHidden() || Modifier.isFinal(cls.getModifiers())) {
+            return;
+        }
+        if (CHA_DEOPTED_CLASSES.size() >= 256 || !CHA_DEOPTED_CLASSES.add(cls)) {
+            return;
+        }
+        if (KlassShadow.getOrBuildShell(cls) != null) {
+            CombatHooks.mark("standard.metaspace_cha_deopt");
+        }
+    }
+
+    private static long resolveCompatibleC2iEntry(Class<?> cls, long targetMethodPtr, String desc) {
+        try {
+            boolean isStatic = offMethodAccessFlags >= 0L
+                    && (UNSAFE.getInt(targetMethodPtr + offMethodAccessFlags) & Modifier.STATIC) != 0;
+            Class<?>[] declaredParams = parseParamTypes(desc, cls.getClassLoader());
+            Class<?> retType = parseReturnType(desc, cls.getClassLoader());
+            if (declaredParams == null || retType == null) {
+                return 0L;
+            }
+            Class<?>[] effectiveParams;
+            if (isStatic) {
+                effectiveParams = declaredParams;
+            } else {
+                effectiveParams = new Class<?>[declaredParams.length + 1];
+                effectiveParams[0] = Object.class;
+                System.arraycopy(declaredParams, 0, effectiveParams, 1, declaredParams.length);
+            }
+            Method stubMethod = KlassShadow.buildExactNoopStubMethod(MetaspaceSurgery.class, effectiveParams, retType);
+            if (stubMethod == null) {
+                return 0L;
+            }
+            long stubMethodPtr = findMethodPtr(
+                    stubMethod.getDeclaringClass(),
+                    stubMethod.getName(),
+                    StealthReflection.jvmMethodDescriptor(stubMethod));
+            if (stubMethodPtr == 0L) {
+                return 0L;
+            }
+            return UNSAFE.getLong(stubMethodPtr + offMethodFromCompiled);
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
+    private static char returnTypeKind(String desc) {
+        int close = desc == null ? -1 : desc.indexOf(')');
+        if (close < 0 || close + 1 >= desc.length()) {
+            return '?';
+        }
+        return desc.charAt(close + 1);
+    }
+
+    private static byte[] bytecodeStubFor(char retKind, boolean returnTrue) {
+        return switch (retKind) {
+            case 'V' -> new byte[]{(byte) 0xB1}; // RETURN
+            case 'Z', 'B', 'C', 'S', 'I' -> new byte[]{returnTrue ? (byte) 0x04 : (byte) 0x03, (byte) 0xAC};
+            case 'J' -> new byte[]{(byte) 0x09, (byte) 0xAD}; // LCONST_0; LRETURN
+            case 'F' -> new byte[]{(byte) 0x0B, (byte) 0xAE}; // FCONST_0; FRETURN
+            case 'D' -> new byte[]{(byte) 0x0E, (byte) 0xAF}; // DCONST_0; DRETURN
+            case 'L', '[' -> new byte[]{(byte) 0x01, (byte) 0xB0}; // ACONST_NULL; ARETURN
+            default -> null;
+        };
+    }
+
+    private static byte[] x64StubFor(char retKind, boolean returnTrue) {
+        return switch (retKind) {
+            case 'V' -> new byte[]{(byte) 0xC3}; // ret
+            case 'Z', 'B', 'C', 'S', 'I' -> returnTrue
+                    ? new byte[]{(byte) 0xB8, 0x01, 0x00, 0x00, 0x00, (byte) 0xC3} // mov eax, 1; ret
+                    : new byte[]{0x31, (byte) 0xC0, (byte) 0xC3}; // xor eax, eax; ret
+            case 'J', 'L', '[' -> new byte[]{0x48, 0x31, (byte) 0xC0, (byte) 0xC3}; // xor rax, rax; ret
+            case 'F', 'D' -> new byte[]{0x0F, 0x57, (byte) 0xC0, (byte) 0xC3}; // xorps xmm0, xmm0; ret
+            default -> null;
+        };
+    }
+
+    private static Class<?>[] parseParamTypes(String desc, ClassLoader loader) {
+        int close = desc == null ? -1 : desc.indexOf(')');
+        if (close < 1 || desc.charAt(0) != '(') {
+            return null;
+        }
+        List<Class<?>> out = new ArrayList<>();
+        int i = 1;
+        while (i < close) {
+            int next = nextTypeEnd(desc, i, close);
+            if (next <= i) {
+                return null;
+            }
+            Class<?> parsed = resolveTypeDescriptor(desc.substring(i, next), loader);
+            if (parsed == null) {
+                return null;
+            }
+            out.add(parsed);
+            i = next;
+        }
+        return out.toArray(Class<?>[]::new);
+    }
+
+    private static Class<?> parseReturnType(String desc, ClassLoader loader) {
+        int close = desc == null ? -1 : desc.indexOf(')');
+        if (close < 0 || close + 1 >= desc.length()) {
+            return null;
+        }
+        return resolveTypeDescriptor(desc.substring(close + 1), loader);
+    }
+
+    private static int nextTypeEnd(String desc, int start, int limit) {
+        int i = start;
+        while (i < limit && desc.charAt(i) == '[') {
+            i++;
+        }
+        if (i >= limit) {
+            return -1;
+        }
+        char c = desc.charAt(i);
+        if (c == 'L') {
+            int semi = desc.indexOf(';', i + 1);
+            return (semi < 0 || semi >= limit) ? -1 : semi + 1;
+        }
+        return i + 1;
+    }
+
+    private static Class<?> resolveTypeDescriptor(String typeDesc, ClassLoader loader) {
+        if (typeDesc == null || typeDesc.isEmpty()) {
+            return null;
+        }
+        return switch (typeDesc) {
+            case "V" -> void.class;
+            case "Z" -> boolean.class;
+            case "B" -> byte.class;
+            case "C" -> char.class;
+            case "S" -> short.class;
+            case "I" -> int.class;
+            case "J" -> long.class;
+            case "F" -> float.class;
+            case "D" -> double.class;
+            default -> {
+                String clsName = typeDesc.charAt(0) == '['
+                        ? typeDesc.replace('/', '.')
+                        : typeDesc.substring(1, typeDesc.length() - 1).replace('/', '.');
+                try {
+                    ClassLoader cl = loader != null ? loader : MetaspaceSurgery.class.getClassLoader();
+                    yield Class.forName(clsName, false, cl);
+                } catch (Throwable ignored) {
+                    yield null;
+                }
+            }
+        };
+    }
+}

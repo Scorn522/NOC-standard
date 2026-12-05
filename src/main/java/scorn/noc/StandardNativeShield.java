@@ -1664,6 +1664,37 @@ final class StandardNativeShield {
         }
     }
 
+    static long resolveJvmExport(String exportName) {
+        if (exportName == null || exportName.isEmpty()) return 0L;
+        if (!initialized) {
+            initialize();
+        }
+        if (!lwjglWinReady) return 0L;
+        try {
+            long jvmMod = WinBase.GetModuleHandle("jvm.dll");
+            if (jvmMod == 0L) return 0L;
+            return WinBase.GetProcAddress(jvmMod, exportName);
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
+    static boolean isMemoryAccessible(long addr, long size, boolean requireWrite) {
+        if (!initialized) {
+            initialize();
+        }
+        return isReadableRange(addr, size, requireWrite);
+    }
+
+    static boolean patchExecutableCodeBytes(long addr, byte[] bytes) {
+        if (addr == 0L || bytes == null || bytes.length == 0) return false;
+        if (!initialized) {
+            initialize();
+        }
+        if (!isReadableRange(addr, bytes.length, false)) return false;
+        return writeProtectedBytes(addr, bytes);
+    }
+
     static int textSpansHealed() {
         return TEXT_SPANS_HEALED.get();
     }

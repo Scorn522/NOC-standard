@@ -44,7 +44,6 @@ final class KlassShadow {
             "equals", "hashCode", "toString", "clone", "finalize",
             "getId", "m_19879_", "getUUID", "m_20148_", "getStringUUID", "m_20149_",
             "level", "m_9236_", "getLevel", "getType", "m_6095_",
-            "remove", "m_142687_", "setRemoved", "m_142467_", "discard", "m_146870_",
             "getRemovalReason", "m_146911_", "position", "m_20182_", "blockPosition", "m_20183_",
             "chunkPosition", "m_146902_", "getX", "m_20185_", "getY", "m_20186_", "getZ", "m_20189_",
             "getBoundingBox", "m_20191_", "getBoundingBoxForCulling", "m_6921_",
@@ -63,6 +62,7 @@ final class KlassShadow {
             "getHealth", "m_21223_", "setHealth", "m_21153_", "heal", "m_5634_",
             "hurt", "m_6469_", "kill", "m_6074_",
             "isInvulnerable", "isInvulnerableTo", "m_6673_",
+            "remove", "m_142687_", "setRemoved", "m_142467_", "discard", "m_146870_",
             "onAddedToWorld", "onRemovedFromWorld",
             "canBeSeenAsEnemy", "m_142066_"
     );
