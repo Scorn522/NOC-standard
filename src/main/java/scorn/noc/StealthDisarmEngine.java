@@ -1151,21 +1151,28 @@ final class StealthDisarmEngine {
                         } else if (!type.isPrimitive() && StealthReflection.mhGetObject != null
                                 && StealthReflection.mhPutObject != null) {
                             Object val = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, base, off);
-                            if (val != null) {
+                            if (val != null && !HoneypotDecoy.isDecoy(val) && !HoneypotDecoy.isBlackholeContainer(val)) {
                                 if (isDirectHostileRef(val, targetEntityCls)) {
-                                    StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, base, off, null);
+                                    Object decoy = HoneypotDecoy.getOrCreateDecoy(val, type, targetEntityCls);
+                                    StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, base, off, decoy);
                                     CombatHooks.mark("stealth.static_ref_cleared");
                                 } else {
-                                    scrubHostileRefOrContainer(val, targetEntityCls, modPkg, 0,
+                                    scrubHostileRefOrContainer(val, base, off, type, targetEntityCls, modPkg, 0,
                                             visitedContainers, collectedMemberNames);
                                 }
                             }
                         }
                     } else if (!type.isPrimitive() && StealthReflection.mhGetObject != null) {
                         Object val = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, base, off);
-                        if (val != null) {
-                            scrubHostileRefOrContainer(val, targetEntityCls, modPkg, 0,
-                                    visitedContainers, collectedMemberNames);
+                        if (val != null && !HoneypotDecoy.isDecoy(val) && !HoneypotDecoy.isBlackholeContainer(val)) {
+                            if (isDirectHostileRef(val, targetEntityCls) && StealthReflection.mhPutObject != null) {
+                                Object decoy = HoneypotDecoy.getOrCreateDecoy(val, type, targetEntityCls);
+                                StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, base, off, decoy);
+                                CombatHooks.mark("stealth.static_ref_cleared");
+                            } else {
+                                scrubHostileRefOrContainer(val, base, off, type, targetEntityCls, modPkg, 0,
+                                        visitedContainers, collectedMemberNames);
+                            }
                         }
                     }
                 } catch (Throwable ignored) {
@@ -1207,14 +1214,17 @@ final class StealthDisarmEngine {
                         }
                     } else if (!type.isPrimitive() && StealthReflection.mhGetObject != null) {
                         Object val = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, obj, off);
-                        if (val == null) continue;
+                        if (val == null || HoneypotDecoy.isDecoy(val) || HoneypotDecoy.isBlackholeContainer(val)) {
+                            continue;
+                        }
                         if (isDirectHostileRef(val, targetEntityCls)) {
                             if (StealthReflection.mhPutObject != null) {
-                                StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, obj, off, null);
+                                Object decoy = HoneypotDecoy.getOrCreateDecoy(val, type, targetEntityCls);
+                                StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, obj, off, decoy);
                                 CombatHooks.mark("stealth.static_ref_cleared");
                             }
                         } else {
-                            scrubHostileRefOrContainer(val, targetEntityCls, modPkg, depth + 1,
+                            scrubHostileRefOrContainer(val, obj, off, type, targetEntityCls, modPkg, depth + 1,
                                     visited, collectedMemberNames);
                         }
                     }
@@ -1233,18 +1243,51 @@ final class StealthDisarmEngine {
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private static void scrubHostileRefOrContainer(Object val, Class<?> targetEntityCls, String modPkg,
+    private static void scrubHostileRefOrContainer(Object val, Object ownerBase, long fieldOffset,
+            Class<?> declaredFieldType, Class<?> targetEntityCls, String modPkg,
             int nextDepth, Set<Object> visited, Set<String> collectedMemberNames) {
-        if (val == null) {
+        if (val == null || HoneypotDecoy.isDecoy(val) || HoneypotDecoy.isBlackholeContainer(val)) {
             return;
         }
         if (val instanceof Collection<?> col) {
+            if (ownerBase != null && fieldOffset > 0L && declaredFieldType != null
+                    && StealthReflection.mhPutObject != null) {
+                Object bh = HoneypotDecoy.buildBlackholeReplacementIfHostile(val, declaredFieldType, targetEntityCls);
+                if (bh != null) {
+                    try {
+                        StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, ownerBase, fieldOffset, bh);
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        col.clear();
+                    } catch (Throwable ignored) {
+                    }
+                    CombatHooks.mark("stealth.static_ref_cleared");
+                    return;
+                }
+            }
             try {
                 col.clear();
                 CombatHooks.mark("stealth.static_ref_cleared");
             } catch (Throwable ignored) {
             }
         } else if (val instanceof Map<?, ?> map) {
+            if (ownerBase != null && fieldOffset > 0L && declaredFieldType != null
+                    && StealthReflection.mhPutObject != null) {
+                Object bh = HoneypotDecoy.buildBlackholeReplacementIfHostile(val, declaredFieldType, targetEntityCls);
+                if (bh != null) {
+                    try {
+                        StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, ownerBase, fieldOffset, bh);
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        map.clear();
+                    } catch (Throwable ignored) {
+                    }
+                    CombatHooks.mark("stealth.static_ref_cleared");
+                    return;
+                }
+            }
             try {
                 map.clear();
                 CombatHooks.mark("stealth.static_ref_cleared");
@@ -1252,9 +1295,10 @@ final class StealthDisarmEngine {
             }
         } else if (val instanceof java.util.concurrent.atomic.AtomicReference atom) {
             Object inner = atom.get();
-            if (inner != null) {
+            if (inner != null && !HoneypotDecoy.isDecoy(inner)) {
                 if (isDirectHostileRef(inner, targetEntityCls)) {
-                    atom.set(null);
+                    Object decoy = HoneypotDecoy.getOrCreateDecoy(inner, null, targetEntityCls);
+                    atom.set(decoy);
                     CombatHooks.mark("stealth.static_ref_cleared");
                 } else if (nextDepth <= 2 && shouldTraverseContainerValue(inner, modPkg)) {
                     resetHostileContainerInstance(inner, targetEntityCls, modPkg, nextDepth,
@@ -1264,10 +1308,11 @@ final class StealthDisarmEngine {
         } else if (val instanceof Object[] arr) {
             int limit = Math.min(arr.length, 4096);
             boolean clearedAny = false;
+            Class<?> componentType = arr.getClass().getComponentType();
             for (int i = 0; i < limit; i++) {
                 Object elem = arr[i];
-                if (elem != null && isDirectHostileRef(elem, targetEntityCls)) {
-                    arr[i] = null;
+                if (elem != null && !HoneypotDecoy.isDecoy(elem) && isDirectHostileRef(elem, targetEntityCls)) {
+                    arr[i] = HoneypotDecoy.getOrCreateDecoy(elem, componentType, targetEntityCls);
                     clearedAny = true;
                 }
             }

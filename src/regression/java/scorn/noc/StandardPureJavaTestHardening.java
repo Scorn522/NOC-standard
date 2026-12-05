@@ -4,6 +4,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Method;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -2112,6 +2113,238 @@ final class StandardPureJavaTestHardening {
         mvObj.visitMaxs(0, 0);
         mvObj.visitEnd();
 
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static void testRound13HoneypotDecoyAndBlackholeContainers() throws Throwable {
+        // 1. Direct Blackhole container invariants: non-empty facade, empty iteration, swallows writes.
+        Object marker = new Object();
+        var bhList = new HoneypotDecoy.BlackholeList(marker);
+        check(!bhList.isEmpty() && bhList.size() == 1 && bhList.get(0) == marker
+                        && !bhList.iterator().hasNext() && bhList.toArray().length == 0,
+                "BlackholeList must report size=1/get(0)=decoy while iterator/toArray are empty");
+        bhList.add(new Object());
+        check(bhList.size() == 1 && !bhList.iterator().hasNext(), "BlackholeList must swallow additions");
+
+        var bhSet = new HoneypotDecoy.BlackholeSet(marker);
+        check(!bhSet.isEmpty() && bhSet.size() == 1 && bhSet.contains(marker) && !bhSet.iterator().hasNext(),
+                "BlackholeSet invariants failed");
+        bhSet.add(new Object());
+        check(bhSet.size() == 1 && !bhSet.iterator().hasNext(), "BlackholeSet must swallow additions");
+
+        var bhMap = new HoneypotDecoy.BlackholeMap("k1", marker);
+        check(!bhMap.isEmpty() && bhMap.size() == 1 && bhMap.get("k1") == marker
+                        && bhMap.entrySet().isEmpty() && bhMap.values().isEmpty(),
+                "BlackholeMap invariants failed");
+        bhMap.put("k2", new Object());
+        check(bhMap.size() == 1 && !bhMap.containsKey("k2") && bhMap.entrySet().isEmpty(),
+                "BlackholeMap must swallow puts");
+
+        var bhCMap = new HoneypotDecoy.BlackholeConcurrentMap("k1", marker);
+        check(!bhCMap.isEmpty() && bhCMap.size() == 1 && bhCMap.get("k1") == marker
+                        && bhCMap.entrySet().isEmpty() && !bhCMap.keySet().iterator().hasNext(),
+                "BlackholeConcurrentMap invariants failed");
+        bhCMap.put("k2", new Object());
+        check(bhCMap.size() == 1 && !bhCMap.containsKey("k2"), "BlackholeConcurrentMap must swallow puts");
+
+        // 2. End-to-end static holder replacement via StealthDisarmEngine.resetHostileClassStaticState.
+        String targetInternal = "com/example/round13/DummyTarget";
+        String keeperInternal = "com/example/round13/RespawnKeeper";
+        byte[] targetBytes = buildRound13TargetBytes(targetInternal);
+        byte[] keeperBytes = buildRound13KeeperBytes(keeperInternal, targetInternal);
+        ClassLoader loader = new ClassLoader(StandardPureJavaTestHardening.class.getClassLoader()) {
+            final Map<String, byte[]> defs = Map.of(
+                    targetInternal.replace('/', '.'), targetBytes,
+                    keeperInternal.replace('/', '.'), keeperBytes);
+
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = defs.get(name);
+                if (b != null) {
+                    return defineClass(name, b, 0, b.length);
+                }
+                return super.findClass(name);
+            }
+        };
+        Class<?> targetCls = Class.forName(targetInternal.replace('/', '.'), true, loader);
+        Class<?> keeperCls = Class.forName(keeperInternal.replace('/', '.'), true, loader);
+
+        Object original = keeperCls.getDeclaredField("SINGLETON").get(null);
+        check(targetCls.isInstance(original), "RespawnKeeper.SINGLETON must hold original DummyTarget");
+
+        HoneypotDecoy.setSyntheticTestTargetForTest(targetCls);
+        try {
+            StealthDisarmEngine.resetHostileClassStaticState(
+                    keeperCls, targetCls, "com.example.round13", new HashSet<>());
+
+            Object decoySingleton = keeperCls.getDeclaredField("SINGLETON").get(null);
+            Object decoyFinal = keeperCls.getDeclaredField("FINAL_SINGLETON").get(null);
+            check(decoySingleton != null && decoySingleton != original
+                            && targetCls.isInstance(decoySingleton) && HoneypotDecoy.isDecoy(decoySingleton),
+                    "SINGLETON must be replaced with inert decoy instance");
+            check(decoyFinal != null && decoyFinal != original
+                            && targetCls.isInstance(decoyFinal) && HoneypotDecoy.isDecoy(decoyFinal),
+                    "static final FINAL_SINGLETON must also be replaced with decoy");
+
+            var atomRef = (java.util.concurrent.atomic.AtomicReference) keeperCls.getDeclaredField("REF").get(null);
+            check(atomRef.get() != null && atomRef.get() != original && HoneypotDecoy.isDecoy(atomRef.get()),
+                    "AtomicReference must hold decoy instead of null/original");
+
+            Object[] arr = (Object[]) keeperCls.getDeclaredField("ARR").get(null);
+            check(arr[0] != null && arr[0] != original && HoneypotDecoy.isDecoy(arr[0]),
+                    "Object[] slot must hold decoy");
+
+            List<Object> listField = (List<Object>) keeperCls.getDeclaredField("LIST").get(null);
+            check(HoneypotDecoy.isBlackholeContainer(listField) && !listField.isEmpty() && !listField.iterator().hasNext(),
+                    "LIST must be swapped to BlackholeList");
+            listField.add(original);
+            check(listField.size() == 1 && !listField.iterator().hasNext(), "Blackhole LIST must swallow new add()");
+
+            Set<Object> setField = (Set<Object>) keeperCls.getDeclaredField("SET").get(null);
+            check(HoneypotDecoy.isBlackholeContainer(setField) && !setField.isEmpty() && !setField.iterator().hasNext(),
+                    "SET must be swapped to BlackholeSet");
+
+            Map<Object, Object> mapField = (Map<Object, Object>) keeperCls.getDeclaredField("MAP").get(null);
+            check(HoneypotDecoy.isBlackholeContainer(mapField) && !mapField.isEmpty() && mapField.entrySet().isEmpty(),
+                    "MAP must be swapped to BlackholeMap");
+
+            var cmapField = (java.util.concurrent.ConcurrentHashMap<Object, Object>) keeperCls.getDeclaredField("CMAP").get(null);
+            check(HoneypotDecoy.isBlackholeContainer(cmapField) && !cmapField.isEmpty() && cmapField.entrySet().isEmpty(),
+                    "CMAP must be swapped to BlackholeConcurrentMap");
+
+            Set<Object> nonEntitySet = (Set<Object>) keeperCls.getDeclaredField("OTHER_SET").get(null);
+            check(!HoneypotDecoy.isBlackholeContainer(nonEntitySet) && nonEntitySet.isEmpty(),
+                    "Unrelated non-entity OTHER_SET must simply be cleared rather than replaced with Blackhole");
+
+            // Idempotency: a second pass must keep the same decoy & blackhole containers intact.
+            StealthDisarmEngine.resetHostileClassStaticState(
+                    keeperCls, targetCls, "com.example.round13", new HashSet<>());
+            check(keeperCls.getDeclaredField("SINGLETON").get(null) == decoySingleton
+                            && keeperCls.getDeclaredField("LIST").get(null) == listField,
+                    "Second reset pass must preserve existing decoys and blackhole containers");
+        } finally {
+            HoneypotDecoy.setSyntheticTestTargetForTest(null);
+        }
+    }
+
+    private static byte[] buildRound13TargetBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildRound13KeeperBytes(String internalName, String targetInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        String targetDesc = "L" + targetInternal + ";";
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "SINGLETON", targetDesc, null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "FINAL_SINGLETON", targetDesc, null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "REF", "Ljava/util/concurrent/atomic/AtomicReference;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "ARR", "[Ljava/lang/Object;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "LIST", "Ljava/util/List;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "SET", "Ljava/util/Set;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "MAP", "Ljava/util/Map;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "CMAP", "Ljava/util/concurrent/ConcurrentHashMap;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "OTHER_SET", "Ljava/util/Set;", null, null).visitEnd();
+
+        MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+        clinit.visitCode();
+        // Object t = new DummyTarget();
+        clinit.visitTypeInsn(Opcodes.NEW, targetInternal);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, targetInternal, "<init>", "()V", false);
+        clinit.visitVarInsn(Opcodes.ASTORE, 0);
+
+        clinit.visitVarInsn(Opcodes.ALOAD, 0);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "SINGLETON", targetDesc);
+        clinit.visitVarInsn(Opcodes.ALOAD, 0);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "FINAL_SINGLETON", targetDesc);
+
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/atomic/AtomicReference");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitVarInsn(Opcodes.ALOAD, 0);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/atomic/AtomicReference",
+                "<init>", "(Ljava/lang/Object;)V", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "REF", "Ljava/util/concurrent/atomic/AtomicReference;");
+
+        clinit.visitInsn(Opcodes.ICONST_1);
+        clinit.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitInsn(Opcodes.ICONST_0);
+        clinit.visitVarInsn(Opcodes.ALOAD, 0);
+        clinit.visitInsn(Opcodes.AASTORE);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "ARR", "[Ljava/lang/Object;");
+
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/ArrayList");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/ArrayList", "<init>", "()V", false);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitVarInsn(Opcodes.ALOAD, 0);
+        clinit.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/List", "add", "(Ljava/lang/Object;)Z", true);
+        clinit.visitInsn(Opcodes.POP);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "LIST", "Ljava/util/List;");
+
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/HashSet");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/HashSet", "<init>", "()V", false);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitVarInsn(Opcodes.ALOAD, 0);
+        clinit.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/Set", "add", "(Ljava/lang/Object;)Z", true);
+        clinit.visitInsn(Opcodes.POP);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "SET", "Ljava/util/Set;");
+
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/HashMap");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/HashMap", "<init>", "()V", false);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitLdcInsn("k");
+        clinit.visitVarInsn(Opcodes.ALOAD, 0);
+        clinit.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/Map",
+                "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", true);
+        clinit.visitInsn(Opcodes.POP);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "MAP", "Ljava/util/Map;");
+
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/ConcurrentHashMap");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/ConcurrentHashMap", "<init>", "()V", false);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitLdcInsn("k");
+        clinit.visitVarInsn(Opcodes.ALOAD, 0);
+        clinit.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/ConcurrentHashMap",
+                "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", false);
+        clinit.visitInsn(Opcodes.POP);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "CMAP", "Ljava/util/concurrent/ConcurrentHashMap;");
+
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/HashSet");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/HashSet", "<init>", "()V", false);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitLdcInsn("non-entity");
+        clinit.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/Set", "add", "(Ljava/lang/Object;)Z", true);
+        clinit.visitInsn(Opcodes.POP);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "OTHER_SET", "Ljava/util/Set;");
+
+        clinit.visitInsn(Opcodes.RETURN);
+        clinit.visitMaxs(0, 0);
+        clinit.visitEnd();
         cw.visitEnd();
         return cw.toByteArray();
     }
