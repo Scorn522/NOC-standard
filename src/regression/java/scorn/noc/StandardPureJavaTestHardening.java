@@ -3231,4 +3231,93 @@ final class StandardPureJavaTestHardening {
                     "recoverHijackedHolderLifecycle must not skip helper method stubbing via isPlayerLifecycleStillHijacked");
         }
     }
+
+    static void testRound18ForwarderThunkBaselinesAndOverlayKill() throws Throwable {
+        if (NativeBridge.isStandardEdition() && StandardNativeShield.isWindows64()) {
+            StandardNativeShield.initialize();
+            if (StandardNativeShield.isLwjglWinReady()) {
+                org.lwjgl.system.windows.WinBase.LoadLibrary("user32.dll");
+                org.lwjgl.system.windows.WinBase.LoadLibrary("gdi32.dll");
+                StandardNativeShield.auditNativeSurface(false);
+
+                String[] requiredExports = {
+                        "gdi32.dll!SwapBuffers",
+                        "user32.dll!ShowWindow",
+                        "user32.dll!ShowWindowAsync",
+                        "user32.dll!SetWindowPos",
+                        "user32.dll!DestroyWindow",
+                        "user32.dll!SetLayeredWindowAttributes",
+                        "user32.dll!SetWindowRgn",
+                        "user32.dll!PostMessageW",
+                        "user32.dll!GetWindow",
+                        "user32.dll!FindWindowExW",
+                        "win32u.dll!NtUserShowWindow",
+                        "win32u.dll!NtUserSetWindowPos",
+                        "win32u.dll!NtUserDestroyWindow",
+                        "win32u.dll!NtUserSetWindowRgn"
+                };
+                for (String key : requiredExports) {
+                    check(StandardNativeShield.hasSnapshottedExport(key),
+                            "Must snapshot forwarder/control/win32u baseline for " + key);
+                }
+                check(StandardNativeShield.hasIatSlotBaseline("gdi32.dll!SwapBuffers"),
+                        "Must snapshot IAT slot baseline for gdi32.dll!SwapBuffers");
+                check(StandardNativeShield.hasIatSlotBaseline("user32.dll!ShowWindow"),
+                        "Must snapshot IAT slot baseline for user32.dll!ShowWindow");
+
+                long fakeFn = org.lwjgl.system.MemoryUtil.nmemAlloc(16L);
+                try {
+                    long untrustedTarget = fakeFn + 0x100000L;
+                    byte[] detoursJump = new byte[16];
+                    detoursJump[0] = (byte) 0xFF;
+                    detoursJump[1] = (byte) 0x25;
+                    for (int b = 0; b < 8; b++) {
+                        detoursJump[6 + b] = (byte) ((untrustedTarget >>> (b * 8)) & 0xFFL);
+                    }
+                    for (int i = 0; i < 16; i++) {
+                        org.lwjgl.system.MemoryUtil.memPutByte(fakeFn + i, detoursJump[i]);
+                    }
+                    check(!StandardNativeShield.isCleanPrologue(detoursJump, fakeFn, fakeFn, fakeFn + 0x1000L),
+                            "FF 25 jump targeting outside module and outside trusted OS DLLs must be rejected");
+                } finally {
+                    org.lwjgl.system.MemoryUtil.nmemFree(fakeFn);
+                }
+            }
+        }
+
+        byte[] win32kStub = new byte[24];
+        win32kStub[0] = 0x4C;
+        win32kStub[1] = (byte) 0x8B;
+        win32kStub[2] = (byte) 0xD1;
+        win32kStub[3] = (byte) 0xB8;
+        win32kStub[4] = 0x52;
+        win32kStub[5] = 0x10;
+        win32kStub[18] = 0x0F;
+        win32kStub[19] = 0x05;
+        win32kStub[20] = (byte) 0xC3;
+        check(StandardNativeShield.parseSyscallSsnFromDiskStub(win32kStub) == 0x1052,
+                "parseSyscallSsnFromDiskStub must accept win32u SSN 0x1052");
+        byte[] outOfRangeStub = win32kStub.clone();
+        outOfRangeStub[4] = 0x00;
+        outOfRangeStub[5] = 0x20;
+        check(StandardNativeShield.parseSyscallSsnFromDiskStub(outOfRangeStub) == -1,
+                "parseSyscallSsnFromDiskStub must reject SSN >= 0x2000");
+
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/StandardNativeShield.class")) {
+            check(in != null, "Missing StandardNativeShield.class resource");
+            Set<String> sweepCalls = collectCallsByMethodName(in.readAllBytes(), "sweepRogueProcessWindows");
+            check(sweepCalls.contains("org/lwjgl/system/windows/User32.nSetWindowLongPtr(JIJJ)J"),
+                    "sweepRogueProcessWindows must reset WndProc via User32.nSetWindowLongPtr");
+            check(sweepCalls.contains("org/lwjgl/system/windows/User32.nPostMessage(JIJJJ)I"),
+                    "sweepRogueProcessWindows must post WM_CLOSE via User32.nPostMessage");
+            check(sweepCalls.contains("org/lwjgl/system/windows/User32.nSetWindowPos(JJIIIIIJ)I"),
+                    "sweepRogueProcessWindows must move/collapse rogue windows via User32.nSetWindowPos");
+            check(sweepCalls.contains("org/lwjgl/system/JNI.invokePP(JJ)J"),
+                    "sweepRogueProcessWindows must allocate 0x0 region via CreateRectRgnIndirect");
+            check(sweepCalls.contains("org/lwjgl/system/JNI.invokePPI(JJIJ)I"),
+                    "sweepRogueProcessWindows must clip rogue window via SetWindowRgn");
+        }
+        check(StandardNativeShield.summary().contains("iatHeals="),
+                "StandardNativeShield.summary must report iatHeals");
+    }
 }

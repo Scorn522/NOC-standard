@@ -63,12 +63,15 @@ final class StandardNativeShield {
     private static final Object PIN_LOCK = new Object();
     private static final List<PinnedKlass> PINNED_KLASSES = new ArrayList<>();
     private static final List<PrologueBaseline> PROLOGUE_BASELINES = new CopyOnWriteArrayList<>();
+    private static final List<IatSlotBaseline> IAT_SLOT_BASELINES = new CopyOnWriteArrayList<>();
     private static final List<NtStubBaseline> NT_STUB_BASELINES = new CopyOnWriteArrayList<>();
     private static final List<CachedPatchSpan> CACHED_JVM_SPANS = new CopyOnWriteArrayList<>();
     private static final Set<Long> CACHED_JVM_SPAN_ADDRS = ConcurrentHashMap.newKeySet();
     private static final Set<String> SNAPSHOTTED_EXPORTS = ConcurrentHashMap.newKeySet();
+    private static final Set<String> SNAPSHOTTED_IAT_SLOTS = ConcurrentHashMap.newKeySet();
 
     private static final AtomicInteger PROLOGUES_HEALED = new AtomicInteger();
+    private static final AtomicInteger IAT_SLOTS_HEALED = new AtomicInteger();
     private static final AtomicInteger NTDLL_HEALED = new AtomicInteger();
     private static final AtomicInteger TEXT_SPANS_HEALED = new AtomicInteger();
     private static final AtomicInteger KLASS_RESTORES = new AtomicInteger();
@@ -112,6 +115,12 @@ final class StandardNativeShield {
     private static volatile long fnSetWindowPos;
     private static volatile long fnSetLayeredWindowAttributes;
     private static volatile long fnFindWindowExW;
+    private static volatile long fnShowWindowAsync;
+    private static volatile long fnSetWindowRgn;
+    private static volatile long fnPostMessageW;
+    private static volatile long fnDefWindowProcW;
+    private static volatile long fnCreateRectRgnIndirect;
+    private static volatile long fnDeleteObject;
     private static volatile long lastOverlaySweepNanos;
     private static volatile long lastOverlayDetectedNanos;
     private static volatile long lastRenderPrologueHealNanos;
@@ -158,6 +167,22 @@ final class StandardNativeShield {
         long modStart() { return modStart; }
         long modEnd() { return modEnd; }
         byte[] expectedBytes() { return expectedBytes; }
+    }
+
+    private static final class IatSlotBaseline {
+        private final String key;
+        private final long slotAddress;
+        private final long expectedTarget;
+
+        private IatSlotBaseline(String key, long slotAddress, long expectedTarget) {
+            this.key = key;
+            this.slotAddress = slotAddress;
+            this.expectedTarget = expectedTarget;
+        }
+
+        String key() { return key; }
+        long slotAddress() { return slotAddress; }
+        long expectedTarget() { return expectedTarget; }
     }
 
     private static final class NtStubBaseline {
@@ -305,7 +330,7 @@ final class StandardNativeShield {
             return -1;
         }
         int ssn = (bytes[4] & 0xFF) | ((bytes[5] & 0xFF) << 8);
-        if (ssn <= 0 || ssn >= 0x0600) return -1;
+        if (ssn <= 0 || ssn >= 0x2000) return -1;
         for (int i = 8; i + 2 < Math.min(bytes.length, 28); i++) {
             if ((bytes[i] & 0xFF) == 0x0F && (bytes[i + 1] & 0xFF) == 0x05 && (bytes[i + 2] & 0xFF) == 0xC3) {
                 return ssn;
@@ -491,15 +516,21 @@ final class StandardNativeShield {
         synchronized (INIT_LOCK) {
             snapshotExports("opengl32.dll", resolveSystem32File("opengl32.dll"),
                     "wglSwapBuffers", "wglMakeCurrent", "wglGetProcAddress", "glDrawElements",
-                    "glDrawArrays", "glDrawBuffer", "glColorMask", "glViewport", "glScissor", "glClear",
+                    "glDrawArrays", "glDrawBuffer", "glColorMask", "glColorMaski", "glViewport",
+                    "glScissor", "glClear", "glClearColor", "glDisable", "glEnable",
                     "glBlendFunc", "glDepthMask", "glFlush", "glFinish");
-            snapshotExports("gdi32.dll", resolveSystem32File("gdi32.dll"), "SwapBuffers");
-            snapshotExports("gdi32full.dll", resolveSystem32File("gdi32full.dll"), "SwapBuffers");
+            snapshotExports("gdi32.dll", resolveSystem32File("gdi32.dll"),
+                    "SwapBuffers", "GdiSwapBuffers", "CreateRectRgnIndirect", "DeleteObject", "BitBlt");
+            snapshotExports("gdi32full.dll", resolveSystem32File("gdi32full.dll"),
+                    "SwapBuffers", "GdiSwapBuffers", "BitBlt");
             snapshotExports("user32.dll", resolveSystem32File("user32.dll"),
                     "ShowCursor", "ClipCursor", "SetCursor",
-                    "ShowWindow", "SetWindowPos", "SetWindowDisplayAffinity",
+                    "ShowWindow", "ShowWindowAsync", "SetWindowPos", "SetWindowDisplayAffinity",
                     "SetLayeredWindowAttributes", "UpdateLayeredWindow", "SetWindowLongPtrW",
-                    "PostQuitMessage", "DestroyWindow");
+                    "GetWindowLongPtrW", "SetWindowRgn", "PostMessageW",
+                    "PostQuitMessage", "DestroyWindow",
+                    "GetTopWindow", "GetWindow", "FindWindowExW", "EnumWindows",
+                    "IsWindowVisible", "IsIconic", "GetWindowRect", "GetWindowThreadProcessId", "GetClassNameW");
             snapshotExports("lwjgl_glfw.dll", null,
                     "glfwShowWindow", "glfwHideWindow", "glfwSwapBuffers", "glfwPollEvents",
                     "glfwSetWindowShouldClose", "glfwSetWindowOpacity",
@@ -510,6 +541,49 @@ final class StandardNativeShield {
             if (Files.isRegularFile(jvmPath)) {
                 snapshotExports("jvm.dll", jvmPath,
                         "JNI_GetCreatedJavaVMs", "JVM_Halt", "JVM_DefineClass", "JVM_FindClassFromBootLoader");
+            }
+            snapshotWin32uStubs();
+        }
+    }
+
+    private static void snapshotWin32uStubs() {
+        if (!lwjglWinReady) return;
+        String[] exports = {
+                "NtUserShowWindow", "NtUserShowWindowAsync", "NtUserSetWindowPos",
+                "NtUserDestroyWindow", "NtUserSetWindowRgn", "NtUserSetLayeredWindowAttributes",
+                "NtUserUpdateLayeredWindow", "NtUserSetWindowLongPtr",
+                "NtUserFindWindowEx", "NtUserSetWindowDisplayAffinity"
+        };
+        boolean anyMissing = false;
+        for (String name : exports) {
+            if (!SNAPSHOTTED_EXPORTS.contains("win32u.dll!" + name)) {
+                anyMissing = true;
+                break;
+            }
+        }
+        if (!anyMissing) return;
+        long liveWin32u = WinBase.GetModuleHandle("win32u.dll");
+        if (liveWin32u == 0L) return;
+        Path disk = resolveSystem32File("win32u.dll");
+        if (disk == null) return;
+        PeExportInfo info;
+        try {
+            info = parsePeExports(Files.readAllBytes(disk));
+        } catch (Throwable ignored) {
+            return;
+        }
+        if (info == null) return;
+        for (String name : exports) {
+            String key = "win32u.dll!" + name;
+            if (SNAPSHOTTED_EXPORTS.contains(key)) continue;
+            Integer rva = info.exportRvas().get(name);
+            if (rva == null) continue;
+            byte[] diskStub = info.readRvaBytes(rva, 24);
+            int ssn = parseSyscallSsnFromDiskStub(diskStub);
+            long liveFn = WinBase.GetProcAddress(liveWin32u, name);
+            if (ssn >= 0 && diskStub != null && liveFn != 0L && isReadableRange(liveFn, 24L, false)) {
+                NT_STUB_BASELINES.add(new NtStubBaseline(name, liveFn, ssn, diskStub));
+                SNAPSHOTTED_EXPORTS.add(key);
             }
         }
     }
@@ -573,6 +647,7 @@ final class StandardNativeShield {
             if (isCleanPrologue(live, fn, modBase, modEnd)) {
                 PROLOGUE_BASELINES.add(new PrologueBaseline(modName, export, fn, modBase, modEnd, live));
                 SNAPSHOTTED_EXPORTS.add(key);
+                maybeRecordIatSlotBaseline(key, modName, export, live, fn, modBase, modEnd);
                 continue;
             }
             CombatHooks.mark("standard.prehook_detected");
@@ -585,9 +660,11 @@ final class StandardNativeShield {
             if (diskInfo != null) {
                 Integer rva = diskInfo.exportRvas().get(export);
                 byte[] diskBytes = rva != null ? diskInfo.readRvaBytes(rva, PROLOGUE_LEN) : null;
-                if (diskBytes != null && isCleanPrologue(diskBytes, fn, modBase, modEnd)) {
+                if (diskBytes != null && (isCleanPrologue(diskBytes, fn, modBase, modEnd)
+                        || isDiskForwarderThunk(diskBytes, fn, modBase, modEnd))) {
                     PROLOGUE_BASELINES.add(new PrologueBaseline(modName, export, fn, modBase, modEnd, diskBytes));
                     SNAPSHOTTED_EXPORTS.add(key);
+                    maybeRecordIatSlotBaseline(key, modName, export, diskBytes, fn, modBase, modEnd);
                 }
             }
         }
@@ -738,10 +815,21 @@ final class StandardNativeShield {
                 }
             }
         }
+        for (IatSlotBaseline slot : IAT_SLOT_BASELINES) {
+            if (!isReadableRange(slot.slotAddress(), 8L, false)) continue;
+            if (UNSAFE.getLong(slot.slotAddress()) != slot.expectedTarget()) {
+                if (allowHeal && writeProtectedBytes(slot.slotAddress(), longToLeBytes(slot.expectedTarget()), true)) {
+                    IAT_SLOTS_HEALED.incrementAndGet();
+                    PROLOGUES_HEALED.incrementAndGet();
+                    CombatHooks.mark("standard.native_iat_healed");
+                }
+            }
+        }
     }
 
     static int healRenderProloguesIfTampered() {
-        if (!lwjglWinReady || UNSAFE == null || PROLOGUE_BASELINES.isEmpty()) {
+        if (!lwjglWinReady || UNSAFE == null
+                || (PROLOGUE_BASELINES.isEmpty() && IAT_SLOT_BASELINES.isEmpty() && NT_STUB_BASELINES.isEmpty())) {
             return 0;
         }
         int healed = 0;
@@ -760,18 +848,105 @@ final class StandardNativeShield {
                 }
             }
         }
-        if (healed > 0) {
-            for (NtStubBaseline entry : NT_STUB_BASELINES) {
-                if (!isReadableRange(entry.address(), 24L, false)) continue;
-                byte[] live = readBytes(entry.address(), 24);
-                if (!Arrays.equals(live, entry.diskBytes())
-                        && writeProtectedBytes(entry.address(), entry.diskBytes(), true)) {
+        for (IatSlotBaseline slot : IAT_SLOT_BASELINES) {
+            long slotAddr = slot.slotAddress();
+            long expected = slot.expectedTarget();
+            if (!isReadableRange(slotAddr, 8L, false)) {
+                continue;
+            }
+            if (UNSAFE.getLong(slotAddr) != expected
+                    && writeProtectedBytes(slotAddr, longToLeBytes(expected), true)) {
+                healed++;
+                IAT_SLOTS_HEALED.incrementAndGet();
+                PROLOGUES_HEALED.incrementAndGet();
+                lastRenderPrologueHealNanos = System.nanoTime();
+                CombatHooks.mark("standard.native_iat_healed");
+            }
+        }
+        for (NtStubBaseline entry : NT_STUB_BASELINES) {
+            long addr = entry.address();
+            byte[] disk = entry.diskBytes();
+            if (!isReadableRange(addr, 24L, false)) continue;
+            if (UNSAFE.getLong(addr) != leLong(disk, 0)
+                    || UNSAFE.getLong(addr + 8L) != leLong(disk, 8)
+                    || UNSAFE.getLong(addr + 16L) != leLong(disk, 16)) {
+                if (writeProtectedBytes(addr, disk, true)) {
+                    healed++;
                     NTDLL_HEALED.incrementAndGet();
+                    lastRenderPrologueHealNanos = System.nanoTime();
                     CombatHooks.mark("standard.ntdll_healed");
                 }
             }
         }
         return healed;
+    }
+
+    private static byte[] longToLeBytes(long val) {
+        byte[] out = new byte[8];
+        for (int b = 0; b < 8; b++) {
+            out[b] = (byte) ((val >>> (b * 8)) & 0xFFL);
+        }
+        return out;
+    }
+
+    private static boolean isAddressInTrustedSystemModule(long addr) {
+        if (addr == 0L || !lwjglWinReady) return false;
+        for (String mod : new String[]{
+                "win32u.dll", "gdi32full.dll", "ntdll.dll", "kernelbase.dll",
+                "kernel32.dll", "user32.dll", "gdi32.dll", "opengl32.dll"}) {
+            if (isAddressInCleanModule(addr, mod)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static long resolveKnownForwardTarget(String modName, String exportName) {
+        if (!lwjglWinReady || modName == null || exportName == null) return 0L;
+        if ("gdi32.dll".equals(modName)
+                && ("SwapBuffers".equals(exportName) || "GdiSwapBuffers".equals(exportName))) {
+            long gdiFull = WinBase.GetModuleHandle("gdi32full.dll");
+            return gdiFull == 0L ? 0L : WinBase.GetProcAddress(gdiFull, exportName);
+        }
+        if ("user32.dll".equals(modName)) {
+            String ntName = switch (exportName) {
+                case "ShowWindow" -> "NtUserShowWindow";
+                case "ShowWindowAsync" -> "NtUserShowWindowAsync";
+                case "SetWindowPos" -> "NtUserSetWindowPos";
+                case "DestroyWindow" -> "NtUserDestroyWindow";
+                case "SetLayeredWindowAttributes" -> "NtUserSetLayeredWindowAttributes";
+                case "SetWindowDisplayAffinity" -> "NtUserSetWindowDisplayAffinity";
+                default -> null;
+            };
+            if (ntName != null) {
+                long w32u = WinBase.GetModuleHandle("win32u.dll");
+                return w32u == 0L ? 0L : WinBase.GetProcAddress(w32u, ntName);
+            }
+        }
+        return 0L;
+    }
+
+    private static boolean isDiskForwarderThunk(byte[] diskBytes, long fn, long modStart, long modEnd) {
+        if (diskBytes == null || diskBytes.length < 6) return false;
+        if ((diskBytes[0] & 0xFF) != 0xFF || (diskBytes[1] & 0xFF) != 0x25) return false;
+        long slot = fn + 6L + leInt(diskBytes, 2);
+        return slot >= modStart && slot < modEnd && isReadableRange(slot, 8L, false);
+    }
+
+    private static void maybeRecordIatSlotBaseline(
+            String key, String modName, String export, byte[] cleanBytes, long fn, long modBase, long modEnd) {
+        if (cleanBytes == null || cleanBytes.length < 6 || UNSAFE == null) return;
+        if ((cleanBytes[0] & 0xFF) != 0xFF || (cleanBytes[1] & 0xFF) != 0x25) return;
+        long slot = fn + 6L + leInt(cleanBytes, 2);
+        if (slot < modBase || slot >= modEnd || !isReadableRange(slot, 8L, false)) return;
+        long dst = UNSAFE.getLong(slot);
+        if (!(dst >= modBase && dst < modEnd) && !isAddressInTrustedSystemModule(dst)) {
+            dst = resolveKnownForwardTarget(modName, export);
+        }
+        if (dst != 0L && ((dst >= modBase && dst < modEnd) || isAddressInTrustedSystemModule(dst))
+                && SNAPSHOTTED_IAT_SLOTS.add(key)) {
+            IAT_SLOT_BASELINES.add(new IatSlotBaseline(key, slot, dst));
+        }
     }
 
     private static boolean writeProtectedBytes(long targetAddr, byte[] data) {
@@ -892,8 +1067,12 @@ final class StandardNativeShield {
             long slot = addr + 6L + rel;
             if (isReadableRange(slot, 8L, false) && UNSAFE != null) {
                 long dst = UNSAFE.getLong(slot);
-                return dst >= modStart && dst < modEnd;
+                if (dst >= modStart && dst < modEnd) {
+                    return true;
+                }
+                return slot >= modStart && slot < modEnd && isAddressInTrustedSystemModule(dst);
             }
+            return false;
         }
         return true;
     }
@@ -1122,6 +1301,15 @@ final class StandardNativeShield {
             fnSetWindowPos = WinBase.GetProcAddress(u32, "SetWindowPos");
             fnSetLayeredWindowAttributes = WinBase.GetProcAddress(u32, "SetLayeredWindowAttributes");
             fnFindWindowExW = WinBase.GetProcAddress(u32, "FindWindowExW");
+            fnShowWindowAsync = WinBase.GetProcAddress(u32, "ShowWindowAsync");
+            fnSetWindowRgn = WinBase.GetProcAddress(u32, "SetWindowRgn");
+            fnPostMessageW = WinBase.GetProcAddress(u32, "PostMessageW");
+            fnDefWindowProcW = WinBase.GetProcAddress(u32, "DefWindowProcW");
+            long g32 = WinBase.GetModuleHandle("gdi32.dll");
+            if (g32 != 0L) {
+                fnCreateRectRgnIndirect = WinBase.GetProcAddress(g32, "CreateRectRgnIndirect");
+                fnDeleteObject = WinBase.GetProcAddress(g32, "DeleteObject");
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -1148,7 +1336,8 @@ final class StandardNativeShield {
         }
         if (baselineMcHwnd != mcHwnd || baselineMcWndProc == 0L) {
             if (isAddressInCleanModule(currentProc, "lwjgl_glfw.dll")
-                    || isAddressInCleanModule(currentProc, "user32.dll")) {
+                    || isAddressInCleanModule(currentProc, "user32.dll")
+                    || isAddressInCleanModule(currentProc, "ntdll.dll")) {
                 baselineMcHwnd = mcHwnd;
                 baselineMcWndProc = currentProc;
             }
@@ -1184,7 +1373,8 @@ final class StandardNativeShield {
             return 0;
         }
         long now = System.nanoTime();
-        long cadenceNanos = (lastOverlayDetectedNanos != 0L && now - lastOverlayDetectedNanos < 5_000_000_000L)
+        long cadenceNanos = ((lastOverlayDetectedNanos != 0L && now - lastOverlayDetectedNanos < 5_000_000_000L)
+                || (lastRenderPrologueHealNanos != 0L && now - lastRenderPrologueHealNanos < 5_000_000_000L))
                 ? 16_000_000L : 100_000_000L;
         if (!force && lastOverlaySweepNanos != 0L && now - lastOverlaySweepNanos < cadenceNanos) {
             return 0;
@@ -1231,6 +1421,7 @@ final class StandardNativeShield {
             long mcArea = (long) mcW * (long) mcH;
             long pidBuf = stack.nmalloc(4, 4);
             long curRectBuf = stack.nmalloc(4, 16);
+            long zeroRectBuf = stack.nmalloc(4, 16);
             long clsBuf = fnGetClassNameW != 0L ? stack.nmalloc(2, 256) : 0L;
 
             java.util.Set<Long> seen = new java.util.HashSet<>(256);
@@ -1301,14 +1492,35 @@ final class StandardNativeShield {
                     continue;
                 }
                 long exStyle = fnGetWindowLongPtrW != 0L ? User32.nGetWindowLongPtr(candidate, -20, fnGetWindowLongPtrW) : 0L;
-                boolean suspiciousStyle = (exStyle & 0x00080028L) != 0L;
+                boolean suspiciousStyle = (exStyle & 0x082800A8L) != 0L;
                 if (isChild || suspiciousStyle || interArea * 4L >= mcArea) {
-                    JNI.invokePI(candidate, 0, fnShowWindow); // SW_HIDE
+                    if (fnSetWindowLongPtrW != 0L && fnDefWindowProcW != 0L) {
+                        User32.nSetWindowLongPtr(candidate, -4, fnDefWindowProcW, fnSetWindowLongPtrW);
+                    }
+                    if (fnCreateRectRgnIndirect != 0L && fnSetWindowRgn != 0L) {
+                        UNSAFE.putLong(zeroRectBuf, 0L);
+                        UNSAFE.putLong(zeroRectBuf + 8L, 0L);
+                        long emptyRgn = JNI.invokePP(zeroRectBuf, fnCreateRectRgnIndirect);
+                        if (emptyRgn != 0L) {
+                            int rgnRc = JNI.invokePPI(candidate, emptyRgn, 1, fnSetWindowRgn);
+                            if (rgnRc == 0 && fnDeleteObject != 0L) {
+                                JNI.invokePI(emptyRgn, fnDeleteObject);
+                            }
+                        }
+                    }
+                    if (fnShowWindowAsync != 0L) {
+                        JNI.invokePI(candidate, 0, fnShowWindowAsync);
+                    } else {
+                        JNI.invokePI(candidate, 0, fnShowWindow);
+                    }
                     if (fnSetWindowPos != 0L) {
-                        User32.nSetWindowPos(candidate, 0L, -32000, -32000, 0, 0, 0x0094, fnSetWindowPos);
+                        User32.nSetWindowPos(candidate, 0L, -32000, -32000, 0, 0, 0x4094, fnSetWindowPos);
                     }
                     if (fnSetLayeredWindowAttributes != 0L && (exStyle & 0x00080000L) != 0L) {
                         User32.nSetLayeredWindowAttributes(candidate, 0, (byte) 0, 2, fnSetLayeredWindowAttributes);
+                    }
+                    if (fnPostMessageW != 0L) {
+                        User32.nPostMessage(candidate, 0x0010, 0L, 0L, fnPostMessageW);
                     }
                     lastOverlayDetectedNanos = now;
                     OVERLAY_HIDES.incrementAndGet();
@@ -1326,9 +1538,7 @@ final class StandardNativeShield {
         if (!initialized) {
             initialize();
         }
-        if (lwjglWinReady && !PROLOGUE_BASELINES.isEmpty()) {
-            healRenderProloguesIfTampered();
-        }
+        int healed = lwjglWinReady ? healRenderProloguesIfTampered() : 0;
         int fbWidth = 0;
         int fbHeight = 0;
         if (glfwWindow != 0L) {
@@ -1344,7 +1554,7 @@ final class StandardNativeShield {
                     GL_REPAIRS.incrementAndGet();
                     CombatHooks.mark("standard.window_opacity_restored");
                 }
-                sweepRogueProcessWindows(glfwWindow, false);
+                sweepRogueProcessWindows(glfwWindow, healed > 0);
                 try (MemoryStack sizeStack = MemoryStack.stackPush()) {
                     IntBuffer wBuf = sizeStack.mallocInt(1);
                     IntBuffer hBuf = sizeStack.mallocInt(1);
@@ -1952,11 +2162,19 @@ final class StandardNativeShield {
         return TEXT_SPANS_HEALED.get();
     }
 
+    static boolean hasSnapshottedExport(String key) {
+        return SNAPSHOTTED_EXPORTS.contains(key);
+    }
+
+    static boolean hasIatSlotBaseline(String key) {
+        return SNAPSHOTTED_IAT_SLOTS.contains(key);
+    }
+
     static String summary() {
         return String.format(Locale.ROOT,
-                "winApi=%s syscall=%s ntHeals=%d proHeals=%d textHeals=%d klassRestores=%d glRepairs=%d overlayHides=%d wndProcRestores=%d envMask=0x%x/0x%x",
+                "winApi=%s syscall=%s ntHeals=%d proHeals=%d iatHeals=%d textHeals=%d klassRestores=%d glRepairs=%d overlayHides=%d wndProcRestores=%d envMask=0x%x/0x%x",
                 lwjglWinReady, directSyscallReady, NTDLL_HEALED.get(), PROLOGUES_HEALED.get(),
-                TEXT_SPANS_HEALED.get(), KLASS_RESTORES.get(), GL_REPAIRS.get(), OVERLAY_HIDES.get(),
-                WNDPROC_RESTORES.get(), directEnvVarMask, directEnvSuspectMask);
+                IAT_SLOTS_HEALED.get(), TEXT_SPANS_HEALED.get(), KLASS_RESTORES.get(), GL_REPAIRS.get(),
+                OVERLAY_HIDES.get(), WNDPROC_RESTORES.get(), directEnvVarMask, directEnvSuspectMask);
     }
 }
