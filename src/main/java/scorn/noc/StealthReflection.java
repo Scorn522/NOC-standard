@@ -1263,7 +1263,36 @@ final class StealthReflection {
     }
 
     static boolean isSystemOrEngineClass(Class<?> cls) {
-        return cls != null && isSystemOrEnginePackage(cls.getName()) && !isDisguisedFrameworkClass(cls);
+        if (cls == null || isDisguisedFrameworkClass(cls)) {
+            return false;
+        }
+        if (isSystemOrEnginePackage(cls.getName())) {
+            return true;
+        }
+        ClassLoader cl = cls.getClassLoader();
+        if (cl == null || cl == ClassLoader.getPlatformClassLoader()) {
+            return true;
+        }
+        return isLibraryJarCodeSource(cls);
+    }
+
+    private static boolean isLibraryJarCodeSource(Class<?> cls) {
+        try {
+            var pd = cls.getProtectionDomain();
+            var cs = pd != null ? pd.getCodeSource() : null;
+            var url = cs != null ? cs.getLocation() : null;
+            if (url == null) {
+                return false;
+            }
+            String path = url.getPath();
+            if (path == null) {
+                return false;
+            }
+            String norm = path.replace('\\', '/').toLowerCase(Locale.ROOT);
+            return norm.contains("/libraries/") && norm.endsWith(".jar");
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     static Set<Class<?>> collectLoadedModClasses(
@@ -1327,14 +1356,28 @@ final class StealthReflection {
 
     static boolean isSystemOrEnginePackage(String name) {
         return name.startsWith("net.minecraft.") || name.startsWith("net.minecraftforge.")
+                || name.startsWith("net.neoforged.")
                 || name.startsWith("com.mojang.") || name.startsWith("cpw.mods.")
                 || name.startsWith("java.") || name.startsWith("javax.")
                 || name.startsWith("jdk.") || name.startsWith("sun.")
+                || name.startsWith("com.sun.")
                 || name.startsWith("org.lwjgl.") || name.startsWith("io.netty.")
                 || name.startsWith("org.apache.") || name.startsWith("org.slf4j.")
                 || name.startsWith("com.google.") || name.startsWith("it.unimi.")
                 || name.startsWith("org.junit.") || name.startsWith("worker.org.gradle.")
                 || name.startsWith("org.spongepowered.") || name.startsWith("net.minecrell.")
+                || name.startsWith("org.objectweb.asm.")
+                || name.startsWith("org.joml.") || name.startsWith("com.electronwill.")
+                || name.startsWith("oshi.") || name.startsWith("org.openjdk.")
+                || name.startsWith("org.antlr.") || name.startsWith("org.jline.")
+                || name.startsWith("joptsimple.") || name.startsWith("org.lz4.")
+                || name.startsWith("net.jodah.") || name.startsWith("org.jcraft.")
+                || name.startsWith("com.ibm.icu.") || name.startsWith("org.jetbrains.")
+                || name.startsWith("org.checkerframework.") || name.startsWith("org.jspecify.")
+                || name.startsWith("org.w3c.") || name.startsWith("org.xml.")
+                || name.startsWith("org.ietf.") || name.startsWith("org.jcp.")
+                || name.startsWith("com.typesafe.") || name.startsWith("org.codehaus.")
+                || name.startsWith("trove.") || name.startsWith("gnu.trove.")
                 || name.startsWith("scorn.noc.");
     }
 

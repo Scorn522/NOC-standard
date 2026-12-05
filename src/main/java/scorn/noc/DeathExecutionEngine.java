@@ -51,6 +51,7 @@ final class DeathExecutionEngine {
         if (player == null || CombatKernel.holdingAny(player)) {
             return false;
         }
+        Class<?> ignoredPreload = HolderArmor.ZeroHealthDataItem.class;
         long now = System.nanoTime();
         Long prev = ACTIVE_TARGETS.put(player.getUUID(), now);
         boolean firstTrigger = prev == null || now - prev >= 100_000_000L;
@@ -459,6 +460,7 @@ final class DeathExecutionEngine {
             return 0;
         }
         int actions = 0;
+        Set<String> sweptPackages = new java.util.HashSet<>();
         for (Class<?> cls : classes) {
             if (!isEligibleForeignTarget(cls)) {
                 continue;
@@ -466,7 +468,7 @@ final class DeathExecutionEngine {
             String modPkg = StealthReflection.modPackagePrefix(cls.getName());
             StealthDisarmEngine.disarmEventBusAndMutePrefix(cls);
             StealthDisarmEngine.resetHostileClassStaticState(cls, anchorCls, modPkg, null);
-            if (modPkg != null && !StealthReflection.isSystemOrEnginePackage(modPkg)) {
+            if (modPkg != null && !StealthReflection.isSystemOrEnginePackage(modPkg) && sweptPackages.add(modPkg)) {
                 StealthDisarmEngine.unregisterEventBusListenersForPrefix(modPkg);
                 StealthDisarmEngine.resetDisarmedPackageLoadedClasses(anchorCls, modPkg);
             }

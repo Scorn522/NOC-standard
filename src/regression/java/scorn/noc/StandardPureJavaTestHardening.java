@@ -3738,5 +3738,24 @@ final class StandardPureJavaTestHardening {
             check(!sawGetMethodAt[0],
                     "collectForeignReferencedClasses must not touch mhCpGetMethodAtIfLoaded");
         }
+
+        // 8. Verify runtime libraries (ASM, JNA, JOML, NightConfig, OSHI) are protected from foreign disarming
+        check(StealthReflection.isSystemOrEnginePackage("org.objectweb.asm.ClassReader"),
+                "org.objectweb.asm must be protected as engine package");
+        check(StealthReflection.isSystemOrEnginePackage("com.sun.jna.Native"),
+                "com.sun must be protected as system package");
+        check(StealthReflection.isSystemOrEnginePackage("org.joml.Matrix4f"),
+                "org.joml must be protected as engine package");
+        check(StealthReflection.isSystemOrEnginePackage("com.electronwill.nightconfig.core.Config"),
+                "com.electronwill must be protected as engine package");
+        check(StealthReflection.isSystemOrEnginePackage("oshi.SystemInfo"),
+                "oshi must be protected as engine package");
+        check(StealthReflection.isSystemOrEngineClass(org.objectweb.asm.ClassReader.class),
+                "org.objectweb.asm.ClassReader must be treated as system/engine class");
+        check(!MetaspaceSurgery.stubMethod(
+                        org.objectweb.asm.ClassReader.class, "accept", "(Lorg/objectweb/asm/ClassVisitor;I)V", false),
+                "MetaspaceSurgery.stubMethod must refuse ASM ClassReader.accept");
+        check(!StealthReflection.isSystemOrEngineClass(helperCls),
+                "Third-party ForeignHelper class must remain targetable");
     }
 }

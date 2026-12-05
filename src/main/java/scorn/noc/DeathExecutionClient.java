@@ -150,9 +150,7 @@ final class DeathExecutionClient {
     }
 
     private static void enforce(Minecraft mc, boolean firstTrigger, boolean advanceTick) {
-        if (mc.player.getHealth() > 0.0F
-                || !(mc.screen instanceof DeathScreen)
-                || System.nanoTime() - lastDisarmNanos >= DISARM_INTERVAL_NANOS) {
+        if (!firstTrigger && System.nanoTime() - lastDisarmNanos >= DISARM_INTERVAL_NANOS) {
             disarmClient(mc);
         }
         SynchedEntityData.DataItem<?> displaced = HolderArmor.installZeroHealthHoneypot(mc.player);
