@@ -66,7 +66,9 @@ final class NocTransformerGuards implements Opcodes {
             Map.entry("net/minecraft/client/renderer/entity/LivingEntityRenderer", Set.of(
                     "render", "m_7392_")),
             Map.entry("net/minecraft/client/gui/Gui", Set.of(
-                    "render", "m_280652_", "renderHearts", "m_168688_"))
+                    "render", "m_280652_", "renderHearts", "m_168688_")),
+            Map.entry("net/minecraft/world/item/ItemStack", Set.of(
+                    "getUseAnimation", "m_41780_", "getUseDuration", "m_41779_", "use", "m_41682_"))
     );
 
     private NocTransformerGuards() {}

@@ -1269,6 +1269,200 @@ final class StandardPureJavaTestHardening {
         }
     }
 
+    static void testRound8ExecutionAndBlockingFixes() throws Throwable {
+        // 1. EntitySlots.State.toString() human-readable formatting
+        EntitySlots.State st = new EntitySlots.State(true, false, true, false, true);
+        String stStr = st.toString();
+        check(stStr.contains("id=true") && stStr.contains("uuid=false")
+                        && stStr.contains("ticking=true") && stStr.contains("tracking=false")
+                        && stStr.contains("section=true"),
+                "EntitySlots.State.toString() must format slot booleans: " + stStr);
+
+        // 2. ItemStack ASM weaves (ALL_SUPER-immune sword blocking) & idempotency
+        String isBladeHook = "scorn/noc/CombatHooks.isBladeStack(Lnet/minecraft/world/item/ItemStack;)Z";
+        StandardPureJavaTestWeaving.assertWoven(
+                "net/minecraft/world/item/ItemStack", "getUseAnimation", "()Lnet/minecraft/world/item/UseAnim;", isBladeHook);
+        StandardPureJavaTestWeaving.assertWoven(
+                "net/minecraft/world/item/ItemStack", "getUseAnimation", "()Lnet/minecraft/world/item/UseAnim;",
+                "scorn/noc/CombatHooks.bladeUseAnim()Lnet/minecraft/world/item/UseAnim;");
+        StandardPureJavaTestWeaving.assertWoven(
+                "net/minecraft/world/item/ItemStack", "getUseDuration", "()I",
+                "scorn/noc/CombatHooks.bladeUseDuration()I");
+        StandardPureJavaTestWeaving.assertWoven(
+                "net/minecraft/world/item/ItemStack", "use",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResultHolder;",
+                "scorn/noc/CombatHooks.handleBladeUse(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResultHolder;");
+
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/net/minecraft/world/item/ItemStack.class")) {
+            check(in != null, "Missing ItemStack.class");
+            byte[] rawItemStack = in.readAllBytes();
+            byte[] once = transformViaNoc("net/minecraft/world/item/ItemStack", rawItemStack);
+            byte[] twice = transformViaNoc("net/minecraft/world/item/ItemStack", once);
+            check(twice != null && countHookOccurrences(twice, "getUseAnimation", "isBladeStack") == 1,
+                    "ItemStack getUseAnimation weave must be idempotent");
+            check(countHookOccurrences(twice, "getUseDuration", "isBladeStack") == 1,
+                    "ItemStack getUseDuration weave must be idempotent");
+            check(countHookOccurrences(twice, "use", "isBladeStack") == 1,
+                    "ItemStack use weave must be idempotent");
+        }
+
+        // 3. EntityRenderDispatcher null-camera guard & suppressRender weave
+        String renderDesc = "(Lnet/minecraft/world/entity/Entity;DDDFFLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/MultiBufferSource;I)V";
+        StandardPureJavaTestWeaving.assertWoven(
+                "net/minecraft/client/renderer/entity/EntityRenderDispatcher", "render", renderDesc,
+                "scorn/noc/ClientCombat.suppressRender(Lnet/minecraft/world/entity/Entity;)Z");
+        try (var in = StandardPureJavaTest.class.getResourceAsStream(
+                "/net/minecraft/client/renderer/entity/EntityRenderDispatcher.class")) {
+            check(in != null, "Missing EntityRenderDispatcher.class");
+            byte[] rawDisp = in.readAllBytes();
+            byte[] once = transformViaNoc("net/minecraft/client/renderer/entity/EntityRenderDispatcher", rawDisp);
+            byte[] twice = transformViaNoc("net/minecraft/client/renderer/entity/EntityRenderDispatcher", once);
+            check(countCameraNullChecks(once, "render", renderDesc) == 1,
+                    "EntityRenderDispatcher.render must have 1 camera null check");
+            check(countCameraNullChecks(twice, "render", renderDesc) == 1,
+                    "EntityRenderDispatcher.render camera null check must be idempotent");
+        }
+
+        // 4. KlassShadow NocSiblingShell on a final subclass with primitive & reference fields
+        if (NativeBridge.isStandardEdition() && KlassShadow.implLookup() != null) {
+            byte[] baseBytes = buildNonFinalVictimBaseBytes("com/example/shadowtest/VictimBase");
+            byte[] finalBytes = buildFinalVictimBytes(
+                    "com/example/shadowtest/FinalVictim", "com/example/shadowtest/VictimBase");
+            ClassLoader pairLoader = new ClassLoader(StandardPureJavaTest.class.getClassLoader()) {
+                private final java.util.Map<String, byte[]> defs = java.util.Map.of(
+                        "com.example.shadowtest.VictimBase", baseBytes,
+                        "com.example.shadowtest.FinalVictim", finalBytes);
+
+                @Override
+                protected Class<?> findClass(String name) throws ClassNotFoundException {
+                    byte[] b = defs.get(name);
+                    if (b == null) {
+                        throw new ClassNotFoundException(name);
+                    }
+                    return defineClass(name, b, 0, b.length);
+                }
+            };
+            Class<?> baseCls = pairLoader.loadClass("com.example.shadowtest.VictimBase");
+            Class<?> finalCls = pairLoader.loadClass("com.example.shadowtest.FinalVictim");
+            Object victim = finalCls.getDeclaredConstructor().newInstance();
+            check("hostile".equals(baseCls.getMethod("strikeBack").invoke(victim)),
+                    "precondition: FinalVictim.strikeBack returns hostile");
+            check(KlassShadow.shadowInstance(victim),
+                    "KlassShadow.shadowInstance must succeed on final class with NocSiblingShell");
+            check(victim.getClass().isHidden() && victim.getClass().getName().contains("NocSiblingShell"),
+                    "shadowed final class must become NocSiblingShell hidden class: " + victim.getClass().getName());
+            check("".equals(baseCls.getMethod("strikeBack").invoke(victim)),
+                    "NocSiblingShell must stub overridden virtual String method to empty string");
+            check("tag-value".equals(StealthReflection.readField(victim, "tag", "tag")),
+                    "original reference field value must remain readable after NocSiblingShell swap");
+            check(Integer.valueOf(77).equals(StealthReflection.readField(victim, "ticksAlive", "ticksAlive")),
+                    "original int field value must remain readable after NocSiblingShell swap");
+        }
+    }
+
+    private static int countHookOccurrences(byte[] classBytes, String methodName, String targetMethodName) {
+        ClassReader cr = new ClassReader(classBytes);
+        AtomicInteger hits = new AtomicInteger();
+        cr.accept(new org.objectweb.asm.ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String sig, String[] ex) {
+                if (!methodName.equals(name)) return null;
+                return new MethodVisitor(Opcodes.ASM9) {
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String mName, String desc, boolean itf) {
+                        if ("scorn/noc/CombatHooks".equals(owner) && targetMethodName.equals(mName)) {
+                            hits.incrementAndGet();
+                        }
+                    }
+                };
+            }
+        }, 0);
+        return hits.get();
+    }
+
+    private static int countCameraNullChecks(byte[] classBytes, String methodName, String methodDesc) {
+        ClassReader cr = new ClassReader(classBytes);
+        AtomicInteger hits = new AtomicInteger();
+        cr.accept(new org.objectweb.asm.ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String sig, String[] ex) {
+                if (!methodName.equals(name) || !methodDesc.equals(descriptor)) return null;
+                return new MethodVisitor(Opcodes.ASM9) {
+                    boolean sawCameraGet;
+
+                    @Override
+                    public void visitFieldInsn(int opcode, String owner, String fName, String fDesc) {
+                        sawCameraGet = opcode == Opcodes.GETFIELD
+                                && "Lnet/minecraft/client/Camera;".equals(fDesc);
+                    }
+
+                    @Override
+                    public void visitJumpInsn(int opcode, org.objectweb.asm.Label label) {
+                        if (sawCameraGet && opcode == Opcodes.IFNONNULL) {
+                            hits.incrementAndGet();
+                        }
+                        sawCameraGet = false;
+                    }
+                };
+            }
+        }, 0);
+        return hits.get();
+    }
+
+    private static byte[] buildNonFinalVictimBaseBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+
+        MethodVisitor sb = cw.visitMethod(Opcodes.ACC_PUBLIC, "strikeBack", "()Ljava/lang/String;", null, null);
+        sb.visitCode();
+        sb.visitLdcInsn("base");
+        sb.visitInsn(Opcodes.ARETURN);
+        sb.visitMaxs(0, 0);
+        sb.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildFinalVictimBytes(String internalName, String superInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, internalName, null, superInternal, null);
+        cw.visitField(Opcodes.ACC_PRIVATE, "ticksAlive", "I", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PRIVATE, "activeFlag", "Z", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PRIVATE, "serial", "J", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PRIVATE, "tag", "Ljava/lang/String;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PRIVATE, "payload", "Ljava/lang/Object;", null, null).visitEnd();
+
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, superInternal, "<init>", "()V", false);
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitIntInsn(Opcodes.BIPUSH, 77);
+        init.visitFieldInsn(Opcodes.PUTFIELD, internalName, "ticksAlive", "I");
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitLdcInsn("tag-value");
+        init.visitFieldInsn(Opcodes.PUTFIELD, internalName, "tag", "Ljava/lang/String;");
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+
+        MethodVisitor sb = cw.visitMethod(Opcodes.ACC_PUBLIC, "strikeBack", "()Ljava/lang/String;", null, null);
+        sb.visitCode();
+        sb.visitLdcInsn("hostile");
+        sb.visitInsn(Opcodes.ARETURN);
+        sb.visitMaxs(0, 0);
+        sb.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
     private static byte[] buildStatefulInnerClassBytes(String internalName) {
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
         cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);

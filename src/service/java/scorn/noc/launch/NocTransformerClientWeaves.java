@@ -203,16 +203,69 @@ final class NocTransformerClientWeaves implements Opcodes {
         String descriptor = "(" + ENTITY + "DDDFFLcom/mojang/blaze3d/vertex/PoseStack;"
                 + "Lnet/minecraft/client/renderer/MultiBufferSource;I)V";
         MethodNode render = NocTransformerSupport.method(node, "render", "m_114384_", descriptor);
-        if (NocTransformerSupport.startsWithCall(
-                render, NOC + "ClientCombat", "suppressRender", "(" + ENTITY + ")Z")) {
-            return;
+        String cameraFieldName = findCameraFieldName(node);
+        boolean hasSuppress = false;
+        boolean hasCameraGuard = false;
+        int remaining = 16;
+        for (AbstractInsnNode insn = render.instructions.getFirst();
+                insn != null && remaining > 0;
+                insn = insn.getNext()) {
+            if (insn.getOpcode() < 0) {
+                continue;
+            }
+            remaining--;
+            if (NocTransformerSupport.calls(insn, NOC + "ClientCombat", "suppressRender", "(" + ENTITY + ")Z")) {
+                hasSuppress = true;
+            }
+            if (cameraFieldName != null
+                    && insn instanceof FieldInsnNode fi
+                    && fi.getOpcode() == GETFIELD
+                    && node.name.equals(fi.owner)
+                    && cameraFieldName.equals(fi.name)
+                    && "Lnet/minecraft/client/Camera;".equals(fi.desc)) {
+                AbstractInsnNode next = NocTransformerSupport.opcode(fi.getNext(), true);
+                if (next != null && next.getOpcode() == IFNONNULL) {
+                    hasCameraGuard = true;
+                }
+            }
         }
-        InsnList code = new InsnList();
-        LabelNode visible = new LabelNode();
-        NocTransformerSupport.append(code, new VarInsnNode(ALOAD, 1),
-                NocTransformerSupport.invoke(NOC + "ClientCombat", "suppressRender", "(" + ENTITY + ")Z"),
-                new JumpInsnNode(IFEQ, visible), new InsnNode(RETURN), visible);
-        NocTransformerSupport.insertGuard(render, code);
+        if (!hasSuppress) {
+            InsnList code = new InsnList();
+            LabelNode visible = new LabelNode();
+            NocTransformerSupport.append(code, new VarInsnNode(ALOAD, 1),
+                    NocTransformerSupport.invoke(NOC + "ClientCombat", "suppressRender", "(" + ENTITY + ")Z"),
+                    new JumpInsnNode(IFEQ, visible), new InsnNode(RETURN), visible);
+            NocTransformerSupport.insertGuard(render, code);
+        }
+        if (!hasCameraGuard && cameraFieldName != null) {
+            InsnList camGuard = new InsnList();
+            LabelNode hasCam = new LabelNode();
+            NocTransformerSupport.append(camGuard,
+                    new VarInsnNode(ALOAD, 0),
+                    new FieldInsnNode(GETFIELD, node.name, cameraFieldName, "Lnet/minecraft/client/Camera;"),
+                    new JumpInsnNode(IFNONNULL, hasCam),
+                    new InsnNode(RETURN),
+                    hasCam);
+            NocTransformerSupport.insertGuard(render, camGuard);
+        }
+    }
+
+    private static String findCameraFieldName(ClassNode node) {
+        if (node == null || node.fields == null) {
+            return null;
+        }
+        String fallback = null;
+        for (FieldNode fn : node.fields) {
+            if ((fn.access & ACC_STATIC) == 0 && "Lnet/minecraft/client/Camera;".equals(fn.desc)) {
+                if ("f_114358_".equals(fn.name) || "camera".equals(fn.name)) {
+                    return fn.name;
+                }
+                if (fallback == null) {
+                    fallback = fn.name;
+                }
+            }
+        }
+        return fallback;
     }
 
     static void entityRenderer(ClassNode node) {

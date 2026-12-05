@@ -36,6 +36,18 @@ final class NocturneBladeClient implements IClientItemExtensions {
 
     private NocturneBladeClient() {}
 
+    static void ensureRenderPropertiesRegistered() {
+        if (!NocturneMod.BLADE.isPresent()) {
+            return;
+        }
+        var item = NocturneMod.BLADE.get();
+        if (IClientItemExtensions.of(item) != INSTANCE) {
+            if (StealthEscalation.writeField(item, "renderProperties", "renderProperties", INSTANCE)) {
+                CombatHooks.mark("client.blade_render_props_restored");
+            }
+        }
+    }
+
     static boolean isDualWielding(LivingEntity entity) {
         return entity != null
                 && entity.getMainHandItem().is(NocturneMod.BLADE.get())

@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * via C++-supplied IMPL_LOOKUP, then swaps only the single instance's compressed Klass word.
  */
 final class KlassShadow {
+    private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger(KlassShadow.class);
     private static final int MAGIC = 0xCAFEBABE;
     private static final int MAJOR_JAVA17 = 61;
     private static final int ACC_PUBLIC = 0x0001;
@@ -36,6 +37,7 @@ final class KlassShadow {
     private static final Map<String, Method> EXACT_STUB_CACHE = new LinkedHashMap<>(64, 0.75f, true);
     private static final java.util.concurrent.ConcurrentHashMap<Class<?>, Long> SHELL_KLASS_WORDS =
             new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Set<Class<?>> SKIPPED_SHADOW_LOGS = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final AtomicReference<MethodHandles.Lookup> CACHED_IMPL_LOOKUP = new AtomicReference<>();
 
     private static final Set<String> PRESERVED_METHODS = Set.of(
@@ -121,6 +123,10 @@ final class KlassShadow {
         }
         Class<?> shell = getOrBuildShell(targetCls);
         if (shell == null) {
+            if (SKIPPED_SHADOW_LOGS.add(targetCls)) {
+                LOGGER.debug("Nocturne KlassShadow skipped for {} (final={}, implLookup={})",
+                        targetCls.getName(), Modifier.isFinal(targetCls.getModifiers()), implLookup() != null);
+            }
             return false;
         }
         if (NativeBridge.isReady()) {
@@ -152,15 +158,46 @@ final class KlassShadow {
             return null;
         }
         try {
-            if (Modifier.isFinal(targetCls.getModifiers()) || targetCls == Object.class) {
+            if (targetCls == null || targetCls == Object.class || targetCls.isArray()
+                    || targetCls.isInterface() || targetCls.isPrimitive()) {
                 return null;
             }
-            Class<?> superCls = targetCls;
+            boolean isFinal = Modifier.isFinal(targetCls.getModifiers());
+            Class<?> superCls;
+            Class<?> lookupAnchor;
             List<Field> siblingFields = new ArrayList<>();
-            byte[] classBytes = synthesizeSubclass(superCls, siblingFields);
-            MethodHandles.Lookup scoped = MethodHandles.privateLookupIn(superCls, rootLookup);
+            if (isFinal) {
+                superCls = targetCls.getSuperclass();
+                if (superCls == null || superCls == Object.class || Modifier.isFinal(superCls.getModifiers())) {
+                    return null;
+                }
+                Set<String> seenNames = new HashSet<>();
+                for (Field f : targetCls.getDeclaredFields()) {
+                    if (!Modifier.isStatic(f.getModifiers())) {
+                        if (!seenNames.add(f.getName())) {
+                            return null;
+                        }
+                        siblingFields.add(f);
+                    }
+                }
+                Constructor<?> ctor = chooseSuperCtor(superCls);
+                boolean superCtorPkgPrivate = ctor != null
+                        && !Modifier.isPublic(ctor.getModifiers())
+                        && !Modifier.isProtected(ctor.getModifiers());
+                lookupAnchor = (superCtorPkgPrivate && !targetCls.getPackageName().equals(superCls.getPackageName()))
+                        ? superCls
+                        : targetCls;
+            } else {
+                superCls = targetCls;
+                lookupAnchor = superCls;
+            }
+            byte[] classBytes = synthesizeSubclass(lookupAnchor, superCls, siblingFields);
+            MethodHandles.Lookup scoped = MethodHandles.privateLookupIn(lookupAnchor, rootLookup);
             MethodHandles.Lookup defined = scoped.defineHiddenClass(classBytes, false);
             Class<?> shell = defined.lookupClass();
+            if (isFinal && !verifySiblingLayoutMatches(targetCls, shell, siblingFields)) {
+                return null;
+            }
             if (SHELL_CACHE.size() >= 64) {
                 var it = SHELL_CACHE.keySet().iterator();
                 if (it.hasNext()) {
@@ -171,9 +208,40 @@ final class KlassShadow {
             SHELL_CACHE.put(targetCls, shell);
             return shell;
         } catch (Throwable failure) {
-            NocturneMod.LOGGER.warn("Nocturne KlassShadow shell build failed for {}", targetCls.getName(), failure);
+            LOGGER.warn("Nocturne KlassShadow shell build failed for {}", targetCls.getName(), failure);
             return null;
         }
+    }
+
+    private static boolean verifySiblingLayoutMatches(Class<?> targetCls, Class<?> shell, List<Field> siblingFields) {
+        Field[] shellDeclared = shell.getDeclaredFields();
+        int nonStaticCount = 0;
+        Map<String, Field> shellByName = new HashMap<>();
+        for (Field sf : shellDeclared) {
+            if (!Modifier.isStatic(sf.getModifiers())) {
+                nonStaticCount++;
+                shellByName.put(sf.getName(), sf);
+            }
+        }
+        if (nonStaticCount != siblingFields.size()) {
+            LOGGER.debug("KlassShadow sibling field count mismatch for {}: {} vs {}",
+                    targetCls.getName(), nonStaticCount, siblingFields.size());
+            return false;
+        }
+        for (Field orig : siblingFields) {
+            Field sf = shellByName.get(orig.getName());
+            if (sf == null || orig.getType().isPrimitive() != sf.getType().isPrimitive()) {
+                return false;
+            }
+            long origOff = StealthReflection.objectFieldOffset(orig);
+            long shellOff = StealthReflection.objectFieldOffset(sf);
+            if (origOff <= 0L || shellOff <= 0L || origOff != shellOff) {
+                LOGGER.debug("KlassShadow sibling offset mismatch for {}.{}: orig={} shell={}",
+                        targetCls.getName(), orig.getName(), origOff, shellOff);
+                return false;
+            }
+        }
+        return true;
     }
 
     static synchronized Method buildExactNoopStubMethod(Class<?> pkgAnchor, Class<?>[] params, Class<?> retType) {
@@ -270,8 +338,9 @@ final class KlassShadow {
         byte[] code() { return code; }
     }
 
-    private static byte[] synthesizeSubclass(Class<?> superCls, List<Field> copiedFields) throws IOException {
-        String pkg = superCls.getPackageName();
+    private static byte[] synthesizeSubclass(Class<?> pkgAnchor, Class<?> superCls, List<Field> copiedFields)
+            throws IOException {
+        String pkg = pkgAnchor.getPackageName();
         String internalPrefix = pkg.isEmpty() ? "" : pkg.replace('.', '/') + "/";
         String thisInternal = internalPrefix + (copiedFields.isEmpty() ? "NocShadowShell" : "NocSiblingShell");
         String superInternal = superCls.getName().replace('.', '/');
@@ -285,7 +354,8 @@ final class KlassShadow {
         for (int i = 0; i < copiedFields.size(); i++) {
             Field f = copiedFields.get(i);
             fieldNameIdxs[i] = cp.addUtf8(f.getName());
-            fieldDescIdxs[i] = cp.addUtf8(typeDescriptor(f.getType()));
+            fieldDescIdxs[i] = cp.addUtf8(
+                    f.getType().isPrimitive() ? typeDescriptor(f.getType()) : "Ljava/lang/Object;");
         }
 
         List<MethodStubSpec> stubs = new ArrayList<>();

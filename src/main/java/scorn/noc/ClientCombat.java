@@ -347,6 +347,7 @@ public final class ClientCombat {
         boolean runHousekeeping = lastHousekeepingNanos == 0L || nowNanos - lastHousekeepingNanos >= 50_000_000L;
         if (runHousekeeping) {
             lastHousekeepingNanos = nowNanos;
+            NocturneBladeClient.ensureRenderPropertiesRegistered();
             ClientIsolation.ensureClientLevelBaseline(mc);
             ClientIsolation.ensureClientPlayerBaseline(mc);
             ClientIsolation.ensureLevelRendererBaseline(mc);
@@ -436,9 +437,9 @@ public final class ClientCombat {
                     BladeNetwork.sendClearDrops(new BladeNetwork.ClearDrops(mc.level.dimension().location()));
                     flash = true;
                 } else if (wantSweep) {
+                    InteractionHand hand = activeRightClickBladeHand(mc);
                     if (combatActive) {
                         CombatHooks.mark("input.sweep_sent");
-                        InteractionHand hand = activeRightClickBladeHand(mc);
                         if (hand != null) {
                             mc.player.swing(hand);
                         }
@@ -446,6 +447,9 @@ public final class ClientCombat {
                         purgeClientOrphanedAnomalousTargets(mc);
                         playSweepFeedback(mc);
                         flash = true;
+                    }
+                    if (hand != null && useEdge && !mc.player.isUsingItem() && mc.gameMode != null) {
+                        mc.gameMode.useItem(mc.player, hand);
                     }
                 } else if (attackEdge || !use) {
                     InteractionHand swingHand = activeBladeHand(mc);

@@ -60,6 +60,57 @@ final class NocTransformerEntityWeaves implements Opcodes {
         node.methods.add(retire);
     }
 
+    static void itemStack(ClassNode node) {
+        String isBladeDesc = "(Lnet/minecraft/world/item/ItemStack;)Z";
+        MethodNode getUseAnim = NocTransformerSupport.optionalMethod(
+                node, "getUseAnimation", "m_41780_", "()Lnet/minecraft/world/item/UseAnim;");
+        if (getUseAnim != null && !NocTransformerSupport.startsWithCall(getUseAnim, HOOKS, "isBladeStack", isBladeDesc)) {
+            InsnList code = new InsnList();
+            LabelNode orig = new LabelNode();
+            NocTransformerSupport.append(code,
+                    new VarInsnNode(ALOAD, 0),
+                    NocTransformerSupport.invoke(HOOKS, "isBladeStack", isBladeDesc),
+                    new JumpInsnNode(IFEQ, orig),
+                    NocTransformerSupport.invoke(HOOKS, "bladeUseAnim", "()Lnet/minecraft/world/item/UseAnim;"),
+                    new InsnNode(ARETURN),
+                    orig);
+            NocTransformerSupport.insertGuard(getUseAnim, code);
+        }
+        MethodNode getUseDuration = NocTransformerSupport.optionalMethod(node, "getUseDuration", "m_41779_", "()I");
+        if (getUseDuration != null
+                && !NocTransformerSupport.startsWithCall(getUseDuration, HOOKS, "isBladeStack", isBladeDesc)) {
+            InsnList code = new InsnList();
+            LabelNode orig = new LabelNode();
+            NocTransformerSupport.append(code,
+                    new VarInsnNode(ALOAD, 0),
+                    NocTransformerSupport.invoke(HOOKS, "isBladeStack", isBladeDesc),
+                    new JumpInsnNode(IFEQ, orig),
+                    NocTransformerSupport.invoke(HOOKS, "bladeUseDuration", "()I"),
+                    new InsnNode(IRETURN),
+                    orig);
+            NocTransformerSupport.insertGuard(getUseDuration, code);
+        }
+        MethodNode use = NocTransformerSupport.optionalMethod(node, "use", "m_41682_",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResultHolder;");
+        if (use != null && !NocTransformerSupport.startsWithCall(use, HOOKS, "isBladeStack", isBladeDesc)) {
+            InsnList code = new InsnList();
+            LabelNode orig = new LabelNode();
+            NocTransformerSupport.append(code,
+                    new VarInsnNode(ALOAD, 0),
+                    NocTransformerSupport.invoke(HOOKS, "isBladeStack", isBladeDesc),
+                    new JumpInsnNode(IFEQ, orig),
+                    new VarInsnNode(ALOAD, 0),
+                    new VarInsnNode(ALOAD, 1),
+                    new VarInsnNode(ALOAD, 2),
+                    new VarInsnNode(ALOAD, 3),
+                    NocTransformerSupport.invoke(HOOKS, "handleBladeUse",
+                            "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResultHolder;"),
+                    new InsnNode(ARETURN),
+                    orig);
+            NocTransformerSupport.insertGuard(use, code);
+        }
+    }
+
     static void entity(ClassNode node, boolean rewriting) {
         isolation(node);
         holderLife(node);

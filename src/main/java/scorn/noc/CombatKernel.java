@@ -184,9 +184,9 @@ final class CombatKernel {
         boolean resistedDiscard = false;
         try {
             target.discard();
-            reason = target.removalReason;
+            reason = readRawRemovalReason(target);
             callbackCleared = (!hasNativeBridge && !javaFallbackAllowed)
-                    || target.levelCallback == EntityInLevelCallback.NULL;
+                    || isCallbackCleared(target);
             residue = EntitySlots.read(level, target, id, uuid);
             uuidPresent = level.getEntity(uuid) != null;
             idStillPointsToTarget = level.getEntity(id) == target;
@@ -243,8 +243,8 @@ final class CombatKernel {
                 }
                 detachStaleSlots(level, target, id, uuid);
                 forceEntityRemoved(target, Entity.RemovalReason.DISCARDED, EntityInLevelCallback.NULL);
-                reason = target.removalReason;
-                callbackCleared = target.levelCallback == EntityInLevelCallback.NULL;
+                reason = readRawRemovalReason(target);
+                callbackCleared = isCallbackCleared(target);
                 residue = EntitySlots.read(level, target, id, uuid);
                 uuidPresent = level.getEntity(uuid) != null;
                 idStillPointsToTarget = level.getEntity(id) == target;
@@ -252,7 +252,17 @@ final class CombatKernel {
                         && isIncompleteResidual(reason, callbackCleared, residue, uuidPresent, idStillPointsToTarget)) {
                     StealthEscalation.recordQuarantinedLineage(target);
                     StealthEscalation.disarmEventBusAndMutePrefix(target.getClass().getName());
+                    StealthEscalation.neutralizeHostileEntityMachinery(level, target, false);
                     MethodDefense.escalateSuperFallback(target);
+                    retire(target);
+                    StealthEscalation.purgeEntityFromStaticContainers(target);
+                    detachStaleSlots(level, target, id, uuid);
+                    forceEntityRemoved(target, Entity.RemovalReason.DISCARDED, EntityInLevelCallback.NULL);
+                    reason = readRawRemovalReason(target);
+                    callbackCleared = isCallbackCleared(target);
+                    residue = EntitySlots.read(level, target, id, uuid);
+                    uuidPresent = level.getEntity(uuid) != null;
+                    idStillPointsToTarget = level.getEntity(id) == target;
                 }
             }
         } finally {
@@ -267,9 +277,10 @@ final class CombatKernel {
             CombatHooks.mark(reason != Entity.RemovalReason.DISCARDED || !callbackCleared
                     ? "attack.discard_state_unconfirmed" : "attack.discard_indexes_present");
             NocturneMod.LOGGER.debug(
-                    "noc discard incomplete dimension={} uuid={} id={} reason={} virtualRemoved={} callbackCleared={} residue={} uuidPresent={} idMatches={}",
-                    level.dimension().location(), uuid, id, reason, target.isRemoved(), callbackCleared,
-                    residue, uuidPresent, idStillPointsToTarget);
+                    "noc discard incomplete dimension={} uuid={} id={} reason={} virtualRemoved={} callbackCleared={} callbackClass={} entityClass={} residue={} uuidPresent={} idMatches={}",
+                    level.dimension().location(), uuid, id, reason, safeIsRemoved(target), callbackCleared,
+                    target.levelCallback == null ? "null" : target.levelCallback.getClass().getName(),
+                    target.getClass().getName(), residue, uuidPresent, idStillPointsToTarget);
             return false;
         }
 
@@ -1493,6 +1504,29 @@ final class CombatKernel {
         }
     }
 
+    private static Entity.RemovalReason readRawRemovalReason(Entity target) {
+        if (target == null) {
+            return null;
+        }
+        Entity.RemovalReason reason = target.removalReason;
+        if (reason != null) {
+            return reason;
+        }
+        Object raw = StealthEscalation.readField(target, "f_146795_", "removalReason");
+        return raw instanceof Entity.RemovalReason r ? r : null;
+    }
+
+    private static boolean isCallbackCleared(Entity target) {
+        if (target == null) {
+            return false;
+        }
+        if (target.levelCallback == EntityInLevelCallback.NULL) {
+            return true;
+        }
+        Object raw = StealthEscalation.readField(target, "f_146801_", "levelCallback");
+        return raw == EntityInLevelCallback.NULL;
+    }
+
     public static boolean forceEntityRemoved(Object entity, Object discardedReason, Object nullCallback) {
         MethodHandle[] active = currentPorts();
         if (active == null || active.length < 4 || active[3] == null) {
@@ -1502,6 +1536,8 @@ final class CombatKernel {
                     && (NativeBridge.isStandardEdition() || StealthEscalation.hasAnomalousIdentityOrBounds(target))) {
                 target.removalReason = reason;
                 target.levelCallback = callback;
+                StealthEscalation.writeField(target, "f_146795_", "removalReason", reason);
+                StealthEscalation.writeField(target, "f_146801_", "levelCallback", callback);
                 return true;
             }
             return false;

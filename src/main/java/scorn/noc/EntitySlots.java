@@ -86,5 +86,11 @@ final class EntitySlots {
         public int hashCode() {
             return java.util.Objects.hash(id, uuid, ticking, tracking, section);
         }
+
+        @Override
+        public String toString() {
+            return "State[id=" + id + ", uuid=" + uuid + ", ticking=" + ticking
+                    + ", tracking=" + tracking + ", section=" + section + "]";
+        }
     }
 }
