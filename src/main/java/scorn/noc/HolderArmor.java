@@ -1321,6 +1321,16 @@ final class HolderArmor {
             StealthEscalation.onHolderAttacked("client.removeEntity", entityId);
             return true;
         }
+        if (target != null && level instanceof net.minecraft.client.multiplayer.ClientLevel clientLevel) {
+            boolean crossLevelServer = StealthEscalation.rawEntityLevel(target) instanceof net.minecraft.server.level.ServerLevel
+                    || (target.levelCallback != null
+                            && target.levelCallback.getClass().getName().contains("PersistentEntitySectionManager"));
+            if (crossLevelServer) {
+                CombatHooks.mark("client.cross_level_remove_detached");
+                ClientIsolation.detachClientSlots(clientLevel, target, entityId, StealthEscalation.rawEntityUuid(target));
+                return true;
+            }
+        }
         return false;
     }
 }

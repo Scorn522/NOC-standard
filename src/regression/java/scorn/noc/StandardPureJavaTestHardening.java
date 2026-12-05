@@ -1409,6 +1409,83 @@ final class StandardPureJavaTestHardening {
         return hits.get();
     }
 
+    static void testRound9BlockingAndCrossLevelFixes() throws Throwable {
+        // 1. ItemInHandRenderer.renderArmWithItem static sword-block hand transform dispatch + idempotency
+        String renderArmDesc = "(Lnet/minecraft/client/player/AbstractClientPlayer;FFLnet/minecraft/world/InteractionHand;FLnet/minecraft/world/item/ItemStack;FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/MultiBufferSource;I)V";
+        String dispatchHandHook = "scorn/noc/NocturneBladeClient.dispatchForgeHandTransform(Lnet/minecraftforge/client/extensions/common/IClientItemExtensions;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/player/LocalPlayer;Lnet/minecraft/world/entity/HumanoidArm;Lnet/minecraft/world/item/ItemStack;FFF)Z";
+        StandardPureJavaTestWeaving.assertWoven(
+                "net/minecraft/client/renderer/ItemInHandRenderer", "renderArmWithItem", renderArmDesc,
+                dispatchHandHook);
+        try (var in = StandardPureJavaTest.class.getResourceAsStream(
+                "/net/minecraft/client/renderer/ItemInHandRenderer.class")) {
+            check(in != null, "Missing ItemInHandRenderer.class");
+            byte[] raw = in.readAllBytes();
+            byte[] once = transformViaNoc("net/minecraft/client/renderer/ItemInHandRenderer", raw);
+            byte[] twice = transformViaNoc("net/minecraft/client/renderer/ItemInHandRenderer", once);
+            check(countStaticCalls(once, "renderArmWithItem", "scorn/noc/NocturneBladeClient", "dispatchForgeHandTransform") == 1,
+                    "ItemInHandRenderer.renderArmWithItem must redirect applyForgeHandTransform once");
+            check(countStaticCalls(twice, "renderArmWithItem", "scorn/noc/NocturneBladeClient", "dispatchForgeHandTransform") == 1,
+                    "ItemInHandRenderer.renderArmWithItem redirect must be idempotent");
+        }
+
+        // 2. PlayerRenderer.getArmPose static arm pose dispatch + idempotency
+        String getArmPoseDesc = "(Lnet/minecraft/client/player/AbstractClientPlayer;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/client/model/HumanoidModel$ArmPose;";
+        String dispatchPoseHook = "scorn/noc/NocturneBladeClient.dispatchArmPose(Lnet/minecraftforge/client/extensions/common/IClientItemExtensions;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/item/ItemStack;)Lnet/minecraft/client/model/HumanoidModel$ArmPose;";
+        StandardPureJavaTestWeaving.assertWoven(
+                "net/minecraft/client/renderer/entity/player/PlayerRenderer", "getArmPose", getArmPoseDesc,
+                dispatchPoseHook);
+        try (var in = StandardPureJavaTest.class.getResourceAsStream(
+                "/net/minecraft/client/renderer/entity/player/PlayerRenderer.class")) {
+            check(in != null, "Missing PlayerRenderer.class");
+            byte[] raw = in.readAllBytes();
+            byte[] once = transformViaNoc("net/minecraft/client/renderer/entity/player/PlayerRenderer", raw);
+            byte[] twice = transformViaNoc("net/minecraft/client/renderer/entity/player/PlayerRenderer", once);
+            check(countStaticCalls(once, "getArmPose", "scorn/noc/NocturneBladeClient", "dispatchArmPose") == 1,
+                    "PlayerRenderer.getArmPose must redirect IClientItemExtensions.getArmPose once");
+            check(countStaticCalls(twice, "getArmPose", "scorn/noc/NocturneBladeClient", "dispatchArmPose") == 1,
+                    "PlayerRenderer.getArmPose redirect must be idempotent");
+        }
+
+        // 3. NocturneBladeClient static dispatchers are public static for MC renderer callers
+        check(java.lang.reflect.Modifier.isPublic(NocturneBladeClient.class.getModifiers()),
+                "NocturneBladeClient must be public for ItemInHandRenderer/PlayerRenderer static dispatch");
+        boolean foundHandDispatch = false;
+        boolean foundPoseDispatch = false;
+        for (Method m : NocturneBladeClient.class.getDeclaredMethods()) {
+            int mod = m.getModifiers();
+            if ("dispatchForgeHandTransform".equals(m.getName())
+                    && java.lang.reflect.Modifier.isPublic(mod) && java.lang.reflect.Modifier.isStatic(mod)) {
+                foundHandDispatch = true;
+            }
+            if ("dispatchArmPose".equals(m.getName())
+                    && java.lang.reflect.Modifier.isPublic(mod) && java.lang.reflect.Modifier.isStatic(mod)) {
+                foundPoseDispatch = true;
+            }
+        }
+        check(foundHandDispatch && foundPoseDispatch,
+                "NocturneBladeClient must expose public static dispatchForgeHandTransform & dispatchArmPose");
+    }
+
+    private static int countStaticCalls(byte[] classBytes, String methodName, String owner, String targetMethodName) {
+        ClassReader cr = new ClassReader(classBytes);
+        AtomicInteger hits = new AtomicInteger();
+        cr.accept(new org.objectweb.asm.ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String sig, String[] ex) {
+                if (!methodName.equals(name)) return null;
+                return new MethodVisitor(Opcodes.ASM9) {
+                    @Override
+                    public void visitMethodInsn(int opcode, String mOwner, String mName, String desc, boolean itf) {
+                        if (opcode == Opcodes.INVOKESTATIC && owner.equals(mOwner) && targetMethodName.equals(mName)) {
+                            hits.incrementAndGet();
+                        }
+                    }
+                };
+            }
+        }, 0);
+        return hits.get();
+    }
+
     private static byte[] buildNonFinalVictimBaseBytes(String internalName) {
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
         cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);

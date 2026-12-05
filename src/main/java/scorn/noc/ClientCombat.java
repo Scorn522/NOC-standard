@@ -490,6 +490,7 @@ public final class ClientCombat {
                     }
                 }
             }
+            maintainBladeBlockState(mc, use, useEdge, shiftDown, wantDropClear);
         }
         int overlayFlags = (holding ? 1 : 0)
                 | (screenRescueTicks > 0 ? 2 : 0)
@@ -998,6 +999,44 @@ public final class ClientCombat {
         return false;
     }
 
+    private static void maintainBladeBlockState(
+            Minecraft mc, boolean use, boolean useEdge, boolean shiftDown, boolean wantDropClear) {
+        if (mc == null || mc.player == null || mc.level == null) {
+            return;
+        }
+        if (use && !shiftDown && !wantDropClear && mc.screen == null) {
+            InteractionHand blockHand = activeRightClickBladeHand(mc);
+            if (blockHand == null) {
+                return;
+            }
+            if (!mc.player.isUsingItem() || mc.player.getUseItemRemainingTicks() <= 0) {
+                if (useEdge && mc.gameMode != null) {
+                    mc.gameMode.useItem(mc.player, blockHand);
+                }
+                if (!mc.player.isUsingItem() || mc.player.getUseItemRemainingTicks() <= 0) {
+                    mc.player.startUsingItem(blockHand);
+                }
+                if (!mc.player.isUsingItem() || mc.player.getUseItemRemainingTicks() <= 0) {
+                    StealthEscalation.writeField(mc.player, "f_20935_", "useItem", mc.player.getItemInHand(blockHand));
+                    StealthEscalation.writeIntField(mc.player, "f_20936_", "useItemRemaining", 72000);
+                    StealthEscalation.writeBooleanField(mc.player, "f_108609_", "startedUsingItem", true);
+                    StealthEscalation.writeField(mc.player, "f_108610_", "usingItemHand", blockHand);
+                    CombatHooks.mark("client.blade_block_forced");
+                }
+            } else if (!useEdge && CombatHooks.isBladeStack(mc.player.getUseItem())
+                    && mc.player.getUseItemRemainingTicks() > 71990) {
+                StealthEscalation.writeIntField(
+                        mc.player, "f_20936_", "useItemRemaining", mc.player.getUseItemRemainingTicks() - 1);
+            }
+        } else if (!use && mc.player.isUsingItem() && CombatHooks.isBladeStack(mc.player.getUseItem())) {
+            mc.player.stopUsingItem();
+            if (mc.player.isUsingItem()) {
+                StealthEscalation.writeBooleanField(mc.player, "f_108609_", "startedUsingItem", false);
+                StealthEscalation.writeIntField(mc.player, "f_20936_", "useItemRemaining", 0);
+            }
+        }
+    }
+
     private static boolean ready(Minecraft mc) {
         return holdingBladeInHand(mc) && mc.screen == null
                 && (mc.mouseHandler.isMouseGrabbed() || mc.isWindowActive());
@@ -1320,7 +1359,15 @@ public final class ClientCombat {
         StealthEscalation.scrubTargetPrivateFields(found);
         StealthEscalation.purgeEntityFromStaticContainers(found);
         ClientIsolation.collapseEntityGeometry(found);
-        level.removeEntity(id, Entity.RemovalReason.DISCARDED);
+        boolean crossLevelServer = StealthEscalation.rawEntityLevel(found) instanceof net.minecraft.server.level.ServerLevel
+                || (found.levelCallback != null
+                        && found.levelCallback.getClass().getName().contains("PersistentEntitySectionManager"));
+        if (!crossLevelServer) {
+            try {
+                level.removeEntity(id, Entity.RemovalReason.DISCARDED);
+            } catch (Throwable ignored) {
+            }
+        }
         ClientIsolation.detachClientSlots(level, found, id, uuid);
         boolean resisted = !found.isRemoved() || found.getRemovalReason() != Entity.RemovalReason.DISCARDED
                 || level.getEntity(id) == found;

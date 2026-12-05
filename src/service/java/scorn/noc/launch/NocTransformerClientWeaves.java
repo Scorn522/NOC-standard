@@ -10,6 +10,7 @@ import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
+import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
@@ -63,6 +64,50 @@ final class NocTransformerClientWeaves implements Opcodes {
         MethodNode render = NocTransformerSupport.optionalMethod(node, "render", "m_109093_", "(FJZ)V");
         if (render != null && !NocTransformerSupport.startsWithCall(render, HOOKS, "guardClientRenderFrame", "()V")) {
             render.instructions.insert(NocTransformerSupport.invoke(HOOKS, "guardClientRenderFrame", "()V"));
+        }
+    }
+
+    static void itemInHandRenderer(ClassNode node) {
+        MethodNode renderArmWithItem = NocTransformerSupport.optionalMethod(
+                node, "renderArmWithItem", "m_109371_",
+                "(Lnet/minecraft/client/player/AbstractClientPlayer;FFLnet/minecraft/world/InteractionHand;FLnet/minecraft/world/item/ItemStack;FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/MultiBufferSource;I)V");
+        if (renderArmWithItem == null) {
+            return;
+        }
+        String itfOwner = "net/minecraftforge/client/extensions/common/IClientItemExtensions";
+        String itfDesc = "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/player/LocalPlayer;Lnet/minecraft/world/entity/HumanoidArm;Lnet/minecraft/world/item/ItemStack;FFF)Z";
+        String staticDesc = "(L" + itfOwner + ";" + itfDesc.substring(1);
+        for (AbstractInsnNode insn : renderArmWithItem.instructions.toArray()) {
+            if (insn instanceof MethodInsnNode call
+                    && call.getOpcode() == INVOKEINTERFACE
+                    && itfOwner.equals(call.owner)
+                    && "applyForgeHandTransform".equals(call.name)
+                    && itfDesc.equals(call.desc)) {
+                renderArmWithItem.instructions.set(call, new MethodInsnNode(
+                        INVOKESTATIC, NOC + "NocturneBladeClient", "dispatchForgeHandTransform", staticDesc, false));
+            }
+        }
+    }
+
+    static void playerRenderer(ClassNode node) {
+        MethodNode getArmPose = NocTransformerSupport.optionalMethod(
+                node, "getArmPose", "m_117794_",
+                "(Lnet/minecraft/client/player/AbstractClientPlayer;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/client/model/HumanoidModel$ArmPose;");
+        if (getArmPose == null) {
+            return;
+        }
+        String itfOwner = "net/minecraftforge/client/extensions/common/IClientItemExtensions";
+        String itfDesc = "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/item/ItemStack;)Lnet/minecraft/client/model/HumanoidModel$ArmPose;";
+        String staticDesc = "(L" + itfOwner + ";" + itfDesc.substring(1);
+        for (AbstractInsnNode insn : getArmPose.instructions.toArray()) {
+            if (insn instanceof MethodInsnNode call
+                    && call.getOpcode() == INVOKEINTERFACE
+                    && itfOwner.equals(call.owner)
+                    && "getArmPose".equals(call.name)
+                    && itfDesc.equals(call.desc)) {
+                getArmPose.instructions.set(call, new MethodInsnNode(
+                        INVOKESTATIC, NOC + "NocturneBladeClient", "dispatchArmPose", staticDesc, false));
+            }
         }
     }
 
