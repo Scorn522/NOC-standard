@@ -1574,6 +1574,214 @@ final class StandardPureJavaTestHardening {
         }
     }
 
+    static void testRound11ServerErasureAndStaticOffHeapPurge() throws Throwable {
+        // 1. StealthReflection.collectLoadedModClasses enumerates sibling package classes via ClassLoader.classes
+        String pkg = "com.example.r11.";
+        String targetInternal = "com/example/r11/TargetHost";
+        String siblingInternal = "com/example/r11/SiblingHelper";
+        String innerInternal = "com/example/r11/InnerVault";
+        String holderInternal = "com/example/r11/StaticVaultHolder";
+        java.util.Map<String, byte[]> r11Defs = new java.util.HashMap<>();
+        r11Defs.put(pkg + "TargetHost", buildEmptyPublicClass(targetInternal));
+        r11Defs.put(pkg + "SiblingHelper", buildEmptyPublicClass(siblingInternal));
+        r11Defs.put(pkg + "InnerVault", buildRound11InnerBytes(innerInternal));
+        r11Defs.put(pkg + "StaticVaultHolder", buildRound11HolderBytes(holderInternal, innerInternal));
+        ClassLoader sharedR11Loader = new ClassLoader(StandardPureJavaTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = r11Defs.get(name);
+                if (b != null) {
+                    return defineClass(name, b, 0, b.length);
+                }
+                throw new ClassNotFoundException(name);
+            }
+        };
+
+        Class<?> targetCls = Class.forName(pkg + "TargetHost", true, sharedR11Loader);
+        Class<?> siblingCls = Class.forName(pkg + "SiblingHelper", true, sharedR11Loader);
+        Set<Class<?>> discovered = StealthReflection.collectLoadedModClasses(targetCls, pkg, List.of(), 128);
+        check(discovered.contains(targetCls) && discovered.contains(siblingCls),
+                "collectLoadedModClasses must discover loaded sibling classes without JVMTI: " + discovered);
+
+        // 2. Unaligned off-heap flag reset + static final collections/AtomicReference/Object[] + nested container purge
+        var unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+        unsafeField.setAccessible(true);
+        sun.misc.Unsafe unsafe = (sun.misc.Unsafe) unsafeField.get(null);
+        long allocPtr = unsafe.allocateMemory(16L);
+        try {
+            for (int i = 0; i < 16; i++) {
+                unsafe.putByte(allocPtr + i, (byte) 0);
+            }
+            if (NativeBridge.isStandardEdition() && StandardNativeShield.isWindows64()
+                    && StandardNativeShield.isLwjglWinReady()) {
+                unsafe.putByte(allocPtr + 1L, (byte) 1);
+                unsafe.putByte(allocPtr + 2L, (byte) 0);
+                unsafe.putByte(allocPtr + 3L, (byte) 2);
+                check(StandardNativeShield.clearOffHeapFlagByteIfPrivateRw(allocPtr + 1L),
+                        "clearOffHeapFlagByteIfPrivateRw must clear unaligned +1 byte == 1");
+                check(unsafe.getByte(allocPtr + 1L) == 0,
+                        "unaligned +1 off-heap byte must become 0");
+                check(!StandardNativeShield.clearOffHeapFlagByteIfPrivateRw(allocPtr + 2L)
+                                && unsafe.getByte(allocPtr + 2L) == 0,
+                        "clearOffHeapFlagByteIfPrivateRw must leave byte == 0 untouched");
+                check(!StandardNativeShield.clearOffHeapFlagByteIfPrivateRw(allocPtr + 3L)
+                                && unsafe.getByte(allocPtr + 3L) == 2,
+                        "clearOffHeapFlagByteIfPrivateRw must leave non-1 byte == 2 untouched");
+            }
+
+            Class<?> holderCls = Class.forName(pkg + "StaticVaultHolder", true, sharedR11Loader);
+
+            Object targetInstance = targetCls.getDeclaredConstructor().newInstance();
+            @SuppressWarnings("unchecked")
+            java.util.List<Object> staticList = (java.util.List<Object>) holderCls.getField("FINAL_LIST").get(null);
+            @SuppressWarnings("unchecked")
+            java.util.Map<Object, Object> staticMap =
+                    (java.util.Map<Object, Object>) holderCls.getField("FINAL_MAP").get(null);
+            @SuppressWarnings("unchecked")
+            java.util.concurrent.atomic.AtomicReference<Object> staticAtom =
+                    (java.util.concurrent.atomic.AtomicReference<Object>) holderCls.getField("FINAL_ATOM").get(null);
+            Object[] staticArr = (Object[]) holderCls.getField("FINAL_ARR").get(null);
+            Object innerObj = holderCls.getField("INSTANCE").get(null);
+
+            staticList.add(targetInstance);
+            staticMap.put("k", targetInstance);
+            staticAtom.set(targetInstance);
+            staticArr[0] = targetInstance;
+
+            innerObj.getClass().getField("active").setBoolean(innerObj, true);
+            @SuppressWarnings("unchecked")
+            java.util.Set<Object> innerSet = (java.util.Set<Object>) innerObj.getClass().getField("tracked").get(innerObj);
+            innerSet.add(targetInstance);
+            @SuppressWarnings("unchecked")
+            java.util.concurrent.atomic.AtomicReference<Object> innerAtom =
+                    (java.util.concurrent.atomic.AtomicReference<Object>) innerObj.getClass().getField("atom").get(innerObj);
+            innerAtom.set(targetInstance);
+            Object[] innerArr = (Object[]) innerObj.getClass().getField("arr").get(innerObj);
+            innerArr[0] = targetInstance;
+
+            if (NativeBridge.isStandardEdition() && StandardNativeShield.isWindows64()
+                    && StandardNativeShield.isLwjglWinReady()) {
+                unsafe.putByte(allocPtr + 5L, (byte) 1);
+                unsafe.putByte(allocPtr + 7L, (byte) 1);
+                holderCls.getField("staticOffHeapPtr").setLong(null, allocPtr + 5L);
+                innerObj.getClass().getField("offHeapPtr").setLong(innerObj, allocPtr + 7L);
+            }
+
+            StealthDisarmEngine.resetHostileClassStaticState(holderCls, targetCls, pkg, null);
+
+            check(staticList.isEmpty(), "static final List must be cleared");
+            check(staticMap.isEmpty(), "static final Map must be cleared");
+            check(staticAtom.get() == null, "static final AtomicReference pointing to target must be nulled");
+            check(staticArr[0] == null, "static final Object[] slot pointing to target must be nulled");
+            check(!innerObj.getClass().getField("active").getBoolean(innerObj),
+                    "nested container boolean flag must be reset");
+            check(innerSet.isEmpty(), "nested container Set must be cleared");
+            check(innerAtom.get() == null, "nested container AtomicReference must be nulled");
+            check(innerArr[0] == null, "nested container Object[] slot must be nulled");
+            if (NativeBridge.isStandardEdition() && StandardNativeShield.isWindows64()
+                    && StandardNativeShield.isLwjglWinReady()) {
+                check(unsafe.getByte(allocPtr + 5L) == 0,
+                        "static long unaligned off-heap flag byte (+5) must be cleared");
+                check(unsafe.getByte(allocPtr + 7L) == 0,
+                        "nested container long unaligned off-heap flag byte (+7) must be cleared");
+            }
+        } finally {
+            unsafe.freeMemory(allocPtr);
+        }
+
+        // 3. Verify sub-sweep cooldown behavior & CombatKernel usage of cooldown-bypassing purgeEntityFromStaticContainersNow
+        java.util.concurrent.ConcurrentHashMap<Class<?>, Long> subTable = new java.util.concurrent.ConcurrentHashMap<>();
+        check(StealthDisarmEngine.tryAcquireSubSweepWindow(subTable, targetCls,
+                        StealthDisarmEngine.PER_CLASS_SUB_SWEEP_COOLDOWN_NANOS),
+                "first sub-sweep window acquire must succeed");
+        check(!StealthDisarmEngine.tryAcquireSubSweepWindow(subTable, targetCls,
+                        StealthDisarmEngine.PER_CLASS_SUB_SWEEP_COOLDOWN_NANOS),
+                "second immediate sub-sweep window acquire must be throttled by cooldown");
+        try (var ckIn = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/CombatKernel.class")) {
+            check(ckIn != null, "Missing CombatKernel.class");
+            check(countStaticCalls(ckIn.readAllBytes(), "executeInternal",
+                            "scorn/noc/StealthEscalation", "purgeEntityFromStaticContainersNow") >= 2,
+                    "CombatKernel.executeInternal must invoke purgeEntityFromStaticContainersNow in both pass 1 & 2");
+        }
+    }
+
+    private static byte[] buildRound11InnerBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC, "active", "Z", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC, "offHeapPtr", "J", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC, "tracked", "Ljava/util/Set;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC, "atom", "Ljava/util/concurrent/atomic/AtomicReference;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC, "arr", "[Ljava/lang/Object;", null, null).visitEnd();
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitTypeInsn(Opcodes.NEW, "java/util/HashSet");
+        init.visitInsn(Opcodes.DUP);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/HashSet", "<init>", "()V", false);
+        init.visitFieldInsn(Opcodes.PUTFIELD, internalName, "tracked", "Ljava/util/Set;");
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/atomic/AtomicReference");
+        init.visitInsn(Opcodes.DUP);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/atomic/AtomicReference", "<init>", "()V", false);
+        init.visitFieldInsn(Opcodes.PUTFIELD, internalName, "atom", "Ljava/util/concurrent/atomic/AtomicReference;");
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitInsn(Opcodes.ICONST_2);
+        init.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+        init.visitFieldInsn(Opcodes.PUTFIELD, internalName, "arr", "[Ljava/lang/Object;");
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildRound11HolderBytes(String internalName, String innerInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        String innerDesc = "L" + innerInternal + ";";
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "INSTANCE", innerDesc, null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "FINAL_LIST", "Ljava/util/List;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "FINAL_MAP", "Ljava/util/Map;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "FINAL_ATOM", "Ljava/util/concurrent/atomic/AtomicReference;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "FINAL_ARR", "[Ljava/lang/Object;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "staticOffHeapPtr", "J", null, null).visitEnd();
+        MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+        clinit.visitCode();
+        clinit.visitTypeInsn(Opcodes.NEW, innerInternal);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, innerInternal, "<init>", "()V", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "INSTANCE", innerDesc);
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/ArrayList");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/ArrayList", "<init>", "()V", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "FINAL_LIST", "Ljava/util/List;");
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/HashMap");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/HashMap", "<init>", "()V", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "FINAL_MAP", "Ljava/util/Map;");
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/atomic/AtomicReference");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/atomic/AtomicReference", "<init>", "()V", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "FINAL_ATOM", "Ljava/util/concurrent/atomic/AtomicReference;");
+        clinit.visitInsn(Opcodes.ICONST_2);
+        clinit.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "FINAL_ARR", "[Ljava/lang/Object;");
+        clinit.visitInsn(Opcodes.RETURN);
+        clinit.visitMaxs(0, 0);
+        clinit.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
     private static int countStaticCalls(byte[] classBytes, String methodName, String owner, String targetMethodName) {
         ClassReader cr = new ClassReader(classBytes);
         AtomicInteger hits = new AtomicInteger();

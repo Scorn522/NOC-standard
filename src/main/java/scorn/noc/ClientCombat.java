@@ -1348,8 +1348,34 @@ public final class ClientCombat {
     }
 
     private static void forceClearClientEntity(ClientLevel level, Entity found, int id, UUID uuid) {
+        boolean crossLevelServer = StealthEscalation.rawEntityLevel(found) instanceof net.minecraft.server.level.ServerLevel
+                || (found.levelCallback != null
+                        && found.levelCallback.getClass().getName().contains("PersistentEntitySectionManager"));
         boolean anomalous = StealthEscalation.hasAnomalousIdentityOrBounds(found);
         boolean customNonVanilla = !StealthEscalation.isTrustedVanillaClass(found.getClass());
+        if (crossLevelServer) {
+            // Only detach from ClientLevel tables; never poison a shared ServerLevel entity from the Render thread.
+            ClientIsolation.detachClientSlots(level, found, id, uuid);
+            boolean clientResisted = level.getEntity(id) == found;
+            if (customNonVanilla) {
+                sweepClientEntityRendererCaches(found, uuid);
+            }
+            if (customNonVanilla && (anomalous || clientResisted)) {
+                Minecraft mc = Minecraft.getInstance();
+                ClientIsolation.ensureClientLevelLocked(mc);
+                ClientIsolation.ensureLevelRendererLocked(mc);
+                try {
+                    if (mc != null && mc.getWindow() != null) {
+                        if (NativeBridge.isStandardEdition()) {
+                            NativeBridge.sweepStandardRogueWindows(mc.getWindow().getWindow());
+                        }
+                        mc.updateTitle();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            return;
+        }
         float priorHealth = found instanceof net.minecraft.world.entity.LivingEntity living
                 ? living.getHealth() : Float.NaN;
         CombatHooks.publishRetirement(found);
@@ -1359,14 +1385,9 @@ public final class ClientCombat {
         StealthEscalation.scrubTargetPrivateFields(found);
         StealthEscalation.purgeEntityFromStaticContainers(found);
         ClientIsolation.collapseEntityGeometry(found);
-        boolean crossLevelServer = StealthEscalation.rawEntityLevel(found) instanceof net.minecraft.server.level.ServerLevel
-                || (found.levelCallback != null
-                        && found.levelCallback.getClass().getName().contains("PersistentEntitySectionManager"));
-        if (!crossLevelServer) {
-            try {
-                level.removeEntity(id, Entity.RemovalReason.DISCARDED);
-            } catch (Throwable ignored) {
-            }
+        try {
+            level.removeEntity(id, Entity.RemovalReason.DISCARDED);
+        } catch (Throwable ignored) {
         }
         ClientIsolation.detachClientSlots(level, found, id, uuid);
         boolean resisted = !found.isRemoved() || found.getRemovalReason() != Entity.RemovalReason.DISCARDED

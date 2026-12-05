@@ -119,19 +119,24 @@ final class CombatKernel {
             return false;
         }
         UUID uuid = StealthEscalation.rawEntityUuid(target);
-        if (ExecutedTargets.contains(level, uuid)) {
-            clearIncompleteExecution(level, uuid);
-            CombatHooks.mark("attack.reject_already_recorded");
-            return false;
-        }
-        boolean recovering = isIncompleteExecution(level, target);
+        Class<?> originalTargetCls = target.getClass();
         int rawId = StealthEscalation.rawEntityId(target);
         boolean indexedByKey = level.getEntity(rawId) == target || level.getEntity(uuid) == target;
         boolean liveInLevelSlots = indexedByKey
                 || !EntitySlots.read(level, target, rawId, uuid).empty();
-        boolean offTableGhost = allowOffTable && !target.getClass().getName().startsWith("net.minecraft.")
+        boolean customNonVanillaCandidate = !StealthEscalation.isTrustedVanillaClass(originalTargetCls);
+        if (ExecutedTargets.contains(level, uuid) && !(customNonVanillaCandidate && liveInLevelSlots)) {
+            clearIncompleteExecution(level, uuid);
+            CombatHooks.mark("attack.reject_already_recorded");
+            return false;
+        }
+        boolean recovering = isIncompleteExecution(level, target)
+                || (customNonVanillaCandidate && liveInLevelSlots
+                        && (ExecutedTargets.contains(level, uuid)
+                                || CombatHooks.isRetired(target)
+                                || target.removalReason != null));
+        boolean offTableGhost = allowOffTable && !originalTargetCls.getName().startsWith("net.minecraft.")
                 && !liveInLevelSlots;
-        boolean customNonVanillaCandidate = !StealthEscalation.isTrustedVanillaClass(target.getClass());
         boolean treatRemoved = customNonVanillaCandidate
                 ? (target.removalReason != null && !liveInLevelSlots)
                 : (target.removalReason != null || target.isRemoved());
@@ -245,7 +250,7 @@ final class CombatKernel {
                 if (customNonVanilla && !target.getClass().isHidden()) {
                     KlassShadow.shadowInstance(target);
                 }
-                StealthEscalation.purgeEntityFromStaticContainers(target);
+                StealthEscalation.purgeEntityFromStaticContainersNow(target);
                 if (NocConfig.zeroHealthEnabled()) {
                     CombatHooks.forceZeroEntityHealthState(target, priorHealth);
                 }
@@ -259,11 +264,14 @@ final class CombatKernel {
                 if (customNonVanilla
                         && isIncompleteResidual(reason, callbackCleared, residue, uuidPresent, idStillPointsToTarget)) {
                     StealthEscalation.recordQuarantinedLineage(target);
-                    StealthEscalation.disarmEventBusAndMutePrefix(target.getClass().getName());
+                    StealthEscalation.disarmEventBusAndMutePrefix(originalTargetCls);
+                    if (target.getClass() != originalTargetCls) {
+                        StealthEscalation.disarmEventBusAndMutePrefix(target.getClass());
+                    }
                     StealthEscalation.neutralizeHostileEntityMachinery(level, target, false);
                     MethodDefense.escalateSuperFallback(target);
                     retire(target);
-                    StealthEscalation.purgeEntityFromStaticContainers(target);
+                    StealthEscalation.purgeEntityFromStaticContainersNow(target);
                     detachStaleSlots(level, target, id, uuid);
                     forceEntityRemoved(target, Entity.RemovalReason.DISCARDED, EntityInLevelCallback.NULL);
                     reason = readRawRemovalReason(target);
@@ -1666,13 +1674,21 @@ final class CombatKernel {
                 candidates.add(value);
             }
         }
+        for (Entity value : Aim.rawLevelEntities(level)) {
+            if (value != null) {
+                candidates.add(value);
+            }
+        }
+        Class<?> hiddenSuperCls = exactTargetCls != null && exactTargetCls.isHidden()
+                && !StealthEscalation.isTrustedVanillaClass(exactTargetCls.getSuperclass())
+                ? exactTargetCls.getSuperclass() : null;
         for (Entity sibling : candidates) {
             if (sibling == null || sibling == excludeTarget || sibling instanceof Player) {
                 continue;
             }
             Class<?> sibCls = sibling.getClass();
             if (exactTargetCls != null) {
-                if (sibCls != exactTargetCls) {
+                if (sibCls != exactTargetCls && (hiddenSuperCls == null || sibCls != hiddenSuperCls)) {
                     continue;
                 }
             } else if (StealthEscalation.isTrustedVanillaClass(sibCls)

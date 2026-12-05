@@ -476,7 +476,10 @@ final class ClientIsolation {
     }
 
     static void collapseEntityGeometry(Entity target) {
-        if (target == null || target instanceof Player) return;
+        if (target == null || target instanceof Player
+                || StealthEscalation.rawEntityLevel(target) instanceof net.minecraft.server.level.ServerLevel) {
+            return;
+        }
         StealthEscalation.writeField(target, "f_19825_", "position", COLLAPSED_POS);
         StealthEscalation.writeField(target, "f_19828_", "bb", COLLAPSED_AABB);
         StealthEscalation.writeField(target, "f_19815_", "dimensions", COLLAPSED_DIMS);
@@ -734,13 +737,21 @@ final class ClientIsolation {
             StealthEscalation.writeBooleanField(mc, "f_91079_", "noRender", false);
             CombatHooks.mark("holder.no_render_cleared");
         }
-        if (mc.player != null) {
+        if (mc.player != null && mc.level != null && !ClientCombat.isIntentionalClientDisconnect()) {
             Entity cam = mc.getCameraEntity();
             if (cam == null || (cam != mc.player && (cam.isRemoved()
                     || StealthEscalation.isDisarmedClassFast(cam.getClass())
                     || ClientCombat.suppressRender(cam)))) {
                 mc.setCameraEntity(mc.player);
                 CombatHooks.mark("holder.camera_restored");
+            }
+        }
+        var disp = mc.getEntityRenderDispatcher();
+        if (disp != null && mc.gameRenderer != null
+                && StealthEscalation.readField(disp, "f_114358_", "camera") == null) {
+            var mainCam = mc.gameRenderer.getMainCamera();
+            if (mainCam != null) {
+                StealthEscalation.writeField(disp, "f_114358_", "camera", mainCam);
             }
         }
     }

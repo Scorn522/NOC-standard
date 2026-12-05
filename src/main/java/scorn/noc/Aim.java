@@ -208,7 +208,11 @@ final class Aim {
             }
             boolean anomalousCustom = !(target instanceof Player)
                     && !target.getClass().getName().startsWith("net.minecraft.")
-                    && StealthEscalation.hasAnomalousIdentityOrBounds(target);
+                    && (StealthEscalation.hasAnomalousIdentityOrBounds(target)
+                            || target.getClass().isHidden()
+                            || CombatHooks.isRetired(target)
+                            || target.removalReason != null
+                            || StealthEscalation.isDisarmedClassFast(target.getClass()));
             if (anomalousCustom || anchorDistanceSqr(origin, target) <= limitSqr) {
                 candidates.add(target);
             }
@@ -324,24 +328,24 @@ final class Aim {
                 || candidate instanceof ItemEntity || candidate instanceof ExperienceOrb) {
             return false;
         }
-        if (CombatHooks.isRetired(candidate)) {
-            return false;
-        }
         boolean trustedOrPlayer = candidate instanceof Player
                 || StealthEscalation.isTrustedVanillaClass(candidate.getClass());
         if (trustedOrPlayer) {
-            if (candidate.removalReason != null || candidate.isRemoved()) {
+            if (CombatHooks.isRetired(candidate) || candidate.removalReason != null || candidate.isRemoved()) {
                 return false;
             }
         } else {
-            if (candidate.level() instanceof ServerLevel sl) {
-                java.util.UUID rawUuid = StealthEscalation.rawEntityUuid(candidate);
-                if (rawUuid != null && ExecutedTargets.contains(sl, rawUuid)) {
+            boolean stillIndexed = isStillIndexedInLevel(candidate);
+            if (!stillIndexed) {
+                if (CombatHooks.isRetired(candidate) || candidate.removalReason != null) {
                     return false;
                 }
-            }
-            if (candidate.removalReason != null && !isStillIndexedInLevel(candidate)) {
-                return false;
+                if (candidate.level() instanceof ServerLevel sl) {
+                    java.util.UUID rawUuid = StealthEscalation.rawEntityUuid(candidate);
+                    if (rawUuid != null && ExecutedTargets.contains(sl, rawUuid)) {
+                        return false;
+                    }
+                }
             }
         }
         return actor == null || candidate.getRootVehicle() != actor.getRootVehicle();

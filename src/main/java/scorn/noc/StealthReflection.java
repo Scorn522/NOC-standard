@@ -1169,6 +1169,65 @@ final class StealthReflection {
         return cls != null && isSystemOrEnginePackage(cls.getName()) && !isDisguisedFrameworkClass(cls);
     }
 
+    static Set<Class<?>> collectLoadedModClasses(
+            Class<?> anchorCls, String pkgPrefix, Collection<Class<?>> extraAnchors, int maxClasses) {
+        Set<Class<?>> out = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (maxClasses <= 0 || !ensureUnsafe() || classLoaderClassesOffset <= 0L || mhGetObject == null) {
+            return out;
+        }
+        Set<ClassLoader> loaders = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (anchorCls != null && anchorCls.getClassLoader() != null) {
+            loaders.add(anchorCls.getClassLoader());
+        }
+        ClassLoader ctxLoader = Thread.currentThread().getContextClassLoader();
+        if (ctxLoader != null) {
+            loaders.add(ctxLoader);
+        }
+        if (StealthReflection.class.getClassLoader() != null) {
+            loaders.add(StealthReflection.class.getClassLoader());
+        }
+        if (extraAnchors != null) {
+            for (Class<?> extra : extraAnchors) {
+                if (extra != null && extra.getClassLoader() != null) {
+                    loaders.add(extra.getClassLoader());
+                }
+            }
+        }
+        String filter = (pkgPrefix != null && !pkgPrefix.isEmpty()) ? pkgPrefix : null;
+        for (ClassLoader loader : loaders) {
+            if (out.size() >= maxClasses) {
+                break;
+            }
+            try {
+                Object rawClasses = mhGetObject.invoke(unsafeInstance, loader, classLoaderClassesOffset);
+                if (!(rawClasses instanceof Collection<?> col)) {
+                    continue;
+                }
+                Object[] snapshot;
+                synchronized (col) {
+                    snapshot = col.toArray();
+                }
+                for (Object item : snapshot) {
+                    if (out.size() >= maxClasses) {
+                        break;
+                    }
+                    if (!(item instanceof Class<?> cls) || cls.isHidden() || cls.isArray() || cls.isPrimitive()) {
+                        continue;
+                    }
+                    String name = cls.getName();
+                    if (isSystemOrEnginePackage(name)) {
+                        continue;
+                    }
+                    if (filter == null || name.startsWith(filter)) {
+                        out.add(cls);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return out;
+    }
+
     static boolean isSystemOrEnginePackage(String name) {
         return name.startsWith("net.minecraft.") || name.startsWith("net.minecraftforge.")
                 || name.startsWith("com.mojang.") || name.startsWith("cpw.mods.")

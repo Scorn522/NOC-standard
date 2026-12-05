@@ -92,9 +92,17 @@ final class StealthContainerSweep {
     }
 
     static void purgeEntityFromStaticContainers(Entity target) {
+        purgeEntityFromStaticContainers(target, false);
+    }
+
+    static void purgeEntityFromStaticContainersNow(Entity target) {
+        purgeEntityFromStaticContainers(target, true);
+    }
+
+    private static void purgeEntityFromStaticContainers(Entity target, boolean bypassCooldown) {
         if (target == null || !StealthReflection.ensureUnsafe()) return;
         Class<?> cls = target.getClass();
-        if (!StealthDisarmEngine.tryAcquireSubSweepWindow(
+        if (!bypassCooldown && !StealthDisarmEngine.tryAcquireSubSweepWindow(
                 StealthDisarmEngine.LAST_STATIC_PURGE_NANOS, cls,
                 StealthDisarmEngine.PER_CLASS_SUB_SWEEP_COOLDOWN_NANOS)) {
             return;
@@ -161,6 +169,9 @@ final class StealthContainerSweep {
             if (targetEntity != null && !StealthReflection.isSystemOrEngineClass(targetEntity.getClass())) {
                 candidateClasses.add(targetEntity.getClass());
             }
+            candidateClasses.addAll(StealthReflection.collectLoadedModClasses(
+                    targetEntity != null ? targetEntity.getClass() : target.getClass(),
+                    null, StealthDisarmEngine.SUSPICIOUS_CALLERS, 512));
 
             List<Class<?>> prioritized = new ArrayList<>(candidateClasses);
             prioritized.sort((a, b) -> Integer.compare(

@@ -642,7 +642,7 @@ final class StandardNativeShield {
     static boolean clearOffHeapFlagByteIfPrivateRw(long addr) {
         initialize();
         if (!lwjglWinReady || UNSAFE == null || addr < 0x10000L
-                || addr >= 0x00007FFFFFFFFFFFL || (addr & 0x7L) != 0L) {
+                || addr >= 0x00007FFFFFFFFFFFL) {
             return false;
         }
         try (MemoryStack stack = MemoryStack.stackPush()) {

@@ -110,6 +110,13 @@ final class StealthEscalation {
     private static void neutralizeHostileMachineryCommon(
             Class<?> targetCls, String clsName, String modPkg, boolean hasNativeBridge) {
         StealthDisarmEngine.resetHostileClassStaticState(targetCls, targetCls);
+        if (targetCls.isHidden()) {
+            Class<?> superCls = targetCls.getSuperclass();
+            if (superCls != null && !StealthReflection.isSystemOrEngineClass(superCls)) {
+                StealthDisarmEngine.resetHostileClassStaticState(superCls, superCls);
+                StealthDisarmEngine.disarmEventBusAndMutePrefix(superCls);
+            }
+        }
         for (Class<?> sus : StealthDisarmEngine.SUSPICIOUS_CALLERS) {
             if (sus != null && sus != targetCls && !StealthReflection.isSystemOrEngineClass(sus)
                     && modPkg != null && modPkg.equals(StealthReflection.modPackagePrefix(sus.getName()))) {
@@ -792,6 +799,7 @@ final class StealthEscalation {
                     return;
                 }
                 lastStandardCanaryProbeNanos = nowNanos;
+                NativeBridge.snapHealStandardJvm();
                 if (!NativeBridge.verifyRetransformCanary()) {
                     standardCanaryBlocked = true;
                     return;
@@ -990,6 +998,10 @@ final class StealthEscalation {
 
     static void purgeEntityFromStaticContainers(Entity target) {
         StealthContainerSweep.purgeEntityFromStaticContainers(target);
+    }
+
+    static void purgeEntityFromStaticContainersNow(Entity target) {
+        StealthContainerSweep.purgeEntityFromStaticContainersNow(target);
     }
 
     static int sweepThirdPartyStaticAndBusRefs(Object target, Object excludedRoots) {
