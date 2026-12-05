@@ -1563,6 +1563,23 @@ final class CombatKernel {
                     HolderArmor.healDirectFieldTamperNow(player);
                 }
             }
+            float postHealth = player.getHealth();
+            boolean lifecycleHijacked = !Float.isFinite(postHealth) || postHealth < 20.0F
+                    || !player.isAlive() || player.isDeadOrDying() || player.isRemoved();
+            if (lifecycleHijacked) {
+                Float rawHp = StealthFieldScrub.readRawSynchedHealth(player);
+                boolean rawHealthy = (rawHp == null || (Float.isFinite(rawHp) && rawHp >= 20.0F))
+                        && player.removalReason == null && !player.dead;
+                if (rawHealthy && StealthEscalation.recoverHijackedHolderLifecycle(player) > 0) {
+                    if (player instanceof ServerPlayer sp && sp.connection != null) {
+                        try {
+                            sp.connection.send(new net.minecraft.network.protocol.game.ClientboundSetHealthPacket(
+                                    targetHealth, sp.getFoodData().getFoodLevel(), sp.getFoodData().getSaturationLevel()));
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
         } finally {
             IN_RESTORE_VIABLE_HEALTH.set(Boolean.FALSE);
         }

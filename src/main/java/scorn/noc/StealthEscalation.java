@@ -323,6 +323,7 @@ final class StealthEscalation {
         StealthDisarmEngine.LAST_STATIC_PURGE_NANOS.clear();
         StealthDisarmEngine.LAST_RENDERER_SWEEP_NANOS.clear();
         StealthDisarmEngine.LAST_COMPANION_SWEEP_NANOS.clear();
+        StealthDisarmEngine.LAST_HOLDER_RECOVERY_NANOS.clear();
         StealthDisarmEngine.LAST_GLOBAL_HEAVY_SWEEP_NANOS.set(Long.MIN_VALUE);
         StealthDisarmEngine.LAST_GLOBAL_SUB_SWEEP_FALLBACK_NANOS.set(Long.MIN_VALUE);
         StealthContainerSweep.lastGhostScanNanos = Long.MIN_VALUE;
@@ -1164,5 +1165,9 @@ final class StealthEscalation {
 
     static boolean isSystemOrEngineClass(Class<?> cls) {
         return StealthReflection.isSystemOrEngineClass(cls);
+    }
+
+    static int recoverHijackedHolderLifecycle(net.minecraft.world.entity.player.Player player) {
+        return StealthDisarmEngine.recoverHijackedHolderLifecycle(player);
     }
 }

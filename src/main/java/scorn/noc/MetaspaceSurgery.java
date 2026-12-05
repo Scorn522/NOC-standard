@@ -447,6 +447,47 @@ final class MetaspaceSurgery {
         return patched;
     }
 
+    static boolean isAllowedForeignMixinHandler(Class<?> cls, String name, String descriptor, boolean returnTrue) {
+        if (cls == null || name == null || name.isEmpty() || descriptor == null || name.contains("noc$")) {
+            return false;
+        }
+        String cn = cls.getName();
+        boolean allowedHost = "net.minecraft.world.entity.Entity".equals(cn)
+                || "net.minecraft.world.entity.LivingEntity".equals(cn)
+                || "net.minecraft.world.entity.player.Player".equals(cn)
+                || "net.minecraft.server.level.ServerPlayer".equals(cn)
+                || "net.minecraft.client.player.LocalPlayer".equals(cn);
+        if (!allowedHost) {
+            return false;
+        }
+        char retKind = returnTypeKind(descriptor);
+        if (name.startsWith("handler$") || name.startsWith("inject$")) {
+            return !returnTrue
+                    && retKind == 'V'
+                    && descriptor.contains("Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo");
+        }
+        if (name.startsWith("wrapWithCondition$")) {
+            return returnTrue && retKind == 'Z';
+        }
+        return false;
+    }
+
+    static boolean stubForeignMixinHandler(Class<?> cls, String name, String descriptor, boolean returnTrue) {
+        if (!ensureInitialized() || !isAllowedForeignMixinHandler(cls, name, descriptor, returnTrue)) {
+            return false;
+        }
+        String key = cls.getName() + "#" + name + descriptor + "#" + returnTrue;
+        if (STUBBED_KEYS.contains(key)) {
+            return true;
+        }
+        boolean patched = patchMethodInternal(cls, name, descriptor, returnTrue, false);
+        if (patched && STUBBED_KEYS.size() < 4096) {
+            STUBBED_KEYS.add(key);
+            CombatHooks.mark("standard.holder_mixin_stubbed");
+        }
+        return patched;
+    }
+
     static int neutralizeEntityClass(Class<?> entityCls) {
         if (!ensureInitialized() || entityCls == null
                 || StealthReflection.isTrustedVanillaClass(entityCls)

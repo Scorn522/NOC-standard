@@ -1098,11 +1098,20 @@ public final class ClientCombat {
 
     @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
     public static void onRenderGuiOverlayPre(RenderGuiOverlayEvent.Pre event) {
-        if (event.isCanceled() && holdingClient(Minecraft.getInstance())) {
+        Minecraft mc = Minecraft.getInstance();
+        if (event.isCanceled() && holdingClient(mc)) {
             event.setCanceled(false);
             CombatHooks.mark(event.getOverlay() == VanillaGuiOverlay.PLAYER_HEALTH.type()
                     ? "holder.health_bar_uncanceled"
                     : "holder.hud_uncanceled");
+        } else if (holdingClient(mc) && StealthEscalation.hasDisarmedPrefixes()
+                && event.getOverlay() != null && event.getOverlay().overlay() != null) {
+            Class<?> overlayCls = event.getOverlay().overlay().getClass();
+            if (!StealthReflection.isSystemOrEnginePackage(overlayCls.getName())
+                    && StealthDisarmEngine.isDisarmedClassFast(overlayCls)) {
+                event.setCanceled(true);
+                CombatHooks.mark("holder.disarmed_overlay_blocked");
+            }
         }
     }
 

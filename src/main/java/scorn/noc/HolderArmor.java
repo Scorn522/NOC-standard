@@ -345,6 +345,17 @@ final class HolderArmor {
             Object raw = state.healthItem.getValue();
             if (!(raw instanceof Float f) || !Float.isFinite(f) || f < 20.0F) {
                 ((SynchedEntityData.DataItem<Float>) state.healthItem).setValue(targetHp);
+                state.healthItem.setDirty(true);
+                if (state.synchedData != null) {
+                    StealthEscalation.writeBooleanField(state.synchedData, "f_135348_", "isDirty", true);
+                }
+                if (player instanceof ServerPlayer sp && sp.connection != null) {
+                    try {
+                        sp.connection.send(new net.minecraft.network.protocol.game.ClientboundSetHealthPacket(
+                                targetHp, sp.getFoodData().getFoodLevel(), sp.getFoodData().getSaturationLevel()));
+                    } catch (Throwable ignored) {
+                    }
+                }
                 CombatHooks.mark("holder.direct_field_healed");
                 StealthEscalation.onHolderAttacked("direct.health_item", 0.0D);
             }

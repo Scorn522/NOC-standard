@@ -3054,4 +3054,149 @@ final class StandardPureJavaTestHardening {
         cw.visitEnd();
         return cw.toByteArray();
     }
+
+    static void testRound16HolderLifecycleRecoveryAndStandardDisarm() throws Throwable {
+        // 1. Strict Mixin handler allowlist checks on vanilla player hierarchy
+        Class<?> entityCls = Class.forName("net.minecraft.world.entity.Entity", false,
+                StandardPureJavaTestHardening.class.getClassLoader());
+        Class<?> livingCls = Class.forName("net.minecraft.world.entity.LivingEntity", false,
+                StandardPureJavaTestHardening.class.getClassLoader());
+        Class<?> playerCls = Class.forName("net.minecraft.world.entity.player.Player", false,
+                StandardPureJavaTestHardening.class.getClassLoader());
+        String cirDesc = "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;)V";
+        String ciDesc = "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V";
+        check(MetaspaceSurgery.isAllowedForeignMixinHandler(entityCls, "handler$zz0$isAlive", cirDesc, false),
+                "Entity foreign handler$ CallbackInfoReturnable void method must be allowed");
+        check(MetaspaceSurgery.isAllowedForeignMixinHandler(livingCls, "inject$zz0$tick", ciDesc, false),
+                "LivingEntity foreign inject$ CallbackInfo void method must be allowed");
+        check(MetaspaceSurgery.isAllowedForeignMixinHandler(playerCls, "wrapWithCondition$zz0$skip", "()Z", true),
+                "Player wrapWithCondition boolean(true) must be allowed");
+        check(!MetaspaceSurgery.isAllowedForeignMixinHandler(entityCls, "handler$zz0$noc$poll", ciDesc, false),
+                "Nocturne noc$ Mixin handlers must NEVER be stubbed");
+        check(!MetaspaceSurgery.isAllowedForeignMixinHandler(livingCls, "getHealth", "()F", false),
+                "Non-Mixin vanilla getHealth must NEVER be stubbed");
+        check(!MetaspaceSurgery.isAllowedForeignMixinHandler(livingCls, "handler$zz0$badRet", "()Z", false),
+                "Non-void handler$ must NEVER be stubbed");
+        check(!MetaspaceSurgery.isAllowedForeignMixinHandler(StandardPureJavaTestHardening.class,
+                        "handler$zz0$other", ciDesc, false),
+                "Non-player/entity classes must NEVER be accepted by isAllowedForeignMixinHandler");
+
+        // 2. Standard-mode neutralizeOffendingFrame stubs offending void method via MetaspaceSurgery without JVMTI
+        String pkg = "com.example.round16.";
+        String offenderName = pkg + "OffendingAttacker";
+        String helperName = pkg + "ForeignStateHelper";
+        String callerCarrierName = pkg + "SyntheticCarrier";
+        Map<String, byte[]> defs = Map.of(
+                offenderName, buildRound16OffenderBytes(offenderName.replace('.', '/')),
+                helperName, buildRound16ForeignHelperBytes(helperName.replace('.', '/')),
+                callerCarrierName, buildRound16CarrierBytes(
+                        callerCarrierName.replace('.', '/'), helperName.replace('.', '/')));
+        ClassLoader r16Loader = new ClassLoader(StandardPureJavaTestHardening.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = defs.get(name);
+                return b != null ? defineClass(name, b, 0, b.length) : super.findClass(name);
+            }
+        };
+        Class<?> offenderCls = Class.forName(offenderName, true, r16Loader);
+        Method attackM = offenderCls.getDeclaredMethod("attackHolder", int[].class);
+        int[] hitFlag = new int[]{0};
+        attackM.invoke(null, new Object[]{hitFlag});
+        check(hitFlag[0] == 91, "Offender void method must execute normally before disarm");
+        StealthDisarmEngine.neutralizeOffendingFrame(offenderCls, "attackHolder", "([I)V", null);
+        hitFlag[0] = 0;
+        attackM.invoke(null, new Object[]{hitFlag});
+        check(hitFlag[0] == 0,
+                "neutralizeOffendingFrame must stub offending void method via MetaspaceSurgery without JVMTI");
+
+        // 3. ConstantPool foreign class discovery + resetHostileClassStaticState clears dead-player state
+        Class<?> helperCls = Class.forName(helperName, true, r16Loader);
+        Class<?> carrierCls = Class.forName(callerCarrierName, true, r16Loader);
+        @SuppressWarnings("unchecked")
+        Set<Object> deadSet = (Set<Object>) helperCls.getField("DEAD_PLAYERS").get(null);
+        deadSet.add("victim-uuid");
+        helperCls.getField("FORCE_ZERO").setBoolean(null, true);
+        Map<Class<?>, List<String[]>> methodRefs = new java.util.IdentityHashMap<>();
+        Set<Class<?>> discoveredForeign = StealthDisarmEngine.collectForeignReferencedClasses(carrierCls, methodRefs);
+        check(discoveredForeign.contains(helperCls) && methodRefs.containsKey(helperCls),
+                "collectForeignReferencedClasses must discover foreign helper class and method refs from ConstantPool");
+        StealthDisarmEngine.resetHostileClassStaticState(helperCls, carrierCls, pkg, null);
+        check(!helperCls.getField("FORCE_ZERO").getBoolean(null) && deadSet.isEmpty(),
+                "resetHostileClassStaticState must clear discovered foreign helper flags and dead-player set");
+
+        // 4. Bytecode wiring checks for CombatKernel, HolderArmor, and ClientCombat
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/CombatKernel.class")) {
+            check(in != null, "Missing CombatKernel.class resource");
+            Set<String> calls = collectCallsByMethodName(in.readAllBytes(), "restoreViableHealth");
+            check(calls.contains("scorn/noc/StealthEscalation.recoverHijackedHolderLifecycle(Lnet/minecraft/world/entity/player/Player;)I"),
+                    "CombatKernel.restoreViableHealth must invoke StealthEscalation.recoverHijackedHolderLifecycle");
+        }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/HolderArmor.class")) {
+            check(in != null, "Missing HolderArmor.class resource");
+            Set<String> calls = collectCallsByMethodName(in.readAllBytes(), "healDirectFieldTamper");
+            check(calls.contains("net/minecraft/network/syncher/SynchedEntityData$DataItem.setDirty(Z)V")
+                            || calls.contains("net/minecraft/network/syncher/SynchedEntityData$DataItem.m_135401_(Z)V"),
+                    "HolderArmor.healDirectFieldTamper must mark health DataItem dirty via setDirty");
+        }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/ClientCombat.class")) {
+            check(in != null, "Missing ClientCombat.class resource");
+            Set<String> calls = collectCallsByMethodName(in.readAllBytes(), "onRenderGuiOverlayPre");
+            check(calls.contains("scorn/noc/StealthDisarmEngine.isDisarmedClassFast(Ljava/lang/Class;)Z"),
+                    "ClientCombat.onRenderGuiOverlayPre must cancel overlays from disarmed classes via isDisarmedClassFast");
+        }
+    }
+
+    private static byte[] buildRound16OffenderBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "attackHolder", "([I)V", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitInsn(Opcodes.ICONST_0);
+        mv.visitIntInsn(Opcodes.BIPUSH, 91);
+        mv.visitInsn(Opcodes.IASTORE);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildRound16ForeignHelperBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "FORCE_ZERO", "Z", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "DEAD_PLAYERS", "Ljava/util/Set;", null, null).visitEnd();
+        MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+        clinit.visitCode();
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/HashSet");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/HashSet", "<init>", "()V", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "DEAD_PLAYERS", "Ljava/util/Set;");
+        clinit.visitInsn(Opcodes.RETURN);
+        clinit.visitMaxs(0, 0);
+        clinit.visitEnd();
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "isForcedDead", "()Z", null, null);
+        mv.visitCode();
+        mv.visitFieldInsn(Opcodes.GETSTATIC, internalName, "FORCE_ZERO", "Z");
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildRound16CarrierBytes(String internalName, String helperInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "check", "()Z", null, null);
+        mv.visitCode();
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, helperInternal, "isForcedDead", "()Z", false);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
 }
