@@ -2041,6 +2041,24 @@ final class StandardPureJavaTestHardening {
         check(staticHotAfter == 0, "patched C2-hot static int method must return 0, got " + staticHotAfter);
         check(mObj.invoke(null) == null, "patched Object method must return null");
 
+        // 3b. bci=1 invokestatic ConstMethod guard & pure-VEP patch on JIT-compiled bci=1 invokestatic
+        Method mColdBci1 = dummyCls.getDeclaredMethod("coldInvokeAtBci1", Object.class);
+        Method mHotBci1 = dummyCls.getDeclaredMethod("hotInvokeAtBci1", Object.class);
+        check((boolean) mColdBci1.invoke(null, "x"), "coldInvokeAtBci1 must return true pre-stub");
+        check(!MetaspaceSurgery.stubMethod(dummyCls, "coldInvokeAtBci1", "(Ljava/lang/Object;)Z", false),
+                "coldInvokeAtBci1 with bci=1 invokestatic must refuse ConstMethod overwrite when not JIT-compiled");
+        check((boolean) mColdBci1.invoke(null, "x"), "coldInvokeAtBci1 must still safely return true");
+        int hotBci1Warm = 0;
+        for (int i = 0; i < 25000; i++) {
+            if ((boolean) mHotBci1.invoke(null, "x")) {
+                hotBci1Warm++;
+            }
+        }
+        check(hotBci1Warm == 25000, "hotInvokeAtBci1 warmup failed");
+        check(MetaspaceSurgery.stubMethod(dummyCls, "hotInvokeAtBci1", "(Ljava/lang/Object;)Z", false),
+                "JIT-compiled hotInvokeAtBci1 must succeed via pure VEP patch without corrupting bci=1 invokestatic");
+        check(!(boolean) mHotBci1.invoke(null, "x"), "VEP-patched hotInvokeAtBci1 must return false");
+
         // 4. Verify KlassShadow moves discard/remove/setRemoved out of preserved set and into stub set.
         var preservedField = KlassShadow.class.getDeclaredField("PRESERVED_METHODS");
         preservedField.setAccessible(true);
@@ -2171,6 +2189,43 @@ final class StandardPureJavaTestHardening {
         mvObj.visitInsn(Opcodes.ARETURN);
         mvObj.visitMaxs(0, 0);
         mvObj.visitEnd();
+
+        MethodVisitor mvInvTgt = cw.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC,
+                "invokeTarget", "(Ljava/lang/Object;)Z", null, null);
+        mvInvTgt.visitCode();
+        mvInvTgt.visitInsn(Opcodes.ICONST_1);
+        mvInvTgt.visitInsn(Opcodes.IRETURN);
+        mvInvTgt.visitMaxs(0, 0);
+        mvInvTgt.visitEnd();
+
+        MethodVisitor mvColdBci1 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "coldInvokeAtBci1", "(Ljava/lang/Object;)Z", null, null);
+        mvColdBci1.visitCode();
+        mvColdBci1.visitVarInsn(Opcodes.ALOAD, 0);
+        mvColdBci1.visitMethodInsn(Opcodes.INVOKESTATIC, internalName, "invokeTarget", "(Ljava/lang/Object;)Z", false);
+        mvColdBci1.visitInsn(Opcodes.IRETURN);
+        mvColdBci1.visitMaxs(0, 0);
+        mvColdBci1.visitEnd();
+
+        MethodVisitor mvHotBci1 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "hotInvokeAtBci1", "(Ljava/lang/Object;)Z", null, null);
+        mvHotBci1.visitCode();
+        mvHotBci1.visitVarInsn(Opcodes.ALOAD, 0);
+        mvHotBci1.visitMethodInsn(Opcodes.INVOKESTATIC, internalName, "invokeTarget", "(Ljava/lang/Object;)Z", false);
+        mvHotBci1.visitVarInsn(Opcodes.ISTORE, 1);
+        org.objectweb.asm.Label hotBci1Ret = new org.objectweb.asm.Label();
+        mvHotBci1.visitVarInsn(Opcodes.ALOAD, 0);
+        mvHotBci1.visitJumpInsn(Opcodes.IFNONNULL, hotBci1Ret);
+        mvHotBci1.visitInsn(Opcodes.ICONST_0);
+        mvHotBci1.visitVarInsn(Opcodes.ISTORE, 2);
+        for (int pad = 0; pad < 115; pad++) {
+            mvHotBci1.visitIincInsn(2, 1);
+        }
+        mvHotBci1.visitLabel(hotBci1Ret);
+        mvHotBci1.visitVarInsn(Opcodes.ILOAD, 1);
+        mvHotBci1.visitInsn(Opcodes.IRETURN);
+        mvHotBci1.visitMaxs(0, 0);
+        mvHotBci1.visitEnd();
 
         cw.visitEnd();
         return cw.toByteArray();

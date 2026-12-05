@@ -531,42 +531,79 @@ final class MetaspaceSurgery {
             return false;
         }
         int codeSize = UNSAFE.getShort(cm + offConstMethodCodeSize) & 0xFFFF;
-        if (codeSize < bytecodePatch.length) {
-            return false;
-        }
         long codeAddr = cm + sizeofConstMethod;
-        if (!StandardNativeShield.isMemoryAccessible(codeAddr, bytecodePatch.length, true)) {
-            return false;
-        }
-        for (int i = 0; i < bytecodePatch.length; i++) {
-            UNSAFE.putByte(codeAddr + i, bytecodePatch[i]);
-        }
+        boolean canPatchConstMethod = codeSize >= bytecodePatch.length
+                && StandardNativeShield.isMemoryAccessible(codeAddr, bytecodePatch.length, true)
+                && !overlapsInvokeAtHead(codeAddr, codeSize, bytecodePatch.length);
 
-        // Neutralize existing JIT CompiledMethod/nmethod and re-bind _from_compiled_entry via valid c2i adapter.
         long oldCode = UNSAFE.getLong(methodPtr + offMethodCode);
+        boolean vepPatched = false;
         if (oldCode != 0L) {
             if (offCompiledVerifiedEntry >= 0L
                     && StandardNativeShield.isMemoryAccessible(oldCode, offCompiledVerifiedEntry + 8L, false)) {
                 long vep = UNSAFE.getLong(oldCode + offCompiledVerifiedEntry);
                 byte[] nativeStub = x64StubFor(retKind, returnTrue);
                 if (vep != 0L && nativeStub != null && StandardNativeShield.patchExecutableCodeBytes(vep, nativeStub)) {
+                    vepPatched = true;
                     CombatHooks.mark("standard.metaspace_jit_vep_patched");
                 }
             }
-            long i2i = UNSAFE.getLong(methodPtr + offMethodI2iEntry);
-            long stubC2i = resolveCompatibleC2iEntry(cls, methodPtr, resolvedDesc);
-            UNSAFE.putLong(methodPtr + offMethodCode, 0L);
-            if (stubC2i != 0L) {
-                UNSAFE.putLong(methodPtr + offMethodFromCompiled, stubC2i);
+            if (!vepPatched && canPatchConstMethod) {
+                for (int i = 0; i < bytecodePatch.length; i++) {
+                    UNSAFE.putByte(codeAddr + i, bytecodePatch[i]);
+                }
+                long i2i = UNSAFE.getLong(methodPtr + offMethodI2iEntry);
+                long stubC2i = resolveCompatibleC2iEntry(cls, methodPtr, resolvedDesc);
+                UNSAFE.putLong(methodPtr + offMethodCode, 0L);
+                if (stubC2i != 0L) {
+                    UNSAFE.putLong(methodPtr + offMethodFromCompiled, stubC2i);
+                }
+                if (i2i != 0L) {
+                    UNSAFE.putLong(methodPtr + offMethodFromInterpreted, i2i);
+                }
             }
-            if (i2i != 0L) {
-                UNSAFE.putLong(methodPtr + offMethodFromInterpreted, i2i);
+        }
+        if (canPatchConstMethod && (oldCode == 0L || vepPatched)) {
+            for (int i = 0; i < bytecodePatch.length; i++) {
+                UNSAFE.putByte(codeAddr + i, bytecodePatch[i]);
             }
+        }
+        if (!vepPatched && !canPatchConstMethod) {
+            return false;
         }
         boolean isStatic = offMethodAccessFlags >= 0L
                 && (UNSAFE.getInt(methodPtr + offMethodAccessFlags) & Modifier.STATIC) != 0;
         triggerChaDeoptIfEligible(cls, isStatic, selfCalibration);
         return true;
+    }
+
+    private static boolean isInvokeOpcode(int op) {
+        return op >= 0xB6 && op <= 0xBA;
+    }
+
+    private static boolean isSingleByteOpcode(int op) {
+        return (op >= 0x00 && op <= 0x0F)
+                || (op >= 0x1A && op <= 0x35)
+                || (op >= 0x3B && op <= 0x83)
+                || (op >= 0x85 && op <= 0x98)
+                || (op >= 0xAC && op <= 0xB1)
+                || op == 0xBE || op == 0xBF || op == 0xC2 || op == 0xC3
+                || op == 0xDC; // HotSpot JDK 17 _nofast_aload_0 rewritten from 0x2A aload_0
+    }
+
+    private static boolean overlapsInvokeAtHead(long codeAddr, int codeSize, int patchLen) {
+        if (codeSize <= 0 || patchLen <= 0) {
+            return false;
+        }
+        int b0 = UNSAFE.getByte(codeAddr) & 0xFF;
+        if (isInvokeOpcode(b0)) {
+            return true;
+        }
+        if (patchLen >= 2 && codeSize >= 2 && isSingleByteOpcode(b0)) {
+            int b1 = UNSAFE.getByte(codeAddr + 1L) & 0xFF;
+            return isInvokeOpcode(b1);
+        }
+        return false;
     }
 
     private static void triggerChaDeoptIfEligible(Class<?> cls, boolean isStatic, boolean selfCalibration) {
