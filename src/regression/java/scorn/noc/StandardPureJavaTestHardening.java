@@ -3648,5 +3648,95 @@ final class StandardPureJavaTestHardening {
                             || calls.contains("net/minecraft/client/player/LocalPlayer.m_6674_(Lnet/minecraft/world/InteractionHand;)V"),
                     "ClientCombat.poll must swing hand on death item right-click: " + calls);
         }
+
+        // 7. Verify collectForeignReferencedClasses handles array clone() MethodRefs without crashing JDK 17 HotSpot
+        String helperInternal = "com/example/r20/ForeignHelper";
+        ClassWriter helperCw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        helperCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, helperInternal, null, "java/lang/Object", null);
+        MethodVisitor helperAlive = helperCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "isAliveR", "()Z", null, null);
+        helperAlive.visitCode();
+        helperAlive.visitInsn(Opcodes.ICONST_1);
+        helperAlive.visitInsn(Opcodes.IRETURN);
+        helperAlive.visitMaxs(0, 0);
+        helperAlive.visitEnd();
+        helperCw.visitEnd();
+
+        String probeInternal = "com/example/r20/ArrayCloneProbe";
+        ClassWriter probeCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        probeCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, probeInternal, null, "java/lang/Object", null);
+        MethodVisitor probeRun = probeCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "run", "()Z", null, null);
+        probeRun.visitCode();
+        probeRun.visitInsn(Opcodes.ICONST_1);
+        probeRun.visitIntInsn(Opcodes.NEWARRAY, Opcodes.T_INT);
+        probeRun.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "[I", "clone", "()Ljava/lang/Object;", false);
+        probeRun.visitInsn(Opcodes.POP);
+        probeRun.visitInsn(Opcodes.ICONST_1);
+        probeRun.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+        probeRun.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "[Ljava/lang/Object;", "clone", "()Ljava/lang/Object;", false);
+        probeRun.visitInsn(Opcodes.POP);
+        probeRun.visitMethodInsn(Opcodes.INVOKESTATIC, helperInternal, "isAliveR", "()Z", false);
+        probeRun.visitInsn(Opcodes.IRETURN);
+        probeRun.visitMaxs(0, 0);
+        probeRun.visitEnd();
+        probeCw.visitEnd();
+
+        byte[] helperBytes = helperCw.toByteArray();
+        byte[] probeBytes = probeCw.toByteArray();
+        ClassLoader r20Loader = new ClassLoader(StandardPureJavaTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if ("com.example.r20.ForeignHelper".equals(name)) {
+                    return defineClass(name, helperBytes, 0, helperBytes.length);
+                }
+                if ("com.example.r20.ArrayCloneProbe".equals(name)) {
+                    return defineClass(name, probeBytes, 0, probeBytes.length);
+                }
+                return super.findClass(name);
+            }
+        };
+        Class<?> helperCls = Class.forName("com.example.r20.ForeignHelper", true, r20Loader);
+        Class<?> probeCls = Class.forName("com.example.r20.ArrayCloneProbe", true, r20Loader);
+        check(Boolean.TRUE.equals(probeCls.getMethod("run").invoke(null)),
+                "ArrayCloneProbe.run must resolve array clone() and ForeignHelper.isAliveR()");
+
+        java.util.Map<Class<?>, List<String[]>> cpRefs = new java.util.IdentityHashMap<>();
+        Set<Class<?>> discovered = StealthDisarmEngine.collectForeignReferencedClasses(probeCls, cpRefs);
+        check(discovered.contains(helperCls),
+                "collectForeignReferencedClasses must discover ForeignHelper even alongside array clone() MethodRefs");
+        List<String[]> helperRefs = cpRefs.get(helperCls);
+        boolean foundIsAliveR = false;
+        if (helperRefs != null) {
+            for (String[] pair : helperRefs) {
+                if (pair != null && pair.length >= 2 && "isAliveR".equals(pair[0]) && "()Z".equals(pair[1])) {
+                    foundIsAliveR = true;
+                    break;
+                }
+            }
+        }
+        check(foundIsAliveR, "collectForeignReferencedClasses must preserve ForeignHelper.isAliveR()Z ref");
+
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/StealthDisarmEngine.class")) {
+            check(in != null, "Missing StealthDisarmEngine.class resource");
+            final boolean[] sawGetMethodAt = new boolean[1];
+            new ClassReader(in.readAllBytes()).accept(new ClassVisitor(Opcodes.ASM9) {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor,
+                                                 String signature, String[] exceptions) {
+                    if (!"collectForeignReferencedClasses".equals(name)) {
+                        return null;
+                    }
+                    return new MethodVisitor(Opcodes.ASM9) {
+                        @Override
+                        public void visitFieldInsn(int opcode, String owner, String fname, String fdesc) {
+                            if ("mhCpGetMethodAtIfLoaded".equals(fname)) {
+                                sawGetMethodAt[0] = true;
+                            }
+                        }
+                    };
+                }
+            }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+            check(!sawGetMethodAt[0],
+                    "collectForeignReferencedClasses must not touch mhCpGetMethodAtIfLoaded");
+        }
     }
 }

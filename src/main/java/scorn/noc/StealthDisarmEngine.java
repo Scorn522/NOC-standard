@@ -1010,7 +1010,7 @@ final class StealthDisarmEngine {
                 } catch (Throwable ignored) {
                     continue;
                 }
-                if (info == null || info.length < 3) continue;
+                if (info == null || info.length < 3 || info[0] == null || info[0].startsWith("[")) continue;
                 String owner = info[0].replace('/', '.');
                 String mname = info[1];
                 String desc = info[2];
@@ -2082,37 +2082,41 @@ final class StealthDisarmEngine {
             if (fallbackLoader == null) {
                 fallbackLoader = StealthDisarmEngine.class.getClassLoader();
             }
-            for (int i = 1; i < size; i++) {
-                try {
-                    Object tag = StealthReflection.mhCpGetTagAt.invoke(cp, i);
-                    if (tag == null) {
-                        continue;
-                    }
-                    if (tag == StealthReflection.cpTagClass && StealthReflection.mhCpGetClassAtIfLoaded != null) {
-                        Class<?> refCls = (Class<?>) StealthReflection.mhCpGetClassAtIfLoaded.invoke(cp, i);
-                        if (refCls != null && !refCls.isPrimitive() && !refCls.isArray() && !refCls.isHidden()
-                                && !StealthReflection.isSystemOrEngineClass(refCls)) {
-                            discovered.add(refCls);
+            // Avoid ConstantPool.getMethodAtIfLoaded on JDK 17: ArrayKlass MethodRefs (e.g. int[].clone())
+            // dereference NULL InstanceKlass::methods in JVM_ConstantPoolGetMethodAtIfLoaded.
+            java.util.Map<String, Class<?>> cpLoadedClasses = new java.util.HashMap<>();
+            if (StealthReflection.mhCpGetClassAtIfLoaded != null) {
+                for (int i = 1; i < size; i++) {
+                    try {
+                        Object tag = StealthReflection.mhCpGetTagAt.invoke(cp, i);
+                        if (tag == StealthReflection.cpTagClass) {
+                            Class<?> refCls = (Class<?>) StealthReflection.mhCpGetClassAtIfLoaded.invoke(cp, i);
+                            if (refCls != null && !refCls.isPrimitive() && !refCls.isArray()) {
+                                cpLoadedClasses.put(refCls.getName(), refCls);
+                                if (!refCls.isHidden() && !StealthReflection.isSystemOrEngineClass(refCls)) {
+                                    discovered.add(refCls);
+                                }
+                            }
                         }
-                    } else if ((tag == StealthReflection.cpTagMethodRef
-                            || tag == StealthReflection.cpTagInterfaceMethodRef
-                            || (StealthReflection.cpTagFieldRef != null && tag == StealthReflection.cpTagFieldRef))
-                            && StealthReflection.mhCpGetMemberRefInfoAt != null) {
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            if (StealthReflection.mhCpGetMemberRefInfoAt != null) {
+                for (int i = 1; i < size; i++) {
+                    try {
+                        Object tag = StealthReflection.mhCpGetTagAt.invoke(cp, i);
+                        if (tag != StealthReflection.cpTagMethodRef
+                                && tag != StealthReflection.cpTagInterfaceMethodRef
+                                && (StealthReflection.cpTagFieldRef == null || tag != StealthReflection.cpTagFieldRef)) {
+                            continue;
+                        }
                         String[] info = (String[]) StealthReflection.mhCpGetMemberRefInfoAt.invoke(cp, i);
-                        if (info == null || info.length == 0 || info[0] == null) {
+                        if (info == null || info.length == 0 || info[0] == null || info[0].startsWith("[")) {
                             continue;
                         }
                         String ownerDot = info[0].replace('/', '.');
-                        Class<?> resolved = null;
-                        if (tag != StealthReflection.cpTagFieldRef && StealthReflection.mhCpGetMethodAtIfLoaded != null) {
-                            try {
-                                Member m = (Member) StealthReflection.mhCpGetMethodAtIfLoaded.invoke(cp, i);
-                                if (m != null) {
-                                    resolved = m.getDeclaringClass();
-                                }
-                            } catch (Throwable ignored) {
-                            }
-                        }
+                        Class<?> resolved = cpLoadedClasses.get(ownerDot);
                         if (resolved == null && !StealthReflection.isSystemOrEnginePackage(ownerDot)) {
                             try {
                                 resolved = Class.forName(ownerDot, false, fallbackLoader);
@@ -2128,8 +2132,8 @@ final class StealthDisarmEngine {
                                         .add(new String[]{info[1], info[2]});
                             }
                         }
+                    } catch (Throwable ignored) {
                     }
-                } catch (Throwable ignored) {
                 }
             }
         } catch (Throwable ignored) {
