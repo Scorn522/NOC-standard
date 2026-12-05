@@ -1084,15 +1084,84 @@ final class StealthReflection {
         }
     }
 
+    private static final Set<String> GENERIC_ROOT_NAMESPACES = Set.of(
+            "com", "net", "org", "io", "dev", "me", "co", "cn", "jp", "uk", "de", "fr", "ru",
+            "gg", "tv", "cc", "xyz", "top", "info", "edu", "gov", "app", "pro", "tech",
+            "site", "online", "cloud", "fun", "icu", "moe", "vip", "ltd", "inc", "club",
+            "github", "gitlab", "bitbucket", "modrinth", "curseforge");
+
+    private static final Set<String> COMMON_MOD_SUBPACKAGES = Set.of(
+            "entity", "entities", "client", "server", "common", "util", "utils",
+            "event", "events", "mixin", "mixins", "inject", "core", "world",
+            "item", "items", "block", "blocks", "registry", "init", "network", "net",
+            "render", "renderer", "renderers", "api", "field", "fields", "asm", "agent",
+            "service", "launch", "data", "capability", "command", "commands", "config",
+            "gui", "screen", "shader", "shaders", "sound", "effect", "effects",
+            "enchantment", "compat", "integration", "internal", "impl",
+            "handler", "handlers", "manager", "managers", "packet", "packets");
+
     static String modPackagePrefix(String className) {
-        if (className == null || isSystemOrEnginePackage(className)) return null;
-        int first = className.indexOf('.');
-        if (first <= 0) return className;
-        int second = className.indexOf('.', first + 1);
-        if (second <= 0) return className.substring(0, first + 1);
-        int third = className.indexOf('.', second + 1);
-        if (third > 0) return className.substring(0, third + 1);
-        return className.substring(0, second + 1);
+        String clean = stripHiddenSuffix(className);
+        if (clean == null || isSystemOrEnginePackage(clean)) return null;
+        int first = clean.indexOf('.');
+        if (first <= 0) return clean;
+        int second = clean.indexOf('.', first + 1);
+        if (second <= 0) return clean.substring(0, first + 1);
+        int third = clean.indexOf('.', second + 1);
+        String seg1 = clean.substring(0, first).toLowerCase(Locale.ROOT);
+        if (third > 0 && GENERIC_ROOT_NAMESPACES.contains(seg1)) {
+            String seg3 = clean.substring(second + 1, third).toLowerCase(Locale.ROOT);
+            if (!COMMON_MOD_SUBPACKAGES.contains(seg3)) {
+                return clean.substring(0, third + 1);
+            }
+        }
+        return clean.substring(0, second + 1);
+    }
+
+    /** Matches classes sharing the mod root package prefix or the same mod Module/.jar CodeSource. */
+    static boolean belongsToSameMod(Class<?> candidate, Class<?> anchorCls, String pkgPrefix) {
+        if (candidate == null || candidate.isArray() || candidate.isPrimitive()) return false;
+        String name = candidate.getName();
+        if (isSystemOrEnginePackage(name)) return false;
+        if (pkgPrefix != null && !pkgPrefix.isEmpty()) {
+            String dot = pkgPrefix.endsWith(".") ? pkgPrefix : pkgPrefix + ".";
+            if (name.startsWith(dot)) return true;
+        }
+        if (anchorCls == null) return false;
+        Class<?> effAnchor = (anchorCls.isHidden() && anchorCls.getSuperclass() != null)
+                ? anchorCls.getSuperclass() : anchorCls;
+        if (effAnchor == StealthReflection.class || isSystemOrEnginePackage(effAnchor.getName())) {
+            return false;
+        }
+        Module am = effAnchor.getModule();
+        Module cm = candidate.getModule();
+        if (am != null && am == cm && am.isNamed() && am != StealthReflection.class.getModule()) {
+            String mn = am.getName();
+            if (mn != null && !mn.startsWith("java.") && !mn.startsWith("jdk.")
+                    && !mn.startsWith("cpw.") && !mn.startsWith("org.")
+                    && !mn.startsWith("com.mojang") && !mn.startsWith("minecraft")
+                    && !mn.startsWith("forge") && !mn.startsWith("fml")
+                    && !mn.startsWith("noc") && !TRUSTED_FRAMEWORK_MODULES.contains(mn)) {
+                return true;
+            }
+        }
+        try {
+            var aPd = effAnchor.getProtectionDomain();
+            var cPd = candidate.getProtectionDomain();
+            var sPd = StealthReflection.class.getProtectionDomain();
+            var aCs = aPd == null ? null : aPd.getCodeSource();
+            var cCs = cPd == null ? null : cPd.getCodeSource();
+            var sCs = sPd == null ? null : sPd.getCodeSource();
+            java.net.URL aUrl = aCs == null ? null : aCs.getLocation();
+            java.net.URL cUrl = cCs == null ? null : cCs.getLocation();
+            java.net.URL sUrl = sCs == null ? null : sCs.getLocation();
+            if (aUrl != null && aUrl.equals(cUrl) && !aUrl.equals(sUrl)
+                    && aUrl.getPath() != null && aUrl.getPath().toLowerCase(Locale.ROOT).endsWith(".jar")) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     static String exactPackagePrefix(String className) {
@@ -1246,7 +1315,7 @@ final class StealthReflection {
                     if (isSystemOrEnginePackage(name)) {
                         continue;
                     }
-                    if (filter == null || name.startsWith(filter)) {
+                    if (filter == null || belongsToSameMod(cls, anchorCls, filter)) {
                         out.add(cls);
                     }
                 }

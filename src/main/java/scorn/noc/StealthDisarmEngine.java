@@ -665,8 +665,8 @@ final class StealthDisarmEngine {
                             Object tag = StealthReflection.mhCpGetTagAt.invoke(cp, i);
                             if (tag != StealthReflection.cpTagClass) continue;
                             Class<?> cls = (Class<?>) StealthReflection.mhCpGetClassAtIfLoaded.invoke(cp, i);
-                            if (cls != null && cls != targetCls && cls.getName().startsWith(prefixDot)
-                                    && !StealthReflection.isSystemOrEnginePackage(cls.getName())) {
+                            if (cls != null && cls != targetCls
+                                    && StealthReflection.belongsToSameMod(cls, targetCls, prefixDot)) {
                                 candidates.add(cls);
                             }
                         } catch (Throwable ignored) {
@@ -694,8 +694,7 @@ final class StealthDisarmEngine {
                     }
                     for (Object item : snapshot) {
                         if (item instanceof Class<?> cls && cls != targetCls
-                                && cls.getName().startsWith(prefixDot)
-                                && !StealthReflection.isSystemOrEnginePackage(cls.getName())) {
+                                && StealthReflection.belongsToSameMod(cls, targetCls, prefixDot)) {
                             candidates.add(cls);
                         }
                     }
@@ -707,8 +706,7 @@ final class StealthDisarmEngine {
         if (agentClasses != null) {
             for (Class<?> cls : agentClasses) {
                 if (cls != null && cls != targetCls
-                        && cls.getName().startsWith(prefixDot)
-                        && !StealthReflection.isSystemOrEnginePackage(cls.getName())) {
+                        && StealthReflection.belongsToSameMod(cls, targetCls, prefixDot)) {
                     candidates.add(cls);
                 }
             }
@@ -1795,8 +1793,8 @@ final class StealthDisarmEngine {
         }
         for (Class<?> sus : SUSPICIOUS_CALLERS) {
             if (pkgClasses.size() >= 512) break;
-            if (sus != null && !sus.isHidden() && sus.getName().startsWith(modPkg)
-                    && !StealthReflection.isSystemOrEnginePackage(sus.getName())) {
+            if (sus != null && !sus.isHidden()
+                    && StealthReflection.belongsToSameMod(sus, targetEntityCls, modPkg)) {
                 pkgClasses.add(sus);
             }
         }
@@ -1804,9 +1802,8 @@ final class StealthDisarmEngine {
         if (loaded != null) {
             for (Class<?> c : loaded) {
                 if (pkgClasses.size() >= 512) break;
-                if (c != null && !c.isHidden() && !c.isArray() && !c.isPrimitive()
-                        && c.getName().startsWith(modPkg)
-                        && !StealthReflection.isSystemOrEnginePackage(c.getName())) {
+                if (c != null && !c.isHidden()
+                        && StealthReflection.belongsToSameMod(c, targetEntityCls, modPkg)) {
                     pkgClasses.add(c);
                 }
             }

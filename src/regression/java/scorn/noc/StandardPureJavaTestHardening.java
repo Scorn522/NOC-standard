@@ -2562,6 +2562,42 @@ final class StandardPureJavaTestHardening {
                         "StealthReflection." + m + " must guard virtual health reads with isTrustedVanillaClass + readRawSynchedHealth");
             }
         }
+
+        // 6. modPackagePrefix 2-vs-3-segment root handling & cross-subpackage companion discovery
+        check("authorx.modx.".equals(StealthReflection.modPackagePrefix("authorx.modx.entity.entities.BossMob")),
+                "Two-segment mod root must resolve to authorx.modx.");
+        check("vazkii.botania.".equals(StealthReflection.modPackagePrefix("vazkii.botania.common.entity.Boss")),
+                "Two-segment mod root must resolve to vazkii.botania.");
+        check("com.example.round14.".equals(StealthReflection.modPackagePrefix("com.example.round14.CompTarget")),
+                "Three-segment domain mod root must stay com.example.round14.");
+        check("com.example.".equals(StealthReflection.modPackagePrefix("com.example.entity.BossMob")),
+                "Generic domain + subpackage entity must collapse to com.example.");
+        check(StealthReflection.modPackagePrefix("net.minecraft.world.entity.Entity") == null,
+                "Vanilla minecraft package must yield null modPackagePrefix");
+
+        String twoSegTarget = "authorx/modx/entity/entities/TargetMob";
+        String twoSegHelper = "authorx/modx/util/RenderHelper";
+        Map<String, byte[]> twoSegDefs = Map.of(
+                twoSegTarget.replace('/', '.'), buildCompTargetBytes(twoSegTarget, twoSegHelper),
+                twoSegHelper.replace('/', '.'), buildCompRenderUtilBytes(twoSegHelper, twoSegTarget, "drawTarget", 99));
+        ClassLoader twoSegLoader = new ClassLoader(StandardPureJavaTestHardening.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = twoSegDefs.get(name);
+                return b != null ? defineClass(name, b, 0, b.length) : super.findClass(name);
+            }
+        };
+        Class<?> twoSegTargetCls = Class.forName(twoSegTarget.replace('/', '.'), true, twoSegLoader);
+        Class<?> twoSegHelperCls = Class.forName(twoSegHelper.replace('/', '.'), true, twoSegLoader);
+        int[] twoSegFlag = new int[]{0};
+        Method drawTargetMethod = twoSegHelperCls.getDeclaredMethod("drawTarget", int[].class);
+        drawTargetMethod.invoke(null, new Object[]{twoSegFlag});
+        check(twoSegFlag[0] == 99, "authorx.modx.util.RenderHelper.drawTarget must run pre-disarm");
+        StealthDisarmEngine.neutralizeCompanionGettersAndRenderers(twoSegTargetCls);
+        twoSegFlag[0] = 0;
+        drawTargetMethod.invoke(null, new Object[]{twoSegFlag});
+        check(twoSegFlag[0] == 0,
+                "Two-segment root companion discovery must neutralize sibling .util. subpackage drawTarget");
     }
 
     private static Set<String> collectCallsByMethodName(byte[] classBytes, String methodName) {
@@ -2729,12 +2765,17 @@ final class StandardPureJavaTestHardening {
     }
 
     private static byte[] buildCompRenderUtilBytes(String internalName, String targetInternal) {
+        return buildCompRenderUtilBytes(internalName, targetInternal, "renderHelper", 77);
+    }
+
+    private static byte[] buildCompRenderUtilBytes(
+            String internalName, String targetInternal, String methodName, int stampValue) {
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
         cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
         cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "LAST_TARGET", "L" + targetInternal + ";", null, null)
                 .visitEnd();
         MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
-                "renderHelper", "([I)V", null, null);
+                methodName, "([I)V", null, null);
         mv.visitCode();
         org.objectweb.asm.Label skip = new org.objectweb.asm.Label();
         mv.visitInsn(Opcodes.ICONST_1);
@@ -2748,7 +2789,7 @@ final class StandardPureJavaTestHardening {
         mv.visitLabel(skip);
         mv.visitVarInsn(Opcodes.ALOAD, 0);
         mv.visitInsn(Opcodes.ICONST_0);
-        mv.visitIntInsn(Opcodes.BIPUSH, 77);
+        mv.visitIntInsn(Opcodes.BIPUSH, stampValue);
         mv.visitInsn(Opcodes.IASTORE);
         mv.visitInsn(Opcodes.RETURN);
         mv.visitMaxs(0, 0);
