@@ -57,6 +57,12 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
     private static volatile boolean postHealTransformerRegistered;
     private static volatile Runnable snapHealFn;
     private static volatile boolean loggedJdkGuardSkip;
+    private static volatile Unsafe cachedUnsafe;
+    private static volatile Object cachedLpHandler;
+    private static volatile long cachedPluginsOffset = -1L;
+    private static volatile Map<?, ?> lastVerifiedPluginsMap;
+    private static volatile int lastVerifiedPluginsSize = -1;
+    private static volatile boolean loggedTailRepin;
     private static final Set<String> CORE_TARGET_SET = Set.of(NocTransformer.targets());
 
     private static void runSnapHeal() {
@@ -121,23 +127,22 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             }
             Field pluginsField = lpHandler.getClass().getDeclaredField("plugins");
             long pluginsOffset = unsafe.objectFieldOffset(pluginsField);
+            cachedUnsafe = unsafe;
+            cachedLpHandler = lpHandler;
+            cachedPluginsOffset = pluginsOffset;
             Map<String, ILaunchPluginService> plugins =
                     (Map<String, ILaunchPluginService>) unsafe.getObject(lpHandler, pluginsOffset);
             if (plugins == null) {
                 return false;
             }
             if (plugins.get("noc-standard") != instance) {
-                if (plugins.getClass() == java.util.HashMap.class) {
-                    Map<String, ILaunchPluginService> ordered = new java.util.LinkedHashMap<>(plugins);
-                    ordered.put("noc-standard", instance);
-                    unsafe.putObject(lpHandler, pluginsOffset, ordered);
-                    if (unsafe.getObject(lpHandler, pluginsOffset) != ordered) {
-                        plugins.put("noc-standard", instance);
-                    }
-                } else {
+                java.util.LinkedHashMap<String, ILaunchPluginService> ordered = reorderTail(plugins, instance);
+                unsafe.putObject(lpHandler, pluginsOffset, ordered);
+                if (unsafe.getObject(lpHandler, pluginsOffset) != ordered) {
                     plugins.put("noc-standard", instance);
                 }
             }
+            ensureTailOrder();
             Map<?, ?> current = (Map<?, ?>) unsafe.getObject(lpHandler, pluginsOffset);
             boolean ok = current != null && current.get("noc-standard") == instance;
             registered = ok;
@@ -152,6 +157,74 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             System.setProperty("scorn.noc.standard.pluginReady", "false");
             LOGGER.error("Failed to register Nocturne Standard launch plugin", failure);
             return false;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    static java.util.LinkedHashMap<String, ILaunchPluginService> reorderTail(
+            Map<?, ?> current, ILaunchPluginService self) {
+        int cap = current == null ? 2 : current.size() + 1;
+        java.util.LinkedHashMap<String, ILaunchPluginService> ordered = new java.util.LinkedHashMap<>(cap);
+        if (current != null) {
+            for (Map.Entry<?, ?> entry : current.entrySet()) {
+                Object key = entry.getKey();
+                if (key instanceof String k && !"noc-standard".equals(k)
+                        && entry.getValue() instanceof ILaunchPluginService val) {
+                    ordered.put(k, val);
+                }
+            }
+        }
+        ordered.put("noc-standard", self);
+        return ordered;
+    }
+
+    static boolean isAtTail(Map<?, ?> current, ILaunchPluginService self) {
+        if (!(current instanceof java.util.LinkedHashMap<?, ?>) || current.isEmpty() || self == null) {
+            return false;
+        }
+        Object lastKey = null;
+        Object lastVal = null;
+        for (Map.Entry<?, ?> entry : current.entrySet()) {
+            lastKey = entry.getKey();
+            lastVal = entry.getValue();
+        }
+        return "noc-standard".equals(lastKey) && lastVal == self;
+    }
+
+    static void ensureTailOrder() {
+        Unsafe unsafe = cachedUnsafe;
+        Object lpHandler = cachedLpHandler;
+        long offset = cachedPluginsOffset;
+        ILaunchPluginService self = cachedInstance;
+        if (unsafe == null || lpHandler == null || offset < 0L || self == null) {
+            return;
+        }
+        Map<?, ?> current = (Map<?, ?>) unsafe.getObject(lpHandler, offset);
+        if (current == null || (current == lastVerifiedPluginsMap && current.size() == lastVerifiedPluginsSize)) {
+            return;
+        }
+        synchronized (NocStandardPlugin.class) {
+            current = (Map<?, ?>) unsafe.getObject(lpHandler, offset);
+            if (current == null || (current == lastVerifiedPluginsMap && current.size() == lastVerifiedPluginsSize)) {
+                return;
+            }
+            if (isAtTail(current, self)) {
+                lastVerifiedPluginsMap = current;
+                lastVerifiedPluginsSize = current.size();
+                return;
+            }
+            java.util.LinkedHashMap<String, ILaunchPluginService> ordered = reorderTail(current, self);
+            unsafe.putObject(lpHandler, offset, ordered);
+            Map<?, ?> after = (Map<?, ?>) unsafe.getObject(lpHandler, offset);
+            if (after != null) {
+                lastVerifiedPluginsMap = after;
+                lastVerifiedPluginsSize = after.size();
+                if (!loggedTailRepin && after == ordered) {
+                    loggedTailRepin = true;
+                    LOGGER.info("Nocturne Standard launch plugin re-pinned to Phase.AFTER tail (plugins={})",
+                            ordered.size());
+                }
+            }
         }
     }
 
@@ -731,10 +804,10 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             if (!shouldInspect(className)) {
                 return null;
             }
-            if (classBeingRedefined == null && jvmtiRecoveryActive && CORE_TARGET_SET.contains(className)) {
+            if (classBeingRedefined == null && CORE_TARGET_SET.contains(className)) {
                 IN_TRANSFORM.set(Boolean.TRUE);
                 try {
-                    return NocTransformer.transform(className, classfileBuffer, true, null);
+                    return NocTransformer.transform(className, classfileBuffer, false, null);
                 } catch (Throwable ignored) {
                     return null;
                 } finally {
@@ -770,6 +843,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
         if (isEmpty || classType == null) {
             return NONE;
         }
+        ensureTailOrder();
         return shouldInspect(classType.getInternalName()) ? AFTER : NONE;
     }
 
@@ -804,6 +878,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
         if (phase != Phase.AFTER || classNode == null) {
             return ComputeFlags.NO_REWRITE;
         }
+        ensureTailOrder();
         String internalName = classType != null ? classType.getInternalName() : classNode.name;
         if (internalName == null) {
             return ComputeFlags.NO_REWRITE;

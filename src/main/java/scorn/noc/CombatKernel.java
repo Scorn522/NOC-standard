@@ -183,7 +183,15 @@ final class CombatKernel {
         Entity previousExecuting = CombatHooks.beginExecution(target);
         boolean resistedDiscard = false;
         try {
-            target.discard();
+            boolean alreadyDiscarded = customNonVanilla
+                    && readRawRemovalReason(target) == Entity.RemovalReason.DISCARDED;
+            if (!alreadyDiscarded) {
+                try {
+                    target.discard();
+                } catch (Throwable ignored) {
+                    CombatHooks.mark("attack.discard_throw_caught");
+                }
+            }
             reason = readRawRemovalReason(target);
             callbackCleared = (!hasNativeBridge && !javaFallbackAllowed)
                     || isCallbackCleared(target);

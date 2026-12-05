@@ -22,6 +22,7 @@ public final class CombatHooks {
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
     private static volatile boolean hasLockedHealthState;
     private static final StackWalker WALKER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+    private static final ThreadLocal<int[]> EXECUTION_REMOVAL_CALLS = ThreadLocal.withInitial(() -> new int[1]);
     private static final java.util.function.Function<byte[], byte[]> STANDARD_SANITIZER = claimStandardSanitizer();
     private static volatile Entity executingTarget;
 
@@ -226,11 +227,15 @@ public final class CombatHooks {
 
     static Entity beginExecution(Entity target) {
         Entity previous = executingTarget;
+        EXECUTION_REMOVAL_CALLS.get()[0] = 0;
         executingTarget = target;
         return previous;
     }
 
     static void endExecution(Entity previous) {
+        if (previous == null) {
+            EXECUTION_REMOVAL_CALLS.get()[0] = 0;
+        }
         executingTarget = previous;
     }
 
@@ -352,6 +357,13 @@ public final class CombatHooks {
     }
 
     public static boolean guardRemoval(Entity entity, Entity.RemovalReason reason) {
+        if (entity != null && entity == executingTarget) {
+            int[] counter = EXECUTION_REMOVAL_CALLS.get();
+            if (++counter[0] > 1) {
+                mark("attack.discard_reentry_blocked");
+                return true;
+            }
+        }
         return CombatKernel.guardRemoval(entity, reason);
     }
 

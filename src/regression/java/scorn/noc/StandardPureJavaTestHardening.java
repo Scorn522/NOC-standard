@@ -1466,6 +1466,114 @@ final class StandardPureJavaTestHardening {
                 "NocturneBladeClient must expose public static dispatchForgeHandTransform & dispatchArmPose");
     }
 
+    static void testRound10TailOrderAndDiscardReentry() throws Throwable {
+        // 1. Idempotent double load-time transform (rewriting=false) across core MC classes
+        String[] coreClasses = {
+                "net/minecraft/client/Minecraft",
+                "net/minecraft/world/entity/Entity",
+                "net/minecraft/client/multiplayer/ClientLevel",
+                "net/minecraft/client/renderer/entity/EntityRenderDispatcher",
+                "net/minecraft/world/item/ItemStack",
+                "net/minecraft/client/renderer/ItemInHandRenderer",
+                "net/minecraft/client/renderer/entity/player/PlayerRenderer"
+        };
+        for (String clsName : coreClasses) {
+            try (var in = StandardPureJavaTest.class.getResourceAsStream("/" + clsName + ".class")) {
+                check(in != null, "Missing core resource: " + clsName);
+                byte[] raw = in.readAllBytes();
+                byte[] once = transformViaNoc(clsName, raw);
+                byte[] twice = transformViaNoc(clsName, once);
+                check(once != null && twice != null, "Double load-time transform failed for " + clsName);
+                if ("net/minecraft/world/entity/Entity".equals(clsName)) {
+                    org.objectweb.asm.tree.ClassNode cn = new org.objectweb.asm.tree.ClassNode();
+                    new ClassReader(twice).accept(cn, 0);
+                    int stateIfaces = 0;
+                    for (String itf : cn.interfaces) {
+                        if ("scorn/noc/EntityExecutionState".equals(itf)) {
+                            stateIfaces++;
+                        }
+                    }
+                    int retiredFields = 0;
+                    for (org.objectweb.asm.tree.FieldNode fn : cn.fields) {
+                        if ("noc$retired".equals(fn.name)) {
+                            retiredFields++;
+                        }
+                    }
+                    check(stateIfaces == 1 && retiredFields == 1,
+                            "Entity double load transform must not duplicate EntityExecutionState/noc$retired: "
+                                    + stateIfaces + "/" + retiredFields);
+                } else if ("net/minecraft/client/Minecraft".equals(clsName)) {
+                    check(countStaticCalls(twice, "tick", "scorn/noc/ClientCombat", "poll") == 1,
+                            "Minecraft.tick ClientCombat.poll must not duplicate after double load transform");
+                }
+            }
+        }
+
+        // 2. NocStandardPlugin copy-on-write tail-order helper (no original map mutation)
+        Class<?> pluginCls = Class.forName("scorn.noc.launch.NocStandardPlugin");
+        Class<?> lpsItf = Class.forName("cpw.mods.modlauncher.serviceapi.ILaunchPluginService");
+        Object selfPlugin = java.lang.reflect.Proxy.newProxyInstance(
+                lpsItf.getClassLoader(), new Class<?>[]{lpsItf}, (p, m, a) -> null);
+        Object otherA = java.lang.reflect.Proxy.newProxyInstance(
+                lpsItf.getClassLoader(), new Class<?>[]{lpsItf}, (p, m, a) -> null);
+        Object otherB = java.lang.reflect.Proxy.newProxyInstance(
+                lpsItf.getClassLoader(), new Class<?>[]{lpsItf}, (p, m, a) -> null);
+        java.util.Map<String, Object> displaced = new java.util.LinkedHashMap<>();
+        displaced.put("other_a", otherA);
+        displaced.put("noc-standard", selfPlugin);
+        displaced.put("other_b", otherB);
+        Method isAtTail = pluginCls.getDeclaredMethod("isAtTail", java.util.Map.class, lpsItf);
+        isAtTail.setAccessible(true);
+        check(Boolean.FALSE.equals(isAtTail.invoke(null, displaced, selfPlugin)),
+                "isAtTail must return false when another plugin follows noc-standard");
+        Method reorderTail = pluginCls.getDeclaredMethod("reorderTail", java.util.Map.class, lpsItf);
+        reorderTail.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        java.util.LinkedHashMap<String, Object> reordered =
+                (java.util.LinkedHashMap<String, Object>) reorderTail.invoke(null, displaced, selfPlugin);
+        check(reordered != displaced && reordered.size() == 3,
+                "reorderTail must create a new LinkedHashMap preserving all plugins");
+        check(Boolean.TRUE.equals(isAtTail.invoke(null, reordered, selfPlugin)),
+                "isAtTail must return true after reorderTail moves noc-standard to tail");
+        check(List.copyOf(displaced.keySet()).equals(List.of("other_a", "noc-standard", "other_b")),
+                "reorderTail must never mutate the original map during LaunchPluginHandler iteration");
+
+        // 3. CombatHooks.guardRemoval re-entrancy cap & CombatKernel.discard() guard verification
+        java.lang.reflect.Field removalCallsField = CombatHooks.class.getDeclaredField("EXECUTION_REMOVAL_CALLS");
+        removalCallsField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        ThreadLocal<int[]> removalCallsTl = (ThreadLocal<int[]>) removalCallsField.get(null);
+        removalCallsTl.get()[0] = 5;
+        net.minecraft.world.entity.Entity prev = CombatHooks.beginExecution(null);
+        check(removalCallsTl.get()[0] == 0,
+                "beginExecution must reset per-execution removal re-entrancy counter");
+        check(!CombatHooks.guardRemoval(null, net.minecraft.world.entity.Entity.RemovalReason.DISCARDED),
+                "guardRemoval(null, DISCARDED) must return false outside target match");
+        removalCallsTl.get()[0] = 3;
+        CombatHooks.endExecution(prev);
+        check(removalCallsTl.get()[0] == 0,
+                "endExecution(null) must reset per-execution removal re-entrancy counter");
+        try (var hooksIn = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/CombatHooks.class")) {
+            check(hooksIn != null, "Missing CombatHooks.class");
+            byte[] hooksBytes = hooksIn.readAllBytes();
+            Set<String> ldcStrings = new HashSet<>();
+            new ClassReader(hooksBytes).accept(new org.objectweb.asm.ClassVisitor(Opcodes.ASM9) {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                    if (!"guardRemoval".equals(name)) return null;
+                    return new MethodVisitor(Opcodes.ASM9) {
+                        @Override
+                        public void visitLdcInsn(Object value) {
+                            if (value instanceof String s) ldcStrings.add(s);
+                        }
+                    };
+                }
+            }, 0);
+            check(ldcStrings.contains("attack.discard_reentry_blocked"),
+                    "CombatHooks.guardRemoval must enforce attack.discard_reentry_blocked cap");
+        }
+    }
+
     private static int countStaticCalls(byte[] classBytes, String methodName, String owner, String targetMethodName) {
         ClassReader cr = new ClassReader(classBytes);
         AtomicInteger hits = new AtomicInteger();
