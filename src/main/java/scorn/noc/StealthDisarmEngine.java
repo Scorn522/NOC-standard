@@ -32,6 +32,8 @@ final class StealthDisarmEngine {
 
     static final Set<String> ANALYZED_CALLER_TARGETS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     static final Set<Class<?>> SUSPICIOUS_CALLERS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    static final java.util.concurrent.ConcurrentLinkedQueue<Class<?>> SUSPICIOUS_CALLERS_ORDER =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
     static final Set<Thread> CAPTURED_ROGUE_THREADS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     static final IsolatedStateVault.StringSetVault DISARMED_EVENT_PREFIXES = new IsolatedStateVault.StringSetVault();
     static final IsolatedStateVault.StringSetVault DISARMED_CULPRIT_CLASSES = new IsolatedStateVault.StringSetVault();
@@ -294,6 +296,29 @@ final class StealthDisarmEngine {
         return hasDisarmedCallerOnStack(3, 4);
     }
 
+    static boolean recordSuspiciousCaller(Class<?> cls) {
+        if (cls == null || SUSPICIOUS_CALLERS.contains(cls)) {
+            return false;
+        }
+        synchronized (SUSPICIOUS_CALLERS_ORDER) {
+            if (SUSPICIOUS_CALLERS.contains(cls)) {
+                return false;
+            }
+            while (SUSPICIOUS_CALLERS.size() >= 256) {
+                Class<?> oldest = SUSPICIOUS_CALLERS_ORDER.poll();
+                if (oldest == null) {
+                    break;
+                }
+                SUSPICIOUS_CALLERS.remove(oldest);
+            }
+            if (SUSPICIOUS_CALLERS.add(cls)) {
+                SUSPICIOUS_CALLERS_ORDER.offer(cls);
+                return true;
+            }
+            return false;
+        }
+    }
+
     static int disarmedPrefixEpoch() {
         return DISARMED_PREFIX_EPOCH.get();
     }
@@ -317,13 +342,11 @@ final class StealthDisarmEngine {
                 || internal.startsWith("sun/")) {
             return;
         }
-        if (DISARMED_INTERNAL_PREFIXES.size() < 256) {
-            if (DISARMED_INTERNAL_PREFIXES.add(internal)) {
-                NativeBridge.mirrorDisarmedPrefix(internal);
-                NativeBridge.setGlRenderGateArmed(true);
-            }
-            System.getProperties().put(PROP_DISARMED_INTERNAL_PREFIXES, DISARMED_INTERNAL_PREFIXES_VIEW);
+        if (DISARMED_INTERNAL_PREFIXES.addWithEviction(internal, 256)) {
+            NativeBridge.mirrorDisarmedPrefix(internal);
+            NativeBridge.setGlRenderGateArmed(true);
         }
+        System.getProperties().put(PROP_DISARMED_INTERNAL_PREFIXES, DISARMED_INTERNAL_PREFIXES_VIEW);
     }
 
     static void disarmEventBusAndMutePrefix(Class<?> culpritCls) {
@@ -898,9 +921,7 @@ final class StealthDisarmEngine {
                 }
             }
             if (neutralizedAny) {
-                if (SUSPICIOUS_CALLERS.size() < 256) {
-                    SUSPICIOUS_CALLERS.add(sibCls);
-                }
+                recordSuspiciousCaller(sibCls);
                 CombatHooks.mark("stealth.companion_getter_neutralized");
             }
         }
@@ -1991,9 +2012,7 @@ final class StealthDisarmEngine {
                 continue;
             }
             MetaspaceSurgery.stubAllForeignNativeMethods(foreignCls);
-            if (SUSPICIOUS_CALLERS.size() < 256) {
-                SUSPICIOUS_CALLERS.add(foreignCls);
-            }
+            recordSuspiciousCaller(foreignCls);
             String modPkg = StealthReflection.modPackagePrefix(foreignCls.getName());
             resetHostileClassStaticState(foreignCls, player.getClass(), modPkg, null);
             actions++;

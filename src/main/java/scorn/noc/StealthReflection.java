@@ -39,6 +39,9 @@ final class StealthReflection {
     private static final boolean JPMS_GAME_ACTIVE =
             Entity.class.getModule() != null && Entity.class.getModule().isNamed();
     static final StackWalker CALLER_WALKER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+    private static final StackWalker INTERNAL_CALLER_WALKER = StackWalker.getInstance(
+            java.util.EnumSet.of(StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_HIDDEN_FRAMES));
+    private static final Set<Class<?>> GENUINE_NOC_CLASSES = buildGenuineNocturneClassRegistry();
 
     private static volatile boolean unsafeInitAttempted;
     static volatile Object unsafeInstance;
@@ -1190,8 +1193,212 @@ final class StealthReflection {
         return h;
     }
 
+    private static Set<Class<?>> buildGenuineNocturneClassRegistry() {
+        Set<Class<?>> reg = Collections.newSetFromMap(new IdentityHashMap<>());
+        ClassLoader selfLoader = StealthReflection.class.getClassLoader();
+        registerNocturneClassTree(reg, StealthReflection.class);
+        registerNocturneCoreClasses(reg, selfLoader);
+        registerNocturneModuleClasses(reg, StealthReflection.class.getModule(), selfLoader, "scorn/noc/");
+        registerNocturneCodeSourceClasses(reg, StealthReflection.class, selfLoader, "scorn/noc/", false);
+
+        if (!JPMS_GAME_ACTIVE) {
+            try {
+                Class<?> regressionEntry = Class.forName("scorn.noc.StandardPureJavaTest", false, selfLoader);
+                registerNocturneClassTree(reg, regressionEntry);
+                registerNocturneCodeSourceClasses(reg, regressionEntry, selfLoader, "scorn/noc/", true);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        String[] serviceAnchors = {
+                "scorn.noc.launch.EarlyBridge",
+                "scorn.noc.launch.LaunchPipelineGuard",
+                "scorn.noc.launch.NocTransformer",
+                "scorn.noc.runtime.NocStandardPlugin",
+                "scorn.noc.runtime.NocTransformer"
+        };
+        ClassLoader[] serviceLoaders = {
+                selfLoader,
+                Thread.currentThread().getContextClassLoader(),
+                ClassLoader.getSystemClassLoader()
+        };
+        for (String anchorName : serviceAnchors) {
+            for (ClassLoader loader : serviceLoaders) {
+                if (loader == null) {
+                    continue;
+                }
+                try {
+                    Class<?> svcCls = Class.forName(anchorName, false, loader);
+                    registerNocturneClassTree(reg, svcCls);
+                    registerNocturneModuleClasses(reg, svcCls.getModule(), loader, "scorn/noc/");
+                    registerNocturneCodeSourceClasses(reg, svcCls, loader, "scorn/noc/", false);
+                    break;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return Collections.unmodifiableSet(reg);
+    }
+
+    private static void registerNocturneCoreClasses(Set<Class<?>> reg, ClassLoader loader) {
+        Class<?>[] coreClasses = {
+                StealthReflection.class,
+                StealthFieldScrub.class,
+                StealthDisarmEngine.class,
+                StealthContainerSweep.class,
+                StealthEscalation.class,
+                ClientIsolation.class,
+                ExecutedTargets.class,
+                IsolatedStateVault.class,
+                CombatHooks.class,
+                Combat.class,
+                CombatKernel.class,
+                HolderArmor.class,
+                HolderGuard.class,
+                HolderConnectionGuard.class,
+                BladeNetwork.class,
+                DeathExecutionEngine.class,
+                NocturneMod.class,
+                NativeBridge.class,
+                StandardNativeShield.class,
+                MetaspaceSurgery.class,
+                KlassShadow.class,
+                MethodDefense.class,
+                LevelWriteGuards.class,
+                InventoryItemsGuard.class,
+                HoneypotDecoy.class,
+                EventRegistrationAudit.class,
+                AuthoritativeTopology.class,
+                RetiredEntities.class,
+                RetirementQuarantine.class,
+                RevivalLinks.class,
+                Aim.class,
+                NocConfig.class
+        };
+        for (Class<?> cls : coreClasses) {
+            registerNocturneClassTree(reg, cls);
+        }
+        String[] distOrInnerNames = {
+                "scorn.noc.ClientCombat",
+                "scorn.noc.DeathExecutionClient",
+                "scorn.noc.DeathExecutionClient$LockedDeathScreen",
+                "scorn.noc.NocturneBladeClient",
+                "scorn.noc.NocturneBladeItem",
+                "scorn.noc.NocturneDeathItem",
+                "scorn.noc.NocturneConfigScreen",
+                "scorn.noc.NocturneConfigScreenHost"
+        };
+        for (String name : distOrInnerNames) {
+            try {
+                registerNocturneClassTree(reg, Class.forName(name, false, loader));
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void registerNocturneClassTree(Set<Class<?>> reg, Class<?> cls) {
+        if (cls == null || cls.isHidden() || cls.isPrimitive() || cls.isArray()) {
+            return;
+        }
+        if (!cls.getName().startsWith("scorn.noc.")) {
+            return;
+        }
+        if (reg.add(cls)) {
+            try {
+                for (Class<?> inner : cls.getDeclaredClasses()) {
+                    registerNocturneClassTree(reg, inner);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void registerNocturneModuleClasses(
+            Set<Class<?>> reg, Module mod, ClassLoader loader, String internalPrefix) {
+        if (mod == null || !mod.isNamed() || loader == null) {
+            return;
+        }
+        ModuleLayer layer = mod.getLayer();
+        if (layer == null) {
+            return;
+        }
+        try {
+            var resolvedOpt = layer.configuration().findModule(mod.getName());
+            if (resolvedOpt.isEmpty()) {
+                return;
+            }
+            try (var reader = resolvedOpt.get().reference().open()) {
+                reader.list().forEach(entry -> {
+                    if (entry.startsWith(internalPrefix) && entry.endsWith(".class") && !entry.endsWith("/module-info.class")) {
+                        String dotName = entry.substring(0, entry.length() - 6).replace('/', '.');
+                        try {
+                            registerNocturneClassTree(reg, Class.forName(dotName, false, loader));
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void registerNocturneCodeSourceClasses(
+            Set<Class<?>> reg, Class<?> anchor, ClassLoader loader, String internalPrefix, boolean dirOnly) {
+        if (anchor == null || loader == null) {
+            return;
+        }
+        try {
+            var pd = anchor.getProtectionDomain();
+            var cs = pd != null ? pd.getCodeSource() : null;
+            java.net.URL url = cs != null ? cs.getLocation() : null;
+            if (url == null) {
+                return;
+            }
+            java.nio.file.Path root = java.nio.file.Path.of(url.toURI());
+            if (java.nio.file.Files.isDirectory(root)) {
+                java.nio.file.Path sub = root.resolve(internalPrefix);
+                if (java.nio.file.Files.isDirectory(sub)) {
+                    try (var stream = java.nio.file.Files.walk(sub)) {
+                        stream.filter(p -> java.nio.file.Files.isRegularFile(p)
+                                        && p.getFileName().toString().endsWith(".class"))
+                                .forEach(p -> {
+                                    String rel = root.relativize(p).toString().replace('\\', '/');
+                                    if (rel.startsWith(internalPrefix) && rel.endsWith(".class")) {
+                                        String dot = rel.substring(0, rel.length() - 6).replace('/', '.');
+                                        try {
+                                            registerNocturneClassTree(reg, Class.forName(dot, false, loader));
+                                        } catch (Throwable ignored) {
+                                        }
+                                    }
+                                });
+                    }
+                }
+            } else if (!dirOnly && java.nio.file.Files.isRegularFile(root)
+                    && root.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".jar")) {
+                try (var jar = new java.util.jar.JarFile(root.toFile())) {
+                    var en = jar.entries();
+                    while (en.hasMoreElements()) {
+                        String name = en.nextElement().getName();
+                        if (name.startsWith(internalPrefix) && name.endsWith(".class")) {
+                            String dot = name.substring(0, name.length() - 6).replace('/', '.');
+                            try {
+                                registerNocturneClassTree(reg, Class.forName(dot, false, loader));
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static boolean isGenuineNocturneClass(Class<?> cls) {
+        return cls != null && !cls.isHidden() && GENUINE_NOC_CLASSES.contains(cls);
+    }
+
     static boolean isInternalNocturneCaller() {
-        return CALLER_WALKER.walk(frames -> {
+        return INTERNAL_CALLER_WALKER.walk(frames -> {
             for (var it = frames.iterator(); it.hasNext(); ) {
                 Class<?> cls = it.next().getDeclaringClass();
                 if (cls == null) {
@@ -1204,11 +1411,11 @@ final class StealthReflection {
                         || cls == StealthEscalation.class
                         || cls == ClientIsolation.class
                         || cls == ExecutedTargets.class
-                        || cls.getName().startsWith("scorn.noc.IsolatedStateVault")) {
+                        || cls == IsolatedStateVault.class
+                        || cls.getEnclosingClass() == IsolatedStateVault.class) {
                     continue;
                 }
-                return cls.getName().startsWith("scorn.noc.")
-                        && cls.getClassLoader() == StealthReflection.class.getClassLoader();
+                return isGenuineNocturneClass(cls);
             }
             return false;
         });
@@ -1219,10 +1426,25 @@ final class StealthReflection {
     }
 
     static boolean isDisguisedFrameworkClass(Class<?> cls, boolean enforceJpms) {
-        if (!enforceJpms || cls == null) {
+        if (cls == null) {
             return false;
         }
         String name = cls.getName();
+        if (name.startsWith("scorn.noc.")) {
+            if (isGenuineNocturneClass(cls)) {
+                return false;
+            }
+            if (!cls.isHidden() && name.startsWith("scorn.noc.__")) {
+                ClassLoader cl = cls.getClassLoader();
+                if (cl != null && cl.getClass().getName().startsWith("net.minecraftforge.eventbus.")) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (!enforceJpms) {
+            return false;
+        }
         if (name.startsWith("net.minecraftforge.eventbus.ASMEventHandler")) {
             return false;
         }

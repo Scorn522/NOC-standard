@@ -3482,9 +3482,9 @@ final class StandardPureJavaTestHardening {
             check(!collectCallsByMethodName(bytes, "disarmHolderDefenses")
                             .contains("scorn/noc/StealthDisarmEngine.recoverHijackedHolderLifecycle(Lnet/minecraft/world/entity/player/Player;)I"),
                     "DeathExecutionEngine.disarmHolderDefenses must NOT call holder-survival recoverHijackedHolderLifecycle");
-            check(collectCallsByMethodName(bytes, "disarmHolderDefenses")
+            check(collectCallsByMethodName(bytes, "disarmHolderAndClientDefenses")
                             .contains("scorn/noc/DeathExecutionEngine.disarmVanillaHierarchyMixinsForDeath(Lnet/minecraft/world/entity/player/Player;)I"),
-                    "DeathExecutionEngine.disarmHolderDefenses must call death-polarity disarmVanillaHierarchyMixinsForDeath");
+                    "DeathExecutionEngine.disarmHolderAndClientDefenses must call death-polarity disarmVanillaHierarchyMixinsForDeath");
             check(collectCallsByMethodName(bytes, "disarmForeignClasses")
                             .contains("scorn/noc/MetaspaceSurgery.stubAllForeignNativeMethods(Ljava/lang/Class;)I"),
                     "DeathExecutionEngine.disarmForeignClasses must redirect foreign native methods");
@@ -3757,5 +3757,213 @@ final class StandardPureJavaTestHardening {
                 "MetaspaceSurgery.stubMethod must refuse ASM ClassReader.accept");
         check(!StealthReflection.isSystemOrEngineClass(helperCls),
                 "Third-party ForeignHelper class must remain targetable");
+    }
+
+    private static byte[] buildRound21TrustProbeBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor checkMv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "checkInternal", "()Z", null, null);
+        checkMv.visitCode();
+        checkMv.visitMethodInsn(Opcodes.INVOKESTATIC, "scorn/noc/StealthReflection", "isInternalNocturneCaller", "()Z", false);
+        checkMv.visitInsn(Opcodes.IRETURN);
+        checkMv.visitMaxs(0, 0);
+        checkMv.visitEnd();
+
+        MethodVisitor tryClearMv = cw.visitMethod(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "tryClearVault",
+                "(Lscorn/noc/IsolatedStateVault$StringSetVault;)V",
+                null,
+                null);
+        tryClearMv.visitCode();
+        tryClearMv.visitVarInsn(Opcodes.ALOAD, 0);
+        tryClearMv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "scorn/noc/IsolatedStateVault$StringSetVault", "clear", "()V", false);
+        tryClearMv.visitInsn(Opcodes.RETURN);
+        tryClearMv.visitMaxs(0, 0);
+        tryClearMv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    static void testRound21LagFixIdentityRegistryAndEviction() throws Throwable {
+        // 1. Lag fix: unified DeathExecutionClient.disarmClient scan + >= 1s cooldowns
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/DeathExecutionClient.class")) {
+            check(in != null, "Missing DeathExecutionClient.class resource");
+            Set<String> calls = collectCallsByMethodName(in.readAllBytes(), "disarmClient");
+            check(calls.contains("scorn/noc/DeathExecutionEngine.disarmHolderAndClientDefenses(Lnet/minecraft/world/entity/player/Player;Z[Ljava/lang/Class;)I"),
+                    "DeathExecutionClient.disarmClient must use unified disarmHolderAndClientDefenses: " + calls);
+            check(!calls.contains("scorn/noc/DeathExecutionEngine.disarmHolderDefenses(Lnet/minecraft/world/entity/player/Player;Z)I"),
+                    "DeathExecutionClient.disarmClient must not redundantly call disarmHolderDefenses: " + calls);
+            check(!calls.contains("scorn/noc/DeathExecutionEngine.disarmClientClassHooks([Ljava/lang/Class;)V"),
+                    "DeathExecutionClient.disarmClient must not redundantly call disarmClientClassHooks: " + calls);
+        }
+        java.lang.reflect.Field engineIntervalF = DeathExecutionEngine.class.getDeclaredField("DISARM_INTERVAL_NANOS");
+        engineIntervalF.setAccessible(true);
+        check(engineIntervalF.getLong(null) >= 1_000_000_000L,
+                "DeathExecutionEngine.DISARM_INTERVAL_NANOS must be >= 1s");
+        java.lang.reflect.Field clientIntervalF = DeathExecutionClient.class.getDeclaredField("DISARM_INTERVAL_NANOS");
+        clientIntervalF.setAccessible(true);
+        check(clientIntervalF.getLong(null) >= 1_000_000_000L,
+                "DeathExecutionClient.DISARM_INTERVAL_NANOS must be >= 1s");
+
+        // 2. P1 Positive: genuine core/helper classes must pass identity registry without blocking internal operations
+        Class<?>[] genuineCore = {
+                CombatHooks.class, ClientCombat.class, ClientIsolation.class, HolderGuard.class,
+                ExecutedTargets.class, StealthEscalation.class, StealthDisarmEngine.class,
+                StealthReflection.class, StealthFieldScrub.class, StealthContainerSweep.class,
+                IsolatedStateVault.class, IsolatedStateVault.StringSetVault.class,
+                DeathExecutionEngine.class, DeathExecutionClient.class
+        };
+        for (Class<?> gc : genuineCore) {
+            check(StealthReflection.isGenuineNocturneClass(gc),
+                    "Genuine Nocturne class must pass isGenuineNocturneClass: " + gc.getName());
+            check(!StealthReflection.isDisguisedFrameworkClass(gc, true),
+                    "Genuine Nocturne class must not be flagged as disguised: " + gc.getName());
+        }
+
+        // 3. P1 Negative A: Hidden class spoof via defineHiddenClass (SHOW_HIDDEN_FRAMES catches hidden frame)
+        Class<?> hiddenCls = java.lang.invoke.MethodHandles.lookup()
+                .defineHiddenClass(buildRound21TrustProbeBytes("scorn/noc/ForgedHiddenProbe"), true)
+                .lookupClass();
+        check(hiddenCls.isHidden(), "ForgedHiddenProbe must be hidden");
+        check(!StealthReflection.isGenuineNocturneClass(hiddenCls),
+                "Hidden class in scorn.noc must fail isGenuineNocturneClass");
+        check(StealthReflection.isDisguisedFrameworkClass(hiddenCls, false),
+                "Hidden class in scorn.noc must be flagged as disguised even with enforceJpms=false");
+        check(StealthReflection.isDisguisedFrameworkClass(hiddenCls, true),
+                "Hidden class in scorn.noc must be flagged as disguised with enforceJpms=true");
+        check(!StealthReflection.isSystemOrEngineClass(hiddenCls),
+                "Hidden class in scorn.noc must remain targetable");
+        check(!Boolean.TRUE.equals(hiddenCls.getMethod("checkInternal").invoke(null)),
+                "Hidden class in scorn.noc must not pass isInternalNocturneCaller");
+
+        IsolatedStateVault.StringSetVault clearGuardVault = new IsolatedStateVault.StringSetVault();
+        clearGuardVault.add("sentinel.");
+        boolean threwHiddenSecurity = false;
+        try {
+            hiddenCls.getMethod("tryClearVault", IsolatedStateVault.StringSetVault.class)
+                    .invoke(null, clearGuardVault);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            threwHiddenSecurity = ite.getCause() instanceof SecurityException;
+        }
+        check(threwHiddenSecurity && clearGuardVault.contains("sentinel."),
+                "Hidden class in scorn.noc must be denied vault.clear()");
+
+        // 4. P1 Negative B: Non-hidden defineClass in EXACT SAME ClassLoader, Module, & CodeSource!
+        Class<?> samePdSpoof = java.lang.invoke.MethodHandles.lookup()
+                .defineClass(buildRound21TrustProbeBytes("scorn/noc/ForgedSamePdProbe"));
+        check(!samePdSpoof.isHidden()
+                        && samePdSpoof.getClassLoader() == CombatHooks.class.getClassLoader()
+                        && samePdSpoof.getModule() == CombatHooks.class.getModule(),
+                "ForgedSamePdProbe must share ClassLoader and Module with CombatHooks and be non-hidden");
+        check(!StealthReflection.isGenuineNocturneClass(samePdSpoof),
+                "Unregistered non-hidden same-ClassLoader/same-Module/same-CodeSource spoof must fail identity registry");
+        check(StealthReflection.isDisguisedFrameworkClass(samePdSpoof, false),
+                "Unregistered same-PD spoof must be flagged as disguised even with enforceJpms=false");
+        check(!StealthReflection.isSystemOrEngineClass(samePdSpoof),
+                "Unregistered same-PD spoof must remain targetable");
+        check(!Boolean.TRUE.equals(samePdSpoof.getMethod("checkInternal").invoke(null)),
+                "Unregistered same-PD spoof must fail isInternalNocturneCaller");
+        boolean threwSamePdSecurity = false;
+        try {
+            samePdSpoof.getMethod("tryClearVault", IsolatedStateVault.StringSetVault.class)
+                    .invoke(null, clearGuardVault);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            threwSamePdSecurity = ite.getCause() instanceof SecurityException;
+        }
+        check(threwSamePdSecurity && clearGuardVault.contains("sentinel."),
+                "Unregistered same-PD spoof must be denied vault.clear()");
+
+        // 5. P1 Negative C: Foreign-loader spoof in scorn.noc
+        byte[] extBytes = buildRound21TrustProbeBytes("scorn/noc/ForgedExternalProbe");
+        ClassLoader extLoader = new ClassLoader(StandardPureJavaTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if ("scorn.noc.ForgedExternalProbe".equals(name)) {
+                    return defineClass(name, extBytes, 0, extBytes.length);
+                }
+                return super.findClass(name);
+            }
+        };
+        Class<?> spoofedExt = Class.forName("scorn.noc.ForgedExternalProbe", false, extLoader);
+        check(!StealthReflection.isGenuineNocturneClass(spoofedExt),
+                "Foreign-loader spoof in scorn.noc must fail isGenuineNocturneClass");
+        check(StealthReflection.isDisguisedFrameworkClass(spoofedExt, false),
+                "Foreign-loader spoof in scorn.noc must be flagged as disguised");
+
+        // 6. P2: FIFO eviction across StringSetVault, DISARMED_INTERNAL_PREFIXES, and SUSPICIOUS_CALLERS
+        IsolatedStateVault.StringSetVault prefixVault = new IsolatedStateVault.StringSetVault();
+        for (int i = 0; i < 128; i++) {
+            check(prefixVault.addIfUnderLimit("com.spam.p" + i + ".", 128),
+                    "Prefix vault insert " + i + " must succeed");
+        }
+        check(prefixVault.size() == 128 && prefixVault.contains("com.spam.p0."),
+                "Prefix vault must saturate at 128 containing p0");
+        check(!prefixVault.addIfUnderLimit("com.spam.p5.", 128),
+                "Duplicate insert must return false");
+        check(prefixVault.size() == 128 && prefixVault.contains("com.spam.p0."),
+                "Duplicate insert must not evict p0");
+        check(prefixVault.addIfUnderLimit("com.real.attacker.", 128),
+                "New prefix past limit 128 must succeed via FIFO eviction");
+        check(prefixVault.size() == 128
+                        && prefixVault.contains("com.real.attacker.")
+                        && !prefixVault.contains("com.spam.p0.")
+                        && prefixVault.contains("com.spam.p1."),
+                "FIFO eviction must remove oldest entry p0 and retain real attacker + p1");
+
+        StealthDisarmEngine.DISARMED_INTERNAL_PREFIXES.clear();
+        try {
+            for (int i = 0; i < 256; i++) {
+                StealthDisarmEngine.mirrorDisarmedInternalPrefix("com.spam.internal" + i + ".");
+            }
+            check(StealthDisarmEngine.DISARMED_INTERNAL_PREFIXES.size() == 256
+                            && StealthDisarmEngine.DISARMED_INTERNAL_PREFIXES.contains("com/spam/internal0/"),
+                    "DISARMED_INTERNAL_PREFIXES must saturate at 256");
+            StealthDisarmEngine.mirrorDisarmedInternalPrefix("com.real.overlay.");
+            check(StealthDisarmEngine.DISARMED_INTERNAL_PREFIXES.size() == 256
+                            && StealthDisarmEngine.DISARMED_INTERNAL_PREFIXES.contains("com/real/overlay/")
+                            && !StealthDisarmEngine.DISARMED_INTERNAL_PREFIXES.contains("com/spam/internal0/"),
+                    "mirrorDisarmedInternalPrefix must evict oldest entry at 256 cap");
+        } finally {
+            StealthDisarmEngine.DISARMED_INTERNAL_PREFIXES.clear();
+            System.getProperties().remove(StealthDisarmEngine.PROP_DISARMED_INTERNAL_PREFIXES);
+        }
+
+        StealthDisarmEngine.SUSPICIOUS_CALLERS.clear();
+        StealthDisarmEngine.SUSPICIOUS_CALLERS_ORDER.clear();
+        try {
+            ClassLoader spamLoader = new ClassLoader(StandardPureJavaTest.class.getClassLoader()) {
+                @Override
+                protected Class<?> findClass(String name) throws ClassNotFoundException {
+                    if (name.startsWith("com.spam.Caller")) {
+                        String internal = name.replace('.', '/');
+                        ClassWriter cw = new ClassWriter(0);
+                        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internal, null, "java/lang/Object", null);
+                        cw.visitEnd();
+                        byte[] b = cw.toByteArray();
+                        return defineClass(name, b, 0, b.length);
+                    }
+                    return super.findClass(name);
+                }
+            };
+            Class<?> firstSpam = Class.forName("com.spam.Caller0", false, spamLoader);
+            StealthDisarmEngine.recordSuspiciousCaller(firstSpam);
+            for (int i = 1; i < 256; i++) {
+                StealthDisarmEngine.recordSuspiciousCaller(
+                        Class.forName("com.spam.Caller" + i, false, spamLoader));
+            }
+            check(StealthDisarmEngine.SUSPICIOUS_CALLERS.size() == 256
+                            && StealthDisarmEngine.SUSPICIOUS_CALLERS.contains(firstSpam),
+                    "SUSPICIOUS_CALLERS must saturate at 256");
+            Class<?> realCaller = Class.forName("com.spam.CallerReal", false, spamLoader);
+            check(StealthDisarmEngine.recordSuspiciousCaller(realCaller)
+                            && StealthDisarmEngine.SUSPICIOUS_CALLERS.size() == 256
+                            && StealthDisarmEngine.SUSPICIOUS_CALLERS.contains(realCaller)
+                            && !StealthDisarmEngine.SUSPICIOUS_CALLERS.contains(firstSpam),
+                    "recordSuspiciousCaller must evict oldest class at 256 cap");
+        } finally {
+            StealthDisarmEngine.SUSPICIOUS_CALLERS.clear();
+            StealthDisarmEngine.SUSPICIOUS_CALLERS_ORDER.clear();
+        }
     }
 }

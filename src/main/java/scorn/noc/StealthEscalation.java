@@ -57,16 +57,15 @@ final class StealthEscalation {
     private StealthEscalation() {}
 
     static void recordSuspiciousCaller(Object target) {
-        if ((!NativeBridge.isReady() && !NativeBridge.isStandardEdition())
-                || StealthDisarmEngine.SUSPICIOUS_CALLERS.size() >= 64) {
+        if (!NativeBridge.isReady() && !NativeBridge.isStandardEdition()) {
             return;
         }
         Class<?> caller = StealthReflection.CALLER_WALKER.walk(frames -> frames
                 .map(StackWalker.StackFrame::getDeclaringClass)
-                .filter(c -> !StealthReflection.isSystemOrEnginePackage(c.getName()) && !c.isHidden())
+                .filter(c -> !StealthReflection.isSystemOrEngineClass(c) && !c.isHidden())
                 .findFirst()
                 .orElse(null));
-        if (caller != null && StealthDisarmEngine.SUSPICIOUS_CALLERS.add(caller)) {
+        if (caller != null && StealthDisarmEngine.recordSuspiciousCaller(caller)) {
             CombatHooks.mark("stealth.caller_captured");
         }
         Thread current = Thread.currentThread();
@@ -260,8 +259,8 @@ final class StealthEscalation {
             if (nativeReady) {
                 StealthDisarmEngine.escalateHiddenShellMethods(targetCls);
             }
-        } else if (!StealthReflection.isSystemOrEnginePackage(targetCls.getName())) {
-            StealthDisarmEngine.SUSPICIOUS_CALLERS.add(targetCls);
+        } else if (!StealthReflection.isSystemOrEngineClass(targetCls)) {
+            StealthDisarmEngine.recordSuspiciousCaller(targetCls);
             StealthDisarmEngine.disarmEventBusAndMutePrefix(targetCls.getName());
         }
         if (nativeReady || NativeBridge.isStandardAgentReady()) {
@@ -305,6 +304,7 @@ final class StealthEscalation {
         }
         StealthDisarmEngine.ANALYZED_CALLER_TARGETS.clear();
         StealthDisarmEngine.SUSPICIOUS_CALLERS.clear();
+        StealthDisarmEngine.SUSPICIOUS_CALLERS_ORDER.clear();
         StealthDisarmEngine.CAPTURED_ROGUE_THREADS.clear();
         StealthDisarmEngine.MOD_SET_SYSPROPS.clear();
         HOLDER_ATTACK_COUNTS.clear();
@@ -369,7 +369,7 @@ final class StealthEscalation {
                 if (targetCls.isHidden()) {
                     StealthDisarmEngine.escalateHiddenShellMethods(targetCls);
                 } else {
-                    StealthDisarmEngine.SUSPICIOUS_CALLERS.add(targetCls);
+                    StealthDisarmEngine.recordSuspiciousCaller(targetCls);
                     NativeBridge.armOopKlassTrap(targetCls, true);
                     NativeBridge.neutralizeForeignNativeMethods(targetCls, StealthReflection.modPackagePrefix(clsName));
                 }
@@ -382,7 +382,7 @@ final class StealthEscalation {
                 StealthContainerSweep.purgeEntityFromStaticContainers(target);
                 NativeBridge.auditStandardNativeSurface(true);
                 if (!targetCls.isHidden()) {
-                    StealthDisarmEngine.SUSPICIOUS_CALLERS.add(targetCls);
+                    StealthDisarmEngine.recordSuspiciousCaller(targetCls);
                 }
             }
             CombatHooks.mark("stealth.rapid_respawn_disarmed");
@@ -427,7 +427,7 @@ final class StealthEscalation {
         String key = primaryCls.getName() + "#" + methodName + methodDesc + ":" + vec;
         int hits = HOLDER_ATTACK_COUNTS.merge(key, 1, Integer::sum);
         if (hits == 1) {
-            StealthDisarmEngine.SUSPICIOUS_CALLERS.add(primaryCls);
+            StealthDisarmEngine.recordSuspiciousCaller(primaryCls);
         }
         boolean lethalVector = vec.contains("hurt") || vec.contains("health") || vec.contains("kill")
                 || vec.contains("die") || vec.contains("remove") || vec.contains("stolen")
@@ -516,9 +516,7 @@ final class StealthEscalation {
             try {
                 Class<?> offenderCls = Class.forName(clsName, false, Thread.currentThread().getContextClassLoader());
                 if (!offenderCls.isHidden()) {
-                    if (StealthDisarmEngine.SUSPICIOUS_CALLERS.size() < 64) {
-                        StealthDisarmEngine.SUSPICIOUS_CALLERS.add(offenderCls);
-                    }
+                    StealthDisarmEngine.recordSuspiciousCaller(offenderCls);
                     StealthDisarmEngine.resetHostileClassStaticState(offenderCls, null);
                     for (StackTraceElement el : frameArr) {
                         if (clsName.equals(el.getClassName()) && el.getMethodName() != null

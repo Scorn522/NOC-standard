@@ -21,7 +21,8 @@ public final class CombatHooks {
     private static final java.util.Map<net.minecraft.network.syncher.SynchedEntityData.DataItem<?>, Boolean> LOCKED_HEALTH_ITEMS =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
     private static volatile boolean hasLockedHealthState;
-    private static final StackWalker WALKER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+    private static final StackWalker WALKER = StackWalker.getInstance(
+            java.util.EnumSet.of(StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_HIDDEN_FRAMES));
     private static final ThreadLocal<int[]> EXECUTION_REMOVAL_CALLS = ThreadLocal.withInitial(() -> new int[1]);
     private static final java.util.function.Function<byte[], byte[]> STANDARD_SANITIZER = claimStandardSanitizer();
     private static volatile Entity executingTarget;
@@ -2335,8 +2336,9 @@ public final class CombatHooks {
             boolean sawAuthorized = false;
             for (var it = frames.iterator(); it.hasNext(); ) {
                 var frame = it.next();
+                Class<?> declCls = frame.getDeclaringClass();
                 String cn = frame.getClassName();
-                if ("scorn.noc.CombatHooks".equals(cn)
+                if (declCls == CombatHooks.class
                         || cn.startsWith("java.")
                         || cn.startsWith("javax.")
                         || cn.startsWith("jdk.")
@@ -2344,13 +2346,12 @@ public final class CombatHooks {
                         || cn.startsWith("com.sun.tools.attach.")) {
                     continue;
                 }
-                Class<?> declCls = frame.getDeclaringClass();
                 if (StealthEscalation.isDisarmedClassFast(declCls)
                         || StealthEscalation.isDisguisedFrameworkClass(declCls)) {
                     return false;
                 }
                 if (!sawAuthorized) {
-                    boolean authorized = cn.startsWith("scorn.noc.")
+                    boolean authorized = StealthReflection.isGenuineNocturneClass(declCls)
                             || cn.startsWith("cpw.mods.")
                             || cn.startsWith("net.minecraftforge.fml.")
                             || cn.startsWith("net.minecraftforge.server.ServerLifecycleHooks")
@@ -2363,7 +2364,7 @@ public final class CombatHooks {
                     sawAuthorized = true;
                     continue;
                 }
-                if (!cn.startsWith("scorn.noc.")
+                if (!StealthReflection.isGenuineNocturneClass(declCls)
                         && !cn.startsWith("net.minecraft.")
                         && !cn.startsWith("com.mojang.")
                         && !cn.startsWith("net.minecraftforge.")

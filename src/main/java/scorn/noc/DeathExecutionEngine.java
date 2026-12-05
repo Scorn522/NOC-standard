@@ -38,7 +38,9 @@ final class DeathExecutionEngine {
             new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<UUID, List<DetachedRegField>> DETACHED_REGISTRY_OBJECTS =
             new ConcurrentHashMap<>();
-    private static final long DISARM_INTERVAL_NANOS = 250_000_000L;
+    private static final Set<Class<?>> DISARMED_EXEC_CLASSES =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final long DISARM_INTERVAL_NANOS = 2_000_000_000L;
     private static final int MAX_HOP_CLASSES = 256;
     private static volatile Field regObjectValueField;
     private static volatile boolean regObjectFieldResolved;
@@ -73,6 +75,9 @@ final class DeathExecutionEngine {
         UUID uuid = player.getUUID();
         ACTIVE_TARGETS.remove(uuid);
         LAST_DISARM_NANOS.remove(uuid);
+        if (ACTIVE_TARGETS.isEmpty()) {
+            DISARMED_EXEC_CLASSES.clear();
+        }
         restoreTargetState(uuid, player);
         if (player instanceof ServerPlayer sp) {
             BladeNetwork.syncDeathExec(sp, false);
@@ -85,6 +90,9 @@ final class DeathExecutionEngine {
         }
         ACTIVE_TARGETS.remove(uuid);
         LAST_DISARM_NANOS.remove(uuid);
+        if (ACTIVE_TARGETS.isEmpty()) {
+            DISARMED_EXEC_CLASSES.clear();
+        }
         restoreTargetState(uuid, null);
     }
 
@@ -95,6 +103,9 @@ final class DeathExecutionEngine {
         UUID uuid = player.getUUID();
         boolean wasActive = ACTIVE_TARGETS.remove(uuid) != null;
         LAST_DISARM_NANOS.remove(uuid);
+        if (ACTIVE_TARGETS.isEmpty()) {
+            DISARMED_EXEC_CLASSES.clear();
+        }
         restoreTargetState(uuid, player);
         if (wasActive) {
             BladeNetwork.syncDeathExec(player, false);
@@ -109,6 +120,9 @@ final class DeathExecutionEngine {
         UUID uuid = player.getUUID();
         boolean wasActive = ACTIVE_TARGETS.remove(uuid) != null;
         LAST_DISARM_NANOS.remove(uuid);
+        if (ACTIVE_TARGETS.isEmpty()) {
+            DISARMED_EXEC_CLASSES.clear();
+        }
         restoreTargetState(uuid, player);
         if (wasActive) {
             CombatHooks.mark("death_item.logout_cleared");
@@ -158,7 +172,7 @@ final class DeathExecutionEngine {
                 continue;
             }
             Long last = LAST_DISARM_NANOS.get(uuid);
-            if (player.getHealth() > 0.0F || !player.dead || last == null || now - last >= DISARM_INTERVAL_NANOS) {
+            if ((player.getHealth() > 0.0F || !player.dead) && (last == null || now - last >= DISARM_INTERVAL_NANOS)) {
                 disarmHolderDefenses(player, false);
             }
             enforceServerDeath(player, false);
@@ -169,37 +183,75 @@ final class DeathExecutionEngine {
         if (player == null || CombatKernel.holdingAny(player)) {
             return 0;
         }
-        LAST_DISARM_NANOS.put(player.getUUID(), System.nanoTime());
-        int actions = disarmVanillaHierarchyMixinsForDeath(player);
+        return disarmHolderAndClientDefenses(player, force);
+    }
+
+    static void disarmClientClassHooks(Class<?>... vanillaClientClasses) {
+        if (vanillaClientClasses == null || vanillaClientClasses.length == 0) {
+            return;
+        }
+        disarmHolderAndClientDefenses(null, true, vanillaClientClasses);
+    }
+
+    static int disarmHolderAndClientDefenses(Player player, boolean force, Class<?>... extraVanillaRoots) {
+        if (player != null && CombatKernel.holdingAny(player)) {
+            return 0;
+        }
+        if (player != null) {
+            LAST_DISARM_NANOS.put(player.getUUID(), System.nanoTime());
+        }
+        int actions = player != null ? disarmVanillaHierarchyMixinsForDeath(player) : 0;
 
         Set<Item> foreignItems = Collections.newSetFromMap(new IdentityHashMap<>());
         Set<Class<?>> seedClasses = Collections.newSetFromMap(new IdentityHashMap<>());
-        Inventory inv = player.getInventory();
-        if (inv != null) {
-            collectInventoryItemClasses(inv.items, seedClasses, foreignItems);
-            collectInventoryItemClasses(inv.armor, seedClasses, foreignItems);
-            collectInventoryItemClasses(inv.offhand, seedClasses, foreignItems);
-        }
-        if (player.containerMenu != null) {
-            collectStackClass(player.containerMenu.getCarried(), seedClasses, foreignItems);
-        }
-
-        List<Class<?>> roots = new ArrayList<>(8);
-        roots.add(Inventory.class);
-        for (Class<?> vc = player.getClass(); vc != null && vc != Object.class; vc = vc.getSuperclass()) {
-            roots.add(vc);
-            if (vc == Entity.class) {
-                break;
+        if (player != null) {
+            Inventory inv = player.getInventory();
+            if (inv != null) {
+                collectInventoryItemClasses(inv.items, seedClasses, foreignItems);
+                collectInventoryItemClasses(inv.armor, seedClasses, foreignItems);
+                collectInventoryItemClasses(inv.offhand, seedClasses, foreignItems);
+            }
+            if (player.containerMenu != null) {
+                collectStackClass(player.containerMenu.getCarried(), seedClasses, foreignItems);
             }
         }
-        roots.addAll(seedClasses);
+
+        List<Class<?>> roots = new ArrayList<>(16);
+        Class<?> anchorCls = player != null ? player.getClass() : null;
+        if (player != null) {
+            roots.add(Inventory.class);
+            for (Class<?> vc = player.getClass(); vc != null && vc != Object.class; vc = vc.getSuperclass()) {
+                roots.add(vc);
+                if (vc == Entity.class) {
+                    break;
+                }
+            }
+            roots.addAll(seedClasses);
+        }
+        if (extraVanillaRoots != null) {
+            for (Class<?> vc : extraVanillaRoots) {
+                if (vc == null) {
+                    continue;
+                }
+                if (anchorCls == null) {
+                    anchorCls = vc;
+                }
+                roots.add(vc);
+                actions += stubVanillaClassForeignMixins(vc);
+            }
+        }
 
         Map<Class<?>, List<String[]>> methodRefs = new IdentityHashMap<>();
         Set<Class<?>> allTargets = collectForeignClassesTwoHops(roots, seedClasses, methodRefs);
-        if (!foreignItems.isEmpty() && !allTargets.isEmpty()) {
+        if (player != null && !foreignItems.isEmpty() && !allTargets.isEmpty()) {
             detachItemRegistryHolders(player.getUUID(), foreignItems, allTargets);
         }
-        actions += disarmForeignClasses(allTargets, methodRefs, player.getClass(), true);
+        actions += disarmForeignClasses(
+                allTargets,
+                methodRefs,
+                anchorCls != null ? anchorCls : DeathExecutionEngine.class,
+                player != null,
+                force);
         if (force || actions > 0) {
             StandardNativeShield.healRenderProloguesIfTampered();
         }
@@ -212,30 +264,39 @@ final class DeathExecutionEngine {
         }
         int actions = 0;
         for (Class<?> vc = player.getClass(); vc != null && vc != Object.class; vc = vc.getSuperclass()) {
-            for (Method m : StealthReflection.declaredMethodsRaw(vc)) {
-                int mod = m.getModifiers();
-                if (Modifier.isAbstract(mod) || Modifier.isNative(mod)) {
-                    continue;
-                }
-                String mname = m.getName();
-                if (mname.contains("noc$")) {
-                    continue;
-                }
-                String desc = StealthReflection.jvmMethodDescriptor(m);
-                if ((mname.startsWith("handler$") || mname.startsWith("inject$"))
-                        && m.getReturnType() == void.class
-                        && desc.contains("Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo")) {
-                    if (MetaspaceSurgery.stubForeignMixinHandler(vc, mname, desc, false)) {
-                        actions++;
-                    }
-                } else if (mname.startsWith("wrapWithCondition$") && m.getReturnType() == boolean.class) {
-                    if (MetaspaceSurgery.stubForeignMixinHandler(vc, mname, desc, true)) {
-                        actions++;
-                    }
-                }
-            }
+            actions += stubVanillaClassForeignMixins(vc);
             if (vc == Entity.class) {
                 break;
+            }
+        }
+        return actions;
+    }
+
+    private static int stubVanillaClassForeignMixins(Class<?> vc) {
+        if (vc == null) {
+            return 0;
+        }
+        int actions = 0;
+        for (Method m : StealthReflection.declaredMethodsRaw(vc)) {
+            int mod = m.getModifiers();
+            if (Modifier.isAbstract(mod) || Modifier.isNative(mod)) {
+                continue;
+            }
+            String mname = m.getName();
+            if (mname.contains("noc$")) {
+                continue;
+            }
+            String desc = StealthReflection.jvmMethodDescriptor(m);
+            if ((mname.startsWith("handler$") || mname.startsWith("inject$"))
+                    && m.getReturnType() == void.class
+                    && desc.contains("Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo")) {
+                if (MetaspaceSurgery.stubForeignMixinHandler(vc, mname, desc, false)) {
+                    actions++;
+                }
+            } else if (mname.startsWith("wrapWithCondition$") && m.getReturnType() == boolean.class) {
+                if (MetaspaceSurgery.stubForeignMixinHandler(vc, mname, desc, true)) {
+                    actions++;
+                }
             }
         }
         return actions;
@@ -252,44 +313,6 @@ final class DeathExecutionEngine {
                 && !low.contains("cancel")
                 && !low.contains("block")
                 && !low.contains("stop");
-    }
-
-    static void disarmClientClassHooks(Class<?>... vanillaClientClasses) {
-        if (vanillaClientClasses == null || vanillaClientClasses.length == 0) {
-            return;
-        }
-        List<Class<?>> roots = new ArrayList<>(vanillaClientClasses.length);
-        Class<?> anchorCls = null;
-        for (Class<?> vc : vanillaClientClasses) {
-            if (vc == null) {
-                continue;
-            }
-            if (anchorCls == null) {
-                anchorCls = vc;
-            }
-            roots.add(vc);
-            for (Method m : StealthReflection.declaredMethodsRaw(vc)) {
-                int mod = m.getModifiers();
-                if (Modifier.isAbstract(mod) || Modifier.isNative(mod)) {
-                    continue;
-                }
-                String mname = m.getName();
-                if (mname.contains("noc$")) {
-                    continue;
-                }
-                String desc = StealthReflection.jvmMethodDescriptor(m);
-                if ((mname.startsWith("handler$") || mname.startsWith("inject$"))
-                        && m.getReturnType() == void.class
-                        && desc.contains("Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo")) {
-                    MetaspaceSurgery.stubForeignMixinHandler(vc, mname, desc, false);
-                } else if (mname.startsWith("wrapWithCondition$") && m.getReturnType() == boolean.class) {
-                    MetaspaceSurgery.stubForeignMixinHandler(vc, mname, desc, true);
-                }
-            }
-        }
-        Map<Class<?>, List<String[]>> methodRefs = new IdentityHashMap<>();
-        Set<Class<?>> foreignClasses = collectForeignClassesTwoHops(roots, Collections.emptySet(), methodRefs);
-        disarmForeignClasses(foreignClasses, methodRefs, anchorCls != null ? anchorCls : DeathExecutionEngine.class, false);
     }
 
     private static Set<Class<?>> collectForeignClassesTwoHops(
@@ -455,22 +478,35 @@ final class DeathExecutionEngine {
             Set<Class<?>> classes,
             Map<Class<?>, List<String[]>> methodRefs,
             Class<?> anchorCls,
-            boolean stubItemDefenseMethods) {
+            boolean stubItemDefenseMethods,
+            boolean skipAlreadyDisarmed) {
         if (classes == null || classes.isEmpty()) {
             return 0;
         }
         int actions = 0;
+        boolean anyNewClass = false;
         Set<String> sweptPackages = new java.util.HashSet<>();
         for (Class<?> cls : classes) {
             if (!isEligibleForeignTarget(cls)) {
                 continue;
             }
+            boolean newlyDisarmed = DISARMED_EXEC_CLASSES.add(cls);
+            if (skipAlreadyDisarmed && !newlyDisarmed) {
+                continue;
+            }
+            if (newlyDisarmed) {
+                anyNewClass = true;
+            }
             String modPkg = StealthReflection.modPackagePrefix(cls.getName());
-            StealthDisarmEngine.disarmEventBusAndMutePrefix(cls);
             StealthDisarmEngine.resetHostileClassStaticState(cls, anchorCls, modPkg, null);
-            if (modPkg != null && !StealthReflection.isSystemOrEnginePackage(modPkg) && sweptPackages.add(modPkg)) {
-                StealthDisarmEngine.unregisterEventBusListenersForPrefix(modPkg);
-                StealthDisarmEngine.resetDisarmedPackageLoadedClasses(anchorCls, modPkg);
+            if (modPkg != null && !StealthReflection.isSystemOrEnginePackage(modPkg)) {
+                if (sweptPackages.add(modPkg)) {
+                    StealthDisarmEngine.disarmEventBusAndMutePrefix(cls);
+                    StealthDisarmEngine.unregisterEventBusListenersForPrefix(modPkg);
+                    StealthDisarmEngine.resetDisarmedPackageLoadedClasses(anchorCls, modPkg);
+                }
+            } else {
+                StealthDisarmEngine.disarmEventBusAndMutePrefix(cls);
             }
             actions += MetaspaceSurgery.stubAllForeignNativeMethods(cls);
 
@@ -518,7 +554,9 @@ final class DeathExecutionEngine {
             }
             actions++;
         }
-        interruptForeignKeeperThreads(classes);
+        if (anyNewClass || !skipAlreadyDisarmed) {
+            interruptForeignKeeperThreads(classes);
+        }
         return actions;
     }
 

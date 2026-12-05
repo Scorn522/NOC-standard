@@ -25,7 +25,7 @@ import org.lwjgl.glfw.GLFW;
  * honeypot zero-health DataItem, death tilt/entity disappearance, and Win32 cursor unlock.
  */
 final class DeathExecutionClient {
-    private static final long DISARM_INTERVAL_NANOS = 250_000_000L;
+    private static final long DISARM_INTERVAL_NANOS = 2_000_000_000L;
     private static volatile boolean active;
     private static volatile UUID targetUuid;
     private static volatile Player targetPlayerRef;
@@ -55,7 +55,7 @@ final class DeathExecutionClient {
         activeDeathScreen = null;
         lastDisarmNanos = 0L;
         CombatHooks.mark("death_item.client_triggered");
-        disarmClient(mc);
+        disarmClient(mc, true);
         enforce(mc, true, false);
     }
 
@@ -69,11 +69,15 @@ final class DeathExecutionClient {
             clear();
             return;
         }
+        boolean wasActive = active && targetPlayerRef == mc.player
+                && (uuid == null || uuid.equals(targetUuid));
         active = true;
         targetUuid = uuid;
         targetPlayerRef = mc.player;
-        disarmClient(mc);
-        enforce(mc, true, false);
+        if (!wasActive) {
+            disarmClient(mc, true);
+        }
+        enforce(mc, !wasActive, false);
     }
 
     static void clear() {
@@ -128,12 +132,11 @@ final class DeathExecutionClient {
         enforce(mc, false, advanceTick);
     }
 
-    private static void disarmClient(Minecraft mc) {
+    private static void disarmClient(Minecraft mc, boolean firstTrigger) {
         lastDisarmNanos = System.nanoTime();
-        if (mc.player != null) {
-            DeathExecutionEngine.disarmHolderDefenses(mc.player, true);
-        }
-        DeathExecutionEngine.disarmClientClassHooks(
+        DeathExecutionEngine.disarmHolderAndClientDefenses(
+                mc.player,
+                firstTrigger,
                 Minecraft.class,
                 DeathScreen.class,
                 MouseHandler.class,
@@ -150,8 +153,10 @@ final class DeathExecutionClient {
     }
 
     private static void enforce(Minecraft mc, boolean firstTrigger, boolean advanceTick) {
-        if (!firstTrigger && System.nanoTime() - lastDisarmNanos >= DISARM_INTERVAL_NANOS) {
-            disarmClient(mc);
+        if (!firstTrigger
+                && (mc.player.getHealth() > 0.0F || !(mc.screen instanceof DeathScreen))
+                && System.nanoTime() - lastDisarmNanos >= DISARM_INTERVAL_NANOS) {
+            disarmClient(mc, false);
         }
         SynchedEntityData.DataItem<?> displaced = HolderArmor.installZeroHealthHoneypot(mc.player);
         if (displaced != null && clientDisplacedHealthItem == null) {
