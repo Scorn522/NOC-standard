@@ -831,14 +831,23 @@ final class StealthDisarmEngine {
         }
     }
 
+    static boolean isForeignMixinCallbackName(String methodName) {
+        return methodName != null
+                && !methodName.contains("noc$")
+                && (methodName.startsWith("handler$")
+                        || methodName.startsWith("inject$")
+                        || methodName.startsWith("wrapWithCondition$"));
+    }
+
     static boolean neutralizeMethodBySig(Class<?> cls, String methodName, String methodDesc) {
         return neutralizeMethodBySig(cls, methodName, methodDesc, false);
     }
 
     static boolean neutralizeMethodBySig(
             Class<?> cls, String methodName, String methodDesc, boolean returnTrueForBool) {
+        boolean allowVanillaMixin = isForeignMixinCallbackName(methodName);
         if (cls == null || methodName == null || methodName.isEmpty()
-                || StealthReflection.isSystemOrEngineClass(cls)) {
+                || (!allowVanillaMixin && StealthReflection.isSystemOrEngineClass(cls))) {
             return false;
         }
         if (NativeBridge.isReady()) {

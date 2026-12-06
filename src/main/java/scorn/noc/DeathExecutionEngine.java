@@ -34,8 +34,14 @@ final class DeathExecutionEngine {
     private static final ConcurrentHashMap<UUID, Long> LAST_DISARM_NANOS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<UUID, SynchedEntityData.DataItem<?>> DISPLACED_HEALTH_ITEMS =
             new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Class<?>, Long> DISARMED_EXEC_CLASS_NANOS = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<String, Long> DISARMED_EXEC_PKG_NANOS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, Long> DISARMED_EXEC_CLASS_NANOS_SERVER =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, Long> DISARMED_EXEC_CLASS_NANOS_CLIENT =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Long> DISARMED_EXEC_PKG_NANOS_SERVER =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Long> DISARMED_EXEC_PKG_NANOS_CLIENT =
+            new ConcurrentHashMap<>();
     private static final long EXEC_DEDUP_NANOS = 2_000_000_000L;
     private static final long DISARM_INTERVAL_NANOS = 2_000_000_000L;
     private static final int MAX_HOP_CLASSES = 192;
@@ -62,6 +68,13 @@ final class DeathExecutionEngine {
         return uuid != null && ACTIVE_TARGETS.containsKey(uuid);
     }
 
+    private static void clearExecCooldowns() {
+        DISARMED_EXEC_CLASS_NANOS_SERVER.clear();
+        DISARMED_EXEC_CLASS_NANOS_CLIENT.clear();
+        DISARMED_EXEC_PKG_NANOS_SERVER.clear();
+        DISARMED_EXEC_PKG_NANOS_CLIENT.clear();
+    }
+
     static void clearTarget(Player player) {
         if (player == null) {
             return;
@@ -70,8 +83,7 @@ final class DeathExecutionEngine {
         ACTIVE_TARGETS.remove(uuid);
         LAST_DISARM_NANOS.remove(uuid);
         if (ACTIVE_TARGETS.isEmpty()) {
-            DISARMED_EXEC_CLASS_NANOS.clear();
-            DISARMED_EXEC_PKG_NANOS.clear();
+            clearExecCooldowns();
         }
         restoreTargetState(uuid, player);
         if (player instanceof ServerPlayer sp) {
@@ -86,8 +98,7 @@ final class DeathExecutionEngine {
         ACTIVE_TARGETS.remove(uuid);
         LAST_DISARM_NANOS.remove(uuid);
         if (ACTIVE_TARGETS.isEmpty()) {
-            DISARMED_EXEC_CLASS_NANOS.clear();
-            DISARMED_EXEC_PKG_NANOS.clear();
+            clearExecCooldowns();
         }
         restoreTargetState(uuid, null);
     }
@@ -100,8 +111,7 @@ final class DeathExecutionEngine {
         boolean wasActive = ACTIVE_TARGETS.remove(uuid) != null;
         LAST_DISARM_NANOS.remove(uuid);
         if (ACTIVE_TARGETS.isEmpty()) {
-            DISARMED_EXEC_CLASS_NANOS.clear();
-            DISARMED_EXEC_PKG_NANOS.clear();
+            clearExecCooldowns();
         }
         restoreTargetState(uuid, player);
         if (wasActive) {
@@ -118,8 +128,7 @@ final class DeathExecutionEngine {
         boolean wasActive = ACTIVE_TARGETS.remove(uuid) != null;
         LAST_DISARM_NANOS.remove(uuid);
         if (ACTIVE_TARGETS.isEmpty()) {
-            DISARMED_EXEC_CLASS_NANOS.clear();
-            DISARMED_EXEC_PKG_NANOS.clear();
+            clearExecCooldowns();
         }
         restoreTargetState(uuid, player);
         if (wasActive) {
@@ -227,7 +236,7 @@ final class DeathExecutionEngine {
                 methodRefs,
                 anchorCls != null ? anchorCls : DeathExecutionEngine.class,
                 player != null,
-                force);
+                player instanceof ServerPlayer);
         if (force || actions > 0) {
             NativeBridge.auditNativeRenderPrologues();
         }
@@ -354,10 +363,14 @@ final class DeathExecutionEngine {
             Map<Class<?>, List<String[]>> methodRefs,
             Class<?> anchorCls,
             boolean stubItemDefenseMethods,
-            boolean skipAlreadyDisarmed) {
+            boolean serverSide) {
         if (classes == null || classes.isEmpty()) {
             return 0;
         }
+        ConcurrentHashMap<Class<?>, Long> classCooldown = serverSide
+                ? DISARMED_EXEC_CLASS_NANOS_SERVER : DISARMED_EXEC_CLASS_NANOS_CLIENT;
+        ConcurrentHashMap<String, Long> pkgCooldown = serverSide
+                ? DISARMED_EXEC_PKG_NANOS_SERVER : DISARMED_EXEC_PKG_NANOS_CLIENT;
         int actions = 0;
         boolean anyNewClass = false;
         long now = System.nanoTime();
@@ -366,14 +379,14 @@ final class DeathExecutionEngine {
             if (!StealthDisarmEngine.isEligibleForeignTarget(cls)) {
                 continue;
             }
-            if (!StealthDisarmEngine.claimWithinCooldown(DISARMED_EXEC_CLASS_NANOS, cls, now, EXEC_DEDUP_NANOS)) {
+            if (!StealthDisarmEngine.claimWithinCooldown(classCooldown, cls, now, EXEC_DEDUP_NANOS)) {
                 continue;
             }
             anyNewClass = true;
             String modPkg = StealthReflection.modPackagePrefix(cls.getName());
             StealthDisarmEngine.resetHostileClassStaticState(cls, anchorCls, modPkg, null, batch);
             if (modPkg != null && !StealthReflection.isSystemOrEnginePackage(modPkg)) {
-                if (StealthDisarmEngine.claimWithinCooldown(DISARMED_EXEC_PKG_NANOS, modPkg, now, EXEC_DEDUP_NANOS)) {
+                if (StealthDisarmEngine.claimWithinCooldown(pkgCooldown, modPkg, now, EXEC_DEDUP_NANOS)) {
                     StealthDisarmEngine.disarmEventBusAndMutePrefix(cls);
                     StealthDisarmEngine.unregisterEventBusListenersForPrefix(modPkg);
                     StealthDisarmEngine.resetDisarmedPackageLoadedClasses(anchorCls, modPkg, batch);

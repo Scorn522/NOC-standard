@@ -46,6 +46,7 @@ std::array<SyscallEntry, kSyscallCount> table = {{
 std::uintptr_t void_stub_addr{0};
 std::uintptr_t float_zero_stub_addr{0};
 std::uintptr_t zero_int_stub_addr{0};
+std::uintptr_t one_int_stub_addr{0};
 std::uintptr_t sandbox_sleep_stub_addr{0};
 
 bool rva_to_offset(std::uint32_t rva, const IMAGE_SECTION_HEADER* sections,
@@ -323,13 +324,22 @@ bool init() {
     buf[izero_off + 1] = 0xC0;
     buf[izero_off + 2] = 0xC3;  // ret
     zero_int_stub_addr = reinterpret_cast<std::uintptr_t>(buf + izero_off);
-    leaf_cursor = kLeafOffset + 48;
+
+    const std::size_t ione_off = kLeafOffset + 48;
+    buf[ione_off + 0] = 0xB8;  // mov eax, 1
+    buf[ione_off + 1] = 0x01;
+    buf[ione_off + 2] = 0x00;
+    buf[ione_off + 3] = 0x00;
+    buf[ione_off + 4] = 0x00;
+    buf[ione_off + 5] = 0xC3;  // ret
+    one_int_stub_addr = reinterpret_cast<std::uintptr_t>(buf + ione_off);
+    leaf_cursor = kLeafOffset + 64;
 
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     const auto sleep_fn = k32 != nullptr
             ? reinterpret_cast<std::uintptr_t>(GetProcAddress(k32, "Sleep")) : 0;
     if (sleep_fn != 0) {
-        const std::size_t sb_off = kLeafOffset + 48;
+        const std::size_t sb_off = kLeafOffset + 64;
         // and rsp, -16 ; sub rsp, 0x28 ; loop: mov ecx, 50 ; mov rax, Sleep ; call rax ; jmp loop
         unsigned char* sb = buf + sb_off;
         sb[0] = 0x48; sb[1] = 0x83; sb[2] = 0xE4; sb[3] = 0xF0;
@@ -340,7 +350,7 @@ bool init() {
         sb[23] = 0xFF; sb[24] = 0xD0;
         sb[25] = 0xEB; sb[26] = 0xED;
         sandbox_sleep_stub_addr = reinterpret_cast<std::uintptr_t>(sb);
-        leaf_cursor = kLeafOffset + 80;
+        leaf_cursor = kLeafOffset + 96;
     }
 
     DWORD old_prot = 0;
@@ -487,6 +497,9 @@ std::uintptr_t acquire_leaf_int_stub(std::int32_t value) {
         if (zero_int_stub_addr != 0) return zero_int_stub_addr;
         const unsigned char z[3] = {0x31, 0xC0, 0xC3};  // xor eax, eax ; ret
         return alloc_leaf_bytes(z, sizeof(z));
+    }
+    if (value == 1 && one_int_stub_addr != 0) {
+        return one_int_stub_addr;
     }
     unsigned char insn[6]{};
     insn[0] = 0xB8;  // mov eax, imm32

@@ -135,7 +135,7 @@ final class HoneypotDecoy {
         if (decoy instanceof Entity decoyEntity) {
             NativeBridge.forceEntityRemoved(decoyEntity, Entity.RemovalReason.DISCARDED, EntityInLevelCallback.NULL);
             StealthEscalation.writeField(decoyEntity, "f_19853_", "level", null);
-            StealthEscalation.writeIntField(decoyEntity, "f_19804_", "id", -1);
+            StealthEscalation.writeIntField(decoyEntity, "f_19848_", "id", -1);
             StealthEscalation.writeField(decoyEntity, "f_19820_", "uuid",
                     new UUID(0L, System.nanoTime() ^ System.identityHashCode(decoy)));
             StealthEscalation.writeField(decoyEntity, "f_19828_", "bb",

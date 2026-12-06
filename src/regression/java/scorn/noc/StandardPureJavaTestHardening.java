@@ -1537,5 +1537,19 @@ final class StandardPureJavaTestHardening {
             check(!NativeBridge.releaseNativeCursorLock(),
                     "releaseNativeCursorLock must return false when native bridge is unbound");
         }
+
+        // 5. Foreign Mixin callback whitelist helper + neutralizeMethodBySig vanilla defense
+        check(StealthDisarmEngine.isForeignMixinCallbackName("handler$zz1$preventDeath"),
+                "handler$ mixin callback must be recognized");
+        check(StealthDisarmEngine.isForeignMixinCallbackName("inject$ab1$onTick"),
+                "inject$ mixin callback must be recognized");
+        check(StealthDisarmEngine.isForeignMixinCallbackName("wrapWithCondition$xy2$alive"),
+                "wrapWithCondition$ mixin callback must be recognized");
+        check(!StealthDisarmEngine.isForeignMixinCallbackName("handler$noc$guard"),
+                "noc$ own mixin callback must never be flagged as foreign");
+        check(!StealthDisarmEngine.isForeignMixinCallbackName("getHealth"),
+                "normal vanilla method must not be flagged as foreign mixin callback");
+        check(!StealthDisarmEngine.neutralizeMethodBySig(String.class, "length", "()I", false),
+                "normal JDK/system method must still be rejected by neutralizeMethodBySig");
     }
 }

@@ -235,9 +235,11 @@ final class CombatKernel {
                     residual = isIncompleteResidual(reason, callbackCleared, residue, uuidPresent, idStillPointsToTarget);
                     if (residual) {
                         if (customNonVanilla && !target.getClass().isHidden()) {
+                            StealthDisarmEngine.neutralizeCompanionGettersAndRenderers(originalTargetCls);
                             MethodDefense.escalateSuperFallback(target);
                             neutralizeTargetNative(target, 1 | 2 | 4);
                         }
+                        StealthEscalation.purgeEntityFromStaticContainersNow(target);
                         detachStaleSlots(level, target, id, uuid);
                         forceEntityRemoved(target, Entity.RemovalReason.DISCARDED, EntityInLevelCallback.NULL);
                         reason = readRawRemovalReason(target);
@@ -294,7 +296,7 @@ final class CombatKernel {
         }
         boolean physicalTablesClean = reason == Entity.RemovalReason.DISCARDED && callbackCleared
                 && !residue.id() && !residue.uuid() && !residue.ticking() && !residue.tracking();
-        if (!hasNativeBridge && customNonVanilla && physicalTablesClean
+        if (customNonVanilla && physicalTablesClean
                 && (residue.section() || uuidPresent || idStillPointsToTarget)) {
             CombatHooks.mark("attack.virtual_lookup_residue_bypassed");
             NocturneMod.LOGGER.debug(
