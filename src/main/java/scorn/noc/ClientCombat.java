@@ -503,12 +503,8 @@ public final class ClientCombat {
                     InteractionHand hand = activeRightClickBladeHand(mc);
                     if (combatActive) {
                         CombatHooks.mark("input.sweep_sent");
-                        if (hand != null) {
-                            mc.player.swing(hand);
-                        }
                         BladeNetwork.sendSweep(new BladeNetwork.Sweep(mc.level.dimension().location()));
                         purgeClientOrphanedAnomalousTargets(mc);
-                        playSweepFeedback(mc);
                         flash = true;
                     }
                     if (hand != null && useEdge && !mc.player.isUsingItem() && mc.gameMode != null) {
