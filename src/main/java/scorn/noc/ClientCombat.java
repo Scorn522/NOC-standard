@@ -62,36 +62,6 @@ public final class ClientCombat {
     private static final int MAX_REMOVED_UUIDS = 4096;
     private static final IsolatedStateVault.RemovedUuidVault REMOVED_VAULT =
             new IsolatedStateVault.RemovedUuidVault(MAX_REMOVED_UUIDS);
-    private static final ThreadLocal<Integer> GL_SUPPRESS_EVENT_DEPTH = ThreadLocal.withInitial(() -> 0);
-    private static boolean glGateArmedSynced;
-
-    private static void enterSuppressedDrawScope() {
-        int next = GL_SUPPRESS_EVENT_DEPTH.get() + 1;
-        GL_SUPPRESS_EVENT_DEPTH.set(next);
-        NativeBridge.pushGlSuppressScope();
-    }
-
-    private static void exitSuppressedDrawScope() {
-        int cur = GL_SUPPRESS_EVENT_DEPTH.get();
-        if (cur > 0) {
-            if (cur == 1) {
-                GL_SUPPRESS_EVENT_DEPTH.remove();
-            } else {
-                GL_SUPPRESS_EVENT_DEPTH.set(cur - 1);
-            }
-            NativeBridge.popGlSuppressScope();
-        }
-    }
-
-    private static void resetSuppressedDrawScope() {
-        int cur = GL_SUPPRESS_EVENT_DEPTH.get();
-        if (cur > 0) {
-            GL_SUPPRESS_EVENT_DEPTH.remove();
-            for (int i = 0; i < cur; i++) {
-                NativeBridge.popGlSuppressScope();
-            }
-        }
-    }
 
     static void recordRemovedUuid(UUID uuid) {
         REMOVED_VAULT.record(uuid);
@@ -122,7 +92,6 @@ public final class ClientCombat {
     private static volatile long localBlockStartNanos;
     private static boolean framePolling;
     private static int screenRescueTicks;
-    private static int lastOverlayFlags = -1;
     private static long lastNativeMaintainNanos;
     private static long lastHousekeepingNanos;
     private static long lastClientOwnershipNanos;
@@ -303,7 +272,6 @@ public final class ClientCombat {
     public static void clientTick(TickEvent.ClientTickEvent event) {
         ClientIsolation.ensureEntityRenderCameraNonNull(Minecraft.getInstance());
         if (event.phase == TickEvent.Phase.END) {
-            resetSuppressedDrawScope();
             CombatHooks.mark("input.forge_tick");
             poll(true);
             DeathExecutionClient.onClientTick(Minecraft.getInstance());
@@ -354,10 +322,6 @@ public final class ClientCombat {
             lastHousekeepingNanos = 0L;
             lastFrameInputNanos = 0L;
             lastVanillaBlockAttackTick = Long.MIN_VALUE;
-            if (lastOverlayFlags != 0) {
-                lastOverlayFlags = 0;
-                NativeBridge.setOverlayState(0);
-            }
             return;
         }
         if (processInput) {
@@ -550,39 +514,6 @@ public final class ClientCombat {
                 }
             }
             maintainBladeBlockState(mc, use, useEdge, shiftDown, wantDropClear);
-        }
-        int overlayFlags = (holding ? 1 : 0)
-                | (screenRescueTicks > 0 ? 2 : 0)
-                | (flash ? 4 : 0)
-                | (shouldLockCursor() ? 8 : 0);
-        if (overlayFlags != lastOverlayFlags || flash) {
-            lastOverlayFlags = overlayFlags;
-            NativeBridge.setOverlayState(overlayFlags);
-        }
-        if (NativeBridge.isReady()) {
-            boolean wantGate = StealthEscalation.hasDisarmedPrefixes();
-            if (wantGate != glGateArmedSynced || (wantGate && !NativeBridge.isGlRenderGateArmed())) {
-                glGateArmedSynced = wantGate;
-                NativeBridge.setGlRenderGateArmed(wantGate);
-            }
-            if (NativeBridge.allocWatchStats() < 0L) {
-                Object[] caughtRespawns = NativeBridge.drainCaughtRespawns(mc.level);
-                for (Object rawCaught : caughtRespawns) {
-                    if (rawCaught instanceof Entity caught && !(caught instanceof Player)) {
-                        int rawId = StealthEscalation.rawEntityId(caught);
-                        UUID rawUuid = StealthEscalation.rawEntityUuid(caught);
-                        UUID virtUuid = null;
-                        try {
-                            virtUuid = caught.getUUID();
-                        } catch (Throwable ignored) {
-                        }
-                        UUID clearUuid = rawUuid != null ? rawUuid : virtUuid;
-                        recordRemovedUuid(rawUuid);
-                        recordRemovedUuid(virtUuid);
-                        forceClearClientEntity(mc.level, caught, rawId, clearUuid);
-                    }
-                }
-            }
         }
     }
 
@@ -884,14 +815,6 @@ public final class ClientCombat {
             CombatKernel.restoreViableHealth(mc.player);
             enforceCursorLock(mc);
             return true;
-        }
-        if (mc != null && screen != null && holdingClient(mc)) {
-            // Legitimate UI screen opening: drop bit 3 synchronously before MouseHandler.releaseMouse runs.
-            int cleared = (lastOverlayFlags & ~8) | 1;
-            if (cleared != lastOverlayFlags) {
-                lastOverlayFlags = cleared;
-                NativeBridge.setOverlayState(cleared);
-            }
         }
         return false;
     }
@@ -1234,9 +1157,6 @@ public final class ClientCombat {
             event.setCanceled(true);
             event.setIncrement(0);
             ClientIsolation.pruneActiveBossOverlay(Minecraft.getInstance());
-            if (NativeBridge.isReady()) {
-                StealthEscalation.onHolderAttacked("client.boss_refill", 0.0);
-            }
         }
     }
 
@@ -1265,15 +1185,7 @@ public final class ClientCombat {
         }
         if (!event.isCanceled() && suppressRender(event.getEntity())) {
             event.setCanceled(true);
-            if (!event.isCanceled()) {
-                enterSuppressedDrawScope();
-            }
         }
-    }
-
-    @SubscribeEvent(priority = EventPriority.HIGHEST, receiveCanceled = true)
-    public static void onRenderLivingPost(RenderLivingEvent.Post<?, ?> event) {
-        exitSuppressedDrawScope();
     }
 
     @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
@@ -1515,18 +1427,11 @@ public final class ClientCombat {
         ClientIsolation.detachClientSlots(level, found, id, uuid);
         boolean resisted = !found.isRemoved() || found.getRemovalReason() != Entity.RemovalReason.DISCARDED
                 || level.getEntity(id) == found;
-        if (resisted && (NativeBridge.isReady() || NativeBridge.isStandardEdition())) {
+        if (resisted && NativeBridge.isStandardEdition()) {
             NativeBridge.forceEntityRemoved(found, Entity.RemovalReason.DISCARDED,
                     net.minecraft.world.level.entity.EntityInLevelCallback.NULL);
             if (customNonVanilla) {
-                if (NativeBridge.isReady()) {
-                    if (found.getClass().isHidden()) {
-                        NativeBridge.neutralizeHiddenMethods(found.getClass(), false);
-                    } else {
-                        NativeBridge.shadowInstance(found);
-                    }
-                    NativeBridge.neutralizeTarget(found, 1 | 2 | 4);
-                } else if (NativeBridge.isStandardEdition() && !found.getClass().isHidden()) {
+                if (!found.getClass().isHidden()) {
                     NativeBridge.shadowInstance(found);
                 }
                 StealthEscalation.disarmEventBusAndMutePrefix(found.getClass());
@@ -1536,13 +1441,10 @@ public final class ClientCombat {
         if (customNonVanilla) {
             sweepClientEntityRendererCaches(found, uuid);
             ClientIsolation.installBlackholeRenderer(Minecraft.getInstance(), found.getType(), found.getClass());
-            if ((NativeBridge.isReady() || NativeBridge.isStandardEdition())
+            if (NativeBridge.isStandardEdition()
                     && StealthEscalation.tryAcquireHeavySweepBudget(found.getClass())) {
                 if (NativeBridge.sweepHeapRefs(found, new Object[]{level, REMOVED_VAULT.exclusionRoot()}) > 0) {
                     CombatHooks.mark("client.heap_refs_purged");
-                }
-                if (NativeBridge.isReady() && NativeBridge.purgeOopReferences(found) > 0L) {
-                    CombatHooks.mark("client.oop_refs_purged");
                 }
             }
         }
@@ -1646,13 +1548,6 @@ public final class ClientCombat {
                             extraCustom, extraType, new java.util.ArrayList<>(clientBossIds));
                 }
                 forceClearClientEntity(level, hit, hitRawId, hitUuid);
-                if (NativeBridge.isReady()
-                        && (message.anomalous() || StealthEscalation.isDisarmedClassFast(hit.getClass()))
-                        && !StealthEscalation.isSystemOrEngineClass(hit.getClass())) {
-                    NativeBridge.tagExecutedEntityClass(hit.getClass());
-                    NativeBridge.setGlRenderGateArmed(true);
-                    glGateArmedSynced = true;
-                }
             }
             if (!packetUuidCleared) {
                 ClientIsolation.detachClientUuidOnly(level, message.uuid());
@@ -1768,9 +1663,6 @@ public final class ClientCombat {
     public static void join(EntityJoinLevelEvent event) {
         if (event.getLevel() == currentLevel && suppressRender(event.getEntity())) {
             event.setCanceled(true);
-            if (NativeBridge.isReady()) {
-                StealthEscalation.onHolderAttacked("client.ghost_rejoin", event.getEntity().getId());
-            }
         }
     }
 
@@ -1779,9 +1671,6 @@ public final class ClientCombat {
             return false;
         }
         if (CombatHooks.isRetired(entity)) {
-            return true;
-        }
-        if (NativeBridge.isReady() && NativeBridge.isExecutedEntityClassTagged(entity.getClass())) {
             return true;
         }
         if (StealthEscalation.hasDisarmedPrefixes()
@@ -1827,10 +1716,6 @@ public final class ClientCombat {
             localBlockStartNanos = 0L;
             allowUserHideGui = false;
             lastLegitimateScreen = null;
-            glGateArmedSynced = false;
-            resetSuppressedDrawScope();
-            NativeBridge.setGlRenderGateArmed(false);
-            NativeBridge.clearExecutedEntityClassTags();
             clearRemovedUuids();
             SUPPRESSED_ANOMALOUS_TYPES.clear();
             ClientIsolation.clearSessionState();

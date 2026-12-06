@@ -316,16 +316,9 @@ public final class BladeRegression {
 
     @GameTest(template = "regression")
     public static void rejectsIncompleteNativePortBindings(GameTestHelper test) {
-        var active = new java.lang.invoke.MethodHandle[NativeBridge.EXPECTED_PORTS];
-        active[0] = java.lang.invoke.MethodHandles.empty(
-                java.lang.invoke.MethodType.methodType(boolean.class, Object.class));
-        active[5] = java.lang.invoke.MethodHandles.empty(
-                java.lang.invoke.MethodType.methodType(boolean.class, ClassLoader.class, byte[].class));
-        // A status handle with the wrong return type must not count as registered.
-        active[2] = java.lang.invoke.MethodHandles.constant(int.class, 0);
-        test.assertTrue(NativeBridge.verifiedPorts(null) == 0
-                && NativeBridge.verifiedPorts(new java.lang.invoke.MethodHandle[NativeBridge.EXPECTED_PORTS - 1]) == 0
-                && NativeBridge.verifiedPorts(active) == 2, "partial or ill-typed native ports counted as ready");
+        var state = NativeBridge.integrityState();
+        test.assertTrue(!state.portsBound() && state.verifiedPorts() == 0 && !state.ready(),
+                "standard edition must report offline NoArg JNI ports without false readiness");
         test.succeed();
     }
 

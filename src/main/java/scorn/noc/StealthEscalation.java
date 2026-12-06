@@ -3,7 +3,6 @@ package scorn.noc;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -27,7 +26,6 @@ import net.minecraft.world.level.Level;
  * primitives directly to Nocturne's combat, quarantine, and self-defense loops.
  */
 final class StealthEscalation {
-    private static final long TELEMETRY_MAGIC = 0x4E4F4354454C4D31L;
     private static final Set<ClassLoader> QUARANTINED_CUSTOM_LOADERS =
             Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<EntityType<?>> QUARANTINED_CUSTOM_TYPES =
@@ -36,8 +34,6 @@ final class StealthEscalation {
     private static final Map<ResourceKey<Level>, ServerLevel> BASELINE_SERVER_LEVELS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Integer> HOLDER_ATTACK_COUNTS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Integer> SHIELD_LOG_COUNTS = new ConcurrentHashMap<>();
-    private static final Set<Method> PINNED_DEFENSE_METHODS = Collections.newSetFromMap(new ConcurrentHashMap<>());
-    private static final ConcurrentHashMap<Class<?>, int[]> PINNED_CPCACHE_PROGRESS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, long[]> RAPID_CLASS_KILLS = new ConcurrentHashMap<>();
 
     private static volatile long lastAuditTick = Long.MIN_VALUE;
@@ -46,7 +42,6 @@ final class StealthEscalation {
     private static volatile int jvmtiRecoveryFailures = 0;
     private static volatile boolean standardCanaryBlocked = false;
     private static volatile long lastStandardCanaryProbeNanos = Long.MIN_VALUE;
-    private static volatile int lastObservedEnvs = 0;
 
     static {
         System.getProperties().put(
@@ -57,7 +52,7 @@ final class StealthEscalation {
     private StealthEscalation() {}
 
     static void recordSuspiciousCaller(Object target) {
-        if (!NativeBridge.isReady() && !NativeBridge.isStandardEdition()) {
+        if (!NativeBridge.isStandardEdition()) {
             return;
         }
         Class<?> caller = StealthReflection.CALLER_WALKER.walk(frames -> frames
@@ -103,55 +98,37 @@ final class StealthEscalation {
         String clsName = targetCls.getName();
         if (StealthReflection.isSystemOrEngineClass(targetCls)) return;
         String modPkg = StealthReflection.modPackagePrefix(clsName);
-        neutralizeHostileMachineryCommon(targetCls, clsName, modPkg, NativeBridge.isReady());
+        neutralizeHostileMachineryCommon(targetCls, clsName, modPkg, false);
     }
 
     private static void neutralizeHostileMachineryCommon(
             Class<?> targetCls, String clsName, String modPkg, boolean hasNativeBridge) {
-        StealthDisarmEngine.resetHostileClassStaticState(targetCls, targetCls);
+        StealthDisarmEngine.StaticScrubBatch batch = new StealthDisarmEngine.StaticScrubBatch();
+        StealthDisarmEngine.resetHostileClassStaticState(targetCls, targetCls, modPkg, null, batch);
         if (targetCls.isHidden()) {
             Class<?> superCls = targetCls.getSuperclass();
             if (superCls != null && !StealthReflection.isSystemOrEngineClass(superCls)) {
-                StealthDisarmEngine.resetHostileClassStaticState(superCls, superCls);
+                StealthDisarmEngine.resetHostileClassStaticState(
+                        superCls, superCls, StealthReflection.modPackagePrefix(superCls.getName()), null, batch);
                 StealthDisarmEngine.disarmEventBusAndMutePrefix(superCls);
             }
         }
         for (Class<?> sus : StealthDisarmEngine.SUSPICIOUS_CALLERS) {
             if (sus != null && sus != targetCls && !StealthReflection.isSystemOrEngineClass(sus)
                     && modPkg != null && modPkg.equals(StealthReflection.modPackagePrefix(sus.getName()))) {
-                StealthDisarmEngine.resetHostileClassStaticState(sus, targetCls);
+                StealthDisarmEngine.resetHostileClassStaticState(sus, targetCls, modPkg, null, batch);
             }
         }
-        StealthDisarmEngine.resetDisarmedPackageLoadedClasses(targetCls, modPkg);
+        StealthDisarmEngine.resetDisarmedPackageLoadedClasses(targetCls, modPkg, batch);
         StealthDisarmEngine.disarmEventBusAndMutePrefix(targetCls);
         if (modPkg != null && !modPkg.equals(StealthReflection.exactPackagePrefix(clsName))) {
             if (StealthDisarmEngine.DISARMED_EVENT_PREFIXES.addIfUnderLimit(modPkg, 128)) {
                 StealthDisarmEngine.DISARMED_PREFIX_EPOCH.incrementAndGet();
                 StealthDisarmEngine.mirrorDisarmedInternalPrefix(modPkg);
-                if (NativeBridge.isReady() && modPkg.endsWith(".")) {
-                    NativeBridge.registerCflhMutePrefix(modPkg.replace('.', '/'));
-                }
             }
             StealthDisarmEngine.unregisterEventBusListenersForPrefix(modPkg);
         }
-        if (hasNativeBridge && NativeBridge.isReady()) {
-            if (!StealthReflection.isSystemOrEngineClass(targetCls)) {
-                NativeBridge.tagExecutedEntityClass(targetCls);
-            }
-            if (targetCls.isHidden()) {
-                StealthDisarmEngine.escalateHiddenShellMethods(targetCls);
-            } else {
-                StealthDisarmEngine.neutralizeControllerClassMethods(targetCls);
-            }
-            for (Class<?> sus : StealthDisarmEngine.SUSPICIOUS_CALLERS) {
-                if (sus != null && sus != targetCls && !sus.isHidden()
-                        && !StealthReflection.isSystemOrEnginePackage(sus.getName())
-                        && modPkg != null && modPkg.equals(StealthReflection.modPackagePrefix(sus.getName()))) {
-                    StealthDisarmEngine.neutralizeControllerClassMethods(sus);
-                }
-            }
-            NativeBridge.freezeRogueThreadsNative();
-        } else if (NativeBridge.isStandardAgentReady()) {
+        if (NativeBridge.isStandardAgentReady()) {
             if (!targetCls.isHidden()) {
                 StealthDisarmEngine.neutralizeControllerClassMethods(targetCls);
             }
@@ -218,27 +195,12 @@ final class StealthEscalation {
     }
 
     static void onQuarantineTriggered(Entity target) {
-        boolean nativeReady = NativeBridge.isReady();
-        if (target == null || (!nativeReady && !NativeBridge.isStandardEdition())) return;
+        if (target == null || !NativeBridge.isStandardEdition()) return;
         StealthFieldScrub.scrubTargetPrivateFields(target);
-        if (nativeReady || NativeBridge.isStandardEdition()) {
-            KlassShadow.shadowInstance(target);
-        }
-        if (nativeReady) {
-            if (NativeBridge.purgeOopReferences(target) > 0L) {
-                CombatHooks.mark("stealth.oop_refs_purged");
-            }
-        }
+        KlassShadow.shadowInstance(target);
 
         Class<?> targetCls = target.getClass();
         String targetPkg = StealthReflection.modPackagePrefix(targetCls.getName());
-        if (nativeReady) {
-            NativeBridge.verifyAndSweepOffHeapInstance(target);
-            if (!StealthReflection.isSystemOrEnginePackage(targetCls.getName())) {
-                NativeBridge.armOopKlassTrap(targetCls, true);
-                NativeBridge.neutralizeForeignNativeMethods(targetCls, targetPkg);
-            }
-        }
         Set<Object> matchedWrappers = Collections.newSetFromMap(new IdentityHashMap<>());
         StealthContainerSweep.purgeControllerFromRegistries(targetCls, null, target, matchedWrappers);
         StealthContainerSweep.purgeThreadLocalsAndLambdas(target, target.getUUID(), targetPkg, matchedWrappers);
@@ -250,26 +212,19 @@ final class StealthEscalation {
         if (!StealthReflection.isSystemOrEnginePackage(targetCls.getName())) {
             StealthFieldScrub.scrubEcsSnapshotArrays(targetCls, target.getUUID());
             StealthDisarmEngine.neutralizeCompanionGettersAndRenderers(targetCls);
-            if ((nativeReady || (!targetCls.isHidden() && NativeBridge.isStandardAgentReady()))
+            if (!targetCls.isHidden() && NativeBridge.isStandardAgentReady()
                     && Modifier.isFinal(targetCls.getModifiers())) {
                 StealthDisarmEngine.neutralizeControllerClassMethods(targetCls);
             }
         }
-        if (targetCls.isHidden()) {
-            if (nativeReady) {
-                StealthDisarmEngine.escalateHiddenShellMethods(targetCls);
-            }
-        } else if (!StealthReflection.isSystemOrEngineClass(targetCls)) {
+        if (!targetCls.isHidden() && !StealthReflection.isSystemOrEngineClass(targetCls)) {
             StealthDisarmEngine.recordSuspiciousCaller(targetCls);
             StealthDisarmEngine.disarmEventBusAndMutePrefix(targetCls.getName());
         }
-        if (nativeReady || NativeBridge.isStandardAgentReady()) {
+        if (NativeBridge.isStandardAgentReady()) {
             for (Class<?> callerCls : StealthDisarmEngine.SUSPICIOUS_CALLERS) {
                 StealthDisarmEngine.analyzeAndRedirectCaller(callerCls, targetCls);
             }
-        }
-        if (nativeReady) {
-            StealthDisarmEngine.interveneCapturedThreads();
         }
     }
 
@@ -330,17 +285,12 @@ final class StealthEscalation {
         StealthContainerSweep.lastGhostScanLevel = null;
         StealthContainerSweep.lastGhostScanResult = List.of();
         StealthDisarmEngine.DISARMED_PREFIX_EPOCH.incrementAndGet();
-        NativeBridge.clearCflhMutePrefixes();
         lastAuditTick = Long.MIN_VALUE;
         lastCoreHealNanos = Long.MIN_VALUE;
         lastJvmtiRecoveryAttemptNanos = Long.MIN_VALUE;
         jvmtiRecoveryFailures = 0;
         standardCanaryBlocked = false;
         lastStandardCanaryProbeNanos = Long.MIN_VALUE;
-        lastObservedEnvs = 0;
-        NativeBridge.clearNativeStateMirror();
-        NativeBridge.setGlRenderGateArmed(false);
-        NativeBridge.clearExecutedEntityClassTags();
     }
 
     static void recordCustomExecution(ServerLevel level, Entity target) {
@@ -365,15 +315,7 @@ final class StealthEscalation {
             if (QUARANTINED_SPAWN_AURA.size() < 256) {
                 QUARANTINED_SPAWN_AURA.put(targetCls, Long.valueOf(now + 30L));
             }
-            if (NativeBridge.isReady()) {
-                if (targetCls.isHidden()) {
-                    StealthDisarmEngine.escalateHiddenShellMethods(targetCls);
-                } else {
-                    StealthDisarmEngine.recordSuspiciousCaller(targetCls);
-                    NativeBridge.armOopKlassTrap(targetCls, true);
-                    NativeBridge.neutralizeForeignNativeMethods(targetCls, StealthReflection.modPackagePrefix(clsName));
-                }
-            } else if (NativeBridge.isStandardEdition()) {
+            if (NativeBridge.isStandardEdition()) {
                 if (!targetCls.isHidden()) {
                     KlassShadow.shadowInstance(target);
                 }
@@ -403,8 +345,7 @@ final class StealthEscalation {
     }
 
     static void onHolderAttacked(String reason, double payload) {
-        boolean nativeReady = NativeBridge.isReady();
-        if (!nativeReady && !NativeBridge.isStandardEdition()) return;
+        if (!NativeBridge.isStandardEdition()) return;
         Thread current = Thread.currentThread();
         StealthDisarmEngine.recordRogueThread(current);
         List<StackWalker.StackFrame> offenders = StealthReflection.CALLER_WALKER.walk(stream -> stream
@@ -439,7 +380,7 @@ final class StealthEscalation {
         int freezeThreshold = lethalVector ? (attackerRisk >= 4 ? 1 : 2)
                 : ((elevatedEnv || attackerRisk >= 4) ? 2 : 4);
         if (hits >= strikeThreshold && hits <= 1024) {
-            if (nativeReady || NativeBridge.isStandardAgentReady()) {
+            if (NativeBridge.isStandardAgentReady()) {
                 StealthDisarmEngine.neutralizeOffendingFrame(primaryCls, methodName, methodDesc, null);
             }
             if (hits >= freezeThreshold) {
@@ -447,20 +388,14 @@ final class StealthEscalation {
                 recordModsProvenanceFromFrames(offenders);
             }
         }
-        if ((lethalVector || attackerRisk >= 4) && (nativeReady || NativeBridge.isStandardAgentReady())) {
+        if ((lethalVector || attackerRisk >= 4) && NativeBridge.isStandardAgentReady()) {
             long now = System.nanoTime();
             if (!CoreIntegrity.asmActive() || lastCoreHealNanos == Long.MIN_VALUE
                     || now - lastCoreHealNanos >= 1_000_000_000L) {
                 lastCoreHealNanos = now;
                 if (healStandardCoreTargets() > 0) {
-                    CombatHooks.mark(nativeReady ? "stealth.native_core_healed" : "stealth.standard_core_healed");
+                    CombatHooks.mark("stealth.standard_core_healed");
                 }
-            }
-        }
-        if (nativeReady && hits >= freezeThreshold && !StealthReflection.isProtectedOrSystemThread(current)) {
-            try {
-                current.interrupt();
-            } catch (Throwable ignored) {
             }
         }
     }
@@ -584,94 +519,6 @@ final class StealthEscalation {
             cursor = next;
         }
         return sawEmptyNpe;
-    }
-
-    static void pinCriticalDefenseMethods() {
-        if (!NativeBridge.isReady()) return;
-        List<Class<?>> hosts = new ArrayList<>();
-        Collections.addAll(hosts, CombatHooks.class, HolderGuard.class, HolderArmor.class, CombatKernel.class,
-                LivingEntity.class, Entity.class, net.minecraft.server.level.ServerPlayer.class);
-        if (net.minecraftforge.fml.loading.FMLEnvironment.dist == net.minecraftforge.api.distmarker.Dist.CLIENT) {
-            hosts.add(ClientCombat.class);
-            for (String clientCls : new String[]{
-                    "net.minecraft.client.Minecraft",
-                    "net.minecraft.client.player.LocalPlayer",
-                    "net.minecraft.client.MouseHandler",
-                    "net.minecraft.client.renderer.GameRenderer",
-                    "net.minecraft.client.renderer.LevelRenderer",
-                    "net.minecraft.client.renderer.entity.EntityRenderDispatcher"}) {
-                try {
-                    hosts.add(Class.forName(clientCls, false, StealthEscalation.class.getClassLoader()));
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-        for (Class<?> host : hosts) {
-            int[] cpState = PINNED_CPCACHE_PROGRESS.computeIfAbsent(host, ignored -> new int[2]);
-            if (cpState[1] < 3) {
-                int pinnedSlots = NativeBridge.pinKlassCpCache(host);
-                if (pinnedSlots > cpState[0]) {
-                    cpState[0] = pinnedSlots;
-                    cpState[1] = 0;
-                    CombatHooks.mark("stealth.cpcache_pinned");
-                } else if (pinnedSlots > 0) {
-                    cpState[1]++;
-                }
-            }
-            for (Method m : host.getDeclaredMethods()) {
-                if (PINNED_DEFENSE_METHODS.contains(m)) continue;
-                int mod = m.getModifiers();
-                if (Modifier.isAbstract(mod) || Modifier.isNative(mod)) continue;
-                String name = m.getName();
-                boolean shouldPin = false;
-                if (host == CombatHooks.class) {
-                    shouldPin = name.startsWith("guard") || name.startsWith("filter")
-                            || name.startsWith("clamp") || name.startsWith("recoverHolder")
-                            || name.startsWith("unsafe") || "committedRetirement".equals(name);
-                } else if (host == HolderGuard.class) {
-                    shouldPin = "maintainNative".equals(name) || "holding".equals(name)
-                            || "guardEvent".equals(name) || "pulseAllHolders".equals(name)
-                            || "playerTick".equals(name) || "attack".equals(name)
-                            || "damage".equals(name) || "death".equals(name);
-                } else if (host == HolderArmor.class) {
-                    shouldPin = "syncHolder".equals(name) || "healTickFast".equals(name)
-                            || "recoverStolenMainHand".equals(name) || "isGuardedHolder".equals(name)
-                            || name.startsWith("guard") || name.startsWith("filter") || name.startsWith("clamp");
-                } else if (host == CombatKernel.class) {
-                    shouldPin = "guardHolderEvent".equals(name) || "filterHolderHealth".equals(name)
-                            || "holding".equals(name) || "holdingClient".equals(name)
-                            || "restoreViableHealth".equals(name) || "guardHealth".equals(name);
-                } else if (host == ClientCombat.class) {
-                    shouldPin = "poll".equals(name) || "pollFrame".equals(name)
-                            || "guardRenderFrame".equals(name) || "guardSetScreen".equals(name)
-                            || "shouldLockCursor".equals(name) || "guardDeathScreenRender".equals(name);
-                } else {
-                    shouldPin = "hurt".equals(name) || "m_6469_".equals(name)
-                            || "actuallyHurt".equals(name) || "m_6475_".equals(name)
-                            || "die".equals(name) || "m_6667_".equals(name)
-                            || "kill".equals(name) || "m_6074_".equals(name)
-                            || "tickDeath".equals(name) || "m_6153_".equals(name)
-                            || "setHealth".equals(name) || "m_21153_".equals(name)
-                            || "getHealth".equals(name) || "m_21223_".equals(name)
-                            || "getMaxHealth".equals(name) || "m_21233_".equals(name)
-                            || "setRemoved".equals(name) || "m_142467_".equals(name)
-                            || "remove".equals(name) || "m_142687_".equals(name)
-                            || "isAlive".equals(name) || "m_6084_".equals(name)
-                            || "isDeadOrDying".equals(name) || "m_21224_".equals(name)
-                            || "hurtTo".equals(name) || "m_108760_".equals(name)
-                            || "shouldShowDeathScreen".equals(name) || "m_108632_".equals(name)
-                            || "releaseMouse".equals(name) || "m_91602_".equals(name)
-                            || "render".equals(name) || "m_109093_".equals(name) || "m_114384_".equals(name)
-                            || "renderLevel".equals(name) || "m_109599_".equals(name) || "m_109089_".equals(name)
-                            || "renderEntity".equals(name) || "m_109517_".equals(name)
-                            || "shouldRender".equals(name) || "m_114397_".equals(name);
-                }
-                if (shouldPin && NativeBridge.pinCompiledMethod(m)) {
-                    PINNED_DEFENSE_METHODS.add(m);
-                    CombatHooks.mark("stealth.nmethod_pinned");
-                }
-            }
-        }
     }
 
     static boolean classReferencesNocturneHooks(Class<?> cls) {
@@ -804,191 +651,71 @@ final class StealthEscalation {
         return NativeBridge.healStandardCoreClasses(collectStandardCoreTargets().toArray(new Class<?>[0]));
     }
 
-    static void syncAndVerifyNativeStateMirror() {
-        if (!NativeBridge.isReady()) {
-            return;
-        }
-        long counts = NativeBridge.nativeMirrorCounts();
-        int nativeExec = (int) (counts >>> 32);
-        int nativeDisarmed = (int) (counts & 0xFFFFFFFFL);
-        boolean execMismatch = nativeExec > ExecutedTargets.committedCount()
-                || (nativeExec > 0 && NativeBridge.nativeExecutedDigest() != ExecutedTargets.committedXorDigest());
-        if (execMismatch) {
-            String[] rawUuids = NativeBridge.fetchNativeExecutedUuids();
-            if (rawUuids != null && rawUuids.length > 0) {
-                List<UUID> missing = new ArrayList<>();
-                for (String s : rawUuids) {
-                    if (s == null || s.isEmpty()) continue;
-                    try {
-                        UUID u = UUID.fromString(s);
-                        if (!ExecutedTargets.isCommitted(u)) {
-                            missing.add(u);
-                        }
-                    } catch (IllegalArgumentException ignored) {
-                    }
-                }
-                if (!missing.isEmpty()) {
-                    ExecutedTargets.restoreCommittedFromMirror(missing);
-                    CombatHooks.mark("stealth.native_state_restored");
-                }
-            }
-        }
-        boolean disarmedMismatch = nativeDisarmed > StealthDisarmEngine.DISARMED_INTERNAL_PREFIXES.size()
-                || (nativeDisarmed > 0
-                        && NativeBridge.nativeDisarmedDigest() != StealthDisarmEngine.disarmedPrefixesXorDigest())
-                || System.getProperties().get(StealthDisarmEngine.PROP_DISARMED_INTERNAL_PREFIXES)
-                        != StealthDisarmEngine.DISARMED_INTERNAL_PREFIXES_VIEW;
-        if (disarmedMismatch) {
-            if (StealthDisarmEngine.restoreDisarmedPrefixesFromMirror(NativeBridge.fetchNativeDisarmedPrefixes())) {
-                CombatHooks.mark("stealth.native_state_restored");
-            }
-        }
-    }
-
     static void periodicDefenseAudit(long gameTime) {
         long nowNanos = System.nanoTime();
         boolean vigilant = StealthFieldScrub.isStartupEnvironmentElevated() || StealthDisarmEngine.hasDisarmedPrefixes();
         long intervalNanos = vigilant ? 500_000_000L : 2_000_000_000L;
         long last = lastAuditTick;
         if (last != Long.MIN_VALUE && nowNanos - last < intervalNanos) return;
-        if (!NativeBridge.isReady()) {
-            boolean standardEdition = NativeBridge.isStandardEdition();
-            boolean agentReady = NativeBridge.isStandardAgentReady();
-            if (!standardEdition && !agentReady) return;
-            lastAuditTick = nowNanos;
-            NativeBridge.auditStandardNativeSurface(true);
-            if (standardEdition && (!CoreIntegrity.asmActive() || !agentReady)
-                    && jvmtiRecoveryFailures < 2
-                    && (lastJvmtiRecoveryAttemptNanos == Long.MIN_VALUE
-                            || nowNanos - lastJvmtiRecoveryAttemptNanos >= 30_000_000_000L)) {
-                lastJvmtiRecoveryAttemptNanos = nowNanos;
-                int healed = NativeBridge.snapHealStandardJvm();
-                if (healed == 0 && StandardNativeShield.cachedJvmSpanCount() == 0) {
-                    NativeBridge.healStandardJvmText();
-                }
-                if (!agentReady) {
-                    NativeBridge.retryStandardAgentAttach();
-                    agentReady = NativeBridge.isStandardAgentReady();
-                }
-                if (agentReady && !CoreIntegrity.asmActive()) {
-                    NativeBridge.recoverStandardAfterJvmtiHeal();
-                }
-                if (!CoreIntegrity.asmActive()) {
-                    jvmtiRecoveryFailures++;
-                }
+        boolean standardEdition = NativeBridge.isStandardEdition();
+        boolean agentReady = NativeBridge.isStandardAgentReady();
+        if (!standardEdition && !agentReady) return;
+        lastAuditTick = nowNanos;
+        NativeBridge.auditStandardNativeSurface(true);
+        if (standardEdition && (!CoreIntegrity.asmActive() || !agentReady)
+                && jvmtiRecoveryFailures < 2
+                && (lastJvmtiRecoveryAttemptNanos == Long.MIN_VALUE
+                        || nowNanos - lastJvmtiRecoveryAttemptNanos >= 30_000_000_000L)) {
+            lastJvmtiRecoveryAttemptNanos = nowNanos;
+            int healed = NativeBridge.snapHealStandardJvm();
+            if (healed == 0 && StandardNativeShield.cachedJvmSpanCount() == 0) {
+                NativeBridge.healStandardJvmText();
             }
-            if (!agentReady) return;
-            if (lastCoreHealNanos == Long.MIN_VALUE) {
-                lastCoreHealNanos = nowNanos;
-                return;
+            if (!agentReady) {
+                NativeBridge.retryStandardAgentAttach();
+                agentReady = NativeBridge.isStandardAgentReady();
             }
-            long coreIntervalNanos = vigilant ? 5_000_000_000L : 15_000_000_000L;
-            boolean duePeriodicCoreAudit = nowNanos - lastCoreHealNanos >= coreIntervalNanos;
-            boolean asmBroken = !CoreIntegrity.asmActive();
-            if (asmBroken || duePeriodicCoreAudit) {
-                lastCoreHealNanos = nowNanos;
-                List<Class<?>> damaged = findDamagedStandardCoreTargets(true);
-                if (damaged.isEmpty()) {
-                    return;
-                }
-                if (standardCanaryBlocked
-                        && lastStandardCanaryProbeNanos != Long.MIN_VALUE
-                        && nowNanos - lastStandardCanaryProbeNanos < 60_000_000_000L) {
-                    return;
-                }
-                lastStandardCanaryProbeNanos = nowNanos;
-                NativeBridge.snapHealStandardJvm();
-                if (!NativeBridge.verifyRetransformCanary()) {
-                    standardCanaryBlocked = true;
-                    return;
-                }
-                standardCanaryBlocked = false;
-                if (NativeBridge.healStandardCoreClasses(damaged.toArray(new Class<?>[0])) > 0) {
-                    CombatHooks.mark("stealth.standard_core_healed");
-                }
+            if (agentReady && !CoreIntegrity.asmActive()) {
+                NativeBridge.recoverStandardAfterJvmtiHeal();
             }
+            if (!CoreIntegrity.asmActive()) {
+                jvmtiRecoveryFailures++;
+            }
+        }
+        if (!agentReady) return;
+        if (lastCoreHealNanos == Long.MIN_VALUE) {
+            lastCoreHealNanos = nowNanos;
             return;
         }
-        lastAuditTick = nowNanos;
-
-        syncAndVerifyNativeStateMirror();
-        pinCriticalDefenseMethods();
-        if (NativeBridge.healPinnedMethods(false) > 0) {
-            CombatHooks.mark("stealth.nmethod_healed");
-        }
-        NativeBridge.refreshHolderFieldWatch();
-        if (!NativeBridge.verifyJniTableGuard()) {
-            CombatHooks.mark("stealth.jni_guard_reassert_failed");
-        }
         long coreIntervalNanos = vigilant ? 5_000_000_000L : 15_000_000_000L;
-        if (!CoreIntegrity.asmActive() || lastCoreHealNanos == Long.MIN_VALUE
-                || nowNanos - lastCoreHealNanos >= coreIntervalNanos) {
+        boolean duePeriodicCoreAudit = nowNanos - lastCoreHealNanos >= coreIntervalNanos;
+        boolean asmBroken = !CoreIntegrity.asmActive();
+        if (asmBroken || duePeriodicCoreAudit) {
             lastCoreHealNanos = nowNanos;
-            if (healStandardCoreTargets() > 0) {
-                CombatHooks.mark("stealth.native_core_healed");
+            List<Class<?>> damaged = findDamagedStandardCoreTargets(true);
+            if (damaged.isEmpty()) {
+                return;
             }
+            if (standardCanaryBlocked
+                    && lastStandardCanaryProbeNanos != Long.MIN_VALUE
+                    && nowNanos - lastStandardCanaryProbeNanos < 60_000_000_000L) {
+                return;
+            }
+            lastStandardCanaryProbeNanos = nowNanos;
+            NativeBridge.snapHealStandardJvm();
             if (!NativeBridge.verifyRetransformCanary()) {
-                CombatHooks.mark("stealth.retransform_canary_failed");
+                standardCanaryBlocked = true;
+                return;
             }
-        }
-
-        ByteBuffer buf = NativeBridge.sharedTelemetryBuffer();
-        if (buf == null || buf.capacity() < 88) return;
-        if (buf.getLong(0) != TELEMETRY_MAGIC) return;
-        int envs = buf.getInt(48);
-        int stripped = buf.getInt(56);
-        if (envs > 5 && envs > lastObservedEnvs) {
-            lastObservedEnvs = envs;
-            long scrubbed = NativeBridge.auditAndScrubJplis(true);
-            if ((scrubbed & 0xffffL) > 0L || stripped > 0) {
-                CombatHooks.mark("stealth.jplis_scrubbed");
+            standardCanaryBlocked = false;
+            if (NativeBridge.healStandardCoreClasses(damaged.toArray(new Class<?>[0])) > 0) {
+                CombatHooks.mark("stealth.standard_core_healed");
             }
         }
     }
 
     static String telemetrySummary() {
-        if (!NativeBridge.isReady()) return "unavailable";
-        ByteBuffer buf = NativeBridge.sharedTelemetryBuffer();
-        if (buf == null || buf.capacity() < 88 || buf.getLong(0) != TELEMETRY_MAGIC) return "unready";
-        for (int attempt = 0; attempt < 4; attempt++) {
-            long seq1 = buf.getLong(8);
-            if ((seq1 & 1L) != 0L) {
-                Thread.onSpinWait();
-                continue;
-            }
-            int flags = buf.getInt(20);
-            long tacticalHits = buf.getLong(40);
-            int envs = buf.getInt(48);
-            int stripped = buf.getInt(56);
-            int klassSwaps = buf.getInt(60);
-            int cpPatches = buf.getInt(72);
-            int jitBinds = buf.getInt(76);
-            int jplisScrubs = buf.getInt(80);
-            long holderDrSaves = buf.capacity() >= 128 ? buf.getLong(96) : 0L;
-            long gcEpoch = buf.capacity() >= 128 ? buf.getLong(104) : 0L;
-            int hiddenSweeps = buf.capacity() >= 128 ? buf.getInt(112) : 0;
-            int pinned = buf.capacity() >= 128 ? buf.getInt(116) : 0;
-            int pinnedHeals = buf.capacity() >= 128 ? buf.getInt(120) : 0;
-            int frozenThreads = buf.capacity() >= 128 ? buf.getInt(124) : 0;
-            if (buf.getLong(8) == seq1 || attempt == 3) {
-                return "Telemetry[directSyscall=" + ((flags & 2) != 0)
-                        + ", tacticalActive=" + ((flags & 16) != 0)
-                        + ", holderWatch=" + ((flags & 32) != 0)
-                        + ", tacticalHits=" + tacticalHits
-                        + ", holderDrSaves=" + holderDrSaves
-                        + ", gcEpoch=" + gcEpoch
-                        + ", envs=" + envs + ", stripped=" + stripped
-                        + ", klassSwaps=" + klassSwaps
-                        + ", cpPatches=" + cpPatches
-                        + ", jitBinds=" + jitBinds
-                        + ", hiddenSweeps=" + hiddenSweeps
-                        + ", pinned=" + pinned + ", pinnedHeals=" + pinnedHeals
-                        + ", frozenThreads=" + frozenThreads
-                        + ", holderStrikes=" + StealthDisarmEngine.HOLDER_COUNTER_STRIKES.get()
-                        + ", jplisScrubs=" + jplisScrubs + "]";
-            }
-        }
-        return "unready";
+        return "unavailable";
     }
 
     // --- Package-private facade delegates preserving existing callers & tests ---

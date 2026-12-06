@@ -251,14 +251,6 @@ final class ClientIsolation {
         Object sectionByClass = predictedStorage == null ? null
                 : StealthEscalation.readField(predictedStorage, "f_13527_", "byClass");
 
-        if (NativeBridge.isReady()) {
-            NativeBridge.detachSlotsNative(rawById, rawByUuid, rawTickActive, null,
-                    sectionAll, sectionByClass, target, id, uuid);
-            if (rawTickPassive != null && rawTickPassive != rawTickActive) {
-                NativeBridge.detachSlotsNative(null, null, rawTickPassive, null, null, null, target, id, null);
-            }
-        }
-
         safeIntMapRemove(rawTickActive, id, target);
         safeIntMapRemove(rawTickPassive, id, target);
         safeIntMapRemove(rawById, id, target);
@@ -414,9 +406,6 @@ final class ClientIsolation {
         if (rawStorage == null) return;
         Object all = StealthEscalation.readField(rawStorage, "f_13529_", "allInstances");
         Object byClass = StealthEscalation.readField(rawStorage, "f_13527_", "byClass");
-        if (NativeBridge.isReady()) {
-            NativeBridge.detachSlotsNative(null, null, null, null, all, byClass, target, 0, null);
-        }
         removeIdentityFromList(all, target);
         if (byClass instanceof Map<?, ?> classMap) {
             try {

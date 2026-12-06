@@ -50,7 +50,6 @@ final class ExecutedTargets extends SavedData {
             return;
         }
         COMMITTED_CACHE.add(uuid);
-        NativeBridge.mirrorExecutedUuid(uuid);
         if (level != null && level.getServer() != null && level.getServer().overworld() != null) {
             ExecutedTargets store = get(level);
             if (entriesOf(store).add(uuid)) {
@@ -104,7 +103,6 @@ final class ExecutedTargets extends SavedData {
                 UUID uuid = NbtUtils.loadUUID(entry);
                 storeEntries.add(uuid);
                 COMMITTED_CACHE.add(uuid);
-                NativeBridge.mirrorExecutedUuid(uuid);
             }
         }
         return result;
@@ -117,7 +115,6 @@ final class ExecutedTargets extends SavedData {
     void record(UUID uuid) {
         if (entriesOf(this).add(uuid)) {
             COMMITTED_CACHE.add(uuid);
-            NativeBridge.mirrorExecutedUuid(uuid);
             setDirty();
         }
     }

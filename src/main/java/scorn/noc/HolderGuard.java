@@ -124,54 +124,6 @@ public final class HolderGuard {
             StealthEscalation.writeField(sp.connection, "f_9743_", "player", sp);
             CombatHooks.mark("holder.server_player_restored");
         }
-        if (!NativeBridge.isReady()) return;
-        HolderBinding binding;
-        SynchedEntityData expected;
-        long packedKlasses;
-        synchronized (BINDINGS) {
-            if (BINDINGS.size() > 8) {
-                Iterator<Map.Entry<Player, HolderBinding>> it = BINDINGS.entrySet().iterator();
-                while (it.hasNext()) {
-                    Map.Entry<Player, HolderBinding> entry = it.next();
-                    Player p = entry.getKey();
-                    if (p != player && (p == null || entry.getValue().entityData.get() == null)) {
-                        it.remove();
-                    }
-                }
-            }
-            binding = BINDINGS.get(player);
-            expected = binding == null ? null : binding.entityData.get();
-            packedKlasses = binding == null ? 0L : binding.packedKlasses;
-        }
-        if (binding != null && expected != null && player.isRemoved() && !CombatKernel.holdingAny(player)) {
-            synchronized (BINDINGS) {
-                if (BINDINGS.get(player) == binding) BINDINGS.remove(player);
-            }
-            return;
-        }
-        if (expected == null) {
-            SynchedEntityData current = player.getEntityData();
-            long captured = NativeBridge.repairHolderNative(player, current, 0L, HolderArmor.safeTargetHealth(player));
-            if (current != null) {
-                HolderBinding fresh = new HolderBinding();
-                fresh.entityData = new WeakReference<>(current);
-                fresh.packedKlasses = captured;
-                synchronized (BINDINGS) {
-                    BINDINGS.put(player, fresh);
-                }
-            }
-            return;
-        }
-        long updated = NativeBridge.repairHolderNative(player, expected, packedKlasses,
-                HolderArmor.safeTargetHealth(player));
-        if (updated != 0L && packedKlasses == 0L) {
-            synchronized (BINDINGS) {
-                HolderBinding latest = BINDINGS.get(player);
-                if (latest == binding && latest.packedKlasses == 0L) {
-                    latest.packedKlasses = updated;
-                }
-            }
-        }
     }
 
     @SubscribeEvent

@@ -44,8 +44,6 @@ final class HolderArmor {
         final List<Object> trackedInvLists = new ArrayList<>(8);
         final ItemStack[] snapshotSlots = new ItemStack[41];
         boolean snapshotReady;
-        boolean drRemovalArmed;
-        boolean jvmtiFieldWatchArmed;
         boolean hadConnection;
         Object levelCallback;
     }
@@ -62,15 +60,11 @@ final class HolderArmor {
     private static final Map<AttributeInstance, Player> ATTR_OWNERS = new IdentityHashMap<>();
     private static final Map<AttributeInstance, Double> ATTR_FLOORS = new IdentityHashMap<>();
     private static final Map<Object, Player> INVENTORY_LIST_OWNERS = new IdentityHashMap<>();
-    private static volatile Player drWatchedPlayer;
 
     private static volatile boolean reflectionInitAttempted;
     private static volatile EntityDataAccessor<?> dataHealthAccessor;
     private static volatile EntityDataAccessor<?> dataPoseAccessor;
     private static volatile MethodHandle mhGetDataItem;
-    private static volatile Field removalReasonField;
-    private static volatile Field entityDataField;
-    private static volatile long removalReasonOffset = -1L;
     private static volatile Method chunkMapAddEntityMethod;
     private static volatile boolean chunkMapAddEntityResolved;
 
@@ -116,15 +110,6 @@ final class HolderArmor {
             if (getItemMethod != null) {
                 getItemMethod.setAccessible(true);
                 mhGetDataItem = lk != null ? lk.unreflect(getItemMethod) : MethodHandles.lookup().unreflect(getItemMethod);
-            }
-            Field rmField = findField(Entity.class, "f_146795_", "removalReason");
-            if (rmField != null) {
-                removalReasonField = rmField;
-                removalReasonOffset = StealthEscalation.objectFieldOffset(rmField);
-            }
-            Field edField = findField(Entity.class, "f_19804_", "entityData");
-            if (edField != null) {
-                entityDataField = edField;
             }
         } catch (Throwable ignored) {
         }
@@ -174,11 +159,11 @@ final class HolderArmor {
     static boolean isProtectedWriteTarget(Object target) {
         if (target == null || !hasAnyTracked()) return false;
         if (target instanceof Player p) {
-            return isTracked(p) || CombatKernel.holdingAny(p) || NativeBridge.isNativeMirroredHolder(p);
+            return isTracked(p) || CombatKernel.holdingAny(p);
         }
         if (target instanceof Inventory inv && inv.player != null) {
             Player p = inv.player;
-            return isTracked(p) || CombatKernel.holdingAny(p) || NativeBridge.isNativeMirroredHolder(p);
+            return isTracked(p) || CombatKernel.holdingAny(p);
         }
         synchronized (LOCK) {
             if (target instanceof SynchedEntityData && SYNCHED_OWNERS.containsKey(target)) return true;
@@ -538,17 +523,12 @@ final class HolderArmor {
                 && serverPlayer.getServer().isSameThread()) {
             enforceSlotAndStackLock(serverPlayer, state);
             ensureServerAnchored(serverPlayer, state);
-            armDr3IfAvailable(serverPlayer, state);
-            armJvmtiFieldWatchesIfAvailable(serverPlayer, state);
         } else if (player.level() != null && player.level().isClientSide()) {
             enforceSlotAndStackLockClient(player, state);
             AuthoritativeTopology.ensureClientHolderTopology(player.level(), player);
-            armDr3IfAvailable(player, state);
-            armJvmtiFieldWatchesIfAvailable(player, state);
         }
         captureFullInventorySnapshot(player, state);
         registerInventoryOwnership(player, state);
-        NativeBridge.syncHolderMirror(player, player.getInventory(), player.getEntityData(), state.authorizedSlot);
     }
 
     static void restoreEntityCallbackIfCleared(Player player) {
@@ -656,47 +636,6 @@ final class HolderArmor {
 
         restoreEntityCallbackIfCleared(player);
         AuthoritativeTopology.ensureServerHolderTopology(level, player);
-    }
-
-    private static void armDr3IfAvailable(Player targetPlayer, ArmorState state) {
-        Player watched = drWatchedPlayer;
-        boolean canClaimDr = (watched == null || watched == targetPlayer || !isGuardedHolder(watched));
-        if (canClaimDr && !state.drRemovalArmed && NativeBridge.isReady()
-                && removalReasonField != null && removalReasonOffset > 0L) {
-            long rc = NativeBridge.armHolderFieldWatch(targetPlayer, removalReasonField, null,
-                    removalReasonOffset, -1L);
-            if (rc > 0L) {
-                synchronized (LOCK) {
-                    if (watched != null && watched != targetPlayer) {
-                        ArmorState prevState = STATES.get(watched);
-                        if (prevState != null) prevState.drRemovalArmed = false;
-                    }
-                    state.drRemovalArmed = true;
-                    drWatchedPlayer = targetPlayer;
-                }
-                CombatHooks.mark("holder.dr_watch_armed");
-            }
-        }
-    }
-
-    private static void armJvmtiFieldWatchesIfAvailable(Player targetPlayer, ArmorState state) {
-        if (!NativeBridge.isReady() || targetPlayer == null || state == null) return;
-        if (!state.jvmtiFieldWatchArmed) {
-            boolean armedAny = false;
-            if (removalReasonField != null) {
-                armedAny |= NativeBridge.armFieldWatch(targetPlayer, removalReasonField, null, 0, 0L);
-            }
-            if (entityDataField != null && targetPlayer.getEntityData() != null) {
-                armedAny |= NativeBridge.armFieldWatch(targetPlayer, entityDataField,
-                        targetPlayer.getEntityData(), 0, 0L);
-            }
-            if (armedAny) {
-                state.jvmtiFieldWatchArmed = true;
-                CombatHooks.mark("holder.jvmti_field_watch_armed");
-            }
-        } else {
-            NativeBridge.auditFieldWatches();
-        }
     }
 
     static boolean isRecoveringHand() {
@@ -848,10 +787,6 @@ final class HolderArmor {
         } else {
             InventoryItemsGuard.uninstallAll(player);
         }
-        NativeBridge.releaseHolderMirror(player);
-        NativeBridge.disarmFieldWatchesForTarget(player);
-        ServerPlayer nextWatched = null;
-        boolean wasDrWatched = false;
         synchronized (LOCK) {
             ArmorState removed = STATES.remove(player);
             if (removed != null) {
@@ -867,30 +802,10 @@ final class HolderArmor {
                     INVENTORY_LIST_OWNERS.remove(listObj, player);
                 }
             }
-            if (drWatchedPlayer == player) {
-                wasDrWatched = true;
-                drWatchedPlayer = null;
-                for (Map.Entry<Player, ArmorState> entry : STATES.entrySet()) {
-                    if (entry.getKey() instanceof ServerPlayer sp && sp != player && isGuardedHolder(sp)) {
-                        entry.getValue().drRemovalArmed = false;
-                        if (nextWatched == null) {
-                            nextWatched = sp;
-                        }
-                    }
-                }
-            }
-        }
-        if (wasDrWatched) {
-            NativeBridge.disarmHolderFieldWatch();
-            if (nextWatched != null && nextWatched.getServer() != null && nextWatched.getServer().isSameThread()) {
-                syncHolder(nextWatched);
-            }
         }
     }
 
     static void clearAll() {
-        NativeBridge.clearHolderMirrors();
-        NativeBridge.clearFieldWatches();
         synchronized (LOCK) {
             STATES.clear();
             SYNCHED_OWNERS.clear();
@@ -899,10 +814,6 @@ final class HolderArmor {
             ATTR_OWNERS.clear();
             ATTR_FLOORS.clear();
             INVENTORY_LIST_OWNERS.clear();
-        }
-        if (drWatchedPlayer != null) {
-            drWatchedPlayer = null;
-            NativeBridge.disarmHolderFieldWatch();
         }
     }
 

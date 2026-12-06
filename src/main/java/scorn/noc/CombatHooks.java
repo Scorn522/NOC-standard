@@ -394,8 +394,7 @@ public final class CombatHooks {
     public static float recoverHolderHealthOnNpe(net.minecraft.world.entity.LivingEntity entity,
             NullPointerException failure) {
         if (entity instanceof net.minecraft.world.entity.player.Player player && !isRetired(player)
-                && (NativeBridge.isNativeMirroredHolder(player) || CombatKernel.holdingAny(player))) {
-            NativeBridge.rescueHolderMirror(player);
+                && CombatKernel.holdingAny(player)) {
             CombatKernel.restoreViableHealth(player);
             mark("holder.npe_health_rescued");
             StealthEscalation.onHolderAttacked("living.getHealth_npe", 0.0D);
@@ -407,8 +406,7 @@ public final class CombatHooks {
     public static float recoverHolderMaxHealthOnNpe(net.minecraft.world.entity.LivingEntity entity,
             NullPointerException failure) {
         if (entity instanceof net.minecraft.world.entity.player.Player player && !isRetired(player)
-                && (NativeBridge.isNativeMirroredHolder(player) || CombatKernel.holdingAny(player))) {
-            NativeBridge.rescueHolderMirror(player);
+                && CombatKernel.holdingAny(player)) {
             mark("holder.npe_max_health_rescued");
             StealthEscalation.onHolderAttacked("living.getMaxHealth_npe", 0.0D);
             return 20.0F;

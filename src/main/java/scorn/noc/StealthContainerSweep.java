@@ -728,15 +728,6 @@ final class StealthContainerSweep {
                 }
             }
         }
-        if (NativeBridge.isReady()) {
-            if (isClosure) {
-                NativeBridge.neutralizeHiddenMethods(wrapperCls, false);
-            } else if (Modifier.isFinal(wrapperCls.getModifiers())) {
-                StealthDisarmEngine.neutralizeControllerClassMethods(wrapperCls);
-            } else {
-                KlassShadow.shadowInstance(wrapper);
-            }
-        }
     }
 
     /** Neutralizes non-Entity controller proxies attached to custom entities (e.g. off-world tick/render drivers). */
@@ -928,15 +919,6 @@ final class StealthContainerSweep {
         }
         List<Entity> out = new ArrayList<>();
         Set<Entity> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-        if (NativeBridge.isReady()) {
-            for (Entity heapEntity : NativeBridge.findHeapEntities(level, 64)) {
-                if (heapEntity != null && heapEntity.level() == level
-                        && !heapEntity.isRemoved() && !CombatHooks.isRetired(heapEntity)
-                        && seen.add(heapEntity)) {
-                    out.add(heapEntity);
-                }
-            }
-        }
         try {
             ConcurrentHashMap<?, ?> listeners = StealthReflection.resolveEventBusListeners();
             if (listeners != null && StealthReflection.ensureUnsafe() && StealthReflection.mhGetObject != null) {

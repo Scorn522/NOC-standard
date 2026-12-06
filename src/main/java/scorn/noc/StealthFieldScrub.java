@@ -217,7 +217,7 @@ final class StealthFieldScrub {
     }
 
     static void scrubTargetPrivateFields(Entity target) {
-        if (target == null || (!NativeBridge.isReady() && !NativeBridge.isStandardEdition()
+        if (target == null || (!NativeBridge.isStandardEdition()
                 && !StealthReflection.hasAnomalousIdentityOrBounds(target))
                 || !StealthReflection.ensureUnsafe()) {
             return;
@@ -228,9 +228,6 @@ final class StealthFieldScrub {
             CombatHooks.mark("stealth.unsafe_scrub");
         }
         scrubPendingDropCollections(target);
-        if (NativeBridge.isReady() && NativeBridge.scrubNativeFields(target) > 0L) {
-            CombatHooks.mark("stealth.native_field_scrub");
-        }
     }
 
     private static void scrubPendingDropCollections(Entity target) {

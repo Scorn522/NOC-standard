@@ -76,9 +76,7 @@ final class KlassShadow {
     static MethodHandles.Lookup implLookup() {
         MethodHandles.Lookup cached = CACHED_IMPL_LOOKUP.get();
         if (cached == null) {
-            cached = NativeBridge.isReady()
-                    ? NativeBridge.implLookup()
-                    : StealthReflection.pureJavaImplLookup();
+            cached = StealthReflection.pureJavaImplLookup();
             if (cached != null) {
                 CACHED_IMPL_LOOKUP.compareAndSet(null, cached);
                 cached = CACHED_IMPL_LOOKUP.get();
@@ -113,7 +111,7 @@ final class KlassShadow {
     }
 
     static boolean shadowInstance(Object target) {
-        if (target == null || (!NativeBridge.isReady() && !NativeBridge.isStandardEdition())) {
+        if (target == null || !NativeBridge.isStandardEdition()) {
             return false;
         }
         Class<?> targetCls = target.getClass();
@@ -128,9 +126,6 @@ final class KlassShadow {
                         targetCls.getName(), Modifier.isFinal(targetCls.getModifiers()), implLookup() != null);
             }
             return false;
-        }
-        if (NativeBridge.isReady()) {
-            return NativeBridge.swapInstanceKlass(target, shell);
         }
         long origKlass = StealthReflection.readOopKlass(target);
         long shellKlass = resolveShellKlassWord(shell);

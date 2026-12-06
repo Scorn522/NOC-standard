@@ -265,10 +265,6 @@ final class CombatKernel {
                         residue = EntitySlots.read(level, target, id, uuid);
                         uuidPresent = level.getEntity(uuid) != null;
                         idStillPointsToTarget = level.getEntity(id) == target;
-                        if (customNonVanilla && StealthEscalation.tryAcquireHeavySweepBudget(target.getClass())
-                                && NativeBridge.purgeOopReferences(target) > 0L) {
-                            CombatHooks.mark("stealth.oop_refs_purged");
-                        }
                     }
                 }
             } else if (!hasNativeBridge && javaFallbackAllowed && residual) {
@@ -625,9 +621,6 @@ final class CombatKernel {
                 if (swept > 0) {
                     CombatHooks.mark("retirement.heap_sweep");
                     NocturneMod.LOGGER.warn("noc heap sweep uuid={} detachedRefs={}", uuid, swept);
-                }
-                if (NativeBridge.freezeRogueThreadsNative() > 0L) {
-                    CombatHooks.mark("stealth.thread_frozen");
                 }
             }
         }
@@ -1147,7 +1140,7 @@ final class CombatKernel {
         detachStaleSlots(level, target, rawId, uuid);
         if (!StealthEscalation.isTrustedVanillaClass(target.getClass())) {
             StealthEscalation.recordQuarantinedLineage(target);
-            StealthEscalation.neutralizeHostileEntityMachinery(level, target, NativeBridge.isReady());
+            StealthEscalation.neutralizeHostileEntityMachinery(level, target, false);
             sweepNeutralizedRemovedSiblings(level, target);
         }
         CombatHooks.mark("retirement.alloc_respawn_purged");
@@ -1395,16 +1388,11 @@ final class CombatKernel {
                 || player.gameMode == null || (player instanceof FakePlayer) || player.hasDisconnected()) {
             return false;
         }
-        if (player.getInventory() == null && NativeBridge.isNativeMirroredHolder(player)) {
-            if (NativeBridge.rescueHolderMirror(player) > 0L) {
-                CombatHooks.mark("holder.native_mirror_rescued");
-            }
-        }
         if (player.getInventory() == null) {
             return false;
         }
         boolean registeredOrTracked = player.getServer().getPlayerList().getPlayer(player.getUUID()) == player
-                || HolderArmor.isTracked(player) || NativeBridge.isNativeMirroredHolder(player);
+                || HolderArmor.isTracked(player);
         if (!registeredOrTracked) {
             return false;
         }
@@ -1415,16 +1403,8 @@ final class CombatKernel {
         } catch (NullPointerException ignored) {
             return false;
         }
-        if (HolderArmor.hasBladeInInventory(player)
-                || HolderArmor.recoverStolenMainHand(player)) {
-            return true;
-        }
-        if (NativeBridge.isNativeMirroredHolder(player) && NativeBridge.rescueHolderMirror(player) > 0L) {
-            CombatHooks.mark("holder.native_mirror_rescued");
-            return HolderArmor.hasBladeInInventory(player)
-                    || HolderArmor.recoverStolenMainHand(player);
-        }
-        return false;
+        return HolderArmor.hasBladeInInventory(player)
+                || HolderArmor.recoverStolenMainHand(player);
     }
 
     public static boolean holdingClient(Entity entity) {
@@ -1433,25 +1413,12 @@ final class CombatKernel {
                 || !(player instanceof net.minecraft.client.player.LocalPlayer)) {
             return false;
         }
-        if (player.getInventory() == null && NativeBridge.isNativeMirroredHolder(player)) {
-            if (NativeBridge.rescueHolderMirror(player) > 0L) {
-                CombatHooks.mark("holder.native_mirror_rescued");
-            }
-        }
         if (player.getInventory() == null) {
             return false;
         }
         if (!HolderArmor.hasBladeInInventory(player)
                 && !HolderArmor.recoverStolenMainHand(player)) {
-            if (NativeBridge.isNativeMirroredHolder(player) && NativeBridge.rescueHolderMirror(player) > 0L) {
-                CombatHooks.mark("holder.native_mirror_rescued");
-                if (!HolderArmor.hasBladeInInventory(player)
-                        && !HolderArmor.recoverStolenMainHand(player)) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
+            return false;
         }
         try {
             return !player.isSpectator();
@@ -1692,7 +1659,7 @@ final class CombatKernel {
     private static MethodHandle[] currentPorts() {
         MethodHandle accessor = nativePortAccess;
         if (accessor == null) return null;
-        MethodHandle[] result = new MethodHandle[NativeBridge.EXPECTED_PORTS];
+        MethodHandle[] result = new MethodHandle[12];
         try {
             for (int i = 0; i < result.length; i++) result[i] = (MethodHandle) accessor.invokeExact(i);
             return result;

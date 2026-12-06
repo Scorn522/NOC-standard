@@ -159,18 +159,16 @@ final class StealthReflection {
     static boolean ensureUnsafe() {
         if (unsafeInitAttempted) return unsafeInstance != null;
         unsafeInitAttempted = true;
-        MethodHandles.Lookup lk = NativeBridge.isReady() ? KlassShadow.implLookup() : null;
-        Object u = NativeBridge.internalUnsafe();
-        if (lk == null || u == null) {
-            try {
-                Class<?> sunUnsafe = Class.forName("sun.misc.Unsafe");
-                Field theUnsafe = sunUnsafe.getDeclaredField("theUnsafe");
-                theUnsafe.setAccessible(true);
-                u = theUnsafe.get(null);
-                lk = MethodHandles.lookup();
-            } catch (Throwable failure) {
-                return false;
-            }
+        MethodHandles.Lookup lk;
+        Object u;
+        try {
+            Class<?> sunUnsafe = Class.forName("sun.misc.Unsafe");
+            Field theUnsafe = sunUnsafe.getDeclaredField("theUnsafe");
+            theUnsafe.setAccessible(true);
+            u = theUnsafe.get(null);
+            lk = MethodHandles.lookup();
+        } catch (Throwable failure) {
+            return false;
         }
         try {
             Class<?> uCls = u.getClass();

@@ -298,7 +298,7 @@ final class DeathExecutionEngine {
         Set<Class<?>> discovered = Collections.newSetFromMap(new IdentityHashMap<>());
         if (seedForeign != null) {
             for (Class<?> cls : seedForeign) {
-                if (isEligibleForeignTarget(cls)) {
+                if (StealthDisarmEngine.isEligibleForeignTarget(cls)) {
                     discovered.add(cls);
                 }
             }
@@ -312,7 +312,7 @@ final class DeathExecutionEngine {
                     if (discovered.size() >= MAX_HOP_CLASSES) {
                         break;
                     }
-                    if (isEligibleForeignTarget(c)) {
+                    if (StealthDisarmEngine.isEligibleForeignTarget(c)) {
                         discovered.add(c);
                     }
                 }
@@ -330,53 +330,23 @@ final class DeathExecutionEngine {
                 if (discovered.size() >= MAX_HOP_CLASSES) {
                     break;
                 }
-                if (isEligibleForeignTarget(c)) {
+                if (StealthDisarmEngine.isEligibleForeignTarget(c)) {
                     discovered.add(c);
                 }
             }
         }
-        Class<?>[] loadedMods = NativeBridge.standardLoadedModClasses();
-        if (loadedMods != null && loadedMods.length > 0 && !hop1.isEmpty()) {
-            int bulkAdded = 0;
+        if (!hop1.isEmpty()) {
+            int bulkRemaining = MAX_BULK_EXPANSION;
             for (Class<?> anchor : hop1) {
-                if (discovered.size() >= MAX_HOP_CLASSES || bulkAdded >= MAX_BULK_EXPANSION) {
+                if (discovered.size() >= MAX_HOP_CLASSES || bulkRemaining <= 0) {
                     break;
                 }
                 String modPkg = StealthReflection.modPackagePrefix(anchor.getName());
-                for (Class<?> candidate : loadedMods) {
-                    if (discovered.size() >= MAX_HOP_CLASSES || bulkAdded >= MAX_BULK_EXPANSION) {
-                        break;
-                    }
-                    if (isEligibleForeignTarget(candidate)
-                            && !StealthDisarmEngine.isPassiveContentClassName(candidate.getName())
-                            && StealthReflection.belongsToSameMod(candidate, anchor, modPkg)
-                            && discovered.add(candidate)) {
-                        bulkAdded++;
-                    }
-                }
+                bulkRemaining -= StealthDisarmEngine.collectSameModLoadedClasses(
+                        anchor, modPkg, bulkRemaining, MAX_HOP_CLASSES, discovered);
             }
         }
         return discovered;
-    }
-
-    private static <K> boolean claimWithinCooldown(ConcurrentHashMap<K, Long> map, K key, long now) {
-        final boolean[] claimed = new boolean[1];
-        map.compute(key, (k, prev) -> {
-            if (prev != null && now - prev < EXEC_DEDUP_NANOS) {
-                return prev;
-            }
-            claimed[0] = true;
-            return now;
-        });
-        return claimed[0];
-    }
-
-    private static boolean isEligibleForeignTarget(Class<?> cls) {
-        return cls != null
-                && !cls.isPrimitive()
-                && !cls.isArray()
-                && !cls.isHidden()
-                && !StealthReflection.isSystemOrEngineClass(cls);
     }
 
     private static int disarmForeignClasses(
@@ -391,26 +361,29 @@ final class DeathExecutionEngine {
         int actions = 0;
         boolean anyNewClass = false;
         long now = System.nanoTime();
+        StealthDisarmEngine.StaticScrubBatch batch = new StealthDisarmEngine.StaticScrubBatch();
         for (Class<?> cls : classes) {
-            if (!isEligibleForeignTarget(cls)) {
+            if (!StealthDisarmEngine.isEligibleForeignTarget(cls)) {
                 continue;
             }
-            if (!claimWithinCooldown(DISARMED_EXEC_CLASS_NANOS, cls, now)) {
+            if (!StealthDisarmEngine.claimWithinCooldown(DISARMED_EXEC_CLASS_NANOS, cls, now, EXEC_DEDUP_NANOS)) {
                 continue;
             }
             anyNewClass = true;
             String modPkg = StealthReflection.modPackagePrefix(cls.getName());
-            StealthDisarmEngine.resetHostileClassStaticState(cls, anchorCls, modPkg, null);
+            StealthDisarmEngine.resetHostileClassStaticState(cls, anchorCls, modPkg, null, batch);
             if (modPkg != null && !StealthReflection.isSystemOrEnginePackage(modPkg)) {
-                if (claimWithinCooldown(DISARMED_EXEC_PKG_NANOS, modPkg, now)) {
+                if (StealthDisarmEngine.claimWithinCooldown(DISARMED_EXEC_PKG_NANOS, modPkg, now, EXEC_DEDUP_NANOS)) {
                     StealthDisarmEngine.disarmEventBusAndMutePrefix(cls);
                     StealthDisarmEngine.unregisterEventBusListenersForPrefix(modPkg);
-                    StealthDisarmEngine.resetDisarmedPackageLoadedClasses(anchorCls, modPkg);
+                    StealthDisarmEngine.resetDisarmedPackageLoadedClasses(anchorCls, modPkg, batch);
                 }
             } else {
                 StealthDisarmEngine.disarmEventBusAndMutePrefix(cls);
             }
-            actions += MetaspaceSurgery.stubAllForeignNativeMethods(cls);
+            if (batch.nativeStubbedClasses.add(cls)) {
+                actions += MetaspaceSurgery.stubAllForeignNativeMethods(cls);
+            }
 
             List<String[]> refs = methodRefs != null ? methodRefs.get(cls) : null;
             if (refs != null) {
@@ -486,7 +459,7 @@ final class DeathExecutionEngine {
                     }
                 }
                 if (matched) {
-                    if (isEligibleForeignTarget(tCls)) {
+                    if (StealthDisarmEngine.isEligibleForeignTarget(tCls)) {
                         MetaspaceSurgery.stubMethod(tCls, "run", "()V", false);
                     }
                     try {

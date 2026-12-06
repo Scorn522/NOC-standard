@@ -15,16 +15,14 @@ final class CoreIntegrity {
 
         static boolean verify() {
             probeCounter = probeCounter + 1;
-            boolean asmExpected = NativeBridge.isReady() || NativeBridge.isStandardAgentReady();
-            boolean asmOk = asmExpected ? asmActive() : (asmMarker(ASM_CHALLENGE) == ASM_CHALLENGE || asmActive());
-            boolean bridgeOk = !NativeBridge.isReady()
-                    || (NativeBridge.verifyRetransformCanary() && NativeBridge.verifyJniTableGuard());
-            return asmOk && bridgeOk && probeCounter > 0;
+            boolean asmOk = NativeBridge.isStandardAgentReady()
+                    ? asmActive()
+                    : (asmMarker(ASM_CHALLENGE) == ASM_CHALLENGE || asmActive());
+            return asmOk && probeCounter > 0;
         }
 
         static String report() {
             return "asm=" + asmActive()
-                    + ",jni=" + NativeBridge.verifyJniTableGuard()
                     + ",cflh=" + NativeBridge.verifyRetransformCanary()
                     + ",probes=" + probeCounter;
         }
@@ -161,7 +159,7 @@ final class CoreIntegrity {
 
         String summary() {
             return "mode=" + mode + " ASM=" + asm + " JNI=" + nativeStatus + " ready=" + ready
-                    + " kernelReady=" + kernelReady + " ports=" + verifiedPorts + "/" + NativeBridge.EXPECTED_PORTS
+                    + " kernelReady=" + kernelReady + " ports=" + verifiedPorts + "/0"
                     + " counters=" + (counters == null ? "unavailable" : counters)
                     + " payloads=[" + payloads + "] events=[" + events + "]";
         }
@@ -197,16 +195,7 @@ final class CoreIntegrity {
     }
 
     static String subsystemSummary() {
-        return "glGate=" + (NativeBridge.isGlRenderGateArmed() ? "armed" : "idle")
-                + ":" + Long.toUnsignedString(NativeBridge.glRenderGateStats())
-                + " allocWatch=" + Long.toUnsignedString(NativeBridge.allocWatchStats())
-                + " jniGuard=" + (NativeBridge.verifyJniTableGuard() ? "ok" : (NativeBridge.isReady() ? "unarmed" : "offline"))
-                + ":" + Long.toUnsignedString(NativeBridge.jniTableGuardStats())
-                + " mirror=" + Long.toUnsignedString(NativeBridge.nativeMirrorCounts())
-                + " fieldWatch=" + Long.toUnsignedString(NativeBridge.fieldWatchStats())
-                + " guardedRegions=" + Long.toUnsignedString(NativeBridge.guardedRegionStats())
-                + " glStages=0x" + Integer.toHexString(NativeBridge.glSwapStagesMask())
-                + " patchLedger=" + MethodDefense.patchLedgerSummary()
+        return "patchLedger=" + MethodDefense.patchLedgerSummary()
                 + " topologyRebuilds=" + AuthoritativeTopology.rebuildCount()
                 + " cflhCanary=" + NativeBridge.verifyRetransformCanary()
                 + " asmSelfTest=" + SelfTestTarget.verify();
@@ -221,8 +210,7 @@ final class CoreIntegrity {
         Status asm = asmActive() ? Status.VERIFIED : packaged ? Status.FAILED : Status.NOT_APPLICABLE;
         Status bridge = nativeState.ready() && nativeState.counters() != null ? Status.VERIFIED
                 : expected ? Status.FAILED : Status.NOT_APPLICABLE;
-        String mode = standard ? "standard"
-                : (NativeBridge.isNoArgEdition() ? "noarg" : (expected ? "packaged" : "userdev"));
+        String mode = standard ? "standard" : (expected ? "packaged" : "userdev");
         return new Snapshot(mode, asm, nativeState.ready(),
                 nativeState.kernelReady(), bridge, nativeState.verifiedPorts(), nativeState.counters(), List.of(
                         FMLEnvironment.dist == Dist.CLIENT

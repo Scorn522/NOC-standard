@@ -328,60 +328,21 @@ final class StandardPureJavaTestHardening {
         check(ClientCombat.removedSetSizeForTest() == 0 && ClientCombat.removedLruSizeForTest() == 0,
                 "clearRemovedUuids must zero both REMOVED set and LRU queue together");
 
-        // 10. GL render gate and JVMTI class-tag/alloc-watch NativeBridge hooks safely handle non-ready state
-        NativeBridge.setGlRenderGateArmed(true);
-        NativeBridge.pushGlSuppressScope();
-        NativeBridge.popGlSuppressScope();
-        check(NativeBridge.glRenderGateStats() == 0L,
-                "glRenderGateStats must return 0 when NativeBridge is not initialized");
-        check(!NativeBridge.tagExecutedEntityClass(StandardPureJavaTest.class),
-                "tagExecutedEntityClass must return false when NativeBridge is not initialized");
-        check(!NativeBridge.isExecutedEntityClassTagged(StandardPureJavaTest.class),
-                "isExecutedEntityClassTagged must return false when NativeBridge is not initialized");
-        check(NativeBridge.allocWatchStats() == 0L,
-                "allocWatchStats must return 0 when NativeBridge is not initialized");
-        Object[] emptyRespawns = NativeBridge.drainCaughtRespawns(null);
-        check(emptyRespawns != null && emptyRespawns.length == 0,
-                "drainCaughtRespawns must return empty array when NativeBridge is not initialized");
-        NativeBridge.clearExecutedEntityClassTags();
-        NativeBridge.setGlRenderGateArmed(false);
-        // 11. JNI table guard, GL armed state, SelfTestTarget & subsystemSummary non-ready contracts
-        check(!NativeBridge.isGlRenderGateArmed(),
-                "isGlRenderGateArmed must return false when NativeBridge is not initialized");
-        check(!NativeBridge.verifyJniTableGuard(),
-                "verifyJniTableGuard must return false when NativeBridge is not initialized");
-        check(NativeBridge.jniTableGuardStats() == 0L,
-                "jniTableGuardStats must return 0 when NativeBridge is not initialized");
+        // 10-12. Standard non-ready NativeBridge + SelfTestTarget & subsystemSummary contracts
+        check(!NativeBridge.isReady(),
+                "NativeBridge.isReady() must remain false on Standard edition");
         check(CoreIntegrity.SelfTestTarget.verify(),
-                "SelfTestTarget.verify() must succeed in pure-Java non-ready mode");
+                "SelfTestTarget.verify() must succeed in Standard pure-Java mode");
         String selfTestReport = CoreIntegrity.SelfTestTarget.report();
         check(selfTestReport.contains("probes="),
                 "SelfTestTarget.report() must include probes count");
         String subsystems = CoreIntegrity.subsystemSummary();
-        check(subsystems.contains("glGate=") && subsystems.contains("allocWatch=")
-                        && subsystems.contains("jniGuard=") && subsystems.contains("asmSelfTest=true"),
-                "subsystemSummary must report glGate, allocWatch, jniGuard, and asmSelfTest=true");
+        check(subsystems.contains("patchLedger=") && subsystems.contains("topologyRebuilds=")
+                        && subsystems.contains("cflhCanary=") && subsystems.contains("asmSelfTest=true"),
+                "subsystemSummary must report patchLedger, topologyRebuilds, cflhCanary, and asmSelfTest=true");
         String integrityReport = CoreIntegrity.snapshot().report();
-        check(integrityReport.contains("subsystems=") && integrityReport.contains("jniGuard="),
+        check(integrityReport.contains("subsystems="),
                 "CoreIntegrity.snapshot().report() must embed subsystems telemetry");
-
-        // 12. JVMTI FieldModification watch & guarded-region / GL swap stages non-ready contracts
-        check(!NativeBridge.armFieldWatch(new Object(), null, null, 0, 0L),
-                "armFieldWatch must return false when NativeBridge is not initialized");
-        check(NativeBridge.disarmFieldWatchesForTarget(null) == 0,
-                "disarmFieldWatchesForTarget must return 0 when NativeBridge is not initialized");
-        check(NativeBridge.auditFieldWatches() == 0,
-                "auditFieldWatches must return 0 when NativeBridge is not initialized");
-        check(NativeBridge.fieldWatchStats() == 0L,
-                "fieldWatchStats must return 0 when NativeBridge is not initialized");
-        check(NativeBridge.guardedRegionStats() == 0L,
-                "guardedRegionStats must return 0 when NativeBridge is not initialized");
-        check(NativeBridge.glSwapStagesMask() == 0,
-                "glSwapStagesMask must return 0 when NativeBridge is not initialized");
-        NativeBridge.clearFieldWatches();
-        check(subsystems.contains("fieldWatch=") && subsystems.contains("guardedRegions=")
-                        && subsystems.contains("glStages=0x"),
-                "subsystemSummary must report fieldWatch, guardedRegions, and glStages");
 
         // 13. B1: PatchLedger, validateSchema, restoreAgainstBaseline INVOKESPECIAL & IsolatedStateVault
         Class<?> replayCls = Class.forName("scorn.noc.launch.LaunchPipelineReplay");
@@ -4126,5 +4087,142 @@ final class StandardPureJavaTestHardening {
             check(MetaspaceSurgery.isMethodHeadStubbed(probeCls, "work", "([I)V"),
                     "isMethodHeadStubbed must return true after stubbing");
         }
+
+        // Round 22: StaticScrubBatch deduplication without skipping distinct classes,
+        // standardLoadedModClasses 500ms TTL cache keyed on bridge instance, and collectSameModLoadedClasses
+        String sharedBoxInternal = "com/example/batch/SharedBox";
+        ClassWriter boxCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        boxCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, sharedBoxInternal, null, "java/lang/Object", null);
+        boxCw.visitField(Opcodes.ACC_PUBLIC, "flag", "Z", null, null).visitEnd();
+        MethodVisitor boxCtor = boxCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        boxCtor.visitCode();
+        boxCtor.visitVarInsn(Opcodes.ALOAD, 0);
+        boxCtor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        boxCtor.visitVarInsn(Opcodes.ALOAD, 0);
+        boxCtor.visitInsn(Opcodes.ICONST_1);
+        boxCtor.visitFieldInsn(Opcodes.PUTFIELD, sharedBoxInternal, "flag", "Z");
+        boxCtor.visitInsn(Opcodes.RETURN);
+        boxCtor.visitMaxs(0, 0);
+        boxCtor.visitEnd();
+        boxCw.visitEnd();
+        Class<?> sharedBoxCls = defineBytes("com.example.batch.SharedBox", boxCw.toByteArray());
+        Object sharedBox = sharedBoxCls.getConstructor().newInstance();
+
+        Class<?> hostACls = defineBytes("com.example.batch.HostA",
+                buildSimpleStaticHolder("com/example/batch/HostA"));
+        Class<?> hostBCls = defineBytes("com.example.batch.HostB",
+                buildSimpleStaticHolder("com/example/batch/HostB"));
+        hostACls.getField("shared").set(null, sharedBox);
+        hostBCls.getField("shared").set(null, sharedBox);
+
+        var scrubBatch = new StealthDisarmEngine.StaticScrubBatch();
+        StealthDisarmEngine.resetHostileClassStaticState(
+                hostACls, null, "com.example.batch.", null, scrubBatch);
+        check(!hostACls.getField("dirty").getBoolean(null),
+                "first host class dirty flag must be cleared");
+        check(!sharedBoxCls.getField("flag").getBoolean(sharedBox),
+                "shared container boolean flag must be cleared on first visit");
+        check(scrubBatch.visitedContainers.contains(sharedBox) && scrubBatch.resetClasses.contains(hostACls),
+                "StaticScrubBatch must record visited container and reset class");
+
+        hostACls.getField("dirty").setBoolean(null, true);
+        StealthDisarmEngine.resetHostileClassStaticState(
+                hostACls, null, "com.example.batch.", null, scrubBatch);
+        check(hostACls.getField("dirty").getBoolean(null),
+                "duplicate hostA scrub within same StaticScrubBatch must short-circuit");
+
+        StealthDisarmEngine.resetHostileClassStaticState(
+                hostBCls, null, "com.example.batch.", null, scrubBatch);
+        check(!hostBCls.getField("dirty").getBoolean(null),
+                "distinct hostB in same StaticScrubBatch must still be cleared despite shared visited container");
+
+        Class<?> passiveAnchorCls = defineBytes("com.example.passive.AnchorMod",
+                buildSimpleStaticHolder("com/example/passive/AnchorMod"));
+        Class<?> brickRecipeCls = defineBytes("com.example.passive.recipe.BrickRecipe",
+                buildSimpleStaticHolder("com/example/passive/recipe/BrickRecipe"));
+        Class<?> shieldGuardCls = defineBytes("com.example.passive.guard.ShieldGuard",
+                buildSimpleStaticHolder("com/example/passive/guard/ShieldGuard"));
+
+        String bridgePropKey = "scorn.noc.standard.rtBridge";
+        Object prevBridgeProp = System.getProperties().remove(bridgePropKey);
+        var rtOpsField = NativeBridge.class.getDeclaredField("standardRuntimeOps");
+        var cacheOpsField = NativeBridge.class.getDeclaredField("cachedLoadedModClassesOps");
+        var cacheArrField = NativeBridge.class.getDeclaredField("cachedLoadedModClasses");
+        var cacheTimeField = NativeBridge.class.getDeclaredField("cachedLoadedModClassesNanos");
+        rtOpsField.setAccessible(true);
+        cacheOpsField.setAccessible(true);
+        cacheArrField.setAccessible(true);
+        cacheTimeField.setAccessible(true);
+        Object prevRtOps = rtOpsField.get(null);
+        rtOpsField.set(null, null);
+        cacheOpsField.set(null, null);
+        cacheArrField.set(null, null);
+        cacheTimeField.setLong(null, 0L);
+        try {
+            java.util.concurrent.atomic.AtomicInteger op3CallsA = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicInteger op3CallsB = new java.util.concurrent.atomic.AtomicInteger();
+            Class<?>[] snapA = new Class<?>[]{passiveAnchorCls, brickRecipeCls, shieldGuardCls};
+            Class<?>[] snapB = new Class<?>[]{hostBCls};
+            java.util.function.Function<Object[], Integer> bridgeA = args -> {
+                if ((Integer) args[0] == 3) {
+                    op3CallsA.incrementAndGet();
+                    args[1] = snapA;
+                    return snapA.length;
+                }
+                return 0;
+            };
+            java.util.function.Function<Object[], Integer> bridgeB = args -> {
+                if ((Integer) args[0] == 3) {
+                    op3CallsB.incrementAndGet();
+                    args[1] = snapB;
+                    return snapB.length;
+                }
+                return 0;
+            };
+            if (NativeBridge.isStandardEdition()) {
+                System.getProperties().put(bridgePropKey, bridgeA);
+                Class<?>[] got1 = NativeBridge.standardLoadedModClasses();
+                Class<?>[] got2 = NativeBridge.standardLoadedModClasses();
+                check(got1 == snapA && got2 == snapA && op3CallsA.get() == 1,
+                        "standardLoadedModClasses must cache within 500ms TTL for same runtimeOps");
+
+                java.util.Set<Class<?>> sameMod = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+                int added = StealthDisarmEngine.collectSameModLoadedClasses(
+                        passiveAnchorCls, "com.example.passive.", 10, 10, sameMod);
+                check(added >= 2 && sameMod.contains(shieldGuardCls) && !sameMod.contains(brickRecipeCls),
+                        "collectSameModLoadedClasses must keep guard classes and filter passive recipe classes");
+
+                rtOpsField.set(null, bridgeB);
+                Class<?>[] got3 = NativeBridge.standardLoadedModClasses();
+                check(got3 == snapB && op3CallsB.get() == 1,
+                        "standardLoadedModClasses must bypass stale cache when runtimeOps reference changes");
+            }
+        } finally {
+            rtOpsField.set(null, prevRtOps);
+            cacheOpsField.set(null, null);
+            cacheArrField.set(null, null);
+            cacheTimeField.setLong(null, 0L);
+            if (prevBridgeProp != null) {
+                System.getProperties().put(bridgePropKey, prevBridgeProp);
+            } else {
+                System.getProperties().remove(bridgePropKey);
+            }
+        }
+    }
+
+    private static byte[] buildSimpleStaticHolder(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "dirty", "Z", null, 1).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "shared", "Ljava/lang/Object;", null, null).visitEnd();
+        MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        ctor.visitCode();
+        ctor.visitVarInsn(Opcodes.ALOAD, 0);
+        ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        ctor.visitInsn(Opcodes.RETURN);
+        ctor.visitMaxs(0, 0);
+        ctor.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
     }
 }
