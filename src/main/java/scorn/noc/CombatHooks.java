@@ -3025,6 +3025,17 @@ public final class CombatHooks {
         return net.minecraft.network.chat.Component.empty();
     }
 
+    public static boolean isMixinSourceDisarmed(String mixinClassName) {
+        if (mixinClassName == null || !StealthDisarmEngine.hasDisarmedPrefixes()) {
+            return false;
+        }
+        if (StealthDisarmEngine.isDisarmedClass(mixinClassName)) {
+            mark("stealth.disarmed_mixin_skipped");
+            return true;
+        }
+        return false;
+    }
+
     public static void sanitizeTooltipElements(java.util.List<?> elements) {
         if (elements == null || elements.isEmpty()) {
             return;
