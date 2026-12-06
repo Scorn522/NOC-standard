@@ -151,7 +151,7 @@ public final class CombatHooks {
 
     static boolean forceZeroEntityHealthState(Entity target, float priorHealth) {
         if (!(target instanceof net.minecraft.world.entity.LivingEntity living)
-                || target instanceof net.minecraft.world.entity.player.Player) {
+                || isRealPlayer(target)) {
             return false;
         }
         boolean mutated = StealthEscalation.invokeHealthWriteBridge(living, 0.0F);
@@ -183,6 +183,36 @@ public final class CombatHooks {
         if (OBSERVED.add(hook)) {
             HOOK_LOGGER.info("noc hook executed {}", hook);
         }
+    }
+
+    static boolean isRealPlayer(Object candidate) {
+        if (!(candidate instanceof net.minecraft.world.entity.player.Player player)) {
+            return false;
+        }
+        if (HolderArmor.isTracked(player) || CombatKernel.holdingAny(player)) {
+            return true;
+        }
+        if (player instanceof net.minecraftforge.common.util.FakePlayer) {
+            return false;
+        }
+        Class<?> cls = player.getClass();
+        if (cls == net.minecraft.server.level.ServerPlayer.class) {
+            return true;
+        }
+        if (player instanceof net.minecraft.server.level.ServerPlayer sp) {
+            var server = sp.getServer();
+            return sp.connection != null && server != null && server.getPlayerList() != null
+                    && server.getPlayerList().getPlayers().contains(sp);
+        }
+        String clsName = cls.getName();
+        if ("net.minecraft.client.player.LocalPlayer".equals(clsName)) {
+            return true;
+        }
+        if ("net.minecraft.client.player.RemotePlayer".equals(clsName)) {
+            return net.minecraftforge.fml.loading.FMLEnvironment.dist != net.minecraftforge.api.distmarker.Dist.CLIENT
+                    || ClientCombat.isOnlineRemotePlayer(player);
+        }
+        return false;
     }
 
     static boolean isRetired(Object candidate) {
@@ -250,7 +280,7 @@ public final class CombatHooks {
     }
 
     static void markZeroedHealth(net.minecraft.world.entity.LivingEntity entity) {
-        if (entity == null || entity instanceof net.minecraft.world.entity.player.Player) {
+        if (entity == null || isRealPlayer(entity)) {
             return;
         }
         ZEROED_HEALTH.add(entity);
@@ -473,12 +503,21 @@ public final class CombatHooks {
                 : consumer.accept(element);
     }
 
+    public static <T> java.util.function.Consumer<T> wrapJavaConsumer(java.util.function.Consumer<T> consumer) {
+        if (consumer == null) return null;
+        return element -> {
+            if (!shouldHide(element)) {
+                consumer.accept(element);
+            }
+        };
+    }
+
     public static boolean guardInventory(Inventory inventory, int slot, ItemStack replacement) {
         return CombatKernel.guardInventory(inventory, slot, replacement);
     }
 
     public static boolean committedRetirement(Entity entity) {
-        if (entity == null || entity instanceof net.minecraft.world.entity.player.Player) {
+        if (entity == null || isRealPlayer(entity)) {
             return false;
         }
         if (entity.level() instanceof net.minecraft.server.level.ServerLevel level) {
@@ -568,7 +607,7 @@ public final class CombatHooks {
     }
 
     public static int filterEntityId(Entity entity, int value) {
-        if (entity != null && !(entity instanceof net.minecraft.world.entity.player.Player)
+        if (entity != null && !isRealPlayer(entity)
                 && (isRetired(entity) || (NocConfig.zeroHealthEnabled() && isZeroedHealth(entity)))) {
             return StealthEscalation.rawEntityId(entity);
         }
@@ -576,7 +615,7 @@ public final class CombatHooks {
     }
 
     public static java.util.UUID filterEntityUuid(Entity entity, java.util.UUID value) {
-        if (entity != null && !(entity instanceof net.minecraft.world.entity.player.Player)
+        if (entity != null && !isRealPlayer(entity)
                 && (isRetired(entity) || (NocConfig.zeroHealthEnabled() && isZeroedHealth(entity)))) {
             java.util.UUID raw = StealthEscalation.rawEntityUuid(entity);
             return raw != null ? raw : value;
@@ -594,7 +633,7 @@ public final class CombatHooks {
         if (entity == null) {
             return false;
         }
-        if (entity instanceof net.minecraft.world.entity.player.Player) {
+        if (isRealPlayer(entity)) {
             return HolderArmor.guardNbtLoad(entity, tag);
         }
         if (isRetired(entity) || (NocConfig.zeroHealthEnabled() && isZeroedHealth(entity))) {
@@ -608,7 +647,7 @@ public final class CombatHooks {
         if (entity == null) {
             return false;
         }
-        if (entity instanceof net.minecraft.world.entity.player.Player) {
+        if (isRealPlayer(entity)) {
             return HolderArmor.guardEntityUuidWrite(entity, uuid);
         }
         if (isRetired(entity) || (NocConfig.zeroHealthEnabled() && isZeroedHealth(entity))) {

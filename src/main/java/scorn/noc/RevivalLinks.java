@@ -12,7 +12,7 @@ public final class RevivalLinks {
 
     // Call from a copy or conversion path with the two actual objects before publishing the replacement.
     public static boolean retireReplacement(Entity replacement, Entity original) {
-        if (replacement == original || replacement instanceof Player || original instanceof Player
+        if (replacement == original || CombatHooks.isRealPlayer(replacement) || CombatHooks.isRealPlayer(original)
                 || !(original.level() instanceof ServerLevel oldLevel)
                 || !(replacement.level() instanceof ServerLevel newLevel)
                 || oldLevel.getServer() != newLevel.getServer() || !oldLevel.getServer().isSameThread()

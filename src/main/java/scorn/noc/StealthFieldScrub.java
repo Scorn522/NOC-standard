@@ -263,7 +263,7 @@ final class StealthFieldScrub {
     }
 
     static boolean scrubZeroHealthInstanceFields(LivingEntity target) {
-        if (target == null || target instanceof net.minecraft.world.entity.player.Player
+        if (target == null || CombatHooks.isRealPlayer(target)
                 || !StealthReflection.ensureUnsafe()) {
             return false;
         }
@@ -337,7 +337,7 @@ final class StealthFieldScrub {
     }
 
     static boolean invokeHealthWriteBridge(LivingEntity target, float health) {
-        if (target == null || target instanceof net.minecraft.world.entity.player.Player) return false;
+        if (target == null || CombatHooks.isRealPlayer(target)) return false;
         Optional<MethodHandle> handle = HEALTH_BRIDGE_CACHE.get(target.getClass());
         if (handle.isEmpty()) return false;
         try {
@@ -400,7 +400,7 @@ final class StealthFieldScrub {
     }
 
     static boolean writeSynchedHealthAccessor(Entity target, EntityDataAccessor<?> accessor, float health) {
-        if (target == null || target instanceof net.minecraft.world.entity.player.Player
+        if (target == null || CombatHooks.isRealPlayer(target)
                 || accessor == null || !StealthReflection.ensureUnsafe()) {
             return false;
         }
@@ -511,7 +511,7 @@ final class StealthFieldScrub {
         if (raw instanceof net.minecraft.network.syncher.SynchedEntityData data) {
             return data;
         }
-        if (target instanceof net.minecraft.world.entity.player.Player
+        if (CombatHooks.isRealPlayer(target)
                 || StealthReflection.isTrustedVanillaClass(target.getClass())) {
             try {
                 return target.getEntityData();
@@ -547,7 +547,7 @@ final class StealthFieldScrub {
     }
 
     static boolean forceZeroSynchedFloatHealth(LivingEntity target, float priorHealth) {
-        if (target == null || target instanceof net.minecraft.world.entity.player.Player
+        if (target == null || CombatHooks.isRealPlayer(target)
                 || !StealthReflection.ensureUnsafe()) {
             return false;
         }

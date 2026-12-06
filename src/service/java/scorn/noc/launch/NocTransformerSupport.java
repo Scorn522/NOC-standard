@@ -477,6 +477,14 @@ final class NocTransformerSupport implements Opcodes {
         method.instructions.insert(head);
     }
 
+    static void wrapJavaConsumerParam(MethodNode method, int slot) {
+        String desc = "(Ljava/util/function/Consumer;)Ljava/util/function/Consumer;";
+        if (startsWithCall(method, HOOKS, "wrapJavaConsumer", desc)) return;
+        InsnList head = new InsnList();
+        append(head, new VarInsnNode(ALOAD, slot), invoke(HOOKS, "wrapJavaConsumer", desc), new VarInsnNode(ASTORE, slot));
+        method.instructions.insert(head);
+    }
+
     static void appendCallBeforeReturns(MethodNode method, String owner, String name, String desc) {
         if (method == null) return;
         for (AbstractInsnNode insn : method.instructions) {

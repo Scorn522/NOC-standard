@@ -639,6 +639,12 @@ final class NocTransformerEntityWeaves implements Opcodes {
         MethodNode byAabb = NocTransformerSupport.optionalMethod(node, "get", "m_142137_",
                 "(Lnet/minecraft/world/level/entity/EntityTypeTest;Lnet/minecraft/world/phys/AABB;" + consumer + ")V");
         if (byAabb != null) { NocTransformerSupport.wrapConsumerParam(byAabb, 3); changed = true; }
+        MethodNode byAabbConsumer = NocTransformerSupport.optionalMethod(node, "get", "m_142232_",
+                "(Lnet/minecraft/world/phys/AABB;Ljava/util/function/Consumer;)V");
+        if (byAabbConsumer != null) {
+            NocTransformerSupport.wrapJavaConsumerParam(byAabbConsumer, 2);
+            changed = true;
+        }
         return changed;
     }
 

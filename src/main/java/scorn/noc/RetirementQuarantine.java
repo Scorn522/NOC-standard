@@ -21,7 +21,7 @@ final class RetirementQuarantine {
         boolean active;
     }
     static void observe(ServerLevel level, Entity entity, boolean residual) {
-        if (!residual || !level.getServer().isSameThread() || entity instanceof Player
+        if (!residual || !level.getServer().isSameThread() || CombatHooks.isRealPlayer(entity)
                 || (entity.level() != level && entity.level() != null)
                 || !CombatHooks.committedRetirement(entity)) return;
         var entries = LEVELS.computeIfAbsent(level, ignored -> new HashMap<>());
@@ -43,7 +43,7 @@ final class RetirementQuarantine {
         }
     }
     static boolean isolated(Entity entity) {
-        if (entity == null || entity instanceof Player) return false;
+        if (entity == null || CombatHooks.isRealPlayer(entity)) return false;
         if (entity.level() instanceof ServerLevel level) {
             if (!level.getServer().isSameThread()) return false;
             var entries = LEVELS.get(level);

@@ -105,7 +105,7 @@ final class HoneypotDecoy {
     }
 
     private static boolean isEligibleHostileTarget(Object obj, Class<?> targetEntityCls) {
-        if (obj == null || obj instanceof Player) {
+        if (obj == null || CombatHooks.isRealPlayer(obj)) {
             return false;
         }
         if (obj instanceof Entity && !StealthReflection.isTrustedVanillaClass(obj.getClass())) {

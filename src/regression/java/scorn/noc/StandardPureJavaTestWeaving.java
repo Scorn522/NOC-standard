@@ -154,6 +154,49 @@ final class StandardPureJavaTestWeaving {
             }
             hasLockedField.setBoolean(null, prevHasLocked);
         }
+
+        // Verify LevelEntityGetterAdapter.get(AABB, Consumer) weaving + wrapJavaConsumer + isRealPlayer basics
+        assertWoven("net/minecraft/world/level/entity/LevelEntityGetterAdapter",
+                "get", "(Lnet/minecraft/world/phys/AABB;Ljava/util/function/Consumer;)V",
+                "scorn/noc/CombatHooks.wrapJavaConsumer(Ljava/util/function/Consumer;)Ljava/util/function/Consumer;");
+        check(!CombatHooks.isRealPlayer(null), "null must not be treated as real player");
+        check(!CombatHooks.isRealPlayer("not-a-player"), "non-Player object must not be treated as real player");
+        check(CombatHooks.wrapJavaConsumer(null) == null, "wrapJavaConsumer(null) must return null");
+
+        List<Object> consumerSeen = new java.util.ArrayList<>();
+        java.util.function.Consumer<Object> wrappedConsumer = CombatHooks.wrapJavaConsumer(consumerSeen::add);
+        wrappedConsumer.accept("ok-element");
+        check(consumerSeen.size() == 1 && "ok-element".equals(consumerSeen.get(0)),
+                "wrapJavaConsumer must forward non-hidden elements");
+
+        // Verify LevelWriteGuards recovers corrupted sectionStorage (e.g. LinkedHashMap) via anchored storage
+        var uFieldTest = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+        uFieldTest.setAccessible(true);
+        sun.misc.Unsafe uTest = (sun.misc.Unsafe) uFieldTest.get(null);
+        Object mockMgr = uTest.allocateInstance(net.minecraft.world.level.entity.PersistentEntitySectionManager.class);
+        var realLookup = new net.minecraft.world.level.entity.EntityLookup<>();
+        var realSections = (net.minecraft.world.level.entity.EntitySectionStorage<?>)
+                uTest.allocateInstance(net.minecraft.world.level.entity.EntitySectionStorage.class);
+        @SuppressWarnings("unchecked")
+        var realGetter = new net.minecraft.world.level.entity.LevelEntityGetterAdapter<>(
+                (net.minecraft.world.level.entity.EntityLookup) realLookup,
+                (net.minecraft.world.level.entity.EntitySectionStorage) realSections);
+        check(StealthEscalation.writeField(mockMgr, "f_157494_", "visibleEntityStorage", realLookup),
+                "seed mockMgr.visibleEntityStorage");
+        check(StealthEscalation.writeField(mockMgr, "f_157495_", "sectionStorage", realSections),
+                "seed mockMgr.sectionStorage");
+        check(StealthEscalation.writeField(mockMgr, "f_157496_", "entityGetter", realGetter),
+                "seed mockMgr.entityGetter");
+        LevelWriteGuards.verifyAndRepairEntityManager(mockMgr);
+        StealthEscalation.writeField(mockMgr, "f_157495_", "sectionStorage", new java.util.LinkedHashMap<>());
+        StealthEscalation.writeField(realGetter, "f_156941_", "sectionStorage", new java.util.LinkedHashMap<>());
+        LevelWriteGuards.verifyAndRepairEntityManager(mockMgr);
+        check(StealthEscalation.readField(mockMgr, "f_157495_", "sectionStorage") == realSections,
+                "verifyAndRepairEntityManager must restore corrupted mgr.sectionStorage");
+        check(StealthEscalation.readField(realGetter, "f_156941_", "sectionStorage") == realSections,
+                "verifyAndRepairEntityManager must restore corrupted entityGetter.sectionStorage");
+        check(CombatHooks.observed("level.storage_type_repaired"),
+                "missing mark level.storage_type_repaired after restoring sectionStorage type");
     }
 
 

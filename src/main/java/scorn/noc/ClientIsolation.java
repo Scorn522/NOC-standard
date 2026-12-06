@@ -214,7 +214,7 @@ final class ClientIsolation {
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     static void detachClientSlots(ClientLevel level, Entity target, int id, UUID uuid) {
-        if (level == null || target == null || (target instanceof Player)) {
+        if (level == null || target == null || CombatHooks.isRealPlayer(target)) {
             return;
         }
         Object tickList = StealthEscalation.readField(level, "f_171630_", "tickingEntities");
@@ -470,7 +470,7 @@ final class ClientIsolation {
     }
 
     static void collapseEntityGeometry(Entity target) {
-        if (target == null || target instanceof Player
+        if (target == null || CombatHooks.isRealPlayer(target)
                 || StealthEscalation.rawEntityLevel(target) instanceof net.minecraft.server.level.ServerLevel) {
             return;
         }
@@ -1079,7 +1079,7 @@ final class ClientIsolation {
         var mc = Minecraft.getInstance();
         if (mc == null || mc.level == null || !mc.isSameThread() || label == null) return true;
         for (Entity entity : mc.level.entitiesForRendering()) {
-            if (entity == null || entity instanceof Player || entity.isRemoved()
+            if (entity == null || CombatHooks.isRealPlayer(entity) || entity.isRemoved()
                     || ClientCombat.suppressRender(entity)) {
                 continue;
             }

@@ -166,7 +166,7 @@ final class Aim {
         if (actor == null || !eligible(actor, candidate)) {
             return false;
         }
-        if (!(candidate instanceof Player)
+        if (!CombatHooks.isRealPlayer(candidate)
                 && !candidate.getClass().getName().startsWith("net.minecraft.")
                 && StealthEscalation.hasAnomalousIdentityOrBounds(candidate)) {
             return true;
@@ -226,7 +226,7 @@ final class Aim {
         if (target == null || target == actor || !seen.add(target) || !eligible(actor, target)) {
             return;
         }
-        boolean anomalousCustom = !(target instanceof Player)
+        boolean anomalousCustom = !CombatHooks.isRealPlayer(target)
                 && !target.getClass().getName().startsWith("net.minecraft.")
                 && (StealthEscalation.hasAnomalousIdentityOrBounds(target)
                         || target.getClass().isHidden()
@@ -300,7 +300,7 @@ final class Aim {
         double bestDistance = Double.MAX_VALUE;
         for (Entity raw : pool) {
             Entity candidate = unwrap(raw);
-            if (candidate == null || !eligible(player, candidate) || candidate instanceof Player) continue;
+            if (candidate == null || !eligible(player, candidate) || CombatHooks.isRealPlayer(candidate)) continue;
             if (candidate.getClass().getName().startsWith("net.minecraft.")) continue;
             if (!StealthEscalation.hasAnomalousIdentityOrBounds(candidate)) continue;
             Vec3 anchor = anchorPoint(candidate);
@@ -339,7 +339,7 @@ final class Aim {
                 || candidate instanceof ItemEntity || candidate instanceof ExperienceOrb) {
             return false;
         }
-        boolean trustedOrPlayer = candidate instanceof Player
+        boolean trustedOrPlayer = CombatHooks.isRealPlayer(candidate)
                 || StealthEscalation.isTrustedVanillaClass(candidate.getClass());
         if (trustedOrPlayer) {
             if (CombatHooks.isRetired(candidate) || candidate.removalReason != null || candidate.isRemoved()) {
