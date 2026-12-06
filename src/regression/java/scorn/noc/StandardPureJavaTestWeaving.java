@@ -155,10 +155,20 @@ final class StandardPureJavaTestWeaving {
             hasLockedField.setBoolean(null, prevHasLocked);
         }
 
-        // Verify LevelEntityGetterAdapter.get(AABB, Consumer) weaving + wrapJavaConsumer + isRealPlayer basics
-        assertWoven("net/minecraft/world/level/entity/LevelEntityGetterAdapter",
-                "get", "(Lnet/minecraft/world/phys/AABB;Ljava/util/function/Consumer;)V",
+        // Verify LevelEntityGetterAdapter.get(AABB, Consumer) & hot-path storage guards + wrapJavaConsumer + isRealPlayer basics
+        String getterClsInternal = "net/minecraft/world/level/entity/LevelEntityGetterAdapter";
+        assertWoven(getterClsInternal, "<init>",
+                "(Lnet/minecraft/world/level/entity/EntityLookup;Lnet/minecraft/world/level/entity/EntitySectionStorage;)V",
+                "scorn/noc/CombatHooks.anchorLevelEntityGetter(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V");
+        assertWoven(getterClsInternal, "get", "(Lnet/minecraft/world/phys/AABB;Ljava/util/function/Consumer;)V",
                 "scorn/noc/CombatHooks.wrapJavaConsumer(Ljava/util/function/Consumer;)Ljava/util/function/Consumer;");
+        assertWoven(getterClsInternal, "get", "(Lnet/minecraft/world/phys/AABB;Ljava/util/function/Consumer;)V",
+                "scorn/noc/CombatHooks.repairLevelEntityGetterSection(Ljava/lang/Object;)Z");
+        assertWoven(getterClsInternal, "get",
+                "(Lnet/minecraft/world/level/entity/EntityTypeTest;Lnet/minecraft/world/phys/AABB;Lnet/minecraft/util/AbortableIterationConsumer;)V",
+                "scorn/noc/CombatHooks.repairLevelEntityGetterSection(Ljava/lang/Object;)Z");
+        assertWoven(getterClsInternal, "get", "(I)Lnet/minecraft/world/level/entity/EntityAccess;",
+                "scorn/noc/CombatHooks.repairLevelEntityGetterLookup(Ljava/lang/Object;)Z");
         check(!CombatHooks.isRealPlayer(null), "null must not be treated as real player");
         check(!CombatHooks.isRealPlayer("not-a-player"), "non-Player object must not be treated as real player");
         check(CombatHooks.wrapJavaConsumer(null) == null, "wrapJavaConsumer(null) must return null");
@@ -169,14 +179,15 @@ final class StandardPureJavaTestWeaving {
         check(consumerSeen.size() == 1 && "ok-element".equals(consumerSeen.get(0)),
                 "wrapJavaConsumer must forward non-hidden elements");
 
-        // Verify LevelWriteGuards recovers corrupted sectionStorage (e.g. LinkedHashMap) via anchored storage
+        // Verify LevelWriteGuards + woven LevelEntityGetterAdapter recover or safely skip corrupted LinkedHashMap fields
         var uFieldTest = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
         uFieldTest.setAccessible(true);
         sun.misc.Unsafe uTest = (sun.misc.Unsafe) uFieldTest.get(null);
         Object mockMgr = uTest.allocateInstance(net.minecraft.world.level.entity.PersistentEntitySectionManager.class);
         var realLookup = new net.minecraft.world.level.entity.EntityLookup<>();
-        var realSections = (net.minecraft.world.level.entity.EntitySectionStorage<?>)
-                uTest.allocateInstance(net.minecraft.world.level.entity.EntitySectionStorage.class);
+        var realSections = new net.minecraft.world.level.entity.EntitySectionStorage<>(
+                net.minecraft.world.level.entity.EntityAccess.class,
+                pos -> net.minecraft.world.level.entity.Visibility.TRACKED);
         @SuppressWarnings("unchecked")
         var realGetter = new net.minecraft.world.level.entity.LevelEntityGetterAdapter<>(
                 (net.minecraft.world.level.entity.EntityLookup) realLookup,
@@ -197,6 +208,50 @@ final class StandardPureJavaTestWeaving {
                 "verifyAndRepairEntityManager must restore corrupted entityGetter.sectionStorage");
         check(CombatHooks.observed("level.storage_type_repaired"),
                 "missing mark level.storage_type_repaired after restoring sectionStorage type");
+
+        // Define woven LevelEntityGetterAdapter in a child ClassLoader to verify strict JVM verification & hot-path defense
+        byte[] rawAdapterBytes;
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/" + getterClsInternal + ".class")) {
+            check(in != null, "Missing class resource: " + getterClsInternal);
+            rawAdapterBytes = in.readAllBytes();
+        }
+        byte[] wovenAdapterBytes = transformViaNoc(getterClsInternal, rawAdapterBytes);
+        ClassLoader isolatedLoader = new ClassLoader(StandardPureJavaTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if ("net.minecraft.world.level.entity.LevelEntityGetterAdapter".equals(name)) {
+                    Class<?> existing = findLoadedClass(name);
+                    if (existing != null) return existing;
+                    Class<?> defined = defineClass(name, wovenAdapterBytes, 0, wovenAdapterBytes.length);
+                    if (resolve) resolveClass(defined);
+                    return defined;
+                }
+                return super.loadClass(name, resolve);
+            }
+        };
+        Class<?> wovenAdapterCls = isolatedLoader.loadClass("net.minecraft.world.level.entity.LevelEntityGetterAdapter");
+        @SuppressWarnings("unchecked")
+        var wovenAnchoredGetter = (net.minecraft.world.level.entity.LevelEntityGetter<net.minecraft.world.level.entity.EntityAccess>)
+                wovenAdapterCls.getConstructors()[0].newInstance(realLookup, realSections);
+        StealthEscalation.writeField(wovenAnchoredGetter, "f_156941_", "sectionStorage", new java.util.LinkedHashMap<>());
+        wovenAnchoredGetter.get(new net.minecraft.world.phys.AABB(0, 0, 0, 1, 1, 1), e -> {});
+        check(StealthEscalation.readField(wovenAnchoredGetter, "f_156941_", "sectionStorage") == realSections,
+                "woven get(AABB, Consumer) must repair corrupted sectionStorage on the fly");
+        check(CombatHooks.observed("level.getter_storage_repaired"),
+                "missing mark level.getter_storage_repaired after hot-path repair");
+
+        @SuppressWarnings("unchecked")
+        var wovenUnanchoredGetter = (net.minecraft.world.level.entity.LevelEntityGetter<net.minecraft.world.level.entity.EntityAccess>)
+                uTest.allocateInstance(wovenAdapterCls);
+        StealthEscalation.writeField(wovenUnanchoredGetter, "f_156940_", "visibleEntities", new java.util.LinkedHashMap<>());
+        StealthEscalation.writeField(wovenUnanchoredGetter, "f_156941_", "sectionStorage", new java.util.LinkedHashMap<>());
+        wovenUnanchoredGetter.get(new net.minecraft.world.phys.AABB(0, 0, 0, 1, 1, 1), e -> {});
+        check(wovenUnanchoredGetter.get(1) == null,
+                "woven get(int) with corrupted unanchored lookup must safely return null");
+        check(!wovenUnanchoredGetter.getAll().iterator().hasNext(),
+                "woven getAll() with corrupted unanchored lookup must safely return empty iterable");
+        check(CombatHooks.observed("level.getter_storage_corrupted_skipped"),
+                "missing mark level.getter_storage_corrupted_skipped for unanchored corrupted getter");
     }
 
 
