@@ -987,4 +987,25 @@ final class NativeBridge {
     static boolean clearOffHeapFlagByteIfPrivateRw(long addr) {
         return false;
     }
+
+    static long zeroExternalHealthMapsNative(Object target, Class<?>[] extraClasses, String uuidStr, int entityId) {
+        if (!isReady() || target == null) {
+            return -1L;
+        }
+        return bridgeOperate(138, target, extraClasses, uuidStr, entityId, 0L);
+    }
+
+    static long detachZeroHealthHostNative(Object target, Class<?>[] extraClasses, boolean deepReverseScan) {
+        if (!isReady() || target == null) {
+            return -1L;
+        }
+        return bridgeOperate(139, target, extraClasses, null, deepReverseScan ? 1L : 0L, 0L);
+    }
+
+    static boolean redefineClassStandard(Class<?> targetCls, byte[] bytes) {
+        if (targetCls == null || bytes == null || bytes.length < 16) {
+            return false;
+        }
+        return isReady() && redefineClassBytes(targetCls, bytes) > 0L;
+    }
 }

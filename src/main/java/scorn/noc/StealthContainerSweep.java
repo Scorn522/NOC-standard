@@ -15,6 +15,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TimerTask;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
@@ -23,6 +24,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerBossEvent;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.level.Level;
 
 /** Deep static container, renderer cache, wrapper closure, ThreadLocal, and ghost-entity sweepers. */
@@ -749,13 +751,24 @@ final class StealthContainerSweep {
 
     /** Neutralizes non-Entity controller proxies attached to custom entities (e.g. off-world tick/render drivers). */
     static void disarmAttachedControllers(Entity target, boolean hasNativeBridge) {
-        if (target == null || !StealthReflection.ensureUnsafe()) return;
+        disarmAttachedControllersInternal(target, hasNativeBridge, null, false, true);
+    }
+
+    static int disarmAttachedControllersForZeroHealth(Entity target, boolean hasNativeBridge,
+            Set<Class<?>> extraClasses, boolean deepReverseScan) {
+        return disarmAttachedControllersInternal(target, hasNativeBridge, extraClasses, deepReverseScan, false);
+    }
+
+    private static int disarmAttachedControllersInternal(Entity target, boolean hasNativeBridge,
+            Set<Class<?>> extraClasses, boolean deepReverseScan, boolean runThreadLocalPurge) {
+        if (target == null || !StealthReflection.ensureUnsafe()) return 0;
         String targetPkg = StealthReflection.modPackagePrefix(target.getClass().getName());
-        if (targetPkg == null) return;
+        if (targetPkg == null) return 0;
+        int detached = 0;
         for (Class<?> cur = target.getClass();
              cur != null && cur != Object.class && !StealthReflection.isSystemOrEnginePackage(cur.getName());
              cur = cur.getSuperclass()) {
-            for (Field f : cur.getDeclaredFields()) {
+            for (Field f : StealthReflection.declaredFieldsRaw(cur)) {
                 if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive() || f.getType().isArray()) {
                     continue;
                 }
@@ -764,105 +777,507 @@ final class StealthContainerSweep {
                 }
                 long off = StealthReflection.objectFieldOffset(f);
                 if (off <= 0L) continue;
-                Object candidate;
-                try {
-                    candidate = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, target, off);
-                } catch (Throwable ignored) {
-                    continue;
-                }
-                if (candidate == null || candidate == target) continue;
-                Class<?> ctrlCls = candidate.getClass();
-                String ctrlName = ctrlCls.getName();
-                if (StealthReflection.isSystemOrEnginePackage(ctrlName) || ctrlCls.isEnum() || ctrlCls.isArray()
-                        || candidate instanceof Collection<?> || candidate instanceof Map<?, ?>) {
-                    continue;
-                }
-                String ctrlPkg = StealthReflection.modPackagePrefix(ctrlName);
-                if (!targetPkg.equals(ctrlPkg)) continue;
-
-                boolean pointsBackToTarget = false;
-                List<Long> backRefOffsets = new ArrayList<>(2);
-                List<Long> bossOffsets = new ArrayList<>(2);
-                List<ServerBossEvent> bossEvents = new ArrayList<>(2);
-                for (Class<?> cc = ctrlCls;
-                     cc != null && cc != Object.class && !StealthReflection.isSystemOrEnginePackage(cc.getName());
-                     cc = cc.getSuperclass()) {
-                    for (Field cf : cc.getDeclaredFields()) {
-                        if (Modifier.isStatic(cf.getModifiers()) || cf.getType().isPrimitive()) continue;
-                        long cOff = StealthReflection.objectFieldOffset(cf);
-                        if (cOff <= 0L) continue;
-                        try {
-                            Object val = StealthReflection.mhGetObject.invoke(
-                                    StealthReflection.unsafeInstance, candidate, cOff);
-                            if (val == target || (val instanceof UUID u && target.getUUID().equals(u))) {
-                                pointsBackToTarget = true;
-                                backRefOffsets.add(Long.valueOf(cOff));
-                            } else if (val instanceof ServerBossEvent boss) {
-                                bossOffsets.add(Long.valueOf(cOff));
-                                bossEvents.add(boss);
-                            }
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                }
-                if (!pointsBackToTarget) continue;
-
-                for (Long bOff : backRefOffsets) {
+                Object candidate = StealthReflection.readObjectFieldAny(target, f, off);
+                if (disarmSingleControllerCandidate(candidate, target, targetPkg, hasNativeBridge, true)) {
                     try {
-                        StealthReflection.mhPutObject.invoke(
-                                StealthReflection.unsafeInstance, candidate, bOff.longValue(), null);
+                        StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, target, off, null);
                     } catch (Throwable ignored) {
                     }
+                    detached++;
                 }
-                for (int i = 0; i < bossEvents.size(); i++) {
+            }
+        }
+        if (deepReverseScan) {
+            Set<Class<?>> scanClasses = Collections.newSetFromMap(new IdentityHashMap<>());
+            scanClasses.add(target.getClass());
+            if (extraClasses != null) {
+                scanClasses.addAll(extraClasses);
+            }
+            for (Field sf : StealthReflection.SIBLING_STATIC_COLLECTION_CACHE.get(target.getClass())) {
+                scanClasses.add(sf.getDeclaringClass());
+            }
+            for (Class<?> cls : scanClasses) {
+                if (cls == null || StealthReflection.isSystemOrEnginePackage(cls.getName())) continue;
+                for (Field sf : StealthReflection.declaredFieldsRaw(cls)) {
+                    if (!Modifier.isStatic(sf.getModifiers()) || sf.getType().isPrimitive()) continue;
                     try {
-                        ServerBossEvent boss = bossEvents.get(i);
-                        boss.setVisible(false);
-                        boss.removeAllPlayers();
-                        StealthReflection.mhPutObject.invoke(
-                                StealthReflection.unsafeInstance, candidate, bossOffsets.get(i).longValue(), null);
-                    } catch (Throwable ignored) {
-                    }
-                }
-
-                for (Class<?> cc = ctrlCls;
-                     cc != null && cc != Object.class && !StealthReflection.isSystemOrEnginePackage(cc.getName());
-                     cc = cc.getSuperclass()) {
-                    for (Field cf : cc.getDeclaredFields()) {
-                        if (Modifier.isStatic(cf.getModifiers()) || cf.getType() != boolean.class) continue;
-                        String n = cf.getName().toLowerCase(Locale.ROOT);
-                        if (n.contains("remove") || n.contains("dead") || n.contains("discard")) {
-                            long cOff = StealthReflection.objectFieldOffset(cf);
-                            if (cOff > 0L) {
-                                try {
-                                    StealthReflection.mhPutBoolean.invoke(
-                                            StealthReflection.unsafeInstance, candidate, cOff, true);
-                                } catch (Throwable ignored) {
+                        Object base = StealthReflection.mhStaticFieldBase.invoke(StealthReflection.unsafeInstance, sf);
+                        long sOff = (long) StealthReflection.mhStaticFieldOffset.invoke(
+                                StealthReflection.unsafeInstance, sf);
+                        if (base == null || sOff <= 0L) continue;
+                        Object val = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, base, sOff);
+                        if (val == null) continue;
+                        if (val instanceof ArrayList<?> list) {
+                            for (Object elem : list.toArray()) {
+                                if (disarmSingleControllerCandidate(elem, target, targetPkg, hasNativeBridge, true)) {
+                                    removeFromCollectionForcefully(list, elem, target);
+                                    detached++;
                                 }
                             }
+                        } else if (val instanceof Collection<?> col) {
+                            for (Object elem : col.toArray()) {
+                                if (disarmSingleControllerCandidate(elem, target, targetPkg, hasNativeBridge, true)) {
+                                    removeFromCollectionForcefully(col, elem, target);
+                                    detached++;
+                                }
+                            }
+                        } else if (val instanceof Object[] arr) {
+                            int lim = Math.min(arr.length, 4096);
+                            for (int i = 0; i < lim; i++) {
+                                if (disarmSingleControllerCandidate(arr[i], target, targetPkg, hasNativeBridge, true)) {
+                                    arr[i] = null;
+                                    detached++;
+                                }
+                            }
+                        } else if (disarmSingleControllerCandidate(val, target, targetPkg, hasNativeBridge, true)) {
+                            if (!Modifier.isFinal(sf.getModifiers())) {
+                                StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, base, sOff, null);
+                            }
+                            detached++;
                         }
+                    } catch (Throwable ignored) {
                     }
                 }
-                StealthFieldScrub.applyFieldScrub(candidate, StealthFieldScrub.FIELD_SCRUB_CACHE.get(ctrlCls));
-                sterilizeWrapperSnapshot(candidate, ctrlCls);
-                purgeControllerFromRegistries(ctrlCls, candidate, target, null);
-                if (hasNativeBridge) {
-                    if (Modifier.isFinal(ctrlCls.getModifiers()) || ctrlCls.isHidden()) {
-                        StealthDisarmEngine.neutralizeControllerClassMethods(ctrlCls);
-                    } else {
-                        KlassShadow.shadowInstance(candidate);
-                    }
-                }
-                try {
-                    StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, target, off, null);
-                } catch (Throwable ignored) {
-                }
-                CombatHooks.mark("stealth.controller_disarmed");
             }
         }
         Set<Object> matchedWrappers = Collections.newSetFromMap(new IdentityHashMap<>());
         purgeControllerFromRegistries(target.getClass(), null, target, matchedWrappers);
-        purgeThreadLocalsAndLambdas(target, target.getUUID(), targetPkg, matchedWrappers);
+        if (runThreadLocalPurge) {
+            purgeThreadLocalsAndLambdas(target, target.getUUID(), targetPkg, matchedWrappers);
+        }
+        return detached;
+    }
+
+    private static boolean disarmSingleControllerCandidate(Object candidate, Entity target, String targetPkg,
+            boolean hasNativeBridge, boolean shadowOrNeutralize) {
+        if (candidate == null || candidate == target) return false;
+        Class<?> ctrlCls = candidate.getClass();
+        String ctrlName = ctrlCls.getName();
+        if (StealthReflection.isSystemOrEnginePackage(ctrlName) || ctrlCls.isEnum() || ctrlCls.isArray()
+                || candidate instanceof Collection<?> || candidate instanceof Map<?, ?>
+                || candidate instanceof Entity || candidate instanceof Level) {
+            return false;
+        }
+        String ctrlPkg = StealthReflection.modPackagePrefix(ctrlName);
+        if (!targetPkg.equals(ctrlPkg)) return false;
+
+        boolean pointsBackToTarget = false;
+        List<Long> backRefOffsets = new ArrayList<>(2);
+        List<Long> bossOffsets = new ArrayList<>(2);
+        List<ServerBossEvent> bossEvents = new ArrayList<>(2);
+        UUID targetUuid = target.getUUID();
+        for (Class<?> cc = ctrlCls;
+             cc != null && cc != Object.class && !StealthReflection.isSystemOrEnginePackage(cc.getName());
+             cc = cc.getSuperclass()) {
+            for (Field cf : StealthReflection.declaredFieldsRaw(cc)) {
+                if (Modifier.isStatic(cf.getModifiers()) || cf.getType().isPrimitive()) continue;
+                long cOff = StealthReflection.objectFieldOffset(cf);
+                if (cOff <= 0L) continue;
+                try {
+                    Object val = StealthReflection.mhGetObject.invoke(
+                            StealthReflection.unsafeInstance, candidate, cOff);
+                    if (val == target || (val instanceof UUID u && targetUuid.equals(u))) {
+                        pointsBackToTarget = true;
+                        backRefOffsets.add(Long.valueOf(cOff));
+                    } else if (val instanceof ServerBossEvent boss) {
+                        bossOffsets.add(Long.valueOf(cOff));
+                        bossEvents.add(boss);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        if (!pointsBackToTarget) return false;
+
+        for (Long bOff : backRefOffsets) {
+            try {
+                StealthReflection.mhPutObject.invoke(
+                        StealthReflection.unsafeInstance, candidate, bOff.longValue(), null);
+            } catch (Throwable ignored) {
+            }
+        }
+        for (int i = 0; i < bossEvents.size(); i++) {
+            try {
+                ServerBossEvent boss = bossEvents.get(i);
+                boss.setVisible(false);
+                boss.removeAllPlayers();
+                StealthReflection.mhPutObject.invoke(
+                        StealthReflection.unsafeInstance, candidate, bossOffsets.get(i).longValue(), null);
+            } catch (Throwable ignored) {
+            }
+        }
+        for (Class<?> cc = ctrlCls;
+             cc != null && cc != Object.class && !StealthReflection.isSystemOrEnginePackage(cc.getName());
+             cc = cc.getSuperclass()) {
+            for (Field cf : StealthReflection.declaredFieldsRaw(cc)) {
+                if (Modifier.isStatic(cf.getModifiers()) || cf.getType() != boolean.class) continue;
+                String n = cf.getName().toLowerCase(Locale.ROOT);
+                long cOff = StealthReflection.objectFieldOffset(cf);
+                if (cOff <= 0L) continue;
+                try {
+                    if (n.contains("remove") || n.contains("dead") || n.contains("discard")) {
+                        StealthReflection.mhPutBoolean.invoke(
+                                StealthReflection.unsafeInstance, candidate, cOff, true);
+                    } else if (n.contains("alive")) {
+                        StealthReflection.mhPutBoolean.invoke(
+                                StealthReflection.unsafeInstance, candidate, cOff, false);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        StealthFieldScrub.applyFieldScrub(candidate, StealthFieldScrub.FIELD_SCRUB_CACHE.get(ctrlCls));
+        sterilizeWrapperSnapshot(candidate, ctrlCls);
+        purgeControllerFromRegistries(ctrlCls, candidate, target, null);
+        if (hasNativeBridge && shadowOrNeutralize) {
+            if (!Modifier.isFinal(ctrlCls.getModifiers()) && !ctrlCls.isHidden()) {
+                KlassShadow.shadowInstance(candidate);
+            } else {
+                StealthDisarmEngine.neutralizeControllerClassMethods(ctrlCls);
+            }
+        }
+        CombatHooks.mark("stealth.controller_disarmed");
+        return true;
+    }
+
+    private static volatile boolean mapLayoutOffsetsResolved;
+    private static volatile long weakMapTableOff = -1L;
+    private static volatile long refReferentOff = -1L;
+    private static volatile long weakEntryValueOff = -1L;
+    private static volatile long weakEntryNextOff = -1L;
+    private static volatile long hashMapTableOff = -1L;
+    private static volatile long hashNodeKeyOff = -1L;
+    private static volatile long hashNodeValueOff = -1L;
+    private static volatile long hashNodeNextOff = -1L;
+    private static volatile long chmTableOff = -1L;
+    private static volatile long chmNodeKeyOff = -1L;
+    private static volatile long chmNodeValOff = -1L;
+    private static volatile long chmNodeNextOff = -1L;
+    private static volatile long idmTableOff = -1L;
+
+    private static long fieldOff(Class<?> cls, String name) {
+        if (cls == null || name == null) return -1L;
+        try {
+            return StealthReflection.objectFieldOffset(cls.getDeclaredField(name));
+        } catch (Throwable ignored) {
+            return -1L;
+        }
+    }
+
+    private static void ensureMapLayoutOffsets() {
+        if (mapLayoutOffsetsResolved) return;
+        mapLayoutOffsetsResolved = true;
+        if (!StealthReflection.ensureUnsafe()) return;
+        weakMapTableOff = fieldOff(WeakHashMap.class, "table");
+        refReferentOff = fieldOff(java.lang.ref.Reference.class, "referent");
+        try {
+            Class<?> weakEntryCls = Class.forName("java.util.WeakHashMap$Entry");
+            weakEntryValueOff = fieldOff(weakEntryCls, "value");
+            weakEntryNextOff = fieldOff(weakEntryCls, "next");
+        } catch (Throwable ignored) {
+        }
+        hashMapTableOff = fieldOff(java.util.HashMap.class, "table");
+        try {
+            Class<?> hashNodeCls = Class.forName("java.util.HashMap$Node");
+            hashNodeKeyOff = fieldOff(hashNodeCls, "key");
+            hashNodeValueOff = fieldOff(hashNodeCls, "value");
+            hashNodeNextOff = fieldOff(hashNodeCls, "next");
+        } catch (Throwable ignored) {
+        }
+        chmTableOff = fieldOff(ConcurrentHashMap.class, "table");
+        try {
+            Class<?> chmNodeCls = Class.forName("java.util.concurrent.ConcurrentHashMap$Node");
+            chmNodeKeyOff = fieldOff(chmNodeCls, "key");
+            chmNodeValOff = fieldOff(chmNodeCls, "val");
+            chmNodeNextOff = fieldOff(chmNodeCls, "next");
+        } catch (Throwable ignored) {
+        }
+        idmTableOff = fieldOff(IdentityHashMap.class, "table");
+    }
+
+    private static boolean matchesExternalMapKey(Object k, LivingEntity target, UUID uuid, String uuidStr,
+            int entityId, boolean allowIntId) {
+        if (k == null) return false;
+        if (k == target) return true;
+        if (uuid != null && uuid.equals(k)) return true;
+        if (uuidStr != null && uuidStr.equals(k)) return true;
+        return allowIntId && k instanceof Integer iv && iv.intValue() == entityId && entityId != 0;
+    }
+
+    private static boolean isFloatOrDoubleBox(Object val) {
+        return val instanceof Float || val instanceof Double || val instanceof java.math.BigDecimal;
+    }
+
+    private static boolean zeroBoxedValueHolderInPlace(Object val) {
+        if (val instanceof java.util.concurrent.atomic.AtomicReference<?> atom) {
+            Object cur = atom.get();
+            Object repl = StealthFieldScrub.coerceZeroDataValue(cur, 0.0F, false, Float.NaN);
+            if (repl != null) {
+                @SuppressWarnings({"unchecked", "rawtypes"})
+                boolean ok = ((java.util.concurrent.atomic.AtomicReference) atom).compareAndSet(cur, repl);
+                return ok;
+            }
+            return false;
+        }
+        if (val instanceof float[] fa && fa.length == 1) {
+            if (!Float.isFinite(fa[0]) || fa[0] > 0.0F) {
+                fa[0] = 0.0F;
+                return true;
+            }
+            return false;
+        }
+        if (val instanceof double[] da && da.length == 1) {
+            if (!Double.isFinite(da[0]) || da[0] > 0.0D) {
+                da[0] = 0.0D;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    /** Zeroes external static Map/FastUtil health entries (direct backing storage write, never Map.put). */
+    static int zeroExternalStaticHealthMaps(LivingEntity target, Set<Class<?>> extraClasses) {
+        if (target == null || CombatHooks.isRealPlayer(target) || !StealthReflection.ensureUnsafe()
+                || StealthReflection.mhStaticFieldBase == null || StealthReflection.mhStaticFieldOffset == null
+                || StealthReflection.mhGetObject == null || StealthReflection.mhPutObject == null) {
+            return 0;
+        }
+        ensureMapLayoutOffsets();
+        UUID uuid = StealthReflection.rawEntityUuid(target);
+        if (uuid == null) {
+            try {
+                uuid = target.getUUID();
+            } catch (Throwable ignored) {
+            }
+        }
+        String uuidStr = uuid != null ? uuid.toString() : null;
+        int entityId = StealthReflection.rawEntityId(target);
+
+        Set<Class<?>> candidateClasses = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<String> modPrefixes = new java.util.HashSet<>();
+        for (Class<?> c = target.getClass();
+             c != null && c != Object.class && !StealthReflection.isSystemOrEngineClass(c);
+             c = c.getSuperclass()) {
+            candidateClasses.add(c);
+            String pfx = StealthReflection.modPackagePrefix(c.getName());
+            if (pfx != null && !pfx.isEmpty()) modPrefixes.add(pfx);
+        }
+        if (extraClasses != null) {
+            for (Class<?> c : extraClasses) {
+                if (c != null && !StealthReflection.isSystemOrEngineClass(c)) {
+                    candidateClasses.add(c);
+                }
+            }
+        }
+        for (Field sf : StealthReflection.SIBLING_STATIC_COLLECTION_CACHE.get(target.getClass())) {
+            if (!StealthReflection.isSystemOrEngineClass(sf.getDeclaringClass())) {
+                candidateClasses.add(sf.getDeclaringClass());
+            }
+        }
+        Class<?>[] stdLoaded = NativeBridge.standardLoadedModClasses();
+        if (stdLoaded != null && !modPrefixes.isEmpty()) {
+            for (Class<?> lc : stdLoaded) {
+                if (lc == null || StealthReflection.isSystemOrEngineClass(lc)) continue;
+                for (String pfx : modPrefixes) {
+                    if (lc.getName().startsWith(pfx)) {
+                        candidateClasses.add(lc);
+                        break;
+                    }
+                }
+                if (candidateClasses.size() >= 512) break;
+            }
+        }
+
+        Set<Object> visitedMaps = Collections.newSetFromMap(new IdentityHashMap<>());
+        int zeroed = 0;
+        for (Class<?> cls : candidateClasses) {
+            for (Field sf : StealthReflection.declaredFieldsRaw(cls)) {
+                if (!Modifier.isStatic(sf.getModifiers()) || sf.getType().isPrimitive()) continue;
+                try {
+                    Object base = StealthReflection.mhStaticFieldBase.invoke(StealthReflection.unsafeInstance, sf);
+                    long sOff = (long) StealthReflection.mhStaticFieldOffset.invoke(StealthReflection.unsafeInstance, sf);
+                    if (base == null || sOff <= 0L) continue;
+                    Object val = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, base, sOff);
+                    if (val == null || !(val instanceof Map<?, ?> || !StealthReflection.isSystemOrEngineClass(val.getClass()))) {
+                        continue;
+                    }
+                    zeroed += zeroMapBackingStorage(val, target, uuid, uuidStr, entityId, visitedMaps, 0);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return zeroed;
+    }
+
+    private static int zeroMapBackingStorage(Object container, LivingEntity target, UUID uuid, String uuidStr,
+            int entityId, Set<Object> visited, int depth) {
+        if (container == null || depth > 2 || !visited.add(container)) return 0;
+        int zeroed = 0;
+        try {
+            if (container instanceof WeakHashMap<?, ?> && weakMapTableOff > 0L && refReferentOff > 0L
+                    && weakEntryValueOff > 0L && weakEntryNextOff > 0L) {
+                Object rawTbl = StealthReflection.mhGetObject.invoke(
+                        StealthReflection.unsafeInstance, container, weakMapTableOff);
+                if (rawTbl instanceof Object[] tbl) {
+                    for (Object entry : tbl) {
+                        int guard = 0;
+                        for (Object e = entry; e != null && guard++ < 64; ) {
+                            Object k = StealthReflection.mhGetObject.invoke(
+                                    StealthReflection.unsafeInstance, e, refReferentOff);
+                            Object v = StealthReflection.mhGetObject.invoke(
+                                    StealthReflection.unsafeInstance, e, weakEntryValueOff);
+                            if (matchesExternalMapKey(k, target, uuid, uuidStr, entityId, isFloatOrDoubleBox(v))) {
+                                Object repl = StealthFieldScrub.coerceZeroDataValue(v, 0.0F, false, Float.NaN);
+                                if (repl != null) {
+                                    StealthReflection.mhPutObject.invoke(
+                                            StealthReflection.unsafeInstance, e, weakEntryValueOff, repl);
+                                    zeroed++;
+                                } else if (zeroBoxedValueHolderInPlace(v)) {
+                                    zeroed++;
+                                }
+                            }
+                            e = StealthReflection.mhGetObject.invoke(
+                                    StealthReflection.unsafeInstance, e, weakEntryNextOff);
+                        }
+                    }
+                }
+                return zeroed;
+            }
+            if (container instanceof java.util.HashMap<?, ?> && hashMapTableOff > 0L
+                    && hashNodeKeyOff > 0L && hashNodeValueOff > 0L && hashNodeNextOff > 0L) {
+                Object rawTbl = StealthReflection.mhGetObject.invoke(
+                        StealthReflection.unsafeInstance, container, hashMapTableOff);
+                if (rawTbl instanceof Object[] tbl) {
+                    for (Object node : tbl) {
+                        int guard = 0;
+                        for (Object n = node; n != null && guard++ < 64; ) {
+                            Object k = StealthReflection.mhGetObject.invoke(
+                                    StealthReflection.unsafeInstance, n, hashNodeKeyOff);
+                            Object v = StealthReflection.mhGetObject.invoke(
+                                    StealthReflection.unsafeInstance, n, hashNodeValueOff);
+                            if (matchesExternalMapKey(k, target, uuid, uuidStr, entityId, isFloatOrDoubleBox(v))) {
+                                Object repl = StealthFieldScrub.coerceZeroDataValue(v, 0.0F, false, Float.NaN);
+                                if (repl != null) {
+                                    StealthReflection.mhPutObject.invoke(
+                                            StealthReflection.unsafeInstance, n, hashNodeValueOff, repl);
+                                    zeroed++;
+                                } else if (zeroBoxedValueHolderInPlace(v)) {
+                                    zeroed++;
+                                }
+                            }
+                            n = StealthReflection.mhGetObject.invoke(
+                                    StealthReflection.unsafeInstance, n, hashNodeNextOff);
+                        }
+                    }
+                }
+                return zeroed;
+            }
+            if (container instanceof ConcurrentHashMap<?, ?> && chmTableOff > 0L
+                    && chmNodeKeyOff > 0L && chmNodeValOff > 0L && chmNodeNextOff > 0L) {
+                Object rawTbl = StealthReflection.mhGetObject.invoke(
+                        StealthReflection.unsafeInstance, container, chmTableOff);
+                if (rawTbl instanceof Object[] tbl) {
+                    for (Object node : tbl) {
+                        int guard = 0;
+                        for (Object n = node; n != null && guard++ < 64; ) {
+                            Object k = StealthReflection.mhGetObject.invoke(
+                                    StealthReflection.unsafeInstance, n, chmNodeKeyOff);
+                            Object v = StealthReflection.mhGetObject.invoke(
+                                    StealthReflection.unsafeInstance, n, chmNodeValOff);
+                            if (matchesExternalMapKey(k, target, uuid, uuidStr, entityId, isFloatOrDoubleBox(v))) {
+                                Object repl = StealthFieldScrub.coerceZeroDataValue(v, 0.0F, false, Float.NaN);
+                                if (repl != null) {
+                                    StealthReflection.mhPutObject.invoke(
+                                            StealthReflection.unsafeInstance, n, chmNodeValOff, repl);
+                                    zeroed++;
+                                } else if (zeroBoxedValueHolderInPlace(v)) {
+                                    zeroed++;
+                                }
+                            }
+                            n = StealthReflection.mhGetObject.invoke(
+                                    StealthReflection.unsafeInstance, n, chmNodeNextOff);
+                        }
+                    }
+                }
+                return zeroed;
+            }
+            if (container instanceof IdentityHashMap<?, ?> && idmTableOff > 0L) {
+                Object rawTbl = StealthReflection.mhGetObject.invoke(
+                        StealthReflection.unsafeInstance, container, idmTableOff);
+                if (rawTbl instanceof Object[] tbl) {
+                    for (int i = 0; i + 1 < tbl.length; i += 2) {
+                        Object k = tbl[i];
+                        Object v = tbl[i + 1];
+                        if (matchesExternalMapKey(k, target, uuid, uuidStr, entityId, isFloatOrDoubleBox(v))) {
+                            Object repl = StealthFieldScrub.coerceZeroDataValue(v, 0.0F, false, Float.NaN);
+                            if (repl != null) {
+                                tbl[i + 1] = repl;
+                                zeroed++;
+                            } else if (zeroBoxedValueHolderInPlace(v)) {
+                                zeroed++;
+                            }
+                        }
+                    }
+                }
+                return zeroed;
+            }
+            if (container.getClass().getName().startsWith("it.unimi.dsi.fastutil.")) {
+                Object keysObj = StealthReflection.readField(container, "key", "key");
+                Object valsObj = StealthReflection.readField(container, "value", "value");
+                if (keysObj instanceof Object[] ok && valsObj != null) {
+                    boolean primNum = valsObj instanceof float[] || valsObj instanceof double[];
+                    for (int i = 0; i < ok.length; i++) {
+                        if (!matchesExternalMapKey(ok[i], target, uuid, uuidStr, entityId, primNum)) continue;
+                        if (valsObj instanceof float[] fa && (!Float.isFinite(fa[i]) || fa[i] > 0.0F)) {
+                            fa[i] = 0.0F;
+                            zeroed++;
+                        } else if (valsObj instanceof double[] da && (!Double.isFinite(da[i]) || da[i] > 0.0D)) {
+                            da[i] = 0.0D;
+                            zeroed++;
+                        } else if (valsObj instanceof Object[] oa) {
+                            Object repl = StealthFieldScrub.coerceZeroDataValue(oa[i], 0.0F, false, Float.NaN);
+                            if (repl != null) {
+                                oa[i] = repl;
+                                zeroed++;
+                            } else if (zeroBoxedValueHolderInPlace(oa[i])) {
+                                zeroed++;
+                            }
+                        }
+                    }
+                    return zeroed;
+                } else if (keysObj instanceof int[] ik && (valsObj instanceof float[] || valsObj instanceof double[])
+                        && entityId != 0) {
+                    for (int i = 0; i < ik.length; i++) {
+                        if (ik[i] != entityId) continue;
+                        if (valsObj instanceof float[] fa && (!Float.isFinite(fa[i]) || fa[i] > 0.0F)) {
+                            fa[i] = 0.0F;
+                            zeroed++;
+                        } else if (valsObj instanceof double[] da && (!Double.isFinite(da[i]) || da[i] > 0.0D)) {
+                            da[i] = 0.0D;
+                            zeroed++;
+                        }
+                    }
+                    return zeroed;
+                }
+            }
+            if (depth < 2) {
+                for (Class<?> cur = container.getClass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+                    for (Field f : StealthReflection.declaredFieldsRaw(cur)) {
+                        if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) continue;
+                        long off = StealthReflection.objectFieldOffset(f);
+                        if (off <= 0L) continue;
+                        Object inner = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, container, off);
+                        if (inner != null && inner != container
+                                && (inner instanceof Map<?, ?> || !StealthReflection.isSystemOrEngineClass(inner.getClass()))) {
+                            zeroed += zeroMapBackingStorage(inner, target, uuid, uuidStr, entityId, visited, depth + 1);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return zeroed;
     }
 
     private static boolean ensureThreadLocalOffsets() {

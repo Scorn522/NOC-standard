@@ -560,6 +560,12 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
         case kOpPlantHoneypotField: {
             return internal::plant_honeypot_field(jni, a, b, c, d);
         }
+        case kOpZeroExternalHealthMaps: {
+            return internal::zero_external_health_maps(jni, runtime, a, b, c, d);
+        }
+        case kOpDetachZeroHealthHost: {
+            return internal::detach_zero_health_host(jni, runtime, tag_env, a, b, d != 0);
+        }
         default:
             return -1;
     }

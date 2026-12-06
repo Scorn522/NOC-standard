@@ -354,6 +354,17 @@ final class NocTransformerSupport implements Opcodes {
         return true;
     }
 
+    static boolean guardDeadOrRetiredBoolean(MethodNode method, boolean returnValue) {
+        if (startsWithCall(method, HOOKS, "guardDeadOrRetired", "(" + ENTITY + ")Z")) return false;
+        InsnList code = new InsnList();
+        LabelNode resume = new LabelNode();
+        append(code, new VarInsnNode(ALOAD, 0), invoke(HOOKS, "guardDeadOrRetired", "(" + ENTITY + ")Z"),
+                new JumpInsnNode(IFEQ, resume), new InsnNode(returnValue ? ICONST_1 : ICONST_0),
+                new InsnNode(IRETURN), resume);
+        insertGuard(method, code);
+        return true;
+    }
+
     static boolean guardRetiredZeroFloat(MethodNode method) {
         if (startsWithCall(method, HOOKS, "guardRetiredHealth", "(" + ENTITY + ")Z")) return false;
         InsnList code = new InsnList();

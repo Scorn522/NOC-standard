@@ -2,7 +2,11 @@ package scorn.noc.launch;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Handle;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
@@ -13,6 +17,7 @@ import org.objectweb.asm.tree.FrameNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.IntInsnNode;
+import org.objectweb.asm.tree.InvokeDynamicInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
@@ -388,11 +393,11 @@ final class NocTransformerEntityWeaves implements Opcodes {
                 node, "onRemovedFromWorld", "onRemovedFromWorld", "()V");
         if (onRemovedFromWorld != null) changed |= NocTransformerSupport.guardRetired(onRemovedFromWorld, RETURN);
         MethodNode alive = NocTransformerSupport.optionalMethod(node, "isAlive", "m_6084_", "()Z");
-        if (alive != null) changed |= NocTransformerSupport.guardRetiredBoolean(alive, false);
+        if (alive != null) changed |= NocTransformerSupport.guardDeadOrRetiredBoolean(alive, false);
         MethodNode removed = NocTransformerSupport.optionalMethod(node, "isRemoved", "m_213877_", "()Z");
         if (removed != null) changed |= NocTransformerSupport.guardRetiredBoolean(removed, true);
         MethodNode dead = NocTransformerSupport.optionalMethod(node, "isDeadOrDying", "m_21224_", "()Z");
-        if (dead != null) changed |= NocTransformerSupport.guardRetiredBoolean(dead, true);
+        if (dead != null) changed |= NocTransformerSupport.guardDeadOrRetiredBoolean(dead, true);
         MethodNode getHealth = NocTransformerSupport.optionalMethod(node, "getHealth", "m_21223_", "()F");
         if (getHealth != null) {
             changed |= NocTransformerSupport.guardRetiredZeroFloat(getHealth);
@@ -1763,5 +1768,315 @@ final class NocTransformerEntityWeaves implements Opcodes {
         String low = name.toLowerCase(java.util.Locale.ROOT);
         return low.contains("health") || low.contains("hp") || low.contains("life")
                 || low.contains("vital") || low.contains("blood");
+    }
+
+    private static boolean isSystemOrEngineInternal(String internalName) {
+        if (internalName == null || internalName.isEmpty()) return true;
+        return internalName.startsWith("java/") || internalName.startsWith("javax/")
+                || internalName.startsWith("jdk/") || internalName.startsWith("sun/")
+                || internalName.startsWith("com/sun/")
+                || internalName.startsWith("net/minecraft/") || internalName.startsWith("net/minecraftforge/")
+                || internalName.startsWith("com/mojang/") || internalName.startsWith("cpw/mods/")
+                || internalName.startsWith("org/spongepowered/") || internalName.startsWith("org/lwjgl/")
+                || internalName.startsWith("org/objectweb/") || internalName.startsWith("org/apache/")
+                || internalName.startsWith("org/slf4j/") || internalName.startsWith("com/google/")
+                || internalName.startsWith("it/unimi/") || internalName.startsWith("io/netty/")
+                || internalName.startsWith("org/joml/") || internalName.startsWith("scorn/noc/");
+    }
+
+    private static void recordInternalTypeIfMod(Type type, Set<String> out) {
+        if (type == null || out == null) return;
+        Type cur = type;
+        while (cur.getSort() == Type.ARRAY) {
+            cur = cur.getElementType();
+        }
+        if (cur.getSort() == Type.OBJECT) {
+            String internal = cur.getInternalName();
+            if (!isSystemOrEngineInternal(internal)) {
+                out.add(internal);
+            }
+        }
+    }
+
+    private static int findEntityLikeArgIndex(Type[] argTypes) {
+        if (argTypes == null) return -1;
+        for (int i = 0; i < argTypes.length; i++) {
+            if (argTypes[i].getSort() != Type.OBJECT) continue;
+            String n = argTypes[i].getInternalName();
+            if ("java/lang/String".equals(n) || "java/lang/Class".equals(n)
+                    || "java/util/UUID".equals(n) || "java/util/Map".equals(n)
+                    || "java/util/List".equals(n) || "java/util/Collection".equals(n)
+                    || "net/minecraft/world/level/Level".equals(n)
+                    || "net/minecraft/server/level/ServerLevel".equals(n)) {
+                continue;
+            }
+            return i;
+        }
+        return -1;
+    }
+
+    static int analyzeZeroHealthBytecode(byte[] rawBytes, Set<String> outReferencedInternalClasses,
+            Set<String> outStaticHelperSpecs, int[] outOverrideMask) {
+        if (rawBytes == null || rawBytes.length < 16) return 0;
+        ClassNode node = new ClassNode(ASM9);
+        new ClassReader(rawBytes).accept(node, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        int mask = 0;
+        if (node.fields != null && outReferencedInternalClasses != null) {
+            for (FieldNode f : node.fields) {
+                if (f.desc != null) {
+                    recordInternalTypeIfMod(Type.getType(f.desc), outReferencedInternalClasses);
+                }
+            }
+        }
+        if (node.methods != null) {
+            for (MethodNode m : node.methods) {
+                String n = m.name;
+                String d = m.desc;
+                boolean isGetHealth = ("getHealth".equals(n) || "m_21223_".equals(n)) && "()F".equals(d);
+                boolean isAlive = ("isAlive".equals(n) || "m_6084_".equals(n)) && "()Z".equals(d);
+                boolean isDeadOrDying = ("isDeadOrDying".equals(n) || "m_21224_".equals(n)) && "()Z".equals(d);
+                boolean isTickDeath = ("tickDeath".equals(n) || "m_6153_".equals(n)) && "()V".equals(d);
+                boolean isRemove = ("remove".equals(n) || "m_142687_".equals(n))
+                        && "(Lnet/minecraft/world/entity/Entity$RemovalReason;)V".equals(d);
+                boolean isTick = ("tick".equals(n) || "m_8119_".equals(n)) && "()V".equals(d);
+                boolean isSetHealth = ("setHealth".equals(n) || "m_21153_".equals(n)) && "(F)V".equals(d);
+
+                if (isGetHealth) mask |= 1;
+                if (isAlive) mask |= 2;
+                if (isDeadOrDying) mask |= 4;
+                if (isTickDeath) mask |= 8;
+                if (isRemove) mask |= 16;
+
+                if (!(isGetHealth || isAlive || isDeadOrDying || isTickDeath || isRemove || isTick || isSetHealth)) {
+                    continue;
+                }
+                if (m.instructions == null) continue;
+                for (AbstractInsnNode insn : m.instructions) {
+                    if (insn instanceof FieldInsnNode fi) {
+                        if (outReferencedInternalClasses != null && !isSystemOrEngineInternal(fi.owner)) {
+                            outReferencedInternalClasses.add(fi.owner);
+                        }
+                        if (outReferencedInternalClasses != null && fi.desc != null) {
+                            recordInternalTypeIfMod(Type.getType(fi.desc), outReferencedInternalClasses);
+                        }
+                    } else if (insn instanceof MethodInsnNode call) {
+                        if (outReferencedInternalClasses != null && !isSystemOrEngineInternal(call.owner)) {
+                            outReferencedInternalClasses.add(call.owner);
+                        }
+                        if (outReferencedInternalClasses != null && call.desc != null) {
+                            recordInternalTypeIfMod(Type.getReturnType(call.desc), outReferencedInternalClasses);
+                        }
+                        if (outStaticHelperSpecs != null && call.getOpcode() == INVOKESTATIC
+                                && !isSystemOrEngineInternal(call.owner) && call.desc != null
+                                && (isGetHealth || isAlive || isDeadOrDying || isTickDeath)) {
+                            Type ret = Type.getReturnType(call.desc);
+                            Type[] argTypes = Type.getArgumentTypes(call.desc);
+                            int argIdx = findEntityLikeArgIndex(argTypes);
+                            if (argIdx >= 0) {
+                                String kind = null;
+                                if ((isGetHealth || isTickDeath) && ret.getSort() == Type.FLOAT) {
+                                    kind = "ZERO_F";
+                                } else if ((isGetHealth || isTickDeath) && ret.getSort() == Type.DOUBLE) {
+                                    kind = "ZERO_D";
+                                } else if (isAlive && ret.getSort() == Type.BOOLEAN) {
+                                    kind = "FALSE_Z";
+                                } else if (isDeadOrDying && ret.getSort() == Type.BOOLEAN) {
+                                    kind = "TRUE_Z";
+                                }
+                                if (kind != null) {
+                                    outStaticHelperSpecs.add(
+                                            call.owner + "|" + call.name + "|" + call.desc + "|" + kind + "|" + argIdx);
+                                }
+                            }
+                        }
+                    } else if (insn instanceof InvokeDynamicInsnNode indy && outReferencedInternalClasses != null) {
+                        if (indy.bsmArgs != null) {
+                            for (Object arg : indy.bsmArgs) {
+                                if (arg instanceof Handle h && !isSystemOrEngineInternal(h.getOwner())) {
+                                    outReferencedInternalClasses.add(h.getOwner());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (outOverrideMask != null && outOverrideMask.length > 0) {
+            outOverrideMask[0] = mask;
+        }
+        return mask;
+    }
+
+    static int analyzeHelperClassRefs(byte[] rawBytes, Set<String> outReferencedInternalClasses) {
+        if (rawBytes == null || rawBytes.length < 16 || outReferencedInternalClasses == null) return 0;
+        int before = outReferencedInternalClasses.size();
+        ClassNode node = new ClassNode(ASM9);
+        new ClassReader(rawBytes).accept(node, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        if (node.fields != null) {
+            for (FieldNode f : node.fields) {
+                if (f.desc != null) {
+                    recordInternalTypeIfMod(Type.getType(f.desc), outReferencedInternalClasses);
+                }
+            }
+        }
+        if (node.methods != null) {
+            for (MethodNode m : node.methods) {
+                if (m.instructions == null) continue;
+                for (AbstractInsnNode insn : m.instructions) {
+                    if (insn instanceof FieldInsnNode fi && !isSystemOrEngineInternal(fi.owner)) {
+                        outReferencedInternalClasses.add(fi.owner);
+                        if (fi.desc != null) {
+                            recordInternalTypeIfMod(Type.getType(fi.desc), outReferencedInternalClasses);
+                        }
+                    } else if (insn instanceof MethodInsnNode call && !isSystemOrEngineInternal(call.owner)) {
+                        outReferencedInternalClasses.add(call.owner);
+                        if (call.desc != null) {
+                            recordInternalTypeIfMod(Type.getReturnType(call.desc), outReferencedInternalClasses);
+                        }
+                    } else if (insn instanceof InvokeDynamicInsnNode indy && indy.bsmArgs != null) {
+                        for (Object arg : indy.bsmArgs) {
+                            if (arg instanceof Handle h && !isSystemOrEngineInternal(h.getOwner())) {
+                                outReferencedInternalClasses.add(h.getOwner());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Math.max(0, outReferencedInternalClasses.size() - before);
+    }
+
+    static byte[] hotWeaveZeroHealthClass(byte[] rawBytes, Set<String> staticHelperSpecs) {
+        if (rawBytes == null || rawBytes.length < 16) return null;
+        ClassReader reader = new ClassReader(rawBytes);
+        ClassNode node = new ClassNode(ASM9);
+        reader.accept(node, 0);
+        boolean modified = false;
+        if (staticHelperSpecs == null || staticHelperSpecs.isEmpty()) {
+            MethodNode getHealth = NocTransformerSupport.optionalMethod(node, "getHealth", "m_21223_", "()F");
+            if (getHealth != null) {
+                modified |= NocTransformerSupport.guardRetiredZeroFloat(getHealth);
+            }
+            MethodNode isAlive = NocTransformerSupport.optionalMethod(node, "isAlive", "m_6084_", "()Z");
+            if (isAlive != null) {
+                modified |= NocTransformerSupport.guardDeadOrRetiredBoolean(isAlive, false);
+            }
+            MethodNode isDeadOrDying = NocTransformerSupport.optionalMethod(node, "isDeadOrDying", "m_21224_", "()Z");
+            if (isDeadOrDying != null) {
+                modified |= NocTransformerSupport.guardDeadOrRetiredBoolean(isDeadOrDying, true);
+            }
+            MethodNode setHealth = NocTransformerSupport.optionalMethod(node, "setHealth", "m_21153_", "(F)V");
+            if (setHealth != null) {
+                modified |= NocTransformerSupport.guard(setHealth, null, "guardHealth", "(" + ENTITY + "F)Z", RETURN,
+                        new VarInsnNode(ALOAD, 0), new VarInsnNode(FLOAD, 1));
+            }
+            MethodNode heal = NocTransformerSupport.optionalMethod(node, "heal", "m_5634_", "(F)V");
+            if (heal != null) {
+                modified |= NocTransformerSupport.guard(heal, null, "guardHeal", "(" + ENTITY + "F)Z", RETURN,
+                        new VarInsnNode(ALOAD, 0), new VarInsnNode(FLOAD, 1));
+            }
+            MethodNode tickDeath = NocTransformerSupport.optionalMethod(node, "tickDeath", "m_6153_", "()V");
+            if (tickDeath != null && (tickDeath.access & (ACC_STATIC | ACC_ABSTRACT | ACC_NATIVE)) == 0) {
+                modified |= NocTransformerSupport.guard(tickDeath, null,
+                        "interceptZeroHealthTickDeath", "(" + ENTITY + ")Z", RETURN, new VarInsnNode(ALOAD, 0));
+            }
+            String reasonDesc = "Lnet/minecraft/world/entity/Entity$RemovalReason;";
+            MethodNode remove = NocTransformerSupport.optionalMethod(
+                    node, "remove", "m_142687_", "(" + reasonDesc + ")V");
+            if (remove != null && (remove.access & (ACC_STATIC | ACC_ABSTRACT | ACC_NATIVE)) == 0
+                    && node.superName != null && !"java/lang/Object".equals(node.superName)
+                    && !NocTransformerSupport.startsWithCall(
+                            remove, HOOKS, "shouldBypassCustomRemove", "(" + ENTITY + reasonDesc + ")Z")) {
+                InsnList code = new InsnList();
+                LabelNode resume = new LabelNode();
+                NocTransformerSupport.append(code,
+                        new VarInsnNode(ALOAD, 0),
+                        new VarInsnNode(ALOAD, 1),
+                        NocTransformerSupport.invoke(HOOKS, "shouldBypassCustomRemove", "(" + ENTITY + reasonDesc + ")Z"),
+                        new JumpInsnNode(IFEQ, resume),
+                        new VarInsnNode(ALOAD, 0),
+                        new VarInsnNode(ALOAD, 1),
+                        new MethodInsnNode(INVOKESPECIAL, node.superName, remove.name, remove.desc, false),
+                        new InsnNode(RETURN),
+                        resume);
+                NocTransformerSupport.insertGuard(remove, code);
+                modified = true;
+            }
+        } else {
+            for (String spec : staticHelperSpecs) {
+                if (spec == null || spec.isEmpty()) continue;
+                String[] parts = spec.split("\\|");
+                String mName;
+                String mDesc;
+                String kind;
+                int argIdx;
+                if (parts.length == 5) {
+                    if (!node.name.equals(parts[0])) continue;
+                    mName = parts[1];
+                    mDesc = parts[2];
+                    kind = parts[3];
+                    argIdx = Integer.parseInt(parts[4]);
+                } else if (parts.length == 4) {
+                    mName = parts[0];
+                    mDesc = parts[1];
+                    kind = parts[2];
+                    argIdx = Integer.parseInt(parts[3]);
+                } else {
+                    continue;
+                }
+                MethodNode target = NocTransformerSupport.optionalMethod(node, mName, mName, mDesc);
+                if (target == null || (target.access & ACC_STATIC) == 0
+                        || (target.access & (ACC_ABSTRACT | ACC_NATIVE)) != 0
+                        || "<init>".equals(target.name) || "<clinit>".equals(target.name)) {
+                    continue;
+                }
+                Type[] argTypes = Type.getArgumentTypes(target.desc);
+                if (argIdx < 0 || argIdx >= argTypes.length || argTypes[argIdx].getSort() != Type.OBJECT) {
+                    continue;
+                }
+                int slot = 0;
+                for (int i = 0; i < argIdx; i++) {
+                    slot += argTypes[i].getSize();
+                }
+                String hookName = ("FALSE_Z".equals(kind) || "TRUE_Z".equals(kind))
+                        ? "guardDeadOrRetired" : "guardRetiredHealth";
+                if (NocTransformerSupport.startsWithCall(target, HOOKS, hookName, "(" + ENTITY + ")Z")) {
+                    continue;
+                }
+                Type retType = Type.getReturnType(target.desc);
+                InsnList code = new InsnList();
+                LabelNode resume = new LabelNode();
+                NocTransformerSupport.append(code,
+                        new VarInsnNode(ALOAD, slot),
+                        new TypeInsnNode(INSTANCEOF, "net/minecraft/world/entity/Entity"),
+                        new JumpInsnNode(IFEQ, resume),
+                        new VarInsnNode(ALOAD, slot),
+                        new TypeInsnNode(CHECKCAST, "net/minecraft/world/entity/Entity"),
+                        NocTransformerSupport.invoke(HOOKS, hookName, "(" + ENTITY + ")Z"),
+                        new JumpInsnNode(IFEQ, resume));
+                if ("ZERO_F".equals(kind) && retType.getSort() == Type.FLOAT) {
+                    code.add(new InsnNode(FCONST_0));
+                    code.add(new InsnNode(FRETURN));
+                } else if ("ZERO_D".equals(kind) && retType.getSort() == Type.DOUBLE) {
+                    code.add(new InsnNode(DCONST_0));
+                    code.add(new InsnNode(DRETURN));
+                } else if ("FALSE_Z".equals(kind) && retType.getSort() == Type.BOOLEAN) {
+                    code.add(new InsnNode(ICONST_0));
+                    code.add(new InsnNode(IRETURN));
+                } else if ("TRUE_Z".equals(kind) && retType.getSort() == Type.BOOLEAN) {
+                    code.add(new InsnNode(ICONST_1));
+                    code.add(new InsnNode(IRETURN));
+                } else {
+                    continue;
+                }
+                code.add(resume);
+                NocTransformerSupport.insertGuard(target, code);
+                modified = true;
+            }
+        }
+        if (!modified) return null;
+        ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+        node.accept(writer);
+        return writer.toByteArray();
     }
 }

@@ -52,5 +52,9 @@ jlong purge_hidden_and_lifecycle_state(JNIEnv* jni, jvmtiEnv* runtime,
         jobject pkg_str, jobject target_cls_obj, jobject noop_runnable, jlong mask);
 jlong plant_honeypot_field(JNIEnv* jni, jobject owner_or_cls,
         jobject field_obj, jobject replacement, jlong is_static);
+jlong zero_external_health_maps(JNIEnv* jni, jvmtiEnv* runtime, jobject target,
+        jobject extra_classes_arr, jobject uuid_str_obj, jlong entity_id);
+jlong detach_zero_health_host(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env,
+        jobject target, jobject extra_classes_arr, bool deep_reverse_scan);
 
 }  // namespace noc::stealth::internal

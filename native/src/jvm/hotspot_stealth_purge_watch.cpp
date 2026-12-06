@@ -8,8 +8,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace noc::stealth {
@@ -1294,6 +1298,1222 @@ jlong handle_rescue_holder_mirror(JNIEnv* jni, jobject a) {
     if (backup_callback != nullptr) jni->DeleteLocalRef(backup_callback);
     clear_exc(jni);
     return healed;
+}
+
+namespace {
+
+bool extract_two_seg_pkg_prefix_sig(const char* sig, std::string* out_prefix) {
+    if (sig == nullptr || sig[0] != 'L') return false;
+    const char* s1 = std::strchr(sig + 1, '/');
+    if (s1 == nullptr) return false;
+    const char* s2 = std::strchr(s1 + 1, '/');
+    if (s2 != nullptr) {
+        out_prefix->assign(sig, static_cast<std::size_t>((s2 - sig) + 1));
+    } else {
+        out_prefix->assign(sig, static_cast<std::size_t>((s1 - sig) + 1));
+    }
+    return true;
+}
+
+std::vector<jclass> collect_zero_health_candidate_classes(JNIEnv* jni, jvmtiEnv* runtime,
+        jobject target, jobject extra_classes_arr) {
+    std::vector<jclass> result;
+    if (jni == nullptr || runtime == nullptr || target == nullptr) return result;
+    auto add_unique = [&](jclass cls) {
+        if (cls == nullptr || result.size() >= 512) return;
+        for (jclass existing : result) {
+            if (jni->IsSameObject(existing, cls) == JNI_TRUE) return;
+        }
+        jclass local_ref = static_cast<jclass>(jni->NewLocalRef(cls));
+        if (local_ref != nullptr) {
+            result.push_back(local_ref);
+        }
+        clear_exc(jni);
+    };
+
+    std::vector<std::string> prefixes;
+    jclass cur_cls = jni->GetObjectClass(target);
+    for (int depth = 0; depth < 8 && cur_cls != nullptr; ++depth) {
+        char* sig = nullptr;
+        bool stop = true;
+        if (runtime->GetClassSignature(cur_cls, &sig, nullptr) == JVMTI_ERROR_NONE && sig != nullptr) {
+            stop = is_protected_purge_sig(sig);
+            if (!stop) {
+                add_unique(cur_cls);
+                std::string pfx;
+                if (extract_two_seg_pkg_prefix_sig(sig, &pfx)) {
+                    if (std::find(prefixes.begin(), prefixes.end(), pfx) == prefixes.end()) {
+                        prefixes.push_back(std::move(pfx));
+                    }
+                }
+            }
+            runtime->Deallocate(reinterpret_cast<unsigned char*>(sig));
+        }
+        jclass sup = stop ? nullptr : jni->GetSuperclass(cur_cls);
+        jni->DeleteLocalRef(cur_cls);
+        cur_cls = sup;
+        if (jni->ExceptionCheck()) {
+            clear_exc(jni);
+            if (cur_cls != nullptr) jni->DeleteLocalRef(cur_cls);
+            cur_cls = nullptr;
+        }
+    }
+    if (cur_cls != nullptr) jni->DeleteLocalRef(cur_cls);
+
+    if (extra_classes_arr != nullptr) {
+        auto arr = static_cast<jobjectArray>(extra_classes_arr);
+        const jsize len = jni->GetArrayLength(arr);
+        if (!jni->ExceptionCheck()) {
+            const jsize lim = std::min<jsize>(len, 256);
+            for (jsize i = 0; i < lim; ++i) {
+                jobject elem = jni->GetObjectArrayElement(arr, i);
+                if (!jni->ExceptionCheck() && elem != nullptr) {
+                    auto ecls = static_cast<jclass>(elem);
+                    char* sig = nullptr;
+                    if (runtime->GetClassSignature(ecls, &sig, nullptr) == JVMTI_ERROR_NONE && sig != nullptr) {
+                        if (!is_protected_purge_sig(sig)) {
+                            add_unique(ecls);
+                        }
+                        runtime->Deallocate(reinterpret_cast<unsigned char*>(sig));
+                    }
+                    jni->DeleteLocalRef(elem);
+                }
+                clear_exc(jni);
+            }
+        }
+        clear_exc(jni);
+    }
+
+    if (!prefixes.empty()) {
+        jint cls_count = 0;
+        jclass* loaded = nullptr;
+        if (runtime->GetLoadedClasses(&cls_count, &loaded) == JVMTI_ERROR_NONE && loaded != nullptr) {
+            for (jint i = 0; i < cls_count; ++i) {
+                jclass c = loaded[i];
+                if (c == nullptr) continue;
+                bool keep = false;
+                if (result.size() < 512) {
+                    char* sig = nullptr;
+                    if (runtime->GetClassSignature(c, &sig, nullptr) == JVMTI_ERROR_NONE && sig != nullptr) {
+                        if (sig[0] == 'L' && !is_protected_purge_sig(sig)) {
+                            for (const auto& pfx : prefixes) {
+                                if (std::strncmp(sig, pfx.c_str(), pfx.size()) == 0) {
+                                    keep = true;
+                                    break;
+                                }
+                            }
+                        }
+                        runtime->Deallocate(reinterpret_cast<unsigned char*>(sig));
+                    }
+                }
+                if (keep) {
+                    add_unique(c);
+                }
+                jni->DeleteLocalRef(c);
+            }
+            runtime->Deallocate(reinterpret_cast<unsigned char*>(loaded));
+        }
+    }
+    clear_exc(jni);
+    return result;
+}
+
+jobject resolve_target_uuid_obj(JNIEnv* jni, jobject target) {
+    if (jni == nullptr || target == nullptr) return nullptr;
+    static std::atomic<jmethodID> get_uuid_mid{nullptr};
+    jclass cls = jni->GetObjectClass(target);
+    if (cls == nullptr || jni->ExceptionCheck()) {
+        clear_exc(jni);
+        return nullptr;
+    }
+    jmethodID mid = resolve_dual_cached_mid(jni, get_uuid_mid, cls, "m_20148_", "getUUID", "()Ljava/util/UUID;");
+    jni->DeleteLocalRef(cls);
+    if (mid == nullptr) return nullptr;
+    jobject uuid = jni->CallObjectMethod(target, mid);
+    if (jni->ExceptionCheck()) {
+        clear_exc(jni);
+        return nullptr;
+    }
+    return uuid;
+}
+
+struct ZeroHealthMatchKey {
+    jobject target{nullptr};
+    jobject uuid_obj{nullptr};
+    jobject uuid_str{nullptr};
+    jlong entity_id{0};
+    jmethodID obj_equals_mid{nullptr};
+    jclass integer_cls{nullptr};
+    jmethodID int_value_mid{nullptr};
+};
+
+bool matches_zero_health_key(JNIEnv* jni, const ZeroHealthMatchKey& key, jobject candidate, bool allow_int_id) {
+    if (jni == nullptr || candidate == nullptr) return false;
+    if (key.target != nullptr && jni->IsSameObject(candidate, key.target) == JNI_TRUE) return true;
+    if (key.uuid_obj != nullptr && key.obj_equals_mid != nullptr) {
+        if (jni->IsSameObject(candidate, key.uuid_obj) == JNI_TRUE) return true;
+        jboolean eq = jni->CallBooleanMethod(key.uuid_obj, key.obj_equals_mid, candidate);
+        if (!jni->ExceptionCheck() && eq == JNI_TRUE) return true;
+        clear_exc(jni);
+    }
+    if (key.uuid_str != nullptr && key.obj_equals_mid != nullptr) {
+        jboolean eq = jni->CallBooleanMethod(key.uuid_str, key.obj_equals_mid, candidate);
+        if (!jni->ExceptionCheck() && eq == JNI_TRUE) return true;
+        clear_exc(jni);
+    }
+    if (allow_int_id && key.integer_cls != nullptr && key.int_value_mid != nullptr
+            && jni->IsInstanceOf(candidate, key.integer_cls) == JNI_TRUE) {
+        jint v = jni->CallIntMethod(candidate, key.int_value_mid);
+        if (!jni->ExceptionCheck() && static_cast<jlong>(v) == key.entity_id) return true;
+        clear_exc(jni);
+    }
+    return false;
+}
+
+struct NumericCoerceCache {
+    jclass float_cls{nullptr};
+    jmethodID float_val_mid{nullptr};
+    jmethodID float_value_of{nullptr};
+    jclass double_cls{nullptr};
+    jmethodID double_val_mid{nullptr};
+    jmethodID double_value_of{nullptr};
+    jclass int_cls{nullptr};
+    jmethodID int_val_mid{nullptr};
+    jmethodID int_value_of{nullptr};
+    jclass long_cls{nullptr};
+    jmethodID long_val_mid{nullptr};
+    jmethodID long_value_of{nullptr};
+    jclass str_cls{nullptr};
+    jclass bd_cls{nullptr};
+    jmethodID bd_signum_mid{nullptr};
+    jobject bd_zero{nullptr};
+    jclass bi_cls{nullptr};
+    jmethodID bi_signum_mid{nullptr};
+    jobject bi_zero{nullptr};
+    jclass atom_ref_cls{nullptr};
+    jmethodID atom_get_mid{nullptr};
+    jmethodID atom_cas_mid{nullptr};
+
+    bool init(JNIEnv* jni) {
+        if (jni == nullptr) return false;
+        float_cls = jni->FindClass("java/lang/Float");
+        double_cls = jni->FindClass("java/lang/Double");
+        int_cls = jni->FindClass("java/lang/Integer");
+        long_cls = jni->FindClass("java/lang/Long");
+        str_cls = jni->FindClass("java/lang/String");
+        bd_cls = jni->FindClass("java/math/BigDecimal");
+        bi_cls = jni->FindClass("java/math/BigInteger");
+        atom_ref_cls = jni->FindClass("java/util/concurrent/atomic/AtomicReference");
+        clear_exc(jni);
+        if (float_cls != nullptr) {
+            float_val_mid = jni->GetMethodID(float_cls, "floatValue", "()F");
+            float_value_of = jni->GetStaticMethodID(float_cls, "valueOf", "(F)Ljava/lang/Float;");
+        }
+        if (double_cls != nullptr) {
+            double_val_mid = jni->GetMethodID(double_cls, "doubleValue", "()D");
+            double_value_of = jni->GetStaticMethodID(double_cls, "valueOf", "(D)Ljava/lang/Double;");
+        }
+        if (int_cls != nullptr) {
+            int_val_mid = jni->GetMethodID(int_cls, "intValue", "()I");
+            int_value_of = jni->GetStaticMethodID(int_cls, "valueOf", "(I)Ljava/lang/Integer;");
+        }
+        if (long_cls != nullptr) {
+            long_val_mid = jni->GetMethodID(long_cls, "longValue", "()J");
+            long_value_of = jni->GetStaticMethodID(long_cls, "valueOf", "(J)Ljava/lang/Long;");
+        }
+        if (bd_cls != nullptr) {
+            bd_signum_mid = jni->GetMethodID(bd_cls, "signum", "()I");
+            jfieldID zf = jni->GetStaticFieldID(bd_cls, "ZERO", "Ljava/math/BigDecimal;");
+            if (zf != nullptr && !jni->ExceptionCheck()) bd_zero = jni->GetStaticObjectField(bd_cls, zf);
+        }
+        if (bi_cls != nullptr) {
+            bi_signum_mid = jni->GetMethodID(bi_cls, "signum", "()I");
+            jfieldID zf = jni->GetStaticFieldID(bi_cls, "ZERO", "Ljava/math/BigInteger;");
+            if (zf != nullptr && !jni->ExceptionCheck()) bi_zero = jni->GetStaticObjectField(bi_cls, zf);
+        }
+        if (atom_ref_cls != nullptr) {
+            atom_get_mid = jni->GetMethodID(atom_ref_cls, "get", "()Ljava/lang/Object;");
+            atom_cas_mid = jni->GetMethodID(atom_ref_cls, "compareAndSet", "(Ljava/lang/Object;Ljava/lang/Object;)Z");
+        }
+        clear_exc(jni);
+        return float_cls != nullptr && double_cls != nullptr;
+    }
+
+    bool is_float_or_double_value(JNIEnv* jni, jobject v) const {
+        if (v == nullptr) return false;
+        return (float_cls != nullptr && jni->IsInstanceOf(v, float_cls) == JNI_TRUE)
+                || (double_cls != nullptr && jni->IsInstanceOf(v, double_cls) == JNI_TRUE)
+                || (bd_cls != nullptr && jni->IsInstanceOf(v, bd_cls) == JNI_TRUE);
+    }
+
+    jobject make_zero_replacement(JNIEnv* jni, jobject cur_val) const {
+        if (jni == nullptr || cur_val == nullptr) return nullptr;
+        if (float_cls != nullptr && float_val_mid != nullptr && float_value_of != nullptr
+                && jni->IsInstanceOf(cur_val, float_cls) == JNI_TRUE) {
+            jfloat v = jni->CallFloatMethod(cur_val, float_val_mid);
+            if (!jni->ExceptionCheck() && (!std::isfinite(v) || v > 0.0f)) {
+                jobject z = jni->CallStaticObjectMethod(float_cls, float_value_of, 0.0f);
+                if (!jni->ExceptionCheck()) return z;
+            }
+            clear_exc(jni);
+            return nullptr;
+        }
+        if (double_cls != nullptr && double_val_mid != nullptr && double_value_of != nullptr
+                && jni->IsInstanceOf(cur_val, double_cls) == JNI_TRUE) {
+            jdouble v = jni->CallDoubleMethod(cur_val, double_val_mid);
+            if (!jni->ExceptionCheck() && (!std::isfinite(v) || v > 0.0)) {
+                jobject z = jni->CallStaticObjectMethod(double_cls, double_value_of, 0.0);
+                if (!jni->ExceptionCheck()) return z;
+            }
+            clear_exc(jni);
+            return nullptr;
+        }
+        if (int_cls != nullptr && int_val_mid != nullptr && int_value_of != nullptr
+                && jni->IsInstanceOf(cur_val, int_cls) == JNI_TRUE) {
+            jint v = jni->CallIntMethod(cur_val, int_val_mid);
+            if (!jni->ExceptionCheck() && v > 0) {
+                jobject z = jni->CallStaticObjectMethod(int_cls, int_value_of, 0);
+                if (!jni->ExceptionCheck()) return z;
+            }
+            clear_exc(jni);
+            return nullptr;
+        }
+        if (long_cls != nullptr && long_val_mid != nullptr && long_value_of != nullptr
+                && jni->IsInstanceOf(cur_val, long_cls) == JNI_TRUE) {
+            jlong v = jni->CallLongMethod(cur_val, long_val_mid);
+            if (!jni->ExceptionCheck() && v > 0) {
+                jobject z = jni->CallStaticObjectMethod(long_cls, long_value_of, static_cast<jlong>(0));
+                if (!jni->ExceptionCheck()) return z;
+            }
+            clear_exc(jni);
+            return nullptr;
+        }
+        if (bd_cls != nullptr && bd_signum_mid != nullptr && bd_zero != nullptr
+                && jni->IsInstanceOf(cur_val, bd_cls) == JNI_TRUE) {
+            jint s = jni->CallIntMethod(cur_val, bd_signum_mid);
+            if (!jni->ExceptionCheck() && s > 0) return jni->NewLocalRef(bd_zero);
+            clear_exc(jni);
+            return nullptr;
+        }
+        if (bi_cls != nullptr && bi_signum_mid != nullptr && bi_zero != nullptr
+                && jni->IsInstanceOf(cur_val, bi_cls) == JNI_TRUE) {
+            jint s = jni->CallIntMethod(cur_val, bi_signum_mid);
+            if (!jni->ExceptionCheck() && s > 0) return jni->NewLocalRef(bi_zero);
+            clear_exc(jni);
+            return nullptr;
+        }
+        if (str_cls != nullptr && jni->IsInstanceOf(cur_val, str_cls) == JNI_TRUE) {
+            const char* raw = jni->GetStringUTFChars(static_cast<jstring>(cur_val), nullptr);
+            bool positive_or_nan = false;
+            if (raw != nullptr) {
+                const char* p = raw;
+                while (*p != '\0' && std::isspace(static_cast<unsigned char>(*p))) ++p;
+                if (*p != '\0') {
+                    char* endp = nullptr;
+                    const double d = std::strtod(p, &endp);
+                    if (endp != p) {
+                        while (*endp != '\0' && std::isspace(static_cast<unsigned char>(*endp))) ++endp;
+                        if (*endp == '\0' && (!std::isfinite(d) || d > 0.0)) {
+                            positive_or_nan = true;
+                        }
+                    }
+                }
+                jni->ReleaseStringUTFChars(static_cast<jstring>(cur_val), raw);
+            }
+            clear_exc(jni);
+            if (positive_or_nan) {
+                jstring zero_s = jni->NewStringUTF("0.0");
+                if (!jni->ExceptionCheck()) return zero_s;
+                clear_exc(jni);
+            }
+        }
+        return nullptr;
+    }
+
+    jlong zero_value_holder_in_place(JNIEnv* jni, jobject holder) const {
+        if (jni == nullptr || holder == nullptr) return 0;
+        if (atom_ref_cls != nullptr && atom_get_mid != nullptr && atom_cas_mid != nullptr
+                && jni->IsInstanceOf(holder, atom_ref_cls) == JNI_TRUE) {
+            jobject cur = jni->CallObjectMethod(holder, atom_get_mid);
+            if (!jni->ExceptionCheck() && cur != nullptr) {
+                jobject repl = make_zero_replacement(jni, cur);
+                if (repl != nullptr) {
+                    jboolean ok = jni->CallBooleanMethod(holder, atom_cas_mid, cur, repl);
+                    jni->DeleteLocalRef(repl);
+                    jni->DeleteLocalRef(cur);
+                    clear_exc(jni);
+                    return ok == JNI_TRUE ? 1 : 0;
+                }
+                jni->DeleteLocalRef(cur);
+            }
+            clear_exc(jni);
+            return 0;
+        }
+        jclass hcls = jni->GetObjectClass(holder);
+        if (hcls == nullptr || jni->ExceptionCheck()) {
+            clear_exc(jni);
+            return 0;
+        }
+        // Single-element primitive float[1] / double[1]
+        jfloatArray f_arr = nullptr;
+        jdoubleArray d_arr = nullptr;
+        (void)f_arr;
+        (void)d_arr;
+        jclass fa_cls = jni->FindClass("[F");
+        jclass da_cls = jni->FindClass("[D");
+        clear_exc(jni);
+        jlong changed = 0;
+        if (fa_cls != nullptr && jni->IsInstanceOf(holder, fa_cls) == JNI_TRUE) {
+            auto arr = static_cast<jfloatArray>(holder);
+            if (jni->GetArrayLength(arr) == 1) {
+                jfloat cur_f = 0.0f;
+                jni->GetFloatArrayRegion(arr, 0, 1, &cur_f);
+                if (!jni->ExceptionCheck() && (!std::isfinite(cur_f) || cur_f > 0.0f)) {
+                    jfloat zero_f = 0.0f;
+                    jni->SetFloatArrayRegion(arr, 0, 1, &zero_f);
+                    if (!jni->ExceptionCheck()) changed = 1;
+                }
+            }
+            clear_exc(jni);
+        } else if (da_cls != nullptr && jni->IsInstanceOf(holder, da_cls) == JNI_TRUE) {
+            auto arr = static_cast<jdoubleArray>(holder);
+            if (jni->GetArrayLength(arr) == 1) {
+                jdouble cur_d = 0.0;
+                jni->GetDoubleArrayRegion(arr, 0, 1, &cur_d);
+                if (!jni->ExceptionCheck() && (!std::isfinite(cur_d) || cur_d > 0.0)) {
+                    jdouble zero_d = 0.0;
+                    jni->SetDoubleArrayRegion(arr, 0, 1, &zero_d);
+                    if (!jni->ExceptionCheck()) changed = 1;
+                }
+            }
+            clear_exc(jni);
+        }
+        if (fa_cls != nullptr) jni->DeleteLocalRef(fa_cls);
+        if (da_cls != nullptr) jni->DeleteLocalRef(da_cls);
+        jni->DeleteLocalRef(hcls);
+        return changed;
+    }
+};
+
+jlong zero_map_storage_direct(JNIEnv* jni, jvmtiEnv* runtime, jobject obj,
+        const ZeroHealthMatchKey& match_key, const NumericCoerceCache& num_cache, int depth) {
+    if (jni == nullptr || runtime == nullptr || obj == nullptr || depth > 2) return 0;
+    if (jni->PushLocalFrame(48) != JNI_OK) {
+        clear_exc(jni);
+        return 0;
+    }
+    jclass cls = jni->GetObjectClass(obj);
+    if (cls == nullptr || jni->ExceptionCheck()) {
+        clear_exc(jni);
+        jni->PopLocalFrame(nullptr);
+        return 0;
+    }
+    char* cls_sig_raw = nullptr;
+    std::string cls_sig;
+    if (runtime->GetClassSignature(cls, &cls_sig_raw, nullptr) == JVMTI_ERROR_NONE && cls_sig_raw != nullptr) {
+        cls_sig = cls_sig_raw;
+        runtime->Deallocate(reinterpret_cast<unsigned char*>(cls_sig_raw));
+    }
+    jlong zeroed = 0;
+
+    auto update_entry_field = [&](jobject entry, jclass entry_cls, const char* fname) -> bool {
+        jfieldID vfid = jni->GetFieldID(entry_cls, fname, "Ljava/lang/Object;");
+        clear_exc(jni);
+        if (vfid == nullptr) return false;
+        jobject cur_val = jni->GetObjectField(entry, vfid);
+        if (jni->ExceptionCheck() || cur_val == nullptr) {
+            clear_exc(jni);
+            return false;
+        }
+        jobject repl = num_cache.make_zero_replacement(jni, cur_val);
+        if (repl != nullptr) {
+            jni->SetObjectField(entry, vfid, repl);
+            const bool ok = !jni->ExceptionCheck();
+            clear_exc(jni);
+            return ok;
+        }
+        return num_cache.zero_value_holder_in_place(jni, cur_val) > 0;
+    };
+
+    auto try_node_chain_map = [&](const char* table_sig, const char* node_cls_name,
+            const char* key_owner_name, const char* key_field_name,
+            const char* val_field_name, const char* next_sig) -> bool {
+        jfieldID tfid = jni->GetFieldID(cls, "table", table_sig);
+        clear_exc(jni);
+        if (tfid == nullptr) return false;
+        jobject tbl_obj = jni->GetObjectField(obj, tfid);
+        if (jni->ExceptionCheck() || tbl_obj == nullptr) {
+            clear_exc(jni);
+            return true;
+        }
+        jclass node_cls = jni->FindClass(node_cls_name);
+        jclass key_owner_cls = key_owner_name != nullptr ? jni->FindClass(key_owner_name) : node_cls;
+        clear_exc(jni);
+        if (node_cls == nullptr || key_owner_cls == nullptr) return true;
+        jfieldID kfid = jni->GetFieldID(key_owner_cls, key_field_name, "Ljava/lang/Object;");
+        jfieldID vfid = jni->GetFieldID(node_cls, val_field_name, "Ljava/lang/Object;");
+        jfieldID nfid = jni->GetFieldID(node_cls, "next", next_sig);
+        clear_exc(jni);
+        if (kfid == nullptr || vfid == nullptr || nfid == nullptr) return true;
+        auto tbl = static_cast<jobjectArray>(tbl_obj);
+        const jsize cap = std::min<jsize>(jni->GetArrayLength(tbl), 65536);
+        for (jsize i = 0; i < cap; ++i) {
+            if (jni->PushLocalFrame(16) != JNI_OK) {
+                clear_exc(jni);
+                break;
+            }
+            jobject node = jni->GetObjectArrayElement(tbl, i);
+            int chain_steps = 0;
+            while (node != nullptr && chain_steps++ < 64) {
+                jobject k = jni->GetObjectField(node, kfid);
+                if (!jni->ExceptionCheck() && k != nullptr) {
+                    jobject v = jni->GetObjectField(node, vfid);
+                    const bool allow_int = num_cache.is_float_or_double_value(jni, v);
+                    if (matches_zero_health_key(jni, match_key, k, allow_int)) {
+                        if (update_entry_field(node, node_cls, val_field_name)) {
+                            ++zeroed;
+                        }
+                    }
+                    if (v != nullptr) jni->DeleteLocalRef(v);
+                    jni->DeleteLocalRef(k);
+                }
+                clear_exc(jni);
+                jobject nxt = jni->GetObjectField(node, nfid);
+                jni->DeleteLocalRef(node);
+                node = nxt;
+                clear_exc(jni);
+            }
+            jni->PopLocalFrame(nullptr);
+        }
+        return true;
+    };
+
+    jclass weak_cls = jni->FindClass("java/util/WeakHashMap");
+    jclass hash_cls = jni->FindClass("java/util/HashMap");
+    jclass chm_cls = jni->FindClass("java/util/concurrent/ConcurrentHashMap");
+    jclass idm_cls = jni->FindClass("java/util/IdentityHashMap");
+    jclass map_cls = jni->FindClass("java/util/Map");
+    clear_exc(jni);
+
+    bool handled = false;
+    if (weak_cls != nullptr && jni->IsInstanceOf(obj, weak_cls) == JNI_TRUE) {
+        handled = try_node_chain_map("[Ljava/util/WeakHashMap$Entry;", "java/util/WeakHashMap$Entry",
+                "java/lang/ref/Reference", "referent", "value", "Ljava/util/WeakHashMap$Entry;");
+    }
+    if (!handled && hash_cls != nullptr && jni->IsInstanceOf(obj, hash_cls) == JNI_TRUE) {
+        handled = try_node_chain_map("[Ljava/util/HashMap$Node;", "java/util/HashMap$Node",
+                nullptr, "key", "value", "Ljava/util/HashMap$Node;");
+    }
+    if (!handled && chm_cls != nullptr && jni->IsInstanceOf(obj, chm_cls) == JNI_TRUE) {
+        handled = try_node_chain_map("[Ljava/util/concurrent/ConcurrentHashMap$Node;",
+                "java/util/concurrent/ConcurrentHashMap$Node",
+                nullptr, "key", "val", "Ljava/util/concurrent/ConcurrentHashMap$Node;");
+    }
+    if (!handled && idm_cls != nullptr && jni->IsInstanceOf(obj, idm_cls) == JNI_TRUE) {
+        jfieldID tfid = jni->GetFieldID(cls, "table", "[Ljava/lang/Object;");
+        clear_exc(jni);
+        if (tfid != nullptr) {
+            jobject tbl_obj = jni->GetObjectField(obj, tfid);
+            if (!jni->ExceptionCheck() && tbl_obj != nullptr) {
+                auto tbl = static_cast<jobjectArray>(tbl_obj);
+                const jsize len = std::min<jsize>(jni->GetArrayLength(tbl), 65536);
+                for (jsize i = 0; i + 1 < len; i += 2) {
+                    jobject k = jni->GetObjectArrayElement(tbl, i);
+                    jobject v = jni->GetObjectArrayElement(tbl, i + 1);
+                    if (!jni->ExceptionCheck() && k != nullptr && v != nullptr) {
+                        if (matches_zero_health_key(jni, match_key, k, num_cache.is_float_or_double_value(jni, v))) {
+                            jobject repl = num_cache.make_zero_replacement(jni, v);
+                            if (repl != nullptr) {
+                                jni->SetObjectArrayElement(tbl, i + 1, repl);
+                                if (!jni->ExceptionCheck()) ++zeroed;
+                                jni->DeleteLocalRef(repl);
+                            } else if (num_cache.zero_value_holder_in_place(jni, v) > 0) {
+                                ++zeroed;
+                            }
+                        }
+                    }
+                    if (k != nullptr) jni->DeleteLocalRef(k);
+                    if (v != nullptr) jni->DeleteLocalRef(v);
+                    clear_exc(jni);
+                }
+            }
+            handled = true;
+        }
+        clear_exc(jni);
+    }
+
+    // FastUtil open-hash maps (e.g. Object2FloatOpenHashMap, Int2FloatOpenHashMap, Reference2DoubleOpenHashMap)
+    if (!handled && cls_sig.rfind("Lit/unimi/dsi/fastutil/", 0) == 0) {
+        jfieldID ok_fid = jni->GetFieldID(cls, "key", "[Ljava/lang/Object;");
+        clear_exc(jni);
+        jfieldID ik_fid = ok_fid == nullptr ? jni->GetFieldID(cls, "key", "[I") : nullptr;
+        clear_exc(jni);
+        jfieldID fv_fid = jni->GetFieldID(cls, "value", "[F");
+        clear_exc(jni);
+        jfieldID dv_fid = fv_fid == nullptr ? jni->GetFieldID(cls, "value", "[D") : nullptr;
+        clear_exc(jni);
+        jfieldID ov_fid = (fv_fid == nullptr && dv_fid == nullptr)
+                ? jni->GetFieldID(cls, "value", "[Ljava/lang/Object;") : nullptr;
+        clear_exc(jni);
+        if ((ok_fid != nullptr || ik_fid != nullptr) && (fv_fid != nullptr || dv_fid != nullptr || ov_fid != nullptr)) {
+            handled = true;
+            std::vector<jsize> matched_indices;
+            if (ok_fid != nullptr) {
+                jobject karr_obj = jni->GetObjectField(obj, ok_fid);
+                if (!jni->ExceptionCheck() && karr_obj != nullptr) {
+                    auto karr = static_cast<jobjectArray>(karr_obj);
+                    const jsize len = std::min<jsize>(jni->GetArrayLength(karr), 65536);
+                    for (jsize i = 0; i < len; ++i) {
+                        jobject k = jni->GetObjectArrayElement(karr, i);
+                        if (!jni->ExceptionCheck() && k != nullptr
+                                && matches_zero_health_key(jni, match_key, k, fv_fid != nullptr || dv_fid != nullptr)) {
+                            matched_indices.push_back(i);
+                        }
+                        if (k != nullptr) jni->DeleteLocalRef(k);
+                        clear_exc(jni);
+                    }
+                }
+            } else if (ik_fid != nullptr && (fv_fid != nullptr || dv_fid != nullptr)) {
+                jobject karr_obj = jni->GetObjectField(obj, ik_fid);
+                if (!jni->ExceptionCheck() && karr_obj != nullptr) {
+                    auto karr = static_cast<jintArray>(karr_obj);
+                    const jsize len = std::min<jsize>(jni->GetArrayLength(karr), 65536);
+                    std::vector<jint> ints(static_cast<std::size_t>(len));
+                    jni->GetIntArrayRegion(karr, 0, len, ints.data());
+                    if (!jni->ExceptionCheck()) {
+                        for (jsize i = 0; i < len; ++i) {
+                            if (static_cast<jlong>(ints[static_cast<std::size_t>(i)]) == match_key.entity_id
+                                    && match_key.entity_id != 0) {
+                                matched_indices.push_back(i);
+                            }
+                        }
+                    }
+                }
+            }
+            clear_exc(jni);
+            if (!matched_indices.empty()) {
+                if (fv_fid != nullptr) {
+                    jobject varr_obj = jni->GetObjectField(obj, fv_fid);
+                    if (!jni->ExceptionCheck() && varr_obj != nullptr) {
+                        auto varr = static_cast<jfloatArray>(varr_obj);
+                        const jsize vlen = jni->GetArrayLength(varr);
+                        for (jsize idx : matched_indices) {
+                            if (idx >= 0 && idx < vlen) {
+                                jfloat cur = 0.0f;
+                                jni->GetFloatArrayRegion(varr, idx, 1, &cur);
+                                if (!jni->ExceptionCheck() && (!std::isfinite(cur) || cur > 0.0f)) {
+                                    jfloat z = 0.0f;
+                                    jni->SetFloatArrayRegion(varr, idx, 1, &z);
+                                    if (!jni->ExceptionCheck()) ++zeroed;
+                                }
+                            }
+                            clear_exc(jni);
+                        }
+                    }
+                } else if (dv_fid != nullptr) {
+                    jobject varr_obj = jni->GetObjectField(obj, dv_fid);
+                    if (!jni->ExceptionCheck() && varr_obj != nullptr) {
+                        auto varr = static_cast<jdoubleArray>(varr_obj);
+                        const jsize vlen = jni->GetArrayLength(varr);
+                        for (jsize idx : matched_indices) {
+                            if (idx >= 0 && idx < vlen) {
+                                jdouble cur = 0.0;
+                                jni->GetDoubleArrayRegion(varr, idx, 1, &cur);
+                                if (!jni->ExceptionCheck() && (!std::isfinite(cur) || cur > 0.0)) {
+                                    jdouble z = 0.0;
+                                    jni->SetDoubleArrayRegion(varr, idx, 1, &z);
+                                    if (!jni->ExceptionCheck()) ++zeroed;
+                                }
+                            }
+                            clear_exc(jni);
+                        }
+                    }
+                } else if (ov_fid != nullptr) {
+                    jobject varr_obj = jni->GetObjectField(obj, ov_fid);
+                    if (!jni->ExceptionCheck() && varr_obj != nullptr) {
+                        auto varr = static_cast<jobjectArray>(varr_obj);
+                        const jsize vlen = jni->GetArrayLength(varr);
+                        for (jsize idx : matched_indices) {
+                            if (idx >= 0 && idx < vlen) {
+                                jobject v = jni->GetObjectArrayElement(varr, idx);
+                                if (!jni->ExceptionCheck() && v != nullptr) {
+                                    jobject repl = num_cache.make_zero_replacement(jni, v);
+                                    if (repl != nullptr) {
+                                        jni->SetObjectArrayElement(varr, idx, repl);
+                                        if (!jni->ExceptionCheck()) ++zeroed;
+                                        jni->DeleteLocalRef(repl);
+                                    } else if (num_cache.zero_value_holder_in_place(jni, v) > 0) {
+                                        ++zeroed;
+                                    }
+                                    jni->DeleteLocalRef(v);
+                                }
+                            }
+                            clear_exc(jni);
+                        }
+                    }
+                }
+            }
+        }
+        clear_exc(jni);
+    }
+
+    // Unwrap custom Map subclasses or wrapper objects up to depth 2
+    if (!handled && depth < 2) {
+        jclass walk = static_cast<jclass>(jni->NewLocalRef(cls));
+        for (int sdepth = 0; sdepth < 4 && walk != nullptr; ++sdepth) {
+            jint fcnt = 0;
+            jfieldID* fids = nullptr;
+            if (runtime->GetClassFields(walk, &fcnt, &fids) == JVMTI_ERROR_NONE && fids != nullptr) {
+                for (jint fi = 0; fi < fcnt; ++fi) {
+                    jint mods = 0;
+                    char* fsig = nullptr;
+                    if (runtime->GetFieldModifiers(walk, fids[fi], &mods) == JVMTI_ERROR_NONE
+                            && (mods & 0x0008) == 0
+                            && runtime->GetFieldName(walk, fids[fi], nullptr, &fsig, nullptr) == JVMTI_ERROR_NONE) {
+                        if (fsig != nullptr && fsig[0] == 'L') {
+                            jobject inner = jni->GetObjectField(obj, fids[fi]);
+                            if (!jni->ExceptionCheck() && inner != nullptr
+                                    && jni->IsSameObject(inner, obj) != JNI_TRUE) {
+                                const bool is_inner_map = map_cls != nullptr
+                                        && jni->IsInstanceOf(inner, map_cls) == JNI_TRUE;
+                                if (is_inner_map || !is_protected_purge_sig(fsig)) {
+                                    zeroed += zero_map_storage_direct(
+                                            jni, runtime, inner, match_key, num_cache, depth + 1);
+                                }
+                            }
+                            if (inner != nullptr) jni->DeleteLocalRef(inner);
+                            clear_exc(jni);
+                        }
+                    }
+                    if (fsig != nullptr) runtime->Deallocate(reinterpret_cast<unsigned char*>(fsig));
+                }
+                runtime->Deallocate(reinterpret_cast<unsigned char*>(fids));
+            }
+            jclass sup = jni->GetSuperclass(walk);
+            jni->DeleteLocalRef(walk);
+            walk = sup;
+            if (jni->ExceptionCheck()) {
+                clear_exc(jni);
+                if (walk != nullptr) jni->DeleteLocalRef(walk);
+                walk = nullptr;
+            }
+            if (walk != nullptr) {
+                char* wsig = nullptr;
+                bool stop = true;
+                if (runtime->GetClassSignature(walk, &wsig, nullptr) == JVMTI_ERROR_NONE && wsig != nullptr) {
+                    stop = (std::strcmp(wsig, "Ljava/lang/Object;") == 0);
+                    runtime->Deallocate(reinterpret_cast<unsigned char*>(wsig));
+                }
+                if (stop) {
+                    jni->DeleteLocalRef(walk);
+                    walk = nullptr;
+                }
+            }
+        }
+        if (walk != nullptr) jni->DeleteLocalRef(walk);
+    }
+
+    jni->PopLocalFrame(nullptr);
+    clear_exc(jni);
+    return zeroed;
+}
+
+bool object_points_to_target_or_uuid(JNIEnv* jni, jvmtiEnv* runtime, jobject obj,
+        jobject target, jobject target_uuid, jmethodID equals_mid, bool clear_matches,
+        jfieldID* out_server_boss_fid, jobject* out_server_boss_cls) {
+    if (jni == nullptr || runtime == nullptr || obj == nullptr) return false;
+    jclass obj_cls = jni->GetObjectClass(obj);
+    if (obj_cls == nullptr || jni->ExceptionCheck()) {
+        clear_exc(jni);
+        return false;
+    }
+    bool matched = false;
+    jclass walk = obj_cls;
+    for (int depth = 0; depth < 6 && walk != nullptr; ++depth) {
+        char* wsig = nullptr;
+        bool stop = true;
+        if (runtime->GetClassSignature(walk, &wsig, nullptr) == JVMTI_ERROR_NONE && wsig != nullptr) {
+            stop = is_protected_purge_sig(wsig);
+            runtime->Deallocate(reinterpret_cast<unsigned char*>(wsig));
+        }
+        if (stop) break;
+        jint fcnt = 0;
+        jfieldID* fids = nullptr;
+        if (runtime->GetClassFields(walk, &fcnt, &fids) == JVMTI_ERROR_NONE && fids != nullptr) {
+            for (jint fi = 0; fi < fcnt; ++fi) {
+                jint mods = 0;
+                char* fsig = nullptr;
+                if (runtime->GetFieldModifiers(walk, fids[fi], &mods) == JVMTI_ERROR_NONE
+                        && (mods & 0x0008) == 0
+                        && runtime->GetFieldName(walk, fids[fi], nullptr, &fsig, nullptr) == JVMTI_ERROR_NONE) {
+                    if (fsig != nullptr && fsig[0] == 'L') {
+                        jobject val = jni->GetObjectField(obj, fids[fi]);
+                        if (!jni->ExceptionCheck() && val != nullptr) {
+                            bool hit = (target != nullptr && jni->IsSameObject(val, target) == JNI_TRUE);
+                            if (!hit && target_uuid != nullptr && equals_mid != nullptr
+                                    && std::strcmp(fsig, "Ljava/util/UUID;") == 0) {
+                                jboolean eq = jni->CallBooleanMethod(target_uuid, equals_mid, val);
+                                hit = (!jni->ExceptionCheck() && eq == JNI_TRUE);
+                                clear_exc(jni);
+                            }
+                            if (hit) {
+                                matched = true;
+                                if (clear_matches) {
+                                    jni->SetObjectField(obj, fids[fi], nullptr);
+                                    clear_exc(jni);
+                                }
+                            } else if (clear_matches && std::strcmp(fsig, "Lnet/minecraft/server/level/ServerBossEvent;") == 0) {
+                                jclass sb_cls = jni->GetObjectClass(val);
+                                if (!jni->ExceptionCheck() && sb_cls != nullptr) {
+                                    static std::atomic<jmethodID> set_vis_mid{nullptr};
+                                    static std::atomic<jmethodID> rm_all_mid{nullptr};
+                                    jmethodID vis = resolve_dual_cached_mid(jni, set_vis_mid, sb_cls, "m_8321_", "setVisible", "(Z)V");
+                                    jmethodID rma = resolve_dual_cached_mid(jni, rm_all_mid, sb_cls, "m_7706_", "removeAllPlayers", "()V");
+                                    if (vis != nullptr) jni->CallVoidMethod(val, vis, JNI_FALSE);
+                                    clear_exc(jni);
+                                    if (rma != nullptr) jni->CallVoidMethod(val, rma);
+                                    clear_exc(jni);
+                                    jni->DeleteLocalRef(sb_cls);
+                                }
+                                jni->SetObjectField(obj, fids[fi], nullptr);
+                                clear_exc(jni);
+                            }
+                        }
+                        if (val != nullptr) jni->DeleteLocalRef(val);
+                        clear_exc(jni);
+                    }
+                }
+                if (fsig != nullptr) runtime->Deallocate(reinterpret_cast<unsigned char*>(fsig));
+            }
+            runtime->Deallocate(reinterpret_cast<unsigned char*>(fids));
+        }
+        jclass sup = jni->GetSuperclass(walk);
+        jni->DeleteLocalRef(walk);
+        walk = sup;
+        if (jni->ExceptionCheck()) {
+            clear_exc(jni);
+            if (walk != nullptr) jni->DeleteLocalRef(walk);
+            walk = nullptr;
+        }
+    }
+    if (walk != nullptr) jni->DeleteLocalRef(walk);
+    (void)out_server_boss_fid;
+    (void)out_server_boss_cls;
+    return matched;
+}
+
+void flip_host_lifecycle_booleans(JNIEnv* jni, jvmtiEnv* runtime, jobject obj) {
+    if (jni == nullptr || runtime == nullptr || obj == nullptr) return;
+    jclass walk = jni->GetObjectClass(obj);
+    for (int depth = 0; depth < 6 && walk != nullptr; ++depth) {
+        char* wsig = nullptr;
+        bool stop = true;
+        if (runtime->GetClassSignature(walk, &wsig, nullptr) == JVMTI_ERROR_NONE && wsig != nullptr) {
+            stop = is_protected_purge_sig(wsig);
+            runtime->Deallocate(reinterpret_cast<unsigned char*>(wsig));
+        }
+        if (stop) break;
+        jint fcnt = 0;
+        jfieldID* fids = nullptr;
+        if (runtime->GetClassFields(walk, &fcnt, &fids) == JVMTI_ERROR_NONE && fids != nullptr) {
+            for (jint fi = 0; fi < fcnt; ++fi) {
+                jint mods = 0;
+                char* fname = nullptr;
+                char* fsig = nullptr;
+                if (runtime->GetFieldModifiers(walk, fids[fi], &mods) == JVMTI_ERROR_NONE
+                        && (mods & 0x0008) == 0
+                        && runtime->GetFieldName(walk, fids[fi], &fname, &fsig, nullptr) == JVMTI_ERROR_NONE) {
+                    if (fsig != nullptr && std::strcmp(fsig, "Z") == 0 && fname != nullptr) {
+                        std::string low(fname);
+                        for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        if (low.find("remove") != std::string::npos || low.find("dead") != std::string::npos
+                                || low.find("discard") != std::string::npos) {
+                            jni->SetBooleanField(obj, fids[fi], JNI_TRUE);
+                        } else if (low.find("alive") != std::string::npos) {
+                            jni->SetBooleanField(obj, fids[fi], JNI_FALSE);
+                        }
+                        clear_exc(jni);
+                    }
+                }
+                if (fname != nullptr) runtime->Deallocate(reinterpret_cast<unsigned char*>(fname));
+                if (fsig != nullptr) runtime->Deallocate(reinterpret_cast<unsigned char*>(fsig));
+            }
+            runtime->Deallocate(reinterpret_cast<unsigned char*>(fids));
+        }
+        jclass sup = jni->GetSuperclass(walk);
+        jni->DeleteLocalRef(walk);
+        walk = sup;
+        if (jni->ExceptionCheck()) {
+            clear_exc(jni);
+            if (walk != nullptr) jni->DeleteLocalRef(walk);
+            walk = nullptr;
+        }
+    }
+    if (walk != nullptr) jni->DeleteLocalRef(walk);
+}
+
+jlong remove_from_arraylist_backing_direct(JNIEnv* jni, jclass arraylist_cls, jobject col,
+        jobject a, jobject b) {
+    if (jni == nullptr || arraylist_cls == nullptr || col == nullptr) return 0;
+    if (jni->IsInstanceOf(col, arraylist_cls) != JNI_TRUE) return 0;
+    static std::atomic<jfieldID> ed_fid{nullptr};
+    static std::atomic<jfieldID> sz_fid{nullptr};
+    jfieldID df = ed_fid.load(std::memory_order_acquire);
+    jfieldID sf = sz_fid.load(std::memory_order_acquire);
+    if (df == nullptr) {
+        df = jni->GetFieldID(arraylist_cls, "elementData", "[Ljava/lang/Object;");
+        clear_exc(jni);
+        if (df != nullptr) ed_fid.store(df, std::memory_order_release);
+    }
+    if (sf == nullptr) {
+        sf = jni->GetFieldID(arraylist_cls, "size", "I");
+        clear_exc(jni);
+        if (sf != nullptr) sz_fid.store(sf, std::memory_order_release);
+    }
+    if (df == nullptr || sf == nullptr) return 0;
+    jobject ed_obj = jni->GetObjectField(col, df);
+    jint size = jni->GetIntField(col, sf);
+    if (jni->ExceptionCheck() || ed_obj == nullptr || size <= 0) {
+        clear_exc(jni);
+        if (ed_obj != nullptr) jni->DeleteLocalRef(ed_obj);
+        return 0;
+    }
+    auto data = static_cast<jobjectArray>(ed_obj);
+    const jint arr_len = jni->GetArrayLength(data);
+    const jint limit = std::min<jint>(size, arr_len);
+    jint write_idx = 0;
+    jlong removed = 0;
+    for (jint r = 0; r < limit; ++r) {
+        jobject elem = jni->GetObjectArrayElement(data, r);
+        const bool drop = !jni->ExceptionCheck() && elem != nullptr
+                && ((a != nullptr && jni->IsSameObject(elem, a) == JNI_TRUE)
+                        || (b != nullptr && jni->IsSameObject(elem, b) == JNI_TRUE));
+        clear_exc(jni);
+        if (drop) {
+            ++removed;
+            if (elem != nullptr) jni->DeleteLocalRef(elem);
+            continue;
+        }
+        if (write_idx != r) {
+            jni->SetObjectArrayElement(data, write_idx, elem);
+            clear_exc(jni);
+        }
+        if (elem != nullptr) jni->DeleteLocalRef(elem);
+        ++write_idx;
+    }
+    if (removed > 0) {
+        for (jint tail = write_idx; tail < limit; ++tail) {
+            jni->SetObjectArrayElement(data, tail, nullptr);
+            clear_exc(jni);
+        }
+        jni->SetIntField(col, sf, write_idx);
+        clear_exc(jni);
+    }
+    jni->DeleteLocalRef(ed_obj);
+    return removed;
+}
+
+}  // namespace
+
+jlong zero_external_health_maps(JNIEnv* jni, jvmtiEnv* runtime, jobject target,
+        jobject extra_classes_arr, jobject uuid_str_obj, jlong entity_id) {
+    if (jni == nullptr || runtime == nullptr || target == nullptr) return 0;
+    if (jni->PushLocalFrame(64) != JNI_OK) {
+        clear_exc(jni);
+        return 0;
+    }
+    std::vector<jclass> candidates = collect_zero_health_candidate_classes(jni, runtime, target, extra_classes_arr);
+    if (candidates.empty()) {
+        jni->PopLocalFrame(nullptr);
+        return 0;
+    }
+
+    jclass obj_cls = jni->FindClass("java/lang/Object");
+    jmethodID obj_eq = obj_cls != nullptr ? jni->GetMethodID(obj_cls, "equals", "(Ljava/lang/Object;)Z") : nullptr;
+    jclass int_cls = jni->FindClass("java/lang/Integer");
+    jmethodID int_val = int_cls != nullptr ? jni->GetMethodID(int_cls, "intValue", "()I") : nullptr;
+    clear_exc(jni);
+
+    ZeroHealthMatchKey match_key{};
+    match_key.target = target;
+    match_key.uuid_obj = resolve_target_uuid_obj(jni, target);
+    match_key.uuid_str = uuid_str_obj;
+    match_key.entity_id = entity_id;
+    match_key.obj_equals_mid = obj_eq;
+    match_key.integer_cls = int_cls;
+    match_key.int_value_mid = int_val;
+
+    NumericCoerceCache num_cache{};
+    num_cache.init(jni);
+
+    jclass map_cls = jni->FindClass("java/util/Map");
+    clear_exc(jni);
+
+    jlong total_zeroed = 0;
+    for (jclass c : candidates) {
+        jint fcnt = 0;
+        jfieldID* fids = nullptr;
+        if (runtime->GetClassFields(c, &fcnt, &fids) == JVMTI_ERROR_NONE && fids != nullptr) {
+            for (jint fi = 0; fi < fcnt; ++fi) {
+                jint mods = 0;
+                char* fsig = nullptr;
+                if (runtime->GetFieldModifiers(c, fids[fi], &mods) == JVMTI_ERROR_NONE
+                        && (mods & 0x0008) != 0
+                        && runtime->GetFieldName(c, fids[fi], nullptr, &fsig, nullptr) == JVMTI_ERROR_NONE) {
+                    if (fsig != nullptr && fsig[0] == 'L') {
+                        jobject fval = jni->GetStaticObjectField(c, fids[fi]);
+                        if (!jni->ExceptionCheck() && fval != nullptr) {
+                            const bool is_map = map_cls != nullptr && jni->IsInstanceOf(fval, map_cls) == JNI_TRUE;
+                            if (is_map || !is_protected_purge_sig(fsig)) {
+                                total_zeroed += zero_map_storage_direct(jni, runtime, fval, match_key, num_cache, 0);
+                            }
+                        }
+                        if (fval != nullptr) jni->DeleteLocalRef(fval);
+                        clear_exc(jni);
+                    }
+                }
+                if (fsig != nullptr) runtime->Deallocate(reinterpret_cast<unsigned char*>(fsig));
+            }
+            runtime->Deallocate(reinterpret_cast<unsigned char*>(fids));
+        }
+        jni->DeleteLocalRef(c);
+    }
+
+    jni->PopLocalFrame(nullptr);
+    clear_exc(jni);
+    return total_zeroed;
+}
+
+jlong detach_zero_health_host(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env,
+        jobject target, jobject extra_classes_arr, bool deep_reverse_scan) {
+    if (jni == nullptr || runtime == nullptr || target == nullptr) return 0;
+    (void)tag_env;
+    if (jni->PushLocalFrame(64) != JNI_OK) {
+        clear_exc(jni);
+        return 0;
+    }
+
+    jclass entity_cls = jni->FindClass("net/minecraft/world/entity/Entity");
+    jclass level_cls = jni->FindClass("net/minecraft/world/level/Level");
+    jclass col_cls = jni->FindClass("java/util/Collection");
+    jclass map_cls = jni->FindClass("java/util/Map");
+    jclass arr_list_cls = jni->FindClass("java/util/ArrayList");
+    jclass obj_arr_cls = jni->FindClass("[Ljava/lang/Object;");
+    jclass obj_cls = jni->FindClass("java/lang/Object");
+    jmethodID obj_eq = obj_cls != nullptr ? jni->GetMethodID(obj_cls, "equals", "(Ljava/lang/Object;)Z") : nullptr;
+    clear_exc(jni);
+
+    jobject target_uuid = resolve_target_uuid_obj(jni, target);
+    struct HostCandidate {
+        jobject host{nullptr};
+        jobject owner_on_target{nullptr};
+        jfieldID fwd_fid{nullptr};
+    };
+    std::vector<HostCandidate> hosts;
+    auto add_host = [&](jobject h, jobject owner_on_target, jfieldID fwd_fid) {
+        if (h == nullptr || hosts.size() >= 32) return;
+        for (const auto& ex : hosts) {
+            if (jni->IsSameObject(ex.host, h) == JNI_TRUE) return;
+        }
+        jobject h_ref = jni->NewLocalRef(h);
+        if (h_ref != nullptr) {
+            hosts.push_back(HostCandidate{h_ref, owner_on_target != nullptr ? jni->NewLocalRef(owner_on_target) : nullptr, fwd_fid});
+        }
+    };
+
+    auto is_eligible_host_obj = [&](jobject val) -> bool {
+        if (val == nullptr || jni->IsSameObject(val, target) == JNI_TRUE) return false;
+        if (entity_cls != nullptr && jni->IsInstanceOf(val, entity_cls) == JNI_TRUE) return false;
+        if (level_cls != nullptr && jni->IsInstanceOf(val, level_cls) == JNI_TRUE) return false;
+        if (col_cls != nullptr && jni->IsInstanceOf(val, col_cls) == JNI_TRUE) return false;
+        if (map_cls != nullptr && jni->IsInstanceOf(val, map_cls) == JNI_TRUE) return false;
+        jclass vcls = jni->GetObjectClass(val);
+        if (vcls == nullptr || jni->ExceptionCheck()) {
+            clear_exc(jni);
+            return false;
+        }
+        char* vsig = nullptr;
+        bool eligible = false;
+        if (runtime->GetClassSignature(vcls, &vsig, nullptr) == JVMTI_ERROR_NONE && vsig != nullptr) {
+            eligible = vsig[0] == 'L' && !is_protected_purge_sig(vsig);
+            runtime->Deallocate(reinterpret_cast<unsigned char*>(vsig));
+        }
+        jni->DeleteLocalRef(vcls);
+        return eligible;
+    };
+
+    // Phase A: bidirectional reference discovery from target's non-static fields
+    jclass walk = jni->GetObjectClass(target);
+    for (int depth = 0; depth < 6 && walk != nullptr; ++depth) {
+        char* wsig = nullptr;
+        bool stop = true;
+        if (runtime->GetClassSignature(walk, &wsig, nullptr) == JVMTI_ERROR_NONE && wsig != nullptr) {
+            stop = is_protected_purge_sig(wsig);
+            runtime->Deallocate(reinterpret_cast<unsigned char*>(wsig));
+        }
+        if (stop) break;
+        jint fcnt = 0;
+        jfieldID* fids = nullptr;
+        if (runtime->GetClassFields(walk, &fcnt, &fids) == JVMTI_ERROR_NONE && fids != nullptr) {
+            for (jint fi = 0; fi < fcnt; ++fi) {
+                jint mods = 0;
+                char* fsig = nullptr;
+                if (runtime->GetFieldModifiers(walk, fids[fi], &mods) == JVMTI_ERROR_NONE
+                        && (mods & 0x0008) == 0
+                        && runtime->GetFieldName(walk, fids[fi], nullptr, &fsig, nullptr) == JVMTI_ERROR_NONE) {
+                    if (fsig != nullptr && fsig[0] == 'L' && !is_protected_purge_sig(fsig)) {
+                        jobject cand = jni->GetObjectField(target, fids[fi]);
+                        if (!jni->ExceptionCheck() && is_eligible_host_obj(cand)
+                                && object_points_to_target_or_uuid(jni, runtime, cand, target, target_uuid, obj_eq,
+                                        false, nullptr, nullptr)) {
+                            add_host(cand, target, fids[fi]);
+                        }
+                        if (cand != nullptr) jni->DeleteLocalRef(cand);
+                        clear_exc(jni);
+                    }
+                }
+                if (fsig != nullptr) runtime->Deallocate(reinterpret_cast<unsigned char*>(fsig));
+            }
+            runtime->Deallocate(reinterpret_cast<unsigned char*>(fids));
+        }
+        jclass sup = jni->GetSuperclass(walk);
+        jni->DeleteLocalRef(walk);
+        walk = sup;
+        if (jni->ExceptionCheck()) {
+            clear_exc(jni);
+            if (walk != nullptr) jni->DeleteLocalRef(walk);
+            walk = nullptr;
+        }
+    }
+    if (walk != nullptr) jni->DeleteLocalRef(walk);
+
+    std::vector<jclass> candidates = collect_zero_health_candidate_classes(jni, runtime, target, extra_classes_arr);
+
+    // Phase B: deep reverse discovery from static fields/lists when clone respawn is observed
+    if (deep_reverse_scan && !candidates.empty()) {
+        for (jclass c : candidates) {
+            jint fcnt = 0;
+            jfieldID* fids = nullptr;
+            if (runtime->GetClassFields(c, &fcnt, &fids) == JVMTI_ERROR_NONE && fids != nullptr) {
+                for (jint fi = 0; fi < fcnt; ++fi) {
+                    jint mods = 0;
+                    char* fsig = nullptr;
+                    if (runtime->GetFieldModifiers(c, fids[fi], &mods) == JVMTI_ERROR_NONE
+                            && (mods & 0x0008) != 0
+                            && runtime->GetFieldName(c, fids[fi], nullptr, &fsig, nullptr) == JVMTI_ERROR_NONE) {
+                        if (fsig != nullptr && (fsig[0] == 'L' || fsig[0] == '[')) {
+                            jobject val = jni->GetStaticObjectField(c, fids[fi]);
+                            if (!jni->ExceptionCheck() && val != nullptr) {
+                                if (arr_list_cls != nullptr && jni->IsInstanceOf(val, arr_list_cls) == JNI_TRUE) {
+                                    jfieldID df = jni->GetFieldID(arr_list_cls, "elementData", "[Ljava/lang/Object;");
+                                    jfieldID sf = jni->GetFieldID(arr_list_cls, "size", "I");
+                                    clear_exc(jni);
+                                    if (df != nullptr && sf != nullptr) {
+                                        jobject ed_obj = jni->GetObjectField(val, df);
+                                        jint sz = jni->GetIntField(val, sf);
+                                        if (!jni->ExceptionCheck() && ed_obj != nullptr && sz > 0) {
+                                            auto arr = static_cast<jobjectArray>(ed_obj);
+                                            const jint lim = std::min<jint>(sz, jni->GetArrayLength(arr));
+                                            for (jint ei = 0; ei < lim; ++ei) {
+                                                jobject elem = jni->GetObjectArrayElement(arr, ei);
+                                                if (!jni->ExceptionCheck() && is_eligible_host_obj(elem)
+                                                        && object_points_to_target_or_uuid(jni, runtime, elem,
+                                                                target, target_uuid, obj_eq, false, nullptr, nullptr)) {
+                                                    add_host(elem, nullptr, nullptr);
+                                                }
+                                                if (elem != nullptr) jni->DeleteLocalRef(elem);
+                                                clear_exc(jni);
+                                            }
+                                        }
+                                        if (ed_obj != nullptr) jni->DeleteLocalRef(ed_obj);
+                                    }
+                                } else if (is_eligible_host_obj(val)
+                                        && object_points_to_target_or_uuid(jni, runtime, val,
+                                                target, target_uuid, obj_eq, false, nullptr, nullptr)) {
+                                    add_host(val, nullptr, nullptr);
+                                }
+                            }
+                            if (val != nullptr) jni->DeleteLocalRef(val);
+                            clear_exc(jni);
+                        }
+                    }
+                    if (fsig != nullptr) runtime->Deallocate(reinterpret_cast<unsigned char*>(fsig));
+                }
+                runtime->Deallocate(reinterpret_cast<unsigned char*>(fids));
+            }
+        }
+    }
+
+    jlong detached = 0;
+    jmethodID col_remove_mid = col_cls != nullptr ? jni->GetMethodID(col_cls, "remove", "(Ljava/lang/Object;)Z") : nullptr;
+    clear_exc(jni);
+
+    for (auto& hc : hosts) {
+        if (hc.host == nullptr) continue;
+        object_points_to_target_or_uuid(jni, runtime, hc.host, target, target_uuid, obj_eq, true, nullptr, nullptr);
+        flip_host_lifecycle_booleans(jni, runtime, hc.host);
+        if (hc.owner_on_target != nullptr && hc.fwd_fid != nullptr) {
+            jni->SetObjectField(hc.owner_on_target, hc.fwd_fid, nullptr);
+            clear_exc(jni);
+        }
+        // Purge host and target references from static collections & fields across candidate classes
+        for (jclass c : candidates) {
+            jint fcnt = 0;
+            jfieldID* fids = nullptr;
+            if (runtime->GetClassFields(c, &fcnt, &fids) == JVMTI_ERROR_NONE && fids != nullptr) {
+                for (jint fi = 0; fi < fcnt; ++fi) {
+                    jint mods = 0;
+                    char* fsig = nullptr;
+                    if (runtime->GetFieldModifiers(c, fids[fi], &mods) == JVMTI_ERROR_NONE
+                            && (mods & 0x0008) != 0
+                            && runtime->GetFieldName(c, fids[fi], nullptr, &fsig, nullptr) == JVMTI_ERROR_NONE) {
+                        if (fsig != nullptr && (fsig[0] == 'L' || fsig[0] == '[')) {
+                            jobject val = jni->GetStaticObjectField(c, fids[fi]);
+                            if (!jni->ExceptionCheck() && val != nullptr) {
+                                if (jni->IsSameObject(val, hc.host) == JNI_TRUE && (mods & 0x0010) == 0) {
+                                    jni->SetStaticObjectField(c, fids[fi], nullptr);
+                                } else if (arr_list_cls != nullptr && jni->IsInstanceOf(val, arr_list_cls) == JNI_TRUE) {
+                                    remove_from_arraylist_backing_direct(jni, arr_list_cls, val, hc.host, target);
+                                } else if (col_cls != nullptr && col_remove_mid != nullptr
+                                        && jni->IsInstanceOf(val, col_cls) == JNI_TRUE) {
+                                    jni->CallBooleanMethod(val, col_remove_mid, hc.host);
+                                    clear_exc(jni);
+                                    jni->CallBooleanMethod(val, col_remove_mid, target);
+                                } else if (obj_arr_cls != nullptr && jni->IsInstanceOf(val, obj_arr_cls) == JNI_TRUE) {
+                                    auto arr = static_cast<jobjectArray>(val);
+                                    const jsize alen = std::min<jsize>(jni->GetArrayLength(arr), 4096);
+                                    for (jsize ai = 0; ai < alen; ++ai) {
+                                        jobject elem = jni->GetObjectArrayElement(arr, ai);
+                                        if (!jni->ExceptionCheck() && elem != nullptr
+                                                && (jni->IsSameObject(elem, hc.host) == JNI_TRUE
+                                                        || jni->IsSameObject(elem, target) == JNI_TRUE)) {
+                                            jni->SetObjectArrayElement(arr, ai, nullptr);
+                                        }
+                                        if (elem != nullptr) jni->DeleteLocalRef(elem);
+                                        clear_exc(jni);
+                                    }
+                                }
+                            }
+                            if (val != nullptr) jni->DeleteLocalRef(val);
+                            clear_exc(jni);
+                        }
+                    }
+                    if (fsig != nullptr) runtime->Deallocate(reinterpret_cast<unsigned char*>(fsig));
+                }
+                runtime->Deallocate(reinterpret_cast<unsigned char*>(fids));
+            }
+        }
+        ++detached;
+        jni->DeleteLocalRef(hc.host);
+        if (hc.owner_on_target != nullptr) jni->DeleteLocalRef(hc.owner_on_target);
+    }
+
+    for (jclass c : candidates) {
+        jni->DeleteLocalRef(c);
+    }
+    jni->PopLocalFrame(nullptr);
+    clear_exc(jni);
+    return detached;
 }
 
 }  // namespace internal
