@@ -22,6 +22,7 @@ using noc::platform::internal::core_range_base;
 using noc::platform::internal::core_range_end;
 using noc::platform::internal::deferred_win_guard_override;
 using noc::platform::internal::guard_active;
+using noc::platform::internal::guard_mutex;
 using noc::platform::internal::guard_native_load_enabled;
 using noc::platform::internal::guard_shutting_down;
 using noc::platform::internal::heal_ntdll_stubs;
@@ -1204,7 +1205,11 @@ void install_file_proc_iat_for_module_locked(HMODULE mod) {
     }
 }
 
-void install_file_process_iat_guards_locked() {
+void scan_and_install_file_process_iat_guards() {
+    if (!guard_active.load(std::memory_order_acquire)
+            || guard_shutting_down.load(std::memory_order_acquire)) {
+        return;
+    }
     const auto self_lo = core_range_base.load(std::memory_order_acquire);
     const auto self_hi = core_range_end.load(std::memory_order_acquire);
     static wchar_t win_dir[MAX_PATH]{};
@@ -1215,40 +1220,44 @@ void install_file_process_iat_guards_locked() {
             win_dir_len = static_cast<std::size_t>(len);
         }
     }
+    std::vector<HMODULE> candidates;
+    // Enumerate loaded modules BEFORE acquiring guard_mutex to avoid Loader-Lock / guard_mutex inversion.
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
     if (snap == INVALID_HANDLE_VALUE) {
         const wchar_t* kFallback[] = {L"java.dll", L"nio.dll", L"jvm.dll"};
         for (const wchar_t* name : kFallback) {
             HMODULE mod = GetModuleHandleW(name);
-            if (mod != nullptr && std::find(scanned_file_proc_mods.begin(),
-                    scanned_file_proc_mods.end(), mod) == scanned_file_proc_mods.end()) {
-                scanned_file_proc_mods.push_back(mod);
-                install_file_proc_iat_for_module_locked(mod);
-            }
+            if (mod != nullptr) candidates.push_back(mod);
         }
+    } else {
+        MODULEENTRY32W me{};
+        me.dwSize = sizeof(me);
+        if (Module32FirstW(snap, &me)) {
+            do {
+                HMODULE mod = me.hModule;
+                if (mod == nullptr) continue;
+                const auto base = reinterpret_cast<std::uintptr_t>(me.modBaseAddr);
+                if (self_lo != 0 && base >= self_lo && base < self_hi) continue;
+                if (win_dir_len > 0 && starts_with_ci(me.szExePath, win_dir, win_dir_len)) continue;
+                candidates.push_back(mod);
+            } while (Module32NextW(snap, &me));
+        }
+        CloseHandle(snap);
+    }
+    if (candidates.empty()) return;
+    std::lock_guard<std::mutex> lock(guard_mutex);
+    if (!guard_active.load(std::memory_order_acquire)
+            || guard_shutting_down.load(std::memory_order_acquire)) {
         return;
     }
-    MODULEENTRY32W me{};
-    me.dwSize = sizeof(me);
-    if (Module32FirstW(snap, &me)) {
-        do {
-            HMODULE mod = me.hModule;
-            if (mod == nullptr) continue;
-            const auto base = reinterpret_cast<std::uintptr_t>(me.modBaseAddr);
-            if (self_lo != 0 && base >= self_lo && base < self_hi) continue;
-            if (std::find(scanned_file_proc_mods.begin(),
-                    scanned_file_proc_mods.end(), mod) != scanned_file_proc_mods.end()) {
-                continue;
-            }
-            if (win_dir_len > 0 && starts_with_ci(me.szExePath, win_dir, win_dir_len)) {
-                scanned_file_proc_mods.push_back(mod);
-                continue;
-            }
-            scanned_file_proc_mods.push_back(mod);
-            install_file_proc_iat_for_module_locked(mod);
-        } while (Module32NextW(snap, &me));
+    for (HMODULE mod : candidates) {
+        if (std::find(scanned_file_proc_mods.begin(),
+                scanned_file_proc_mods.end(), mod) != scanned_file_proc_mods.end()) {
+            continue;
+        }
+        scanned_file_proc_mods.push_back(mod);
+        install_file_proc_iat_for_module_locked(mod);
     }
-    CloseHandle(snap);
 }
 
 void verify_java_iat_guards_locked() {
@@ -1570,8 +1579,8 @@ void install_loadlib_iat_guards_locked() {
     noc::platform::install_loadlib_iat_guards_locked();
 }
 
-void install_file_process_iat_guards_locked() {
-    noc::platform::install_file_process_iat_guards_locked();
+void scan_and_install_file_process_iat_guards() {
+    noc::platform::scan_and_install_file_process_iat_guards();
 }
 
 void reset_loadlib_iat_installed() {

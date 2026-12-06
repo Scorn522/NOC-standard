@@ -1160,25 +1160,35 @@ jint JNICALL install_guard(JNIEnv* jni, jclass, jbyteArray canonical, jobjectArr
         reference_length = 0;
         return error;
     }
-    // Re-verify already-loaded service classes immediately so any pre-guard tampering is scrubbed on spot.
-    std::vector<jclass> loaded_service_classes;
-    loaded_service_classes.reserve(service_baselines.size());
-    for (const auto& entry : service_baselines) {
-        if (entry.host == nullptr) continue;
-        jboolean modifiable = JNI_FALSE;
-        if (runtime->IsModifiableClass(entry.host, &modifiable) == JVMTI_ERROR_NONE && modifiable == JNI_TRUE) {
-            loaded_service_classes.push_back(entry.host);
+    // Re-verify already-loaded service classes individually AFTER muting foreign JVMTI environments
+    // and healing HotSpot dispatch/CFLH hooks so a single foreign tamper cannot abort the whole batch.
+    auto restore_service_baselines_individually = [&](JNIEnv* env_jni) {
+        for (const auto& entry : service_baselines) {
+            if (entry.host == nullptr) continue;
+            jboolean modifiable = JNI_FALSE;
+            if (runtime->IsModifiableClass(entry.host, &modifiable) != JVMTI_ERROR_NONE || modifiable != JNI_TRUE) {
+                continue;
+            }
+            jvmtiClassDefinition def{
+                entry.host,
+                static_cast<jint>(entry.bytes.size()),
+                entry.bytes.data()
+            };
+            jvmtiError r_err = runtime->RedefineClasses(1, &def);
+            clear_jni_exception(env_jni);
+            if (r_err != JVMTI_ERROR_NONE) {
+                r_err = runtime->RetransformClasses(1, &entry.host);
+                clear_jni_exception(env_jni);
+                if (r_err != JVMTI_ERROR_NONE) {
+                    guard_error.store(r_err);
+                }
+            }
         }
-    }
-    if (!loaded_service_classes.empty()) {
-        const jvmtiError retransform_error = runtime->RetransformClasses(
-                static_cast<jint>(loaded_service_classes.size()), loaded_service_classes.data());
-        clear_jni_exception(jni);
-        if (retransform_error != JVMTI_ERROR_NONE) {
-            guard_error.store(retransform_error);
-        }
-    }
+    };
     const auto hs = hotspot::snapshot_metrics();
+    hotspot::audit_hotspot_state(runtime, weaver_guard.load(), tag_env, late_guard.load(),
+            jni, should_mute_foreign_envs());
+    restore_service_baselines_individually(jni);
     auto bg_audit_cb = []() {
         hotspot::audit_hotspot_background();
         hotspot::verify_and_heal_pinned_methods();

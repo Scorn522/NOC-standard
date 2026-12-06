@@ -94,9 +94,9 @@ using noc::platform::internal::holder_expected;
 using noc::platform::internal::holder_needs_rearm;
 using noc::platform::internal::holder_width;
 using noc::platform::internal::install_detour_guards_locked;
-using noc::platform::internal::install_file_process_iat_guards_locked;
 using noc::platform::internal::install_java_iat_guards_locked;
 using noc::platform::internal::install_loadlib_iat_guards_locked;
+using noc::platform::internal::scan_and_install_file_process_iat_guards;
 using noc::platform::internal::ip_in_foreign_mod;
 using noc::platform::internal::kMaxMetaspaceLocks;
 using noc::platform::internal::kMaxStepRestores;
@@ -839,10 +839,6 @@ void audit_locked() {
     verify_ntdll_stubs_locked();
     verify_win32_thread_stubs_locked();
     verify_java_iat_guards_locked();
-    static std::atomic<std::uint32_t> file_iat_scan_div{0};
-    if ((file_iat_scan_div.fetch_add(1, std::memory_order_relaxed) & 7U) == 0U) {
-        install_file_process_iat_guards_locked();
-    }
     scan_private_syscall_clones_locked(false);
     verify_guarded_regions();
     static std::atomic<std::uint32_t> veh_rotate_div{0};
@@ -914,6 +910,9 @@ DWORD WINAPI watchdog_proc(LPVOID stop_param) {
         suspend_repeat_rogue_strikers();
         if ((tick & 1U) == 0U) {
             audit_self_archive_now();
+        }
+        if ((tick & 7U) == 0U) {
+            scan_and_install_file_process_iat_guards();
         }
         audit_gl_overlay();
         if ((tick & 3U) == 0) {
@@ -1060,6 +1059,7 @@ void set_win_guard_deferred(bool deferred) {
 void init_win_guard(jvmtiEnv* runtime_env, void* anchor_fn, std::uintptr_t jvm_base,
         std::uint32_t jvm_size, BackgroundAuditCallback bg_audit_cb) {
     bool need_initial_arm = false;
+    bool run_file_iat_scan = false;
     {
         std::lock_guard<std::mutex> lock(guard_mutex);
         saved_runtime_env = runtime_env;
@@ -1147,7 +1147,7 @@ void init_win_guard(jvmtiEnv* runtime_env, void* anchor_fn, std::uintptr_t jvm_b
     if (extreme_enabled && !deferred) {
         install_java_iat_guards_locked();
         install_loadlib_iat_guards_locked();
-        install_file_process_iat_guards_locked();
+        run_file_iat_scan = true;
         cache_loadlib_routines_locked();
         scan_private_syscall_clones_locked(true);
     }
@@ -1202,6 +1202,9 @@ void init_win_guard(jvmtiEnv* runtime_env, void* anchor_fn, std::uintptr_t jvm_b
             metrics.watchdog_active = (watchdog_thread != nullptr);
         }
     }
+    }
+    if (run_file_iat_scan) {
+        scan_and_install_file_process_iat_guards();
     }
     if (need_initial_arm) {
         arm_all_process_threads();

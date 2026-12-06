@@ -102,7 +102,7 @@ void register_ldr_dll_notification(HMODULE ntdll);
 void unregister_ldr_dll_notification();
 void install_java_iat_guards_locked();
 void install_loadlib_iat_guards_locked();
-void install_file_process_iat_guards_locked();
+void scan_and_install_file_process_iat_guards();
 void reset_loadlib_iat_installed();
 void verify_java_iat_guards_locked();
 void restore_java_iat_guards_locked();

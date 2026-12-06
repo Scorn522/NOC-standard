@@ -206,21 +206,19 @@ public final class EarlyBridge {
                 logger().warn("Nocturne no-arg native startup observed anomalyFlags={}; staying in-process without relaunch",
                         anomalies);
             }
-            Endpoint candidate = selectEndpoint(canonical);
-            report("early-window", candidate, true);
+            Object[] bound = selectEndpoint(canonical);
+            Class<?> host = (Class<?>) bound[0];
+            MethodHandle body = (MethodHandle) bound[1];
+            MethodHandle[] ports = (MethodHandle[]) bound[2];
+            Endpoint candidate = (Endpoint) bound[3];
+            report("early-window", host, body, ports[1], ports[0], true);
             entryAudit = true;
             var transformer = MethodHandles.lookup().defineHiddenClass(
                     NocModLocator.resource(EarlyBridge.class, "NocTransformer.class"), true);
             Class<?> transformerHost = transformer.lookupClass();
             String[] targets = (String[]) transformer.findStatic(transformerHost, "targets",
                     MethodType.methodType(String[].class)).invokeExact();
-            status = installGameHooks(targets, gameBridge, transformerHost,
-                    new MethodHandle[]{candidate.retire(), candidate.isRetired(), candidate.status(),
-                            candidate.forceEntityRemoved(), candidate.detachSlotsNative(),
-                            candidate.installKernel(), candidate.sweepHeapRefs(),
-                            candidate.neutralizeTarget(), candidate.repairHolderNative(),
-                            candidate.setOverlayState(), candidate.bridgeInspect(),
-                            candidate.bridgeOperate()});
+            status = installGameHooks(targets, gameBridge, transformerHost, ports);
             if (status != 0) throw new IllegalStateException("Class-load ASM hook installation status " + status);
             installArchiveGameBaselines(gameBytes);
             LaunchPipelineGuard.scrubLoadedLibraryRecord("noc_stage1");
@@ -274,7 +272,7 @@ public final class EarlyBridge {
         logger().info("Nocturne GAME baselines armed={}", names.size());
     }
 
-    private static Endpoint selectEndpoint(byte[] canonical) throws ReflectiveOperationException {
+    private static Object[] selectEndpoint(byte[] canonical) throws ReflectiveOperationException {
         MethodHandles.Lookup hiddenLookup = MethodHandles.lookup().defineHiddenClass(canonical, true);
         Class<?> host = hiddenLookup.lookupClass();
         if (!host.isHidden() || host.getClassLoader() != EarlyBridge.class.getClassLoader()) {
@@ -283,36 +281,41 @@ public final class EarlyBridge {
         return bind(hiddenLookup, host);
     }
 
-    private static Endpoint bind(MethodHandles.Lookup lookup, Class<?> host) throws ReflectiveOperationException {
+    private static Object[] bind(MethodHandles.Lookup lookup, Class<?> host) throws ReflectiveOperationException {
         int status = bindNatives(host);
         if (status != 0) throw new IllegalStateException("JNI endpoint registration status " + status);
-        return new Endpoint(
-                host,
-                lookup.findStatic(host, "retire", tagMethod()),
-                lookup.findStatic(host, "isRetired", tagMethod()),
-                lookup.findStatic(host, "status", MethodType.methodType(long.class)),
-                lookup.findStatic(host, "forceEntityRemoved",
-                        MethodType.methodType(boolean.class, Object.class, Object.class, Object.class)),
-                lookup.findStatic(host, "detachSlotsNative",
-                        MethodType.methodType(int.class, Object.class, Object.class, Object.class, Object.class,
-                                Object.class, Object.class, Object.class, int.class, Object.class)),
-                lookup.findStatic(host, "installKernel",
-                        MethodType.methodType(boolean.class, ClassLoader.class, byte[].class)),
-                lookup.findStatic(host, "sweepHeapRefs",
-                        MethodType.methodType(int.class, Object.class, Object.class)),
-                lookup.findStatic(host, "neutralizeTarget",
-                        MethodType.methodType(int.class, Object.class, Class.class, int.class)),
-                lookup.findStatic(host, "repairHolderNative",
-                        MethodType.methodType(long.class, Object.class, Object.class, long.class, float.class)),
-                lookup.findStatic(host, "setOverlayState",
-                        MethodType.methodType(int.class, int.class)),
-                lookup.findStatic(host, "bridgeInspect",
-                        MethodType.methodType(Object.class, int.class, Object.class, Object.class, Object.class,
-                                long.class, long.class)),
-                lookup.findStatic(host, "bridgeOperate",
-                        MethodType.methodType(long.class, int.class, Object.class, Object.class, Object.class,
-                                long.class, long.class)),
-                lookup.findStatic(host, "bodyProbe", MethodType.methodType(int.class, int.class)));
+        MethodHandle retire = lookup.findStatic(host, "retire", tagMethod());
+        MethodHandle isRetired = lookup.findStatic(host, "isRetired", tagMethod());
+        MethodHandle statusMh = lookup.findStatic(host, "status", MethodType.methodType(long.class));
+        MethodHandle forceEntityRemoved = lookup.findStatic(host, "forceEntityRemoved",
+                MethodType.methodType(boolean.class, Object.class, Object.class, Object.class));
+        MethodHandle detachSlotsNative = lookup.findStatic(host, "detachSlotsNative",
+                MethodType.methodType(int.class, Object.class, Object.class, Object.class, Object.class,
+                        Object.class, Object.class, Object.class, int.class, Object.class));
+        MethodHandle installKernel = lookup.findStatic(host, "installKernel",
+                MethodType.methodType(boolean.class, ClassLoader.class, byte[].class));
+        MethodHandle sweepHeapRefs = lookup.findStatic(host, "sweepHeapRefs",
+                MethodType.methodType(int.class, Object.class, Object.class));
+        MethodHandle neutralizeTarget = lookup.findStatic(host, "neutralizeTarget",
+                MethodType.methodType(int.class, Object.class, Class.class, int.class));
+        MethodHandle repairHolderNative = lookup.findStatic(host, "repairHolderNative",
+                MethodType.methodType(long.class, Object.class, Object.class, long.class, float.class));
+        MethodHandle setOverlayState = lookup.findStatic(host, "setOverlayState",
+                MethodType.methodType(int.class, int.class));
+        MethodHandle bridgeInspect = lookup.findStatic(host, "bridgeInspect",
+                MethodType.methodType(Object.class, int.class, Object.class, Object.class, Object.class,
+                        long.class, long.class));
+        MethodHandle bridgeOperate = lookup.findStatic(host, "bridgeOperate",
+                MethodType.methodType(long.class, int.class, Object.class, Object.class, Object.class,
+                        long.class, long.class));
+        MethodHandle body = lookup.findStatic(host, "bodyProbe", MethodType.methodType(int.class, int.class));
+        MethodHandle[] ports = new MethodHandle[]{
+                retire, isRetired, statusMh, forceEntityRemoved, detachSlotsNative, installKernel,
+                sweepHeapRefs, neutralizeTarget, repairHolderNative, setOverlayState, bridgeInspect, bridgeOperate};
+        Endpoint ep = new Endpoint(host, retire, isRetired, statusMh, forceEntityRemoved, detachSlotsNative,
+                installKernel, sweepHeapRefs, neutralizeTarget, repairHolderNative, setOverlayState,
+                bridgeInspect, bridgeOperate, body);
+        return new Object[]{host, body, ports, ep};
     }
 
     private static boolean invokeTag(MethodHandle method, Object object) {
@@ -325,12 +328,13 @@ public final class EarlyBridge {
         }
     }
 
-    private static void report(String phase, Endpoint active, boolean retransform) {
-        long audit = auditEndpoint(active.host(), retransform && !active.host().isHidden());
+    private static void report(String phase, Class<?> host, MethodHandle body,
+                               MethodHandle isRetired, MethodHandle retire, boolean retransform) {
+        long audit = auditEndpoint(host, retransform && !host.isHidden());
         if (audit < 0) throw new IllegalStateException("JVMTI endpoint audit status " + audit);
         try {
-            int left = (int) active.body().invokeExact(0x1876);
-            int right = (int) active.body().invokeExact(0x34a9);
+            int left = (int) body.invokeExact(0x1876);
+            int right = (int) body.invokeExact(0x34a9);
             if (left != 0x3905 || right != 0x15da) {
                 throw new IllegalStateException("Endpoint Java body challenge disagrees with the reference");
             }
@@ -341,14 +345,14 @@ public final class EarlyBridge {
         }
         Object marked = new Object();
         Object untouched = new Object();
-        if (invokeTag(active.isRetired(), marked) || !invokeTag(active.retire(), marked)
-                || !invokeTag(active.isRetired(), marked) || invokeTag(active.isRetired(), untouched)) {
+        if (invokeTag(isRetired, marked) || !invokeTag(retire, marked)
+                || !invokeTag(isRetired, marked) || invokeTag(isRetired, untouched)) {
             throw new IllegalStateException("JVMTI object identity challenge failed");
         }
         logger().info("Nocturne Layer 1 self-check phase={} endpoint={} ACC_NATIVE=12/12 "
                         + "bytecode=verified execution=verified tags=verified loadCallbacks={} "
                         + "retransformCallbacks={} baselineWrites={}",
-                phase, active.host().isHidden() ? "hidden" : "named",
+                phase, host.isHidden() ? "hidden" : "named",
                 (audit >>> 32) & 0xffff, (audit >>> 16) & 0xffff, audit & 0xffff);
     }
 
