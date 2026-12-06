@@ -58,6 +58,7 @@ final class StealthDisarmEngine {
     static final AtomicInteger HOLDER_COUNTER_STRIKES = new AtomicInteger();
     private static final Set<String> STARTUP_SYSPROP_KEYS = captureStartupSystemPropertyKeys();
     static final ConcurrentHashMap<String, Set<String>> MOD_SET_SYSPROPS = new ConcurrentHashMap<>();
+    private static final Runnable NOOP_CLEAN_ACTION = () -> {};
     private static volatile long classClassDataOffset = -1L;
     private static volatile boolean classDataOffsetInitAttempted;
 
@@ -1247,9 +1248,280 @@ final class StealthDisarmEngine {
         for (Class<?> cls : pkgClasses) {
             resetHostileClassStaticState(cls, targetEntityCls, modPkg, modMemberNames);
         }
+        if (NativeBridge.isReady()) {
+            long nativeRes = NativeBridge.purgeNativeLifecycleState(
+                    modPkg, targetEntityCls, NOOP_CLEAN_ACTION, 7);
+            if (((nativeRes >>> 32) & 0xFFFFL) > 0L) {
+                CombatHooks.mark("stealth.class_value_purged");
+            }
+            if (((nativeRes >>> 16) & 0xFFFFL) > 0L) {
+                CombatHooks.mark("stealth.cleaner_unlinked");
+            }
+            if ((nativeRes & 0xFFFFL) > 0L) {
+                CombatHooks.mark("stealth.class_data_purged");
+            }
+        } else {
+            purgeCoreClassValueMaps(modPkg, targetEntityCls);
+            purgePackageCleaners(modPkg);
+        }
         purgeDisarmedShutdownHooks(modPkg);
         StealthContainerSweep.purgeDisarmedTimersAndDelayers(modPkg);
         clearDisarmedModSystemProperties(modPkg, modMemberNames);
+    }
+
+    static int purgeCoreClassValueMaps(String modPkg, Class<?> targetEntityCls) {
+        if (modPkg == null || modPkg.isEmpty() || StealthReflection.isSystemOrEnginePackage(modPkg)) {
+            return 0;
+        }
+        int total = 0;
+        Class<?>[] hosts = new Class<?>[]{
+                Entity.class, LivingEntity.class, Level.class, net.minecraft.server.level.ServerLevel.class
+        };
+        for (Class<?> host : hosts) {
+            total += purgeClassValueMapOnClass(host, modPkg, targetEntityCls);
+        }
+        ClassLoader loader = StealthDisarmEngine.class.getClassLoader();
+        for (String extra : new String[]{
+                "net.minecraft.client.Minecraft",
+                "net.minecraft.client.multiplayer.ClientLevel",
+                "net.minecraft.client.renderer.entity.EntityRenderDispatcher",
+                "net.minecraft.client.renderer.LevelRenderer"
+        }) {
+            try {
+                Class<?> host = Class.forName(extra, false, loader);
+                total += purgeClassValueMapOnClass(host, modPkg, targetEntityCls);
+            } catch (Throwable ignored) {
+            }
+        }
+        return total;
+    }
+
+    static int purgeClassValueMapOnClass(Class<?> hostCls, String modPkg, Class<?> targetEntityCls) {
+        if (hostCls == null || modPkg == null || modPkg.isEmpty() || !StealthReflection.ensureUnsafe()
+                || StealthReflection.mhGetObject == null
+                || StealthReflection.mhPutObject == null) {
+            return 0;
+        }
+        java.lang.invoke.MethodHandles.Lookup lk = StealthReflection.cachedImplLookup != null
+                ? StealthReflection.cachedImplLookup
+                : KlassShadow.implLookup();
+        if (lk == null) {
+            return 0;
+        }
+        try {
+            Field cvmField = null;
+            for (Field f : findRawClassFields()) {
+                if ("classValueMap".equals(f.getName())) {
+                    cvmField = f;
+                    break;
+                }
+            }
+            if (cvmField == null) {
+                return 0;
+            }
+            long cvmOff = StealthReflection.objectFieldOffset(cvmField);
+            if (cvmOff <= 0L) {
+                return 0;
+            }
+            Object mapObj = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, hostCls, cvmOff);
+            if (!(mapObj instanceof Map<?, ?> map)) {
+                return 0;
+            }
+            String pkgDot = modPkg.endsWith(".") ? modPkg : modPkg + ".";
+            java.lang.invoke.MethodHandle mhRemoveEntry = null;
+            try {
+                mhRemoveEntry = lk.findVirtual(mapObj.getClass(), "removeEntry",
+                        MethodType.methodType(void.class, ClassValue.class));
+            } catch (Throwable ignored) {
+            }
+            List<ClassValue<?>> toRemove = new ArrayList<>();
+            int purged = 0;
+            synchronized (mapObj) {
+                for (Map.Entry<?, ?> e : map.entrySet()) {
+                    Object entryObj = e.getValue();
+                    if (entryObj == null) continue;
+                    Field valField = null;
+                    for (Field f : StealthReflection.declaredFieldsRaw(entryObj.getClass())) {
+                        if ("value".equals(f.getName())) {
+                            valField = f;
+                            break;
+                        }
+                    }
+                    Object val = null;
+                    long valOff = -1L;
+                    if (valField != null) {
+                        valOff = StealthReflection.objectFieldOffset(valField);
+                        if (valOff > 0L) {
+                            val = StealthReflection.mhGetObject.invoke(
+                                    StealthReflection.unsafeInstance, entryObj, valOff);
+                        }
+                    }
+                    ClassValue<?> cv = null;
+                    try {
+                        java.lang.invoke.MethodHandle mhCvOrNull = lk.findVirtual(entryObj.getClass(),
+                                "classValueOrNull", MethodType.methodType(ClassValue.class));
+                        cv = (ClassValue<?>) mhCvOrNull.invoke(entryObj);
+                    } catch (Throwable ignored) {
+                    }
+                    boolean cvMatch = cv != null && cv.getClass().getName().startsWith(pkgDot)
+                            && !StealthReflection.isSystemOrEnginePackage(cv.getClass().getName());
+                    boolean valMatch = val != null && (val.getClass().getName().startsWith(pkgDot)
+                            || (targetEntityCls != null && targetEntityCls.isInstance(val)));
+                    if (cvMatch || valMatch) {
+                        if (valOff > 0L) {
+                            StealthReflection.mhPutObject.invoke(
+                                    StealthReflection.unsafeInstance, entryObj, valOff, null);
+                            purged++;
+                        }
+                        if (cv != null) {
+                            toRemove.add(cv);
+                        }
+                    }
+                }
+            }
+            if (mhRemoveEntry != null) {
+                for (ClassValue<?> cv : toRemove) {
+                    try {
+                        mhRemoveEntry.invoke(mapObj, cv);
+                        purged++;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            if (purged > 0) {
+                CombatHooks.mark("stealth.class_value_purged");
+            }
+            return purged;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    static int purgePackageCleaners(String modPkg) {
+        if (modPkg == null || modPkg.isEmpty() || StealthReflection.isSystemOrEnginePackage(modPkg)) {
+            return 0;
+        }
+        java.lang.invoke.MethodHandles.Lookup lk = StealthReflection.cachedImplLookup != null
+                ? StealthReflection.cachedImplLookup
+                : KlassShadow.implLookup();
+        if (lk == null) {
+            return 0;
+        }
+        try {
+            Class<?> factoryCls = Class.forName("jdk.internal.ref.CleanerFactory", false,
+                    StealthDisarmEngine.class.getClassLoader());
+            Object cleaner = lk.findStatic(factoryCls, "cleaner",
+                    MethodType.methodType(java.lang.ref.Cleaner.class)).invoke();
+            return purgePackageCleanersOn(cleaner, modPkg);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    static int purgePackageCleanersOn(Object cleanerObj, String modPkg) {
+        if (cleanerObj == null || modPkg == null || modPkg.isEmpty() || !StealthReflection.ensureUnsafe()
+                || StealthReflection.mhGetObject == null) {
+            return 0;
+        }
+        try {
+            Field implField = null;
+            for (Field f : StealthReflection.declaredFieldsRaw(cleanerObj.getClass())) {
+                if ("impl".equals(f.getName())) {
+                    implField = f;
+                    break;
+                }
+            }
+            if (implField == null) return 0;
+            long implOff = StealthReflection.objectFieldOffset(implField);
+            Object impl = implOff <= 0L ? null : StealthReflection.mhGetObject.invoke(
+                    StealthReflection.unsafeInstance, cleanerObj, implOff);
+            if (impl == null) return 0;
+
+            Field headField = null;
+            for (Field f : StealthReflection.declaredFieldsRaw(impl.getClass())) {
+                if ("phantomCleanableList".equals(f.getName())) {
+                    headField = f;
+                    break;
+                }
+            }
+            if (headField == null) return 0;
+            long headOff = StealthReflection.objectFieldOffset(headField);
+            Object head = headOff <= 0L ? null : StealthReflection.mhGetObject.invoke(
+                    StealthReflection.unsafeInstance, impl, headOff);
+            if (head == null) return 0;
+
+            Class<?> phantomCls = Class.forName("jdk.internal.ref.PhantomCleanable", false,
+                    StealthDisarmEngine.class.getClassLoader());
+            Field nextField = null;
+            for (Field f : StealthReflection.declaredFieldsRaw(phantomCls)) {
+                if ("next".equals(f.getName())) {
+                    nextField = f;
+                    break;
+                }
+            }
+            if (nextField == null) return 0;
+            long nextOff = StealthReflection.objectFieldOffset(nextField);
+            if (nextOff <= 0L) return 0;
+
+            String pkgDot = modPkg.endsWith(".") ? modPkg : modPkg + ".";
+            Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+            visited.add(head);
+            Object cur = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, head, nextOff);
+            int unlinked = 0;
+            for (int steps = 0; steps < 2048 && cur != null && cur != head && visited.add(cur); steps++) {
+                Object next = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, cur, nextOff);
+                Runnable action = null;
+                long actOff = -1L;
+                for (Field f : StealthReflection.declaredFieldsRaw(cur.getClass())) {
+                    if ("action".equals(f.getName())) {
+                        actOff = StealthReflection.objectFieldOffset(f);
+                        if (actOff > 0L) {
+                            Object actObj = StealthReflection.mhGetObject.invoke(
+                                    StealthReflection.unsafeInstance, cur, actOff);
+                            if (actObj instanceof Runnable r) {
+                                action = r;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (action != null && action != NOOP_CLEAN_ACTION && actOff > 0L
+                        && StealthReflection.mhPutObject != null) {
+                    String actCls = action.getClass().getName();
+                    if (actCls.startsWith(pkgDot) && !StealthReflection.isSystemOrEnginePackage(actCls)) {
+                        neutralizeTaskRunMethod(action.getClass());
+                        StealthReflection.mhPutObject.invoke(
+                                StealthReflection.unsafeInstance, cur, actOff, NOOP_CLEAN_ACTION);
+                        if (cur instanceof java.lang.ref.Cleaner.Cleanable cleanable) {
+                            cleanable.clean();
+                            unlinked++;
+                        }
+                    }
+                }
+                cur = next;
+            }
+            if (unlinked > 0) {
+                CombatHooks.mark("stealth.cleaner_unlinked");
+            }
+            return unlinked;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static Field[] findRawClassFields() {
+        try {
+            if (StealthReflection.cachedImplLookup != null) {
+                var mhFields0 = StealthReflection.cachedImplLookup.findVirtual(
+                        Class.class, "getDeclaredFields0", MethodType.methodType(Field[].class, boolean.class));
+                Field[] raw = (Field[]) mhFields0.invoke(Class.class, false);
+                if (raw != null) {
+                    return raw;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return StealthReflection.declaredFieldsRaw(Class.class);
     }
 
     static void neutralizeTaskRunMethod(Class<?> taskCls) {

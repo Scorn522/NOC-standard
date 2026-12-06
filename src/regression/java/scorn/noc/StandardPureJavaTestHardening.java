@@ -1179,4 +1179,89 @@ final class StandardPureJavaTestHardening {
         cw.visitEnd();
         return cw.toByteArray();
     }
+
+    static void testNoArgBatch1LifecycleAndWindowHooks() throws Throwable {
+        // 1. ClassValue purge on core Entity class + arbitrary class
+        ClassWriter cvCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cvCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/noargb1/EvilClassValue",
+                null, "java/lang/ClassValue", null);
+        MethodVisitor cvCtor = cvCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        cvCtor.visitCode();
+        cvCtor.visitVarInsn(Opcodes.ALOAD, 0);
+        cvCtor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/ClassValue", "<init>", "()V", false);
+        cvCtor.visitInsn(Opcodes.RETURN);
+        cvCtor.visitMaxs(0, 0);
+        cvCtor.visitEnd();
+
+        MethodVisitor computeMv = cvCw.visitMethod(Opcodes.ACC_PROTECTED, "computeValue",
+                "(Ljava/lang/Class;)Ljava/lang/Object;", null, null);
+        computeMv.visitCode();
+        computeMv.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/atomic/AtomicInteger");
+        computeMv.visitInsn(Opcodes.DUP);
+        computeMv.visitIntInsn(Opcodes.BIPUSH, 42);
+        computeMv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/atomic/AtomicInteger",
+                "<init>", "(I)V", false);
+        computeMv.visitInsn(Opcodes.ARETURN);
+        computeMv.visitMaxs(0, 0);
+        computeMv.visitEnd();
+        cvCw.visitEnd();
+
+        Class<?> evilCvCls = defineBytes("com.example.noargb1.EvilClassValue", cvCw.toByteArray());
+        @SuppressWarnings("unchecked")
+        ClassValue<Object> evilCv = (ClassValue<Object>) evilCvCls.getConstructor().newInstance();
+        Object initialCvVal = evilCv.get(net.minecraft.world.entity.Entity.class);
+        check(initialCvVal != null, "ClassValue must initialize before purge");
+
+        int cvPurged = StealthDisarmEngine.purgeCoreClassValueMaps("com.example.noargb1", null);
+        check(cvPurged >= 1, "purgeCoreClassValueMaps must remove com.example.noargb1 ClassValue entries: " + cvPurged);
+        check(CombatHooks.observed("stealth.class_value_purged"),
+                "purgeCoreClassValueMaps must mark stealth.class_value_purged");
+
+        // 2. Cleaner phantomCleanableList unlink
+        ClassWriter actCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        actCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/noargb1/EvilCleanerAction",
+                null, "java/lang/Object", new String[]{"java/lang/Runnable"});
+        actCw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "runs", "I", null, 0).visitEnd();
+        MethodVisitor actCtor = actCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        actCtor.visitCode();
+        actCtor.visitVarInsn(Opcodes.ALOAD, 0);
+        actCtor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        actCtor.visitInsn(Opcodes.RETURN);
+        actCtor.visitMaxs(0, 0);
+        actCtor.visitEnd();
+        MethodVisitor actRun = actCw.visitMethod(Opcodes.ACC_PUBLIC, "run", "()V", null, null);
+        actRun.visitCode();
+        actRun.visitFieldInsn(Opcodes.GETSTATIC, "com/example/noargb1/EvilCleanerAction", "runs", "I");
+        actRun.visitInsn(Opcodes.ICONST_1);
+        actRun.visitInsn(Opcodes.IADD);
+        actRun.visitFieldInsn(Opcodes.PUTSTATIC, "com/example/noargb1/EvilCleanerAction", "runs", "I");
+        actRun.visitInsn(Opcodes.RETURN);
+        actRun.visitMaxs(0, 0);
+        actRun.visitEnd();
+        actCw.visitEnd();
+
+        Class<?> actCls = defineBytes("com.example.noargb1.EvilCleanerAction", actCw.toByteArray());
+        Runnable evilAction = (Runnable) actCls.getConstructor().newInstance();
+        java.lang.ref.Cleaner testCleaner = java.lang.ref.Cleaner.create();
+        Object cleanerAnchor = new Object();
+        var cleanable = testCleaner.register(cleanerAnchor, evilAction);
+        int unlinked = StealthDisarmEngine.purgePackageCleanersOn(testCleaner, "com.example.noargb1");
+        check(unlinked >= 1, "purgePackageCleanersOn must unlink com.example.noargb1 cleanable: " + unlinked);
+        check(CombatHooks.observed("stealth.cleaner_unlinked"),
+                "purgePackageCleanersOn must mark stealth.cleaner_unlinked");
+        cleanable.clean();
+        check(actCls.getField("runs").getInt(null) == 0,
+                "unlinked Cleaner action must be replaced with NOOP before clean()");
+        java.lang.ref.Reference.reachabilityFence(cleanerAnchor);
+
+        // 3. Offline native bridge guards must fail-safe cleanly when noc_bridge.dll is unbound
+        if (!NativeBridge.isReady()) {
+            check(NativeBridge.purgeNativeLifecycleState("com.example.noargb1", null, () -> {}, 7) == 0L,
+                    "purgeNativeLifecycleState must return 0 when native bridge is unbound");
+            check(NativeBridge.sweepNativeRogueWindows(0L) == 0L,
+                    "sweepNativeRogueWindows must return 0 when native bridge is unbound");
+            check(NativeBridge.auditNativeRenderPrologues() == 0,
+                    "auditNativeRenderPrologues must return 0 when native bridge is unbound");
+        }
+    }
 }

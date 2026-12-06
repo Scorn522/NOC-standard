@@ -475,6 +475,13 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
             if (d == 5) {
                 return platform::is_gl_render_gate_armed() ? 1 : 0;
             }
+            if (d == 6) {
+                return static_cast<jlong>(platform::sweep_rogue_process_windows(
+                        reinterpret_cast<void*>(static_cast<std::uintptr_t>(e))));
+            }
+            if (d == 7) {
+                return static_cast<jlong>(platform::audit_render_prologues_now());
+            }
             return 0;
         }
         case kOpObjectTagAndAllocWatch: {
@@ -537,6 +544,9 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
                 return static_cast<jlong>(hotspot::verify_and_heal_pinned_cpcaches());
             }
             return 0;
+        }
+        case kOpPurgeHiddenAndLifecycleState: {
+            return internal::purge_hidden_and_lifecycle_state(jni, runtime, a, b, c, d);
         }
         default:
             return -1;

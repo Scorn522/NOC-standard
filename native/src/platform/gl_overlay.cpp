@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <mutex>
 #include <vector>
 #include <windows.h>
@@ -44,6 +45,8 @@ std::vector<std::uint64_t> detour_guard_tokens;
 std::atomic<bool> overlay_enabled{true};
 std::atomic<bool> overlay_shutting_down{false};
 std::atomic<std::uint32_t> iat_heals{0};
+std::atomic<std::uint32_t> wndproc_restores{0};
+std::atomic<std::uint32_t> rogue_windows_hidden{0};
 std::atomic<std::uint32_t> current_state_flags{0};
 std::atomic<std::uint32_t> swap_stages_mask{0};
 std::atomic<std::uint64_t> frames_drawn{0};
@@ -367,6 +370,26 @@ bool is_readable_exec_span(const void* addr, std::size_t size) {
     return start + size <= end;
 }
 
+bool is_system_dll_addr(std::uintptr_t target) {
+    if (target < 0x10000ULL) return false;
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(target), &mod) || mod == nullptr) {
+        return false;
+    }
+    wchar_t path[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(mod, path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return false;
+    for (DWORD i = 0; i < len; ++i) {
+        if (path[i] >= L'A' && path[i] <= L'Z') {
+            path[i] = static_cast<wchar_t>(path[i] + 32);
+        }
+    }
+    return std::wcsstr(path, L"\\windows\\system32\\") != nullptr
+            || std::wcsstr(path, L"\\windows\\syswow64\\") != nullptr;
+}
+
 bool is_clean_swap_prologue(const unsigned char* code, std::uintptr_t mod_start, std::uintptr_t mod_end) {
     if (code == nullptr) return false;
     auto target_outside = [&](std::uintptr_t target) -> bool {
@@ -403,16 +426,19 @@ bool is_clean_swap_prologue(const unsigned char* code, std::uintptr_t mod_start,
         std::memcpy(&rel, code + 2, sizeof(rel));
         const auto slot = reinterpret_cast<std::uintptr_t>(code) + 6 + rel;
         std::uintptr_t target = 0;
-        if (is_readable_exec_span(reinterpret_cast<const void*>(slot), sizeof(target))) {
-            std::memcpy(&target, reinterpret_cast<const void*>(slot), sizeof(target));
-            if (target_outside(target)) return false;
+        if (!is_readable_exec_span(reinterpret_cast<const void*>(slot), sizeof(target))) {
+            return false;
+        }
+        std::memcpy(&target, reinterpret_cast<const void*>(slot), sizeof(target));
+        if (target_outside(target) && !is_system_dll_addr(target)) {
+            return false;
         }
     }
     return true;
 }
 
-void snapshot_prologue_addr_locked(void* fn, HMODULE mod_hint) {
-    if (fn == nullptr) return;
+void snapshot_prologue_addr_locked(void* fn, HMODULE mod_hint, int depth = 0) {
+    if (fn == nullptr || depth > 2) return;
     for (const auto& existing : swap_baselines) {
         if (existing.addr == fn) return;
     }
@@ -434,6 +460,19 @@ void snapshot_prologue_addr_locked(void* fn, HMODULE mod_hint) {
     entry.mod_end = mod_end;
     std::memcpy(entry.bytes, code, sizeof(entry.bytes));
     swap_baselines.push_back(entry);
+
+    if (depth < 2 && code[0] == 0xFF && code[1] == 0x25) {
+        std::int32_t rel = 0;
+        std::memcpy(&rel, code + 2, sizeof(rel));
+        const auto slot = reinterpret_cast<std::uintptr_t>(code) + 6 + rel;
+        std::uintptr_t target = 0;
+        if (is_readable_exec_span(reinterpret_cast<const void*>(slot), sizeof(target))) {
+            std::memcpy(&target, reinterpret_cast<const void*>(slot), sizeof(target));
+            if ((target < base || target >= mod_end) && is_system_dll_addr(target)) {
+                snapshot_prologue_addr_locked(reinterpret_cast<void*>(target), nullptr, depth + 1);
+            }
+        }
+    }
 }
 
 void snapshot_swap_prologue_locked(const char* dll_name, const char* fn_name) {
@@ -499,7 +538,40 @@ void repair_patched_slots_locked() {
         if (live_wp != 0 && live_wp != baseline_wndproc) {
             SetWindowLongPtrW(tracked_hwnd, GWLP_WNDPROC, baseline_wndproc);
             iat_heals.fetch_add(1, std::memory_order_relaxed);
+            wndproc_restores.fetch_add(1, std::memory_order_relaxed);
         }
+    }
+}
+
+bool is_trusted_wndproc_addr(LONG_PTR wp) {
+    if (wp == 0) return false;
+    HMODULE owner_mod = nullptr;
+    if (!GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(wp), &owner_mod) || owner_mod == nullptr) {
+        return false;
+    }
+    char mod_name[MAX_PATH]{};
+    const DWORD nlen = GetModuleFileNameA(owner_mod, mod_name, MAX_PATH);
+    if (nlen == 0) return false;
+    for (DWORD i = 0; i < nlen; ++i) {
+        if (mod_name[i] >= 'A' && mod_name[i] <= 'Z') {
+            mod_name[i] = static_cast<char>(mod_name[i] + 32);
+        }
+    }
+    return std::strstr(mod_name, "glfw") != nullptr
+            || std::strstr(mod_name, "lwjgl") != nullptr
+            || std::strstr(mod_name, "user32.dll") != nullptr
+            || std::strstr(mod_name, "opengl32.dll") != nullptr;
+}
+
+void track_window_hwnd_locked(HWND hwnd) {
+    if (hwnd == nullptr || !IsWindow(hwnd)) return;
+    if (tracked_hwnd == hwnd && baseline_wndproc != 0) return;
+    const LONG_PTR wp = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+    if (is_trusted_wndproc_addr(wp)) {
+        tracked_hwnd = hwnd;
+        baseline_wndproc = wp;
     }
 }
 
@@ -509,22 +581,7 @@ void track_window_wndproc(HDC hdc) {
     if (hwnd == nullptr || !IsWindow(hwnd)) return;
     if (tracked_hwnd == hwnd && baseline_wndproc != 0) return;
     const LONG_PTR wp = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-    if (wp == 0) return;
-    HMODULE owner_mod = nullptr;
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCSTR>(wp), &owner_mod) && owner_mod != nullptr) {
-        char mod_name[MAX_PATH]{};
-        const DWORD nlen = GetModuleFileNameA(owner_mod, mod_name, MAX_PATH);
-        if (nlen > 0) {
-            for (DWORD i = 0; i < nlen; ++i) {
-                if (mod_name[i] >= 'A' && mod_name[i] <= 'Z') mod_name[i] = static_cast<char>(mod_name[i] + 32);
-            }
-            const bool trusted = std::strstr(mod_name, "glfw") != nullptr
-                    || std::strstr(mod_name, "lwjgl") != nullptr
-                    || std::strstr(mod_name, "user32.dll") != nullptr
-                    || std::strstr(mod_name, "opengl32.dll") != nullptr;
-            if (!trusted) return;
-        }
+    if (is_trusted_wndproc_addr(wp)) {
         std::lock_guard<std::mutex> lock(overlay_mutex);
         tracked_hwnd = hwnd;
         baseline_wndproc = wp;
@@ -973,7 +1030,12 @@ void install_if_loaded_locked() {
     }
     snapshot_swap_prologue_locked("gdi32.dll", "BitBlt");
     snapshot_swap_prologue_locked("gdi32.dll", "StretchBlt");
+    snapshot_swap_prologue_locked("gdi32.dll", "PatBlt");
     snapshot_swap_prologue_locked("gdi32.dll", "SetPixel");
+    snapshot_swap_prologue_locked("win32u.dll", "NtGdiDdDDIPresent");
+    snapshot_swap_prologue_locked("win32u.dll", "NtUserShowWindow");
+    snapshot_swap_prologue_locked("win32u.dll", "NtUserSetWindowPos");
+    snapshot_swap_prologue_locked("win32u.dll", "NtUserSetLayeredWindowAttributes");
     snapshot_swap_prologue_locked("opengl32.dll", "wglSwapBuffers");
     snapshot_swap_prologue_locked("opengl32.dll", "wglSwapLayerBuffers");
     snapshot_swap_prologue_locked("opengl32.dll", "wglMakeCurrent");
@@ -998,6 +1060,12 @@ void install_if_loaded_locked() {
     snapshot_swap_prologue_locked("user32.dll", "SetCursor");
     snapshot_swap_prologue_locked("user32.dll", "EnableWindow");
     snapshot_swap_prologue_locked("user32.dll", "FillRect");
+    snapshot_swap_prologue_locked("user32.dll", "ShowWindow");
+    snapshot_swap_prologue_locked("user32.dll", "SetWindowPos");
+    snapshot_swap_prologue_locked("user32.dll", "SetLayeredWindowAttributes");
+    snapshot_swap_prologue_locked("user32.dll", "CallWindowProcW");
+    snapshot_swap_prologue_locked("user32.dll", "GetDC");
+    snapshot_swap_prologue_locked("user32.dll", "ReleaseDC");
     snapshot_swap_prologue_locked("user32.dll", "SetWindowLongPtrA");
     snapshot_swap_prologue_locked("user32.dll", "SetWindowLongPtrW");
     snapshot_swap_prologue_locked("msimg32.dll", "AlphaBlend");
@@ -1116,6 +1184,8 @@ GlOverlayMetrics snapshot_gl_metrics() {
         current_state_flags.load(std::memory_order_acquire),
         swap_stages_mask.load(std::memory_order_acquire),
         frames_drawn.load(std::memory_order_relaxed),
+        wndproc_restores.load(std::memory_order_relaxed),
+        rogue_windows_hidden.load(std::memory_order_relaxed),
     };
 }
 
@@ -1170,6 +1240,126 @@ std::uint64_t gl_render_gate_stats() {
 
 std::uint32_t gl_swap_stages_mask() {
     return swap_stages_mask.load(std::memory_order_acquire);
+}
+
+namespace {
+
+using GlfwGetWin32WindowFn = HWND(__cdecl*)(void*);
+
+HWND resolve_main_hwnd_hint(void* hint_ptr) {
+    if (hint_ptr != nullptr) {
+        HWND as_hwnd = reinterpret_cast<HWND>(hint_ptr);
+        if (IsWindow(as_hwnd)) {
+            return as_hwnd;
+        }
+        static constexpr const char* kGlfwDlls[] = {"glfw.dll", "glfw3.dll"};
+        for (const char* dll : kGlfwDlls) {
+            HMODULE mod = GetModuleHandleA(dll);
+            if (mod == nullptr) continue;
+            auto fn = reinterpret_cast<GlfwGetWin32WindowFn>(GetProcAddress(mod, "glfwGetWin32Window"));
+            if (fn != nullptr) {
+                HWND resolved = fn(hint_ptr);
+                if (resolved != nullptr && IsWindow(resolved)) {
+                    return resolved;
+                }
+            }
+        }
+    }
+    return tracked_hwnd;
+}
+
+bool is_system_helper_window_class(HWND hwnd) {
+    wchar_t cls[128]{};
+    const int n = GetClassNameW(hwnd, cls, 127);
+    if (n <= 0) return true;
+    return std::wcscmp(cls, L"IME") == 0
+            || std::wcscmp(cls, L"MSCTFIME UI") == 0
+            || std::wcscmp(cls, L"ConsoleWindowClass") == 0
+            || std::wcscmp(cls, L"GDI+ Hook Window Class") == 0
+            || std::wcscmp(cls, L"OleMainThreadWndClass") == 0
+            || std::wcscmp(cls, L"tooltips_class32") == 0
+            || std::wcscmp(cls, L"WorkerW") == 0
+            || std::wcscmp(cls, L"Static") == 0
+            || std::wcsncmp(cls, L"#32", 3) == 0;
+}
+
+struct RogueSweepContext {
+    DWORD pid{0};
+    HWND main_hwnd{nullptr};
+    std::uint32_t hidden_count{0};
+};
+
+BOOL CALLBACK enum_rogue_windows_proc(HWND hwnd, LPARAM lparam) {
+    auto* ctx = reinterpret_cast<RogueSweepContext*>(lparam);
+    if (ctx == nullptr || hwnd == nullptr || hwnd == ctx->main_hwnd || !IsWindow(hwnd)) {
+        return TRUE;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != ctx->pid) {
+        return TRUE;
+    }
+    if (!IsWindowVisible(hwnd) || is_system_helper_window_class(hwnd)) {
+        return TRUE;
+    }
+    RECT rc{};
+    if (!GetWindowRect(hwnd, &rc) || (rc.right - rc.left) < 16 || (rc.bottom - rc.top) < 16) {
+        return TRUE;
+    }
+    const LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((ex_style & WS_EX_LAYERED) == 0) {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_LAYERED);
+    }
+    SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+    SetWindowPos(hwnd, HWND_BOTTOM, -32000, -32000, 0, 0,
+            SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOOWNERZORDER);
+    ShowWindow(hwnd, SW_HIDE);
+    ++ctx->hidden_count;
+    return TRUE;
+}
+
+}  // namespace
+
+std::uint64_t sweep_rogue_process_windows(void* main_hwnd_or_glfw) {
+    if (overlay_shutting_down.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    HWND main_hwnd = resolve_main_hwnd_hint(main_hwnd_or_glfw);
+    const std::uint32_t before_wp = wndproc_restores.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(overlay_mutex);
+        install_if_loaded_locked();
+        if (main_hwnd != nullptr) {
+            track_window_hwnd_locked(main_hwnd);
+        }
+        repair_patched_slots_locked();
+        if (main_hwnd == nullptr) {
+            main_hwnd = tracked_hwnd;
+        }
+    }
+    const std::uint32_t wp_delta = wndproc_restores.load(std::memory_order_relaxed) - before_wp;
+    std::uint32_t hidden = 0;
+    if (main_hwnd != nullptr && IsWindow(main_hwnd)) {
+        RogueSweepContext ctx{GetCurrentProcessId(), main_hwnd, 0};
+        EnumWindows(enum_rogue_windows_proc, reinterpret_cast<LPARAM>(&ctx));
+        hidden = ctx.hidden_count;
+        if (hidden > 0) {
+            rogue_windows_hidden.fetch_add(hidden, std::memory_order_relaxed);
+        }
+    }
+    return (static_cast<std::uint64_t>(wp_delta) << 32) | static_cast<std::uint64_t>(hidden);
+}
+
+std::uint32_t audit_render_prologues_now() {
+    std::lock_guard<std::mutex> lock(overlay_mutex);
+    if (!overlay_enabled.load(std::memory_order_acquire)
+            || overlay_shutting_down.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    const std::uint32_t before = iat_heals.load(std::memory_order_relaxed);
+    install_if_loaded_locked();
+    repair_patched_slots_locked();
+    return iat_heals.load(std::memory_order_relaxed) - before;
 }
 
 }  // namespace noc::platform

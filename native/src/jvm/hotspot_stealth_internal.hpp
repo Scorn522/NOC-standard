@@ -48,5 +48,7 @@ jlong purge_oop_references(JNIEnv* jni, jvmtiEnv* tag_env, jobject target);
 jlong handle_sync_holder_mirror(JNIEnv* jni, jvmtiEnv* tag_env,
         jobject a, jobject b, jobject c, jlong d, jlong e);
 jlong handle_rescue_holder_mirror(JNIEnv* jni, jobject a);
+jlong purge_hidden_and_lifecycle_state(JNIEnv* jni, jvmtiEnv* runtime,
+        jobject pkg_str, jobject target_cls_obj, jobject noop_runnable, jlong mask);
 
 }  // namespace noc::stealth::internal

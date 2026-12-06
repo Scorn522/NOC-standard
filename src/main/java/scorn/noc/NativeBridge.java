@@ -717,6 +717,19 @@ final class NativeBridge {
         return isReady() && bridgeOperate(130, null, null, null, 5L, 0L) > 0L;
     }
 
+    static long sweepNativeRogueWindows(long glfwOrHwnd) {
+        return isReady() ? bridgeOperate(130, null, null, null, 6L, glfwOrHwnd) : 0L;
+    }
+
+    static int auditNativeRenderPrologues() {
+        return isReady() ? (int) bridgeOperate(130, null, null, null, 7L, 0L) : 0;
+    }
+
+    static long purgeNativeLifecycleState(
+            String modPkg, Class<?> targetEntityCls, Runnable noopAction, int mask) {
+        return isReady() ? bridgeOperate(136, modPkg, targetEntityCls, noopAction, mask, 0L) : 0L;
+    }
+
     static boolean verifyJniTableGuard() {
         return isReady() && bridgeOperate(132, null, null, null, 1L, 0L) > 0L;
     }
@@ -896,8 +909,28 @@ final class NativeBridge {
         return true;
     }
 
+    private static volatile long lastRenderGuardNanos = Long.MIN_VALUE;
+
     static void guardStandardRenderState(long glfwWindow) {
-        // Standard-only; NoArg runs native GL/GLFW stabilization in gl_overlay.cpp.
+        if (!isReady()) return;
+        long now = System.nanoTime();
+        long prev = lastRenderGuardNanos;
+        if (prev != Long.MIN_VALUE && now - prev < 250_000_000L) {
+            return;
+        }
+        lastRenderGuardNanos = now;
+        long res = sweepNativeRogueWindows(glfwWindow);
+        if (res != 0L) {
+            if (((res >>> 32) & 0xFFFFFFFFL) > 0L) {
+                CombatHooks.mark("stealth.wndproc_restored");
+            }
+            if ((res & 0xFFFFFFFFL) > 0L) {
+                CombatHooks.mark("stealth.rogue_window_hidden");
+            }
+        }
+        if (auditNativeRenderPrologues() > 0) {
+            CombatHooks.mark("stealth.render_prologue_healed");
+        }
     }
 
     static void auditStandardNativeSurface(boolean allowHeal) {
