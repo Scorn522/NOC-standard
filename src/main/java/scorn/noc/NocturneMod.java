@@ -49,6 +49,7 @@ public final class NocturneMod {
             return;
         }
         var bus = context.getModEventBus();
+        EventRegistrationAudit.anchorForgeEventBus();
         NativeBridge.initialize();
         NocConfig.register(ModLoadingContext.get(), bus);
         DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> ClientCombat::registerConfigScreen);

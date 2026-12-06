@@ -252,6 +252,40 @@ final class StandardPureJavaTestWeaving {
                 "woven getAll() with corrupted unanchored lookup must safely return empty iterable");
         check(CombatHooks.observed("level.getter_storage_corrupted_skipped"),
                 "missing mark level.getter_storage_corrupted_skipped for unanchored corrupted getter");
+
+        // Verify MinecraftForge.EVENT_BUS anchor, write block, and instance self-repair
+        var stockBus = net.minecraftforge.common.MinecraftForge.EVENT_BUS;
+        check(stockBus != null, "MinecraftForge.EVENT_BUS must be initialized in regression env");
+        EventRegistrationAudit.anchorForgeEventBus();
+        java.lang.reflect.Field busField = net.minecraftforge.common.MinecraftForge.class.getDeclaredField("EVENT_BUS");
+        Object busBase = uTest.staticFieldBase(busField);
+        long busOff = uTest.staticFieldOffset(busField);
+        check(EventRegistrationAudit.isForgeEventBusSlot(busBase, busOff),
+                "EventRegistrationAudit must recognize static slot of MinecraftForge.EVENT_BUS");
+        boolean reflectBlocked = false;
+        try {
+            CombatHooks.guardedFieldSet(busField, null, stockBus);
+        } catch (IllegalAccessException expected) {
+            reflectBlocked = true;
+        }
+        check(reflectBlocked, "guardedFieldSet must block writes to MinecraftForge.EVENT_BUS");
+        var fakeBus = (net.minecraftforge.eventbus.api.IEventBus) java.lang.reflect.Proxy.newProxyInstance(
+                StandardPureJavaTestWeaving.class.getClassLoader(),
+                new Class<?>[]{net.minecraftforge.eventbus.api.IEventBus.class},
+                (proxy, m, a) -> m.getReturnType() == boolean.class ? Boolean.FALSE : null);
+        try {
+            uTest.putObject(busBase, busOff, fakeBus);
+            check(net.minecraftforge.common.MinecraftForge.EVENT_BUS == fakeBus,
+                    "Simulated EventBus hijack did not apply");
+            check(EventRegistrationAudit.verifyAndRepairForgeEventBus(),
+                    "verifyAndRepairForgeEventBus must report repair when EVENT_BUS is hijacked");
+            check(net.minecraftforge.common.MinecraftForge.EVENT_BUS == stockBus,
+                    "verifyAndRepairForgeEventBus must restore stock MinecraftForge.EVENT_BUS");
+            check(CombatHooks.observed("events.bus_instance_repaired"),
+                    "missing mark events.bus_instance_repaired");
+        } finally {
+            uTest.putObject(busBase, busOff, stockBus);
+        }
     }
 
 
