@@ -125,6 +125,9 @@ final class NocTransformerJdkGuards implements Opcodes {
                             node, "removeTransformer", null, "(Ljava/lang/instrument/ClassFileTransformer;)Z"));
                     changed |= protectRetransformClasses(NocTransformerSupport.method(
                             node, "retransformClasses", null, "([Ljava/lang/Class;)V"));
+                    changed |= protectRedefineClasses(NocTransformerSupport.optionalMethod(
+                            node, "redefineClasses", "redefineClasses",
+                            "([Ljava/lang/instrument/ClassDefinition;)V"));
                     changed |= hookInstrumentationTransform(NocTransformerSupport.method(node, "transform", null,
                             "(Ljava/lang/Module;Ljava/lang/ClassLoader;Ljava/lang/String;Ljava/lang/Class;Ljava/security/ProtectionDomain;[BZ)[B"),
                             postTransformPropKey);
@@ -193,16 +196,43 @@ final class NocTransformerJdkGuards implements Opcodes {
     }
 
     private static boolean protectRetransformClasses(MethodNode method) {
+        return protectClassArrayMutation(method, false);
+    }
+
+    private static boolean protectRedefineClasses(MethodNode method) {
+        return protectClassArrayMutation(method, true);
+    }
+
+    private static boolean protectClassArrayMutation(MethodNode method, boolean isRedefine) {
         if (method == null || method.instructions == null || method.instructions.size() == 0) return false;
         if (NocTransformerSupport.hasLdc(method, "sun.instrument.InstrumentationImpl")) return false;
         int base = Math.max(method.maxLocals, 2);
         int lenVar = base;
         int keptVar = base + 1;
         int idxVar = base + 2;
-        int clsVar = base + 3;
-        int nameVar = base + 4;
-        int outVar = base + 5;
-        int outIdxVar = base + 6;
+        int elemVar = base + 3;
+        int clsVar = base + 4;
+        int nameVar = base + 5;
+        int outVar = base + 6;
+        int outIdxVar = base + 7;
+
+        String elemInternal = isRedefine ? "java/lang/instrument/ClassDefinition" : "java/lang/Class";
+        String[] protectedJdk = isRedefine
+                ? new String[]{
+                        "java.lang.ProcessImpl",
+                        "sun.instrument.InstrumentationImpl",
+                        "java.lang.Runtime",
+                        "java.lang.Shutdown",
+                        "java.lang.Thread",
+                        "java.io.File",
+                        "java.nio.file.Files"
+                }
+                : new String[]{
+                        "java.lang.ProcessImpl",
+                        "sun.instrument.InstrumentationImpl",
+                        "java.lang.Runtime",
+                        "java.lang.Thread"
+                };
 
         LabelNode allowLabel = new LabelNode();
         LabelNode loop1 = new LabelNode();
@@ -210,8 +240,9 @@ final class NocTransformerJdkGuards implements Opcodes {
         LabelNode next1 = new LabelNode();
         LabelNode afterLoop1 = new LabelNode();
         LabelNode loop2 = new LabelNode();
+        LabelNode loop2Start = new LabelNode();
         LabelNode copyNull2 = new LabelNode();
-        LabelNode copyCls2 = new LabelNode();
+        LabelNode copyElem2 = new LabelNode();
         LabelNode next2 = new LabelNode();
         LabelNode afterLoop2 = new LabelNode();
 
@@ -235,9 +266,23 @@ final class NocTransformerJdkGuards implements Opcodes {
                 new VarInsnNode(ALOAD, 1),
                 new VarInsnNode(ILOAD, idxVar),
                 new InsnNode(AALOAD),
-                new VarInsnNode(ASTORE, clsVar),
-                new VarInsnNode(ALOAD, clsVar),
-                new JumpInsnNode(IFNULL, incKept1),
+                new VarInsnNode(ASTORE, elemVar),
+                new VarInsnNode(ALOAD, elemVar),
+                new JumpInsnNode(IFNULL, incKept1));
+        if (isRedefine) {
+            NocTransformerSupport.append(code,
+                    new VarInsnNode(ALOAD, elemVar),
+                    new MethodInsnNode(INVOKEVIRTUAL, "java/lang/instrument/ClassDefinition",
+                            "getDefinitionClass", "()Ljava/lang/Class;", false),
+                    new VarInsnNode(ASTORE, clsVar),
+                    new VarInsnNode(ALOAD, clsVar),
+                    new JumpInsnNode(IFNULL, incKept1));
+        } else {
+            NocTransformerSupport.append(code,
+                    new VarInsnNode(ALOAD, elemVar),
+                    new VarInsnNode(ASTORE, clsVar));
+        }
+        NocTransformerSupport.append(code,
                 new VarInsnNode(ALOAD, clsVar),
                 new MethodInsnNode(INVOKEVIRTUAL, "java/lang/Class", "getName", "()Ljava/lang/String;", false),
                 new VarInsnNode(ASTORE, nameVar),
@@ -253,12 +298,6 @@ final class NocTransformerJdkGuards implements Opcodes {
                 new LdcInsnNode("scorn.noc."),
                 new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false),
                 new JumpInsnNode(IFNE, next1));
-        String[] protectedJdk = new String[]{
-                "java.lang.ProcessImpl",
-                "sun.instrument.InstrumentationImpl",
-                "java.lang.Runtime",
-                "java.lang.Thread"
-        };
         for (String target : protectedJdk) {
             NocTransformerSupport.append(code,
                     new VarInsnNode(ALOAD, nameVar),
@@ -281,10 +320,9 @@ final class NocTransformerJdkGuards implements Opcodes {
                 new InsnNode(RETURN),
                 loop2);
         InsnList prefix2 = new InsnList();
-        LabelNode loop2Start = new LabelNode();
         NocTransformerSupport.append(prefix2,
                 new VarInsnNode(ILOAD, keptVar),
-                new TypeInsnNode(ANEWARRAY, "java/lang/Class"),
+                new TypeInsnNode(ANEWARRAY, elemInternal),
                 new VarInsnNode(ASTORE, outVar),
                 new InsnNode(ICONST_0),
                 new VarInsnNode(ISTORE, outIdxVar),
@@ -297,20 +335,34 @@ final class NocTransformerJdkGuards implements Opcodes {
                 new VarInsnNode(ALOAD, 1),
                 new VarInsnNode(ILOAD, idxVar),
                 new InsnNode(AALOAD),
-                new VarInsnNode(ASTORE, clsVar),
-                new VarInsnNode(ALOAD, clsVar),
-                new JumpInsnNode(IFNULL, copyNull2),
+                new VarInsnNode(ASTORE, elemVar),
+                new VarInsnNode(ALOAD, elemVar),
+                new JumpInsnNode(IFNULL, copyNull2));
+        if (isRedefine) {
+            NocTransformerSupport.append(prefix2,
+                    new VarInsnNode(ALOAD, elemVar),
+                    new MethodInsnNode(INVOKEVIRTUAL, "java/lang/instrument/ClassDefinition",
+                            "getDefinitionClass", "()Ljava/lang/Class;", false),
+                    new VarInsnNode(ASTORE, clsVar),
+                    new VarInsnNode(ALOAD, clsVar),
+                    new JumpInsnNode(IFNULL, copyElem2));
+        } else {
+            NocTransformerSupport.append(prefix2,
+                    new VarInsnNode(ALOAD, elemVar),
+                    new VarInsnNode(ASTORE, clsVar));
+        }
+        NocTransformerSupport.append(prefix2,
                 new VarInsnNode(ALOAD, clsVar),
                 new MethodInsnNode(INVOKEVIRTUAL, "java/lang/Class", "getName", "()Ljava/lang/String;", false),
                 new VarInsnNode(ASTORE, nameVar),
                 new VarInsnNode(ALOAD, nameVar),
                 new LdcInsnNode("scorn.noc.runtime.NocStandardPlugin$RetransformCanary"),
                 new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "equals", "(Ljava/lang/Object;)Z", false),
-                new JumpInsnNode(IFNE, copyCls2),
+                new JumpInsnNode(IFNE, copyElem2),
                 new VarInsnNode(ALOAD, nameVar),
                 new LdcInsnNode("scorn.noc.launch.NocStandardPlugin$RetransformCanary"),
                 new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "equals", "(Ljava/lang/Object;)Z", false),
-                new JumpInsnNode(IFNE, copyCls2),
+                new JumpInsnNode(IFNE, copyElem2),
                 new VarInsnNode(ALOAD, nameVar),
                 new LdcInsnNode("scorn.noc."),
                 new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false),
@@ -323,7 +375,7 @@ final class NocTransformerJdkGuards implements Opcodes {
                     new JumpInsnNode(IFNE, next2));
         }
         NocTransformerSupport.append(prefix2,
-                new JumpInsnNode(GOTO, copyCls2),
+                new JumpInsnNode(GOTO, copyElem2),
                 copyNull2,
                 new VarInsnNode(ALOAD, outVar),
                 new VarInsnNode(ILOAD, outIdxVar),
@@ -331,10 +383,10 @@ final class NocTransformerJdkGuards implements Opcodes {
                 new InsnNode(AASTORE),
                 new IincInsnNode(outIdxVar, 1),
                 new JumpInsnNode(GOTO, next2),
-                copyCls2,
+                copyElem2,
                 new VarInsnNode(ALOAD, outVar),
                 new VarInsnNode(ILOAD, outIdxVar),
-                new VarInsnNode(ALOAD, clsVar),
+                new VarInsnNode(ALOAD, elemVar),
                 new InsnNode(AASTORE),
                 new IincInsnNode(outIdxVar, 1),
                 next2,

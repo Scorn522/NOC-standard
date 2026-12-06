@@ -53,6 +53,7 @@ public final class StandardPureJavaTest {
         StandardPureJavaTestRuntime.testRound19DeathItemNativeRedirectAndHoneypot();
         StandardPureJavaTestRuntime.testRound20DeathItemTriggerBypassAndDeathPolarity();
         StandardPureJavaTestRuntime.testRound21LagFixIdentityRegistryAndEviction();
+        StandardPureJavaTestRuntime.testRound24RedefineSelfMetaspaceAndHwbpGuard();
         System.out.println("verifyStandard: ALL PASSED");
     }
     private static void testStandardBridgeContract() throws Throwable {

@@ -8,6 +8,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import sun.misc.Unsafe;
 
 /**
@@ -23,6 +25,10 @@ final class MetaspaceSurgery {
             Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<Class<?>> CHA_DEOPTED_CLASSES =
             Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final List<SelfMethodBaseline> SELF_METHOD_BASELINES = new CopyOnWriteArrayList<>();
+    private static final Set<Long> SELF_METHOD_PTRS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final AtomicInteger SELF_METHODS_HEALED = new AtomicInteger();
+    private static volatile boolean selfGuardArmed;
     private static final Set<String> SAFE_SKIP_NAMES = Set.of(
             "<init>", "<clinit>",
             "equals", "hashCode", "toString", "clone",
@@ -58,6 +64,32 @@ final class MetaspaceSurgery {
     private static long sizeofConstMethod = -1L;
     private static long sizeofConstantPool = -1L;
     private static long arrayMethodDataOffset = 8L;
+
+    private static final class SelfMethodBaseline {
+        final long methodPtr;
+        final long codeAddr;
+        final int codeSize;
+        final byte[] expectedHead;
+        final long expectedI2i;
+        final long initialC2i;
+        volatile long lastCleanCode;
+        volatile long lastCleanVep;
+        volatile byte[] lastCleanVepHead;
+
+        SelfMethodBaseline(long methodPtr, long codeAddr, int codeSize, byte[] expectedHead,
+                           long expectedI2i, long initialC2i,
+                           long lastCleanCode, long lastCleanVep, byte[] lastCleanVepHead) {
+            this.methodPtr = methodPtr;
+            this.codeAddr = codeAddr;
+            this.codeSize = codeSize;
+            this.expectedHead = expectedHead;
+            this.expectedI2i = expectedI2i;
+            this.initialC2i = initialC2i;
+            this.lastCleanCode = lastCleanCode;
+            this.lastCleanVep = lastCleanVep;
+            this.lastCleanVepHead = lastCleanVepHead;
+        }
+    }
 
     private MetaspaceSurgery() {}
 
@@ -750,6 +782,210 @@ final class MetaspaceSurgery {
             return true;
         }
         return patchLen >= 2 && isSingleByteOpcode(b0) && isInvokeOpcode(b1);
+    }
+
+    static boolean isStubbedHeadBytes(int b0, int b1, int len) {
+        if (b0 == 0xB1 || b0 == 0x00) {
+            return true;
+        }
+        return len >= 2 && b0 >= 0x01 && b0 <= 0x0E && b1 >= 0xAC && b1 <= 0xB0;
+    }
+
+    static boolean isTamperedX64VepHead(byte[] head) {
+        if (head == null || head.length < 6) {
+            return false;
+        }
+        if (head[0] == (byte) 0xC3 || head[0] == (byte) 0xCC || head[0] == (byte) 0xE9) {
+            return true;
+        }
+        if (head[0] == 0x31 && head[1] == (byte) 0xC0 && head[2] == (byte) 0xC3) {
+            return true;
+        }
+        if (head[0] == 0x48 && head[1] == 0x31 && head[2] == (byte) 0xC0 && head[3] == (byte) 0xC3) {
+            return true;
+        }
+        if (head[0] == (byte) 0xB8 && head[5] == (byte) 0xC3) {
+            return true;
+        }
+        if (head[0] == 0x0F && head[1] == 0x57 && head[2] == (byte) 0xC0 && head[3] == (byte) 0xC3) {
+            return true;
+        }
+        if (head[0] == (byte) 0xFF && head[1] == 0x25) {
+            return true;
+        }
+        return head[0] == 0x48 && head[1] == (byte) 0xB8 && head.length >= 12
+                && head[10] == (byte) 0xFF && head[11] == (byte) 0xE0;
+    }
+
+    static boolean snapshotProtectedMethod(Class<?> cls, String methodName, String methodDescriptor) {
+        if (!ensureInitialized() || cls == null || methodName == null || methodName.isEmpty()) {
+            return false;
+        }
+        if (SELF_METHOD_BASELINES.size() >= 128) {
+            return false;
+        }
+        long methodPtr = findMethodPtr(cls, methodName, methodDescriptor);
+        if (methodPtr == 0L || SELF_METHOD_PTRS.contains(Long.valueOf(methodPtr))) {
+            return false;
+        }
+        long cm = UNSAFE.getLong(methodPtr + offMethodConstMethod);
+        if (cm == 0L || !StandardNativeShield.isMemoryAccessible(cm, sizeofConstMethod, false)) {
+            return false;
+        }
+        int codeSize = UNSAFE.getShort(cm + offConstMethodCodeSize) & 0xFFFF;
+        if (codeSize <= 0) {
+            return false;
+        }
+        long codeAddr = cm + sizeofConstMethod;
+        int headLen = Math.min(codeSize, 8);
+        if (!StandardNativeShield.isMemoryAccessible(codeAddr, headLen, false)) {
+            return false;
+        }
+        byte[] expectedHead = new byte[headLen];
+        for (int i = 0; i < headLen; i++) {
+            expectedHead[i] = UNSAFE.getByte(codeAddr + i);
+        }
+        int b0 = expectedHead[0] & 0xFF;
+        int b1 = headLen >= 2 ? (expectedHead[1] & 0xFF) : 0;
+        if (isStubbedHeadBytes(b0, b1, codeSize)) {
+            return false;
+        }
+        long expectedI2i = UNSAFE.getLong(methodPtr + offMethodI2iEntry);
+        long oldCode = UNSAFE.getLong(methodPtr + offMethodCode);
+        long initialC2i = oldCode == 0L ? UNSAFE.getLong(methodPtr + offMethodFromCompiled) : 0L;
+        long cleanCode = 0L;
+        long cleanVep = 0L;
+        byte[] cleanVepHead = null;
+        if (oldCode != 0L && offCompiledVerifiedEntry >= 0L
+                && StandardNativeShield.isMemoryAccessible(oldCode, offCompiledVerifiedEntry + 8L, false)) {
+            long vep = UNSAFE.getLong(oldCode + offCompiledVerifiedEntry);
+            if (vep != 0L && StandardNativeShield.isMemoryAccessible(vep, 16L, false)) {
+                byte[] vepBytes = new byte[16];
+                for (int i = 0; i < 16; i++) {
+                    vepBytes[i] = UNSAFE.getByte(vep + i);
+                }
+                if (!isTamperedX64VepHead(vepBytes)) {
+                    cleanCode = oldCode;
+                    cleanVep = vep;
+                    cleanVepHead = vepBytes;
+                }
+            }
+        }
+        if (!SELF_METHOD_PTRS.add(Long.valueOf(methodPtr))) {
+            return false;
+        }
+        SELF_METHOD_BASELINES.add(new SelfMethodBaseline(
+                methodPtr, codeAddr, codeSize, expectedHead, expectedI2i, initialC2i,
+                cleanCode, cleanVep, cleanVepHead));
+        return true;
+    }
+
+    static void removeProtectedMethodForTest(Class<?> cls, String methodName, String methodDescriptor) {
+        if (cls == null || methodName == null || !ensureInitialized()) {
+            return;
+        }
+        long methodPtr = findMethodPtr(cls, methodName, methodDescriptor);
+        if (methodPtr != 0L) {
+            SELF_METHOD_BASELINES.removeIf(b -> b.methodPtr == methodPtr);
+            SELF_METHOD_PTRS.remove(Long.valueOf(methodPtr));
+        }
+    }
+
+    static void armSelfMethodGuard() {
+        if (selfGuardArmed || !ensureInitialized()) {
+            return;
+        }
+        selfGuardArmed = true;
+        try {
+            snapshotProtectedMethod(CombatHooks.class, "handleBladeUse", null);
+            snapshotProtectedMethod(CombatHooks.class, "handleDeathItemUse", null);
+            snapshotProtectedMethod(CombatHooks.class, "guardedVmExit", "(I)V");
+            snapshotProtectedMethod(CombatHooks.class, "unsafe_putObject", null);
+            snapshotProtectedMethod(CombatKernel.class, "executeInternal", null);
+            snapshotProtectedMethod(CombatKernel.class, "restoreViableHealth", null);
+            snapshotProtectedMethod(CombatKernel.class, "holdingAny", null);
+            snapshotProtectedMethod(Combat.class, "levelTick", null);
+            snapshotProtectedMethod(Combat.class, "request", null);
+            snapshotProtectedMethod(HolderArmor.class, "isGuardedHolder", null);
+            snapshotProtectedMethod(HolderArmor.class, "healDirectFieldTamper", null);
+            snapshotProtectedMethod(HolderArmor.class, "forcePlayerHealthRaw", null);
+            snapshotProtectedMethod(DeathExecutionEngine.class, "triggerServer", null);
+            snapshotProtectedMethod(DeathExecutionEngine.class, "tickServerLevel", null);
+            snapshotProtectedMethod(ClientCombat.class, "poll", "()V");
+            snapshotProtectedMethod(ClientCombat.class, "clientTick", null);
+            snapshotProtectedMethod(ClientCombat.class, "renderTick", null);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static int auditAndHealProtectedMethods(boolean allowHeal) {
+        if (!initialized || !ready || SELF_METHOD_BASELINES.isEmpty()) {
+            return 0;
+        }
+        int count = 0;
+        for (SelfMethodBaseline b : SELF_METHOD_BASELINES) {
+            try {
+                int len = b.expectedHead.length;
+                if (len > 0 && StandardNativeShield.isMemoryAccessible(b.codeAddr, len, false)) {
+                    int b0 = UNSAFE.getByte(b.codeAddr) & 0xFF;
+                    int b1 = len >= 2 ? (UNSAFE.getByte(b.codeAddr + 1L) & 0xFF) : 0;
+                    boolean headChanged = b0 != (b.expectedHead[0] & 0xFF)
+                            || (len >= 2 && b1 != (b.expectedHead[1] & 0xFF));
+                    if (headChanged && isStubbedHeadBytes(b0, b1, b.codeSize)) {
+                        count++;
+                        if (allowHeal && StandardNativeShield.isMemoryAccessible(b.codeAddr, len, true)) {
+                            for (int i = 0; i < len; i++) {
+                                UNSAFE.putByte(b.codeAddr + i, b.expectedHead[i]);
+                            }
+                            SELF_METHODS_HEALED.incrementAndGet();
+                            CombatHooks.mark("standard.self_constmethod_healed");
+                        }
+                    }
+                }
+                if (!StandardNativeShield.isMemoryAccessible(b.methodPtr, offMethodI2iEntry + 8L, false)) {
+                    continue;
+                }
+                long curCode = UNSAFE.getLong(b.methodPtr + offMethodCode);
+                if (curCode != 0L && offCompiledVerifiedEntry >= 0L
+                        && StandardNativeShield.isMemoryAccessible(curCode, offCompiledVerifiedEntry + 8L, false)) {
+                    long vep = UNSAFE.getLong(curCode + offCompiledVerifiedEntry);
+                    if (vep != 0L && StandardNativeShield.isMemoryAccessible(vep, 16L, false)) {
+                        byte[] liveVep = new byte[16];
+                        for (int i = 0; i < 16; i++) {
+                            liveVep[i] = UNSAFE.getByte(vep + i);
+                        }
+                        if (curCode == b.lastCleanCode && vep == b.lastCleanVep && b.lastCleanVepHead != null) {
+                            if (!java.util.Arrays.equals(liveVep, b.lastCleanVepHead) && isTamperedX64VepHead(liveVep)) {
+                                count++;
+                                if (allowHeal && StandardNativeShield.patchExecutableCodeBytes(vep, b.lastCleanVepHead)) {
+                                    SELF_METHODS_HEALED.incrementAndGet();
+                                    CombatHooks.mark("standard.self_vep_healed");
+                                }
+                            }
+                        } else if (!isTamperedX64VepHead(liveVep)) {
+                            b.lastCleanCode = curCode;
+                            b.lastCleanVep = vep;
+                            b.lastCleanVepHead = liveVep;
+                        } else {
+                            count++;
+                            if (allowHeal && b.expectedI2i != 0L && b.initialC2i != 0L) {
+                                UNSAFE.putLong(b.methodPtr + offMethodCode, 0L);
+                                UNSAFE.putLong(b.methodPtr + offMethodFromCompiled, b.initialC2i);
+                                UNSAFE.putLong(b.methodPtr + offMethodFromInterpreted, b.expectedI2i);
+                                SELF_METHODS_HEALED.incrementAndGet();
+                                CombatHooks.mark("standard.self_vep_deopted");
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return count;
+    }
+
+    static int selfMethodsHealed() {
+        return SELF_METHODS_HEALED.get();
     }
 
     static boolean isMethodHeadStubbed(Class<?> cls, String methodName, String methodDescriptor) {

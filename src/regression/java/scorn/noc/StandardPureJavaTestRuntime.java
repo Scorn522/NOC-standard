@@ -1197,6 +1197,132 @@ final class StandardPureJavaTestRuntime {
                 "purged shutdown hook must no longer remain registered in ApplicationShutdownHooks");
     }
 
+    static void testRound24RedefineSelfMetaspaceAndHwbpGuard() throws Throwable {
+        // 1. InstrumentationImpl.redefineClasses must strip scorn.noc.* and protected JDK ClassDefinitions
+        Class<?> nocTransCls = Class.forName("scorn.noc.launch.NocTransformer");
+        var guardJdk5 = nocTransCls.getDeclaredMethod(
+                "guardJdkClass", String.class, byte[].class, boolean.class, boolean.class, String.class);
+        guardJdk5.setAccessible(true);
+        try (var in = ClassLoader.getSystemResourceAsStream("sun/instrument/InstrumentationImpl.class")) {
+            check(in != null, "Missing sun/instrument/InstrumentationImpl.class resource");
+            byte[] raw = in.readAllBytes();
+            byte[] guarded = (byte[]) guardJdk5.invoke(
+                    null, "sun/instrument/InstrumentationImpl", raw, true, true, "noc.test.post");
+            check(guarded != null && guarded.length > raw.length,
+                    "guardJdkClass must instrument sun/instrument/InstrumentationImpl");
+            byte[] guardedTwice = (byte[]) guardJdk5.invoke(
+                    null, "sun/instrument/InstrumentationImpl", guarded, true, true, "noc.test.post");
+            check(guardedTwice == null, "InstrumentationImpl guard must be idempotent");
+            Set<String> redefCalls = collectCallsByMethodName(guarded, "redefineClasses");
+            check(redefCalls.contains("java/lang/instrument/ClassDefinition.getDefinitionClass()Ljava/lang/Class;"),
+                    "redefineClasses must inspect ClassDefinition.getDefinitionClass(): " + redefCalls);
+            boolean[] sawLdc = new boolean[2];
+            new ClassReader(guarded).accept(new ClassVisitor(Opcodes.ASM9) {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                    if (!"redefineClasses".equals(name)) {
+                        return null;
+                    }
+                    return new MethodVisitor(Opcodes.ASM9) {
+                        @Override
+                        public void visitLdcInsn(Object value) {
+                            if ("scorn.noc.".equals(value)) sawLdc[0] = true;
+                            if ("java.io.File".equals(value)) sawLdc[1] = true;
+                        }
+                    };
+                }
+            }, 0);
+            check(sawLdc[0] && sawLdc[1],
+                    "redefineClasses must embed scorn.noc. and java.io.File protection constants");
+        }
+
+        // 2. MetaspaceSurgery self ConstMethod + JIT VEP integrity snapshot and healing
+        if (MetaspaceSurgery.ensureInitialized()) {
+            String internal = "com/example/round24/ProtectedProbe";
+            Class<?> probeCls = defineBytes("com.example.round24.ProtectedProbe",
+                    buildRound24ProtectedProbeBytes(internal));
+            Method computeM = probeCls.getDeclaredMethod("compute", int.class);
+            int warmAcc = 0;
+            for (int i = 0; i < 20000; i++) {
+                warmAcc += (int) computeM.invoke(null, i & 7);
+            }
+            check(warmAcc > 0 && (int) computeM.invoke(null, 5) == 47,
+                    "warmed ProtectedProbe.compute(5) must return 47 before attack");
+
+            check(MetaspaceSurgery.snapshotProtectedMethod(probeCls, "compute", "(I)I"),
+                    "snapshotProtectedMethod must snapshot ProtectedProbe.compute");
+            try {
+                check(MetaspaceSurgery.auditAndHealProtectedMethods(false) == 0,
+                        "clean ProtectedProbe.compute must report 0 anomalies");
+                check(MetaspaceSurgery.stubMethod(probeCls, "compute", "(I)I", false),
+                        "simulated hostile stubMethod on ProtectedProbe.compute must succeed");
+                check((int) computeM.invoke(null, 5) == 0,
+                        "compromised ProtectedProbe.compute(5) must temporarily return 0");
+                check(MetaspaceSurgery.auditAndHealProtectedMethods(false) >= 1,
+                        "auditAndHealProtectedMethods(false) must detect ConstMethod/VEP tampering");
+                check(MetaspaceSurgery.auditAndHealProtectedMethods(true) >= 1,
+                        "auditAndHealProtectedMethods(true) must heal ConstMethod/VEP tampering");
+                check((int) computeM.invoke(null, 5) == 47,
+                        "healed ProtectedProbe.compute(5) must restore 47, got " + computeM.invoke(null, 5));
+                check(MetaspaceSurgery.auditAndHealProtectedMethods(false) == 0,
+                        "healed ProtectedProbe.compute must report 0 anomalies on re-audit");
+            } finally {
+                MetaspaceSurgery.removeProtectedMethodForTest(probeCls, "compute", "(I)I");
+            }
+        }
+
+        // 3. Win64 DR0-DR3/DR7 hardware breakpoint detection and clearing
+        if (NativeBridge.isStandardEdition() && StandardNativeShield.isWindows64()) {
+            StandardNativeShield.initialize();
+            if (StandardNativeShield.isLwjglWinReady()) {
+                check(StandardNativeShield.clearCurrentThreadHardwareBreakpoints(true) == 0,
+                        "clean thread must report 0 hardware breakpoints cleared");
+                long dummyBuf = org.lwjgl.system.MemoryUtil.nmemAlloc(16L);
+                try {
+                    check(StandardNativeShield.setCurrentThreadHardwareBreakpointForTest(dummyBuf),
+                            "setCurrentThreadHardwareBreakpointForTest must install DR0/DR7 on current thread");
+                    check(StandardNativeShield.clearCurrentThreadHardwareBreakpoints(true) == 1,
+                            "clearCurrentThreadHardwareBreakpoints must detect and clear active DR0/DR7");
+                    check(StandardNativeShield.clearCurrentThreadHardwareBreakpoints(true) == 0,
+                            "second clearCurrentThreadHardwareBreakpoints call must see clean DR0-DR3/DR7");
+                } finally {
+                    StandardNativeShield.clearCurrentThreadHardwareBreakpoints(true);
+                    org.lwjgl.system.MemoryUtil.nmemFree(dummyBuf);
+                }
+            }
+        }
+        String sum = StandardNativeShield.summary();
+        check(sum.contains("selfHeals=") && sum.contains("hwbpClears="),
+                "StandardNativeShield.summary must report selfHeals and hwbpClears: " + sum);
+    }
+
+    private static byte[] buildRound24ProtectedProbeBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "compute", "(I)I", null, null);
+        mv.visitCode();
+        org.objectweb.asm.Label normalBody = new org.objectweb.asm.Label();
+        mv.visitVarInsn(Opcodes.ILOAD, 0);
+        mv.visitIntInsn(Opcodes.SIPUSH, -9999);
+        mv.visitJumpInsn(Opcodes.IF_ICMPNE, normalBody);
+        mv.visitInsn(Opcodes.ICONST_0);
+        mv.visitVarInsn(Opcodes.ISTORE, 1);
+        for (int pad = 0; pad < 130; pad++) {
+            mv.visitIincInsn(1, 1);
+        }
+        mv.visitVarInsn(Opcodes.ILOAD, 1);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitLabel(normalBody);
+        mv.visitVarInsn(Opcodes.ILOAD, 0);
+        mv.visitIntInsn(Opcodes.BIPUSH, 42);
+        mv.visitInsn(Opcodes.IADD);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
     private static byte[] buildSimpleStaticHolder(String internalName) {
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
         cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);

@@ -55,6 +55,8 @@ final class StandardNativeShield {
     private static final long MBI_SIZE = 48L;
     private static final int PROLOGUE_LEN = 16;
     private static final int MAX_PINNED_OBJECTS = 128;
+    private static final int CONTEXT_DEBUG_REGISTERS = 0x00100010;
+    private static final int WIN64_CONTEXT_SIZE = 1232;
 
     static final Unsafe UNSAFE = resolveUnsafe();
     private static final Object INIT_LOCK = new Object();
@@ -75,6 +77,7 @@ final class StandardNativeShield {
     private static final AtomicInteger GL_REPAIRS = new AtomicInteger();
     private static final AtomicInteger OVERLAY_HIDES = new AtomicInteger();
     private static final AtomicInteger WNDPROC_RESTORES = new AtomicInteger();
+    private static final AtomicInteger HWBP_CLEARS = new AtomicInteger();
     private static volatile int directEnvVarMask;
     private static volatile int directEnvSuspectMask;
 
@@ -89,6 +92,10 @@ final class StandardNativeShield {
     private static volatile long fnFlushInstructionCache;
     private static volatile long fnGetEnvStringsW;
     private static volatile long fnFreeEnvStringsW;
+    private static volatile long fnGetCurrentThread;
+    private static volatile long fnGetThreadContext;
+    private static volatile long fnSetThreadContext;
+    private static volatile long lastHwbpCheckNanos;
     private static volatile long syscallSlabAddr;
     private static volatile long stubNtProtectVirtualMemory;
     private static volatile long stubNtQueryVirtualMemory;
@@ -266,11 +273,18 @@ final class StandardNativeShield {
                     snapshotModuleBaselines();
                     auditNativeSurfaceLocked(Boolean.parseBoolean(System.getProperty("noc.standardHealInlineHooks", "true")));
                     StandardArchiveGuard.armSelfArchiveProtection();
+                    clearCurrentThreadHardwareBreakpoints(true);
                 }
             } catch (Throwable failure) {
                 NocturneMod.LOGGER.debug("StandardNativeShield initialized in degraded mode", failure);
             } finally {
                 initialized = true;
+            }
+        }
+        if (lwjglWinReady) {
+            try {
+                MetaspaceSurgery.armSelfMethodGuard();
+            } catch (Throwable ignored) {
             }
         }
     }
@@ -297,6 +311,9 @@ final class StandardNativeShield {
         fnFlushInstructionCache = WinBase.GetProcAddress(k32, "FlushInstructionCache");
         fnGetEnvStringsW = WinBase.GetProcAddress(k32, "GetEnvironmentStringsW");
         fnFreeEnvStringsW = WinBase.GetProcAddress(k32, "FreeEnvironmentStringsW");
+        fnGetCurrentThread = WinBase.GetProcAddress(k32, "GetCurrentThread");
+        fnGetThreadContext = WinBase.GetProcAddress(k32, "GetThreadContext");
+        fnSetThreadContext = WinBase.GetProcAddress(k32, "SetThreadContext");
         StandardArchiveGuard.initWin32FileApi(k32);
         if (fnVirtualQuery == 0L || fnVirtualProtect == 0L || fnVirtualAlloc == 0L || fnFlushInstructionCache == 0L) {
             return;
@@ -827,6 +844,15 @@ final class StandardNativeShield {
                     CombatHooks.mark("standard.native_iat_healed");
                 }
             }
+        }
+        if (initialized) {
+            try {
+                MetaspaceSurgery.auditAndHealProtectedMethods(allowHeal);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (allowHeal) {
+            clearCurrentThreadHardwareBreakpoints(true);
         }
     }
 
@@ -1544,6 +1570,9 @@ final class StandardNativeShield {
             initialize();
         }
         int healed = lwjglWinReady ? healRenderProloguesIfTampered() : 0;
+        if (lwjglWinReady) {
+            clearCurrentThreadHardwareBreakpoints(false);
+        }
         int fbWidth = 0;
         int fbHeight = 0;
         if (glfwWindow != 0L) {
@@ -1860,11 +1889,93 @@ final class StandardNativeShield {
         return StandardArchiveGuard.verifyOrRestoreArchiveOnce(jarPath, backupBytes, expectedSha256, mtimeCache, relock);
     }
 
+    static int hwbpClears() {
+        return HWBP_CLEARS.get();
+    }
+
+    static int clearCurrentThreadHardwareBreakpoints(boolean force) {
+        if (!lwjglWinReady || UNSAFE == null || fnGetThreadContext == 0L || fnSetThreadContext == 0L) {
+            return 0;
+        }
+        if (!force) {
+            long now = System.nanoTime();
+            if (now - lastHwbpCheckNanos < 250_000_000L) {
+                return 0;
+            }
+            lastHwbpCheckNanos = now;
+        }
+        return updateCurrentThreadDebugContext(false, 0L);
+    }
+
+    static boolean setCurrentThreadHardwareBreakpointForTest(long dr0Addr) {
+        if (!initialized) {
+            initialize();
+        }
+        if (!lwjglWinReady || UNSAFE == null || fnGetThreadContext == 0L || fnSetThreadContext == 0L) {
+            return false;
+        }
+        return updateCurrentThreadDebugContext(true, dr0Addr) > 0;
+    }
+
+    private static int updateCurrentThreadDebugContext(boolean installTestBp, long testDr0Addr) {
+        long raw = 0L;
+        try {
+            raw = MemoryUtil.nmemAlloc(WIN64_CONTEXT_SIZE + 16L);
+            if (raw == 0L) {
+                return 0;
+            }
+            long ctx = (raw + 15L) & ~15L;
+            MemoryUtil.memSet(ctx, 0, WIN64_CONTEXT_SIZE);
+            UNSAFE.putInt(ctx + 0x30L, CONTEXT_DEBUG_REGISTERS);
+            long hThread = fnGetCurrentThread != 0L ? JNI.invokeP(fnGetCurrentThread) : -2L;
+            if (hThread == 0L) {
+                hThread = -2L;
+            }
+            if (JNI.invokePPI(hThread, ctx, fnGetThreadContext) == 0) {
+                return 0;
+            }
+            if (installTestBp) {
+                UNSAFE.putLong(ctx + 0x48L, testDr0Addr);
+                UNSAFE.putLong(ctx + 0x70L, 0x1L);
+                UNSAFE.putInt(ctx + 0x30L, CONTEXT_DEBUG_REGISTERS);
+                return JNI.invokePPI(hThread, ctx, fnSetThreadContext) != 0 ? 1 : 0;
+            }
+            long dr0 = UNSAFE.getLong(ctx + 0x48L);
+            long dr1 = UNSAFE.getLong(ctx + 0x50L);
+            long dr2 = UNSAFE.getLong(ctx + 0x58L);
+            long dr3 = UNSAFE.getLong(ctx + 0x60L);
+            long dr7 = UNSAFE.getLong(ctx + 0x70L);
+            if ((dr0 | dr1 | dr2 | dr3) == 0L && (dr7 & 0xFFL) == 0L) {
+                return 0;
+            }
+            UNSAFE.putLong(ctx + 0x48L, 0L);
+            UNSAFE.putLong(ctx + 0x50L, 0L);
+            UNSAFE.putLong(ctx + 0x58L, 0L);
+            UNSAFE.putLong(ctx + 0x60L, 0L);
+            UNSAFE.putLong(ctx + 0x68L, 0L);
+            UNSAFE.putLong(ctx + 0x70L, 0L);
+            UNSAFE.putInt(ctx + 0x30L, CONTEXT_DEBUG_REGISTERS);
+            if (JNI.invokePPI(hThread, ctx, fnSetThreadContext) != 0) {
+                HWBP_CLEARS.incrementAndGet();
+                CombatHooks.mark("standard.hwbp_cleared");
+                return 1;
+            }
+            return 0;
+        } catch (Throwable ignored) {
+            return 0;
+        } finally {
+            if (raw != 0L) {
+                MemoryUtil.nmemFree(raw);
+            }
+        }
+    }
+
     static String summary() {
         return String.format(Locale.ROOT,
-                "winApi=%s syscall=%s ntHeals=%d proHeals=%d iatHeals=%d textHeals=%d klassRestores=%d glRepairs=%d overlayHides=%d wndProcRestores=%d envMask=0x%x/0x%x",
+                "winApi=%s syscall=%s ntHeals=%d proHeals=%d iatHeals=%d textHeals=%d selfHeals=%d hwbpClears=%d klassRestores=%d glRepairs=%d overlayHides=%d wndProcRestores=%d envMask=0x%x/0x%x",
                 lwjglWinReady, directSyscallReady, NTDLL_HEALED.get(), PROLOGUES_HEALED.get(),
-                IAT_SLOTS_HEALED.get(), StandardPeTextHealer.textSpansHealed(), KLASS_RESTORES.get(), GL_REPAIRS.get(),
+                IAT_SLOTS_HEALED.get(), StandardPeTextHealer.textSpansHealed(),
+                MetaspaceSurgery.selfMethodsHealed(), HWBP_CLEARS.get(), KLASS_RESTORES.get(), GL_REPAIRS.get(),
                 OVERLAY_HIDES.get(), WNDPROC_RESTORES.get(), directEnvVarMask, directEnvSuspectMask);
     }
 }
