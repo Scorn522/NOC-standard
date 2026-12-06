@@ -750,6 +750,8 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                 || "java/lang/Shutdown".equals(internalName)
                 || "java/lang/Thread".equals(internalName)
                 || "java/lang/ProcessImpl".equals(internalName)
+                || "java/io/File".equals(internalName)
+                || "java/nio/file/Files".equals(internalName)
                 || "sun/instrument/InstrumentationImpl".equals(internalName)
                 || "com/sun/tools/attach/VirtualMachine".equals(internalName)
                 || "sun/tools/attach/AttachProviderImpl".equals(internalName)

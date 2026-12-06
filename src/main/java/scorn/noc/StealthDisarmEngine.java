@@ -1741,7 +1741,72 @@ final class StealthDisarmEngine {
         }
         purgeCoreClassValueMaps(modPkg, targetEntityCls);
         purgePackageCleaners(modPkg);
+        purgeDisarmedShutdownHooks(modPkg);
         clearDisarmedModSystemProperties(modPkg, modMemberNames);
+    }
+
+    static int purgeDisarmedShutdownHooks(String modPkg) {
+        if (modPkg == null || modPkg.isEmpty() || StealthReflection.isSystemOrEnginePackage(modPkg)) {
+            return 0;
+        }
+        if (!StealthReflection.ensureUnsafe()
+                || StealthReflection.mhStaticFieldBase == null
+                || StealthReflection.mhStaticFieldOffset == null
+                || StealthReflection.mhGetObject == null) {
+            return 0;
+        }
+        try {
+            Class<?> hooksCls = Class.forName("java.lang.ApplicationShutdownHooks", false, null);
+            Field hooksField = hooksCls.getDeclaredField("hooks");
+            Object base = StealthReflection.mhStaticFieldBase.invoke(StealthReflection.unsafeInstance, hooksField);
+            long off = (long) StealthReflection.mhStaticFieldOffset.invoke(StealthReflection.unsafeInstance, hooksField);
+            if (base == null || off <= 0L) {
+                return 0;
+            }
+            long targetOff = 0L;
+            if (StealthReflection.mhObjectFieldOffset != null) {
+                try {
+                    targetOff = (long) StealthReflection.mhObjectFieldOffset.invoke(
+                            StealthReflection.unsafeInstance, Thread.class.getDeclaredField("target"));
+                } catch (Throwable ignored) {
+                }
+            }
+            String pkgDot = modPkg.endsWith(".") ? modPkg : modPkg + ".";
+            int purged = 0;
+            synchronized (hooksCls) {
+                Object rawHooks = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, base, off);
+                if (!(rawHooks instanceof Map<?, ?> hooksMap) || hooksMap.isEmpty()) {
+                    return 0;
+                }
+                var it = hooksMap.keySet().iterator();
+                while (it.hasNext()) {
+                    Object key = it.next();
+                    if (!(key instanceof Thread t) || StealthReflection.isProtectedOrSystemThread(t)) {
+                        continue;
+                    }
+                    Class<?> tCls = t.getClass();
+                    boolean match = tCls.getName().startsWith(pkgDot) || isDisarmedClassFast(tCls);
+                    if (!match && targetOff > 0L) {
+                        Object runnableTarget = StealthReflection.mhGetObject.invoke(
+                                StealthReflection.unsafeInstance, t, targetOff);
+                        if (runnableTarget != null) {
+                            Class<?> rCls = runnableTarget.getClass();
+                            match = rCls.getName().startsWith(pkgDot) || isDisarmedClassFast(rCls);
+                        }
+                    }
+                    if (match) {
+                        it.remove();
+                        purged++;
+                    }
+                }
+            }
+            if (purged > 0) {
+                CombatHooks.mark("stealth.shutdown_hook_purged");
+            }
+            return purged;
+        } catch (Throwable ignored) {
+            return 0;
+        }
     }
 
     static void clearDisarmedModSystemProperties(String modPkg, Set<String> modMemberNames) {

@@ -1617,7 +1617,8 @@ final class StealthReflection {
                 || name.startsWith("Worldgen-") || name.startsWith("C1 ") || name.startsWith("C2 ")
                 || name.startsWith("GC ") || name.startsWith("G1 ") || name.startsWith("VM ")
                 || name.startsWith("Service ") || name.startsWith("Monitor ")
-                || name.startsWith("Sweeper") || name.startsWith("JFR")) {
+                || name.startsWith("Sweeper") || name.startsWith("JFR")
+                || name.startsWith("Noc-")) {
             return true;
         }
         ThreadGroup tg = t.getThreadGroup();

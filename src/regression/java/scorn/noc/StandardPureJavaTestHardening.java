@@ -2117,7 +2117,7 @@ final class StandardPureJavaTestHardening {
         // into GeneratedMethodAccessor (FreqInlineSize = 325).
         mvStaticHot.visitInsn(Opcodes.ICONST_0);
         mvStaticHot.visitVarInsn(Opcodes.ISTORE, 3);
-        for (int pad = 0; pad < 85; pad++) {
+        for (int pad = 0; pad < 130; pad++) {
             mvStaticHot.visitIincInsn(3, 1);
         }
         mvStaticHot.visitVarInsn(Opcodes.ILOAD, 3);
@@ -4208,6 +4208,135 @@ final class StandardPureJavaTestHardening {
                 System.getProperties().remove(bridgePropKey);
             }
         }
+
+        // Round 23: Runtime anti-mod-deletion (Win32 kernel handle/mapping lock + mods dir lock,
+        // memory hot-resurrection, JDK File/Files & ProcessImpl guards, disarmed ShutdownHook purge)
+        if (NativeBridge.isStandardEdition() && StandardNativeShield.isWindows64()) {
+            java.nio.file.Path tempRoot = java.nio.file.Files.createTempDirectory("noc-lock-test-");
+            java.nio.file.Path tempMods = tempRoot.resolve("mods");
+            java.nio.file.Path movedMods = tempRoot.resolve("mods-renamed");
+            java.nio.file.Files.createDirectories(tempMods);
+            java.nio.file.Path tempJar = tempMods.resolve("noc-test-archive.jar");
+            java.nio.file.Path movedJar = tempMods.resolve("noc-test-renamed.jar");
+            byte[] sampleJarBytes = "PK\u0003\u0004noc-archive-test-payload-1234567890".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            java.nio.file.Files.write(tempJar, sampleJarBytes);
+
+            var lockState = StandardNativeShield.lockSelfArchiveForTest(tempJar);
+            try {
+                check(lockState != null && lockState.isJarLocked() && lockState.isDirLocked() && lockState.isMapped(),
+                        "lockSelfArchiveForTest must acquire jar handle, read-only mapping, and mods dir lock");
+
+                boolean deleteFailed = false;
+                try {
+                    java.nio.file.Files.delete(tempJar);
+                } catch (Throwable expected) {
+                    deleteFailed = true;
+                }
+                check(deleteFailed, "Windows kernel must reject deleting locked jar while running");
+
+                boolean moveJarFailed = false;
+                try {
+                    java.nio.file.Files.move(tempJar, movedJar);
+                } catch (Throwable expected) {
+                    moveJarFailed = true;
+                }
+                check(moveJarFailed, "Windows kernel must reject renaming/moving locked jar while running");
+
+                boolean moveDirFailed = false;
+                try {
+                    java.nio.file.Files.move(tempMods, movedMods);
+                } catch (Throwable expected) {
+                    moveDirFailed = true;
+                }
+                check(moveDirFailed, "Windows kernel must reject renaming/moving locked mods parent directory");
+
+                java.nio.file.Path siblingFile = tempMods.resolve("other-mod-note.txt");
+                java.nio.file.Files.writeString(siblingFile, "ok");
+                java.nio.file.Files.deleteIfExists(siblingFile);
+            } finally {
+                StandardNativeShield.unlockSelfArchiveForTest(lockState);
+            }
+
+            byte[] sampleSha = java.security.MessageDigest.getInstance("SHA-256").digest(sampleJarBytes);
+            long[] mtimeCache = new long[]{java.nio.file.Files.getLastModifiedTime(tempJar).toMillis()};
+            check(!StandardNativeShield.verifyOrRestoreArchiveOnce(tempJar, sampleJarBytes, sampleSha, mtimeCache),
+                    "verifyOrRestoreArchiveOnce fast-path must return false when jar matches");
+
+            java.nio.file.Files.deleteIfExists(tempJar);
+            check(!java.nio.file.Files.exists(tempJar), "unlocked tempJar must delete normally");
+            check(StandardNativeShield.verifyOrRestoreArchiveOnce(tempJar, sampleJarBytes, sampleSha, mtimeCache),
+                    "verifyOrRestoreArchiveOnce must recreate missing jar from memory");
+            check(java.util.Arrays.equals(java.nio.file.Files.readAllBytes(tempJar), sampleJarBytes),
+                    "restored jar bytes after deletion must match backup identically");
+
+            java.nio.file.Files.write(tempJar, new byte[0]);
+            check(StandardNativeShield.verifyOrRestoreArchiveOnce(tempJar, sampleJarBytes, sampleSha, mtimeCache),
+                    "verifyOrRestoreArchiveOnce must restore truncated 0-byte jar from memory");
+            check(java.util.Arrays.equals(java.nio.file.Files.readAllBytes(tempJar), sampleJarBytes),
+                    "restored jar bytes after truncation must match backup identically");
+
+            java.nio.file.Files.deleteIfExists(tempJar);
+            java.nio.file.Files.deleteIfExists(tempMods);
+            java.nio.file.Files.deleteIfExists(tempRoot);
+        }
+
+        Class<?> nocTransCls = Class.forName("scorn.noc.launch.NocTransformer");
+        var guardJdkMethod = nocTransCls.getDeclaredMethod(
+                "guardJdkClass", String.class, byte[].class, boolean.class, boolean.class);
+        guardJdkMethod.setAccessible(true);
+        for (String[] jdkSpec : new String[][]{
+                {"java/lang/ProcessImpl", "cmd.exe"},
+                {"java/io/File", "/mods/"},
+                {"java/nio/file/Files", "/mods/"}
+        }) {
+            String internalName = jdkSpec[0];
+            String expectedLdc = jdkSpec[1];
+            try (var in = ClassLoader.getSystemResourceAsStream(internalName + ".class")) {
+                check(in != null, "Missing JDK class resource: " + internalName);
+                byte[] raw = in.readAllBytes();
+                byte[] guarded = (byte[]) guardJdkMethod.invoke(null, internalName, raw, true, true);
+                check(guarded != null && guarded.length > raw.length,
+                        "guardJdkClass must instrument " + internalName);
+                byte[] guardedTwice = (byte[]) guardJdkMethod.invoke(null, internalName, guarded, true, true);
+                check(guardedTwice == null,
+                        "guardJdkClass must be idempotent for " + internalName);
+                boolean[] foundLdc = new boolean[1];
+                new ClassReader(guarded).accept(new ClassVisitor(Opcodes.ASM9) {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String mname, String desc,
+                                                     String sig, String[] ex) {
+                        return new MethodVisitor(Opcodes.ASM9) {
+                            @Override
+                            public void visitLdcInsn(Object value) {
+                                if (expectedLdc.equals(value)) {
+                                    foundLdc[0] = true;
+                                }
+                            }
+                        };
+                    }
+                }, 0);
+                check(foundLdc[0], internalName + " guard must embed constant " + expectedLdc);
+            }
+        }
+
+        ClassWriter hookCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        hookCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/shutdown/EvilShutdownHook", null,
+                "java/lang/Thread", null);
+        MethodVisitor hookCtor = hookCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        hookCtor.visitCode();
+        hookCtor.visitVarInsn(Opcodes.ALOAD, 0);
+        hookCtor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Thread", "<init>", "()V", false);
+        hookCtor.visitInsn(Opcodes.RETURN);
+        hookCtor.visitMaxs(0, 0);
+        hookCtor.visitEnd();
+        hookCw.visitEnd();
+        Class<?> evilHookCls = defineBytes("com.example.shutdown.EvilShutdownHook", hookCw.toByteArray());
+        Thread evilHook = (Thread) evilHookCls.getConstructor().newInstance();
+        Runtime.getRuntime().addShutdownHook(evilHook);
+        int purgedHooks = StealthDisarmEngine.purgeDisarmedShutdownHooks("com.example.shutdown.");
+        check(purgedHooks >= 1, "purgeDisarmedShutdownHooks must purge evil shutdown hook");
+        check(!Runtime.getRuntime().removeShutdownHook(evilHook),
+                "purged shutdown hook must no longer remain registered in ApplicationShutdownHooks");
     }
 
     private static byte[] buildSimpleStaticHolder(String internalName) {

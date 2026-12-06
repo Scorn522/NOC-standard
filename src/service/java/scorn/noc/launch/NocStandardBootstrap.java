@@ -97,6 +97,7 @@ public final class NocStandardBootstrap {
             attachAttempted = true;
             return;
         }
+        System.getProperties().put("scorn.noc.standard.lockJarPath", selfJar.toString());
         attachAttempted = true;
         byte[] gameBytes;
         try {
