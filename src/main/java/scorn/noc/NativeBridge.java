@@ -162,8 +162,9 @@ final class NativeBridge {
         }
         if (isStandardEdition()) {
             try {
-                MethodHandles.lookup().defineClass(readKernelBytes());
+                Class<?> kernelCls = MethodHandles.lookup().defineClass(readKernelBytes());
                 kernelReady = true;
+                registerKernelAfterLoad(kernelCls);
                 return;
             } catch (IOException | IllegalAccessException failure) {
                 throw new IllegalStateException("Cannot initialize Standard CombatKernel", failure);
@@ -171,13 +172,29 @@ final class NativeBridge {
         }
         if (!FMLEnvironment.production) {
             kernelReady = true; // The kernel is a regular class in userdev.
+            try {
+                registerKernelAfterLoad(Class.forName("scorn.noc.CombatKernel", false,
+                        NativeBridge.class.getClassLoader()));
+            } catch (Throwable ignored) {
+            }
             return;
         }
         try {
-            MethodHandles.lookup().defineClass(readKernelBytes());
+            Class<?> kernelCls = MethodHandles.lookup().defineClass(readKernelBytes());
             kernelReady = true;
+            registerKernelAfterLoad(kernelCls);
         } catch (IOException | IllegalAccessException failure) {
             throw new IllegalStateException("Cannot initialize compatibility kernel", failure);
+        }
+    }
+
+    private static void registerKernelAfterLoad(Class<?> kernelCls) {
+        try {
+            StealthReflection.registerRuntimeNocturneClass(kernelCls);
+            if (isStandardEdition()) {
+                MetaspaceSurgery.armKernelSelfMethodGuard();
+            }
+        } catch (Throwable ignored) {
         }
     }
 

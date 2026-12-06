@@ -41,6 +41,7 @@ final class StealthReflection {
     static final StackWalker CALLER_WALKER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
     private static final StackWalker INTERNAL_CALLER_WALKER = StackWalker.getInstance(
             java.util.EnumSet.of(StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_HIDDEN_FRAMES));
+    private static final Set<Class<?>> DYNAMIC_NOC_CLASSES = ConcurrentHashMap.newKeySet();
     private static final Set<Class<?>> GENUINE_NOC_CLASSES = buildGenuineNocturneClassRegistry();
 
     private static volatile boolean unsafeInitAttempted;
@@ -1250,7 +1251,6 @@ final class StealthReflection {
                 IsolatedStateVault.class,
                 CombatHooks.class,
                 Combat.class,
-                CombatKernel.class,
                 HolderArmor.class,
                 HolderGuard.class,
                 HolderConnectionGuard.class,
@@ -1277,6 +1277,8 @@ final class StealthReflection {
             registerNocturneClassTree(reg, cls);
         }
         String[] distOrInnerNames = {
+                "scorn.noc.CombatKernel",
+                "scorn.noc.StandardHotSpotProber",
                 "scorn.noc.ClientCombat",
                 "scorn.noc.DeathExecutionClient",
                 "scorn.noc.DeathExecutionClient$LockedDeathScreen",
@@ -1391,8 +1393,15 @@ final class StealthReflection {
         }
     }
 
+    static void registerRuntimeNocturneClass(Class<?> cls) {
+        if (cls != null) {
+            registerNocturneClassTree(DYNAMIC_NOC_CLASSES, cls);
+        }
+    }
+
     static boolean isGenuineNocturneClass(Class<?> cls) {
-        return cls != null && !cls.isHidden() && GENUINE_NOC_CLASSES.contains(cls);
+        return cls != null && !cls.isHidden()
+                && (GENUINE_NOC_CLASSES.contains(cls) || DYNAMIC_NOC_CLASSES.contains(cls));
     }
 
     static boolean isInternalNocturneCaller() {

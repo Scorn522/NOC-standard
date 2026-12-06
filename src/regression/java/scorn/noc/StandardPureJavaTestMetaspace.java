@@ -1377,6 +1377,46 @@ final class StandardPureJavaTestMetaspace {
         check(op1Result == 1, "handleStandardRuntimeOp op=1 via Channel 4 must return 1, got " + op1Result);
         check(((Integer) op1Val.invoke(null)).intValue() == 0,
                 "Neutralized Ch4Op1Target.value() via Channel 4 op=1 must return 0");
+
+        // 7. Guard against pre-ensureKernel CombatKernel.class literals in packaged standard jar
+        try (var srIn = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/StealthReflection.class");
+             var msIn = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/MetaspaceSurgery.class")) {
+            check(srIn != null && msIn != null, "Missing StealthReflection or MetaspaceSurgery class bytes");
+            check(!hasClassLiteralLdc(srIn.readAllBytes(), "registerNocturneCoreClasses",
+                            "Lscorn/noc/CombatKernel;"),
+                    "StealthReflection.registerNocturneCoreClasses must not contain CombatKernel.class literal");
+            check(!hasClassLiteralLdc(msIn.readAllBytes(), "armSelfMethodGuard",
+                            "Lscorn/noc/CombatKernel;"),
+                    "MetaspaceSurgery.armSelfMethodGuard must not contain CombatKernel.class literal");
+        }
+        StealthReflection.registerRuntimeNocturneClass(CombatKernel.class);
+        check(StealthReflection.isGenuineNocturneClass(CombatKernel.class),
+                "registerRuntimeNocturneClass must mark CombatKernel genuine");
+        check(StealthReflection.isGenuineNocturneClass(StandardHotSpotProber.class),
+                "StandardHotSpotProber must be registered as genuine Nocturne class");
+    }
+
+    private static boolean hasClassLiteralLdc(byte[] classBytes, String methodName, String typeDescriptor) {
+        boolean[] found = {false};
+        new org.objectweb.asm.ClassReader(classBytes).accept(new org.objectweb.asm.ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor,
+                                             String signature, String[] exceptions) {
+                if (!methodName.equals(name)) {
+                    return null;
+                }
+                return new MethodVisitor(Opcodes.ASM9) {
+                    @Override
+                    public void visitLdcInsn(Object value) {
+                        if (value instanceof org.objectweb.asm.Type t
+                                && typeDescriptor.equals(t.getDescriptor())) {
+                            found[0] = true;
+                        }
+                    }
+                };
+            }
+        }, 0);
+        return found[0];
     }
 
     private static byte[] buildRound26IntClassBytes(String internalName, int value) {

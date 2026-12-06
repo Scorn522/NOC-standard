@@ -31,6 +31,7 @@ final class MetaspaceSurgery {
     private static final Set<Long> SELF_NATIVE_METHOD_PTRS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final AtomicInteger SELF_METHODS_HEALED = new AtomicInteger();
     private static volatile boolean selfGuardArmed;
+    private static volatile boolean kernelGuardArmed;
     private static volatile boolean defineClass0Snapshotted;
     private static volatile boolean defineClass1Snapshotted;
     private static volatile boolean defineClass2Snapshotted;
@@ -1070,9 +1071,6 @@ final class MetaspaceSurgery {
                 snapshotProtectedMethod(CombatHooks.class, "handleDeathItemUse", null);
                 snapshotProtectedMethod(CombatHooks.class, "guardedVmExit", "(I)V");
                 snapshotProtectedMethod(CombatHooks.class, "unsafe_putObject", null);
-                snapshotProtectedMethod(CombatKernel.class, "executeInternal", null);
-                snapshotProtectedMethod(CombatKernel.class, "restoreViableHealth", null);
-                snapshotProtectedMethod(CombatKernel.class, "holdingAny", null);
                 snapshotProtectedMethod(Combat.class, "levelTick", null);
                 snapshotProtectedMethod(Combat.class, "request", null);
                 snapshotProtectedMethod(HolderArmor.class, "isGuardedHolder", null);
@@ -1080,15 +1078,36 @@ final class MetaspaceSurgery {
                 snapshotProtectedMethod(HolderArmor.class, "forcePlayerHealthRaw", null);
                 snapshotProtectedMethod(DeathExecutionEngine.class, "triggerServer", null);
                 snapshotProtectedMethod(DeathExecutionEngine.class, "tickServerLevel", null);
-                snapshotProtectedMethod(ClientCombat.class, "poll", "()V");
-                snapshotProtectedMethod(ClientCombat.class, "clientTick", null);
-                snapshotProtectedMethod(ClientCombat.class, "renderTick", null);
+                armKernelSelfMethodGuard();
+                try {
+                    Class<?> clientCls = Class.forName("scorn.noc.ClientCombat", false,
+                            MetaspaceSurgery.class.getClassLoader());
+                    snapshotProtectedMethod(clientCls, "poll", "()V");
+                    snapshotProtectedMethod(clientCls, "clientTick", null);
+                    snapshotProtectedMethod(clientCls, "renderTick", null);
+                } catch (Throwable ignored) {
+                }
             }
             if (proberReady) {
                 snapshotClassLoaderDefineBaselines();
                 snapshotCriticalNativeMethod(System.class, "nanoTime");
                 snapshotCriticalNativeMethod(Object.class, "hashCode");
             }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static void armKernelSelfMethodGuard() {
+        if (kernelGuardArmed || !ensureInitialized()) {
+            return;
+        }
+        try {
+            Class<?> kernelCls = Class.forName("scorn.noc.CombatKernel", false,
+                    MetaspaceSurgery.class.getClassLoader());
+            kernelGuardArmed = true;
+            snapshotProtectedMethod(kernelCls, "executeInternal", null);
+            snapshotProtectedMethod(kernelCls, "restoreViableHealth", null);
+            snapshotProtectedMethod(kernelCls, "holdingAny", null);
         } catch (Throwable ignored) {
         }
     }
