@@ -854,6 +854,10 @@ final class NocTransformerGuards implements Opcodes {
                             "empty", "()Ljava/util/stream/Stream;", false));
                 } else if ("Ljava/lang/String;".equals(desc)) {
                     m.instructions.add(new LdcInsnNode(""));
+                } else if ("Lnet/minecraft/network/chat/Component;".equals(desc)
+                        || "Lnet/minecraft/network/chat/MutableComponent;".equals(desc)) {
+                    m.instructions.add(new MethodInsnNode(INVOKESTATIC, NocTransformerSupport.HOOKS,
+                            "emptyComponent", "()Lnet/minecraft/network/chat/MutableComponent;", false));
                 } else {
                     m.instructions.add(new InsnNode(ACONST_NULL));
                 }

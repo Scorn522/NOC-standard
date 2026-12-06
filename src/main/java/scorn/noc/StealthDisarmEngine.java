@@ -120,8 +120,28 @@ final class StealthDisarmEngine {
         return false;
     }
 
+    private static boolean isPassiveUiOrRegistryConstant(Class<?> declaredType, Object val) {
+        if (val instanceof net.minecraft.network.chat.Component
+                || val instanceof net.minecraft.network.chat.Style
+                || val instanceof net.minecraft.ChatFormatting
+                || val instanceof net.minecraft.world.item.Item
+                || val instanceof net.minecraft.world.item.ItemStack
+                || val instanceof net.minecraft.world.item.CreativeModeTab
+                || val instanceof net.minecraftforge.registries.RegistryObject<?>) {
+            return true;
+        }
+        return declaredType != null && (
+                net.minecraft.network.chat.Component.class.isAssignableFrom(declaredType)
+                || net.minecraft.network.chat.Style.class.isAssignableFrom(declaredType)
+                || net.minecraft.ChatFormatting.class == declaredType
+                || net.minecraft.world.item.Item.class.isAssignableFrom(declaredType)
+                || net.minecraft.world.item.ItemStack.class.isAssignableFrom(declaredType)
+                || net.minecraft.world.item.CreativeModeTab.class.isAssignableFrom(declaredType)
+                || net.minecraftforge.registries.RegistryObject.class.isAssignableFrom(declaredType));
+    }
+
     private static boolean shouldTraverseContainerValue(Object val, String modPkg) {
-        if (val == null || modPkg == null || modPkg.isEmpty()) {
+        if (val == null || modPkg == null || modPkg.isEmpty() || isPassiveUiOrRegistryConstant(null, val)) {
             return false;
         }
         Class<?> valCls = val.getClass();
@@ -1168,7 +1188,8 @@ final class StealthDisarmEngine {
                         } else if (!type.isPrimitive() && StealthReflection.mhGetObject != null
                                 && StealthReflection.mhPutObject != null) {
                             Object val = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, base, off);
-                            if (val != null && !HoneypotDecoy.isDecoy(val) && !HoneypotDecoy.isBlackholeContainer(val)) {
+                            if (val != null && !HoneypotDecoy.isDecoy(val) && !HoneypotDecoy.isBlackholeContainer(val)
+                                    && !isPassiveUiOrRegistryConstant(type, val)) {
                                 if (isDirectHostileRef(val, targetEntityCls)) {
                                     Object decoy = HoneypotDecoy.getOrCreateDecoy(val, type, targetEntityCls);
                                     StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, base, off, decoy);
@@ -1181,7 +1202,8 @@ final class StealthDisarmEngine {
                         }
                     } else if (!type.isPrimitive() && StealthReflection.mhGetObject != null) {
                         Object val = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, base, off);
-                        if (val != null && !HoneypotDecoy.isDecoy(val) && !HoneypotDecoy.isBlackholeContainer(val)) {
+                        if (val != null && !HoneypotDecoy.isDecoy(val) && !HoneypotDecoy.isBlackholeContainer(val)
+                                && !isPassiveUiOrRegistryConstant(type, val)) {
                             if (isDirectHostileRef(val, targetEntityCls) && StealthReflection.mhPutObject != null) {
                                 Object decoy = HoneypotDecoy.getOrCreateDecoy(val, type, targetEntityCls);
                                 StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, base, off, decoy);
@@ -1243,7 +1265,8 @@ final class StealthDisarmEngine {
                         }
                     } else if (!type.isPrimitive() && StealthReflection.mhGetObject != null) {
                         Object val = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, obj, off);
-                        if (val == null || HoneypotDecoy.isDecoy(val) || HoneypotDecoy.isBlackholeContainer(val)) {
+                        if (val == null || HoneypotDecoy.isDecoy(val) || HoneypotDecoy.isBlackholeContainer(val)
+                                || isPassiveUiOrRegistryConstant(type, val)) {
                             continue;
                         }
                         if (isDirectHostileRef(val, targetEntityCls)) {

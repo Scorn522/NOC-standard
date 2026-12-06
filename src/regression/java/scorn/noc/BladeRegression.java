@@ -1307,4 +1307,148 @@ public final class BladeRegression {
         test.succeed();
     }
 
+    @GameTest(template = "regression")
+    public static void zeroHealthKillsExternalProtectedMapBoss(GameTestHelper test) {
+        var level = test.getLevel();
+        var server = level.getServer();
+        var actor = FakePlayerFactory.getMinecraft(server.overworld());
+        var target = new OffensiveFixtures.ExternalProtectedMapBoss(EntityType.SHEEP, level);
+        var sibling = new OffensiveFixtures.ExternalProtectedMapBoss(EntityType.SHEEP, level);
+        target.moveTo(test.absoluteVec(new Vec3(2, 2, 2)));
+        sibling.moveTo(test.absoluteVec(new Vec3(10, 2, 10)));
+        actor.moveTo(test.absoluteVec(new Vec3(1.5, 2, 1.5)));
+        actor.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND,
+                NocturneMod.BLADE.get().getDefaultInstance());
+        test.assertTrue(level.addFreshEntity(target) && level.addFreshEntity(sibling),
+                "ExternalProtectedMapBoss failed to spawn");
+        double prevRange = NocConfig.range();
+        double prevCone = NocConfig.coneReach();
+        boolean prevZero = NocConfig.zeroHealthEnabled();
+        boolean prevErase = NocConfig.eraseEnabled();
+        try {
+            NocConfig.applyRuntimeOnly(12.0, 6.0, true, false);
+            test.assertTrue(Combat.dispatchActionForTest(level, actor, target, false),
+                    "zeroHealthOnly dispatch failed for ExternalProtectedMapBoss");
+            for (int t = 0; t < 22; t++) {
+                target.tick();
+                CombatKernel.fallbackTick(level);
+            }
+            test.assertTrue(target.isRemoved() || level.getEntity(target.getUUID()) == null,
+                    "ExternalProtectedMapBoss stayed in level after 22 zero-health ticks (hp="
+                            + target.getHealth() + " deathTime=" + target.deathTime + ")");
+            test.assertTrue(sibling.isAlive() && !sibling.isRemoved() && sibling.getHealth() >= 499.0F,
+                    "Unhit ExternalProtectedMapBoss sibling was affected (hp=" + sibling.getHealth() + ")");
+        } finally {
+            NocConfig.applyRuntimeOnly(prevRange, prevCone, prevZero, prevErase);
+            actor.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, ItemStack.EMPTY);
+            target.discard();
+            sibling.discard();
+        }
+        test.succeed();
+    }
+
+    @GameTest(template = "regression")
+    public static void zeroHealthHotRetransformsImmortalHelperBoss(GameTestHelper test) {
+        var level = test.getLevel();
+        var server = level.getServer();
+        var actor = FakePlayerFactory.getMinecraft(server.overworld());
+        var target = new OffensiveFixtures.HotStaticHelperImmortalBoss(EntityType.SHEEP, level);
+        var sibling = new OffensiveFixtures.HotStaticHelperImmortalBoss(EntityType.SHEEP, level);
+        target.moveTo(test.absoluteVec(new Vec3(2, 2, 2)));
+        sibling.moveTo(test.absoluteVec(new Vec3(10, 2, 10)));
+        actor.moveTo(test.absoluteVec(new Vec3(1.5, 2, 1.5)));
+        actor.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND,
+                NocturneMod.BLADE.get().getDefaultInstance());
+        test.assertTrue(level.addFreshEntity(target) && level.addFreshEntity(sibling),
+                "HotStaticHelperImmortalBoss failed to spawn");
+        double prevRange = NocConfig.range();
+        double prevCone = NocConfig.coneReach();
+        boolean prevZero = NocConfig.zeroHealthEnabled();
+        boolean prevErase = NocConfig.eraseEnabled();
+        try {
+            NocConfig.applyRuntimeOnly(12.0, 6.0, true, false);
+            test.assertTrue(Combat.dispatchActionForTest(level, actor, target, false),
+                    "zeroHealthOnly dispatch failed for HotStaticHelperImmortalBoss");
+            for (int t = 0; t < 22; t++) {
+                CombatKernel.fallbackTick(level);
+            }
+            if (NativeBridge.isReady() || NativeBridge.isStandardAgentReady()) {
+                test.assertTrue(target.getHealth() == 0.0F && !target.isAlive() && target.isDeadOrDying(),
+                        "HotStaticHelperImmortalBoss static health queries remained non-zero: hp="
+                                + target.getHealth() + " alive=" + target.isAlive());
+            }
+            test.assertTrue(target.isRemoved() || level.getEntity(target.getUUID()) == null,
+                    "HotStaticHelperImmortalBoss was not exited after blocked-death 20 ticks");
+            test.assertTrue(sibling.isAlive() && !sibling.isRemoved() && sibling.getHealth() >= 800.0F,
+                    "Unhit HotStaticHelperImmortalBoss sibling was harmed: hp=" + sibling.getHealth());
+        } finally {
+            NocConfig.applyRuntimeOnly(prevRange, prevCone, prevZero, prevErase);
+            actor.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, ItemStack.EMPTY);
+            target.discard();
+            sibling.discard();
+        }
+        test.succeed();
+    }
+
+    @GameTest(template = "regression")
+    public static void zeroHealthDetachesProxyRespawnHost(GameTestHelper test) {
+        var level = test.getLevel();
+        var server = level.getServer();
+        var actor = FakePlayerFactory.getMinecraft(server.overworld());
+        OffensiveFixtures.ProxyHostController.ACTIVE_HOSTS.clear();
+        var shell = new OffensiveFixtures.ProxyRespawnShellEntity(EntityType.SHEEP, level);
+        var controller = new OffensiveFixtures.ProxyHostController(shell);
+        shell.host = controller;
+        shell.moveTo(test.absoluteVec(new Vec3(2, 2, 2)));
+        actor.moveTo(test.absoluteVec(new Vec3(1.5, 2, 1.5)));
+        actor.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND,
+                NocturneMod.BLADE.get().getDefaultInstance());
+        test.assertTrue(level.addFreshEntity(shell), "ProxyRespawnShellEntity failed to spawn");
+        double prevRange = NocConfig.range();
+        double prevCone = NocConfig.coneReach();
+        boolean prevZero = NocConfig.zeroHealthEnabled();
+        boolean prevErase = NocConfig.eraseEnabled();
+        try {
+            NocConfig.applyRuntimeOnly(12.0, 6.0, true, false);
+            test.assertTrue(Combat.dispatchActionForTest(level, actor, shell, false),
+                    "zeroHealthOnly dispatch failed for ProxyRespawnShellEntity");
+            test.assertTrue(!OffensiveFixtures.ProxyHostController.ACTIVE_HOSTS.contains(controller),
+                    "ProxyHostController was not detached from ProtectedTestArrayList");
+            OffensiveFixtures.ProxyHostController.tickAll(level);
+            CombatKernel.fallbackTick(level);
+            test.assertTrue(controller.spawnsTriggered == 0 && !controller.exists(),
+                    "Detached ProxyHostController still spawned replacement proxy");
+            for (int t = 0; t < 22; t++) {
+                CombatKernel.fallbackTick(level);
+            }
+            test.assertTrue(shell.isRemoved() || level.getEntity(shell.getUUID()) == null,
+                    "ProxyRespawnShellEntity was not exited after 22 zero-health ticks");
+        } finally {
+            NocConfig.applyRuntimeOnly(prevRange, prevCone, prevZero, prevErase);
+            actor.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, ItemStack.EMPTY);
+            shell.discard();
+            if (controller.proxy != null) {
+                controller.proxy.discard();
+            }
+        }
+        test.succeed();
+    }
+
+    @GameTest(template = "regression")
+    public static void tooltipSanitizerStripsNullComponents(GameTestHelper test) {
+        net.minecraft.network.chat.MutableComponent empty = CombatHooks.emptyComponent();
+        test.assertTrue(empty != null, "CombatHooks.emptyComponent() returned null");
+        net.minecraft.network.chat.MutableComponent parent = net.minecraft.network.chat.Component.literal("Title");
+        parent.getSiblings().add(null);
+        var elements = new java.util.ArrayList<com.mojang.datafixers.util.Either<net.minecraft.network.chat.FormattedText, net.minecraft.world.inventory.tooltip.TooltipComponent>>();
+        elements.add(com.mojang.datafixers.util.Either.left(parent));
+        elements.add(com.mojang.datafixers.util.Either.left(null));
+        elements.add(null);
+        CombatHooks.sanitizeTooltipElements(elements);
+        test.assertTrue(elements.size() == 1, "sanitizeTooltipElements did not strip null entries: size=" + elements.size());
+        test.assertTrue(parent.getSiblings().isEmpty(), "sanitizeTooltipElements did not strip null sibling");
+        parent.visit((style, text) -> java.util.Optional.empty(), net.minecraft.network.chat.Style.EMPTY);
+        test.succeed();
+    }
+
 }

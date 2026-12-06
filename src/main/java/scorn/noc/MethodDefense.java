@@ -21,6 +21,8 @@ final class MethodDefense {
     private static final Function<Object[], byte[]> RESTORE_BASELINE_FN = claimRestoreBaselineFn();
     private static final Predicate<Object[]> VALIDATE_SCHEMA_FN = claimValidateSchemaFn();
     private static final Supplier<String> PATCH_LEDGER_SUMMARY_FN = claimPatchLedgerSummaryFn();
+    private static final Function<Object[], Integer> ANALYZE_ZERO_HEALTH_FN = claimAnalyzeZeroHealthFn();
+    private static final BiFunction<byte[], Set<String>, byte[]> HOT_ZERO_HEALTH_FN = claimHotZeroHealthFn();
     private static volatile MethodHandle superDiscardHandle;
     private static volatile MethodHandle superSetRemovedHandle;
     private static volatile MethodHandle superSetHealthHandle;
@@ -62,6 +64,54 @@ final class MethodDefense {
     private static Supplier<String> claimPatchLedgerSummaryFn() {
         Object val = System.getProperties().remove("scorn.noc.launch.patchLedgerSummaryFn");
         return val instanceof Supplier<?> sup ? (Supplier<String>) sup : null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Function<Object[], Integer> claimAnalyzeZeroHealthFn() {
+        Object val = System.getProperties().remove("scorn.noc.launch.analyzeZeroHealthFn");
+        return val instanceof Function<?, ?> fn ? (Function<Object[], Integer>) fn : null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static BiFunction<byte[], Set<String>, byte[]> claimHotZeroHealthFn() {
+        Object val = System.getProperties().remove("scorn.noc.launch.hotZeroHealthFn");
+        return val instanceof BiFunction<?, ?, ?> fn ? (BiFunction<byte[], Set<String>, byte[]>) fn : null;
+    }
+
+    static int analyzeZeroHealthBytecode(byte[] raw, Set<String> outRefs,
+            Set<String> outStaticHelpers, int[] outMask) {
+        if (raw == null || raw.length < 16 || ANALYZE_ZERO_HEALTH_FN == null) {
+            return 0;
+        }
+        try {
+            Integer res = ANALYZE_ZERO_HEALTH_FN.apply(new Object[]{raw, outRefs, outStaticHelpers, outMask});
+            return res != null ? res.intValue() : 0;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    static int analyzeHelperClassRefs(byte[] raw, Set<String> outRefs) {
+        if (raw == null || raw.length < 16 || ANALYZE_ZERO_HEALTH_FN == null) {
+            return 0;
+        }
+        try {
+            Integer res = ANALYZE_ZERO_HEALTH_FN.apply(new Object[]{raw, outRefs});
+            return res != null ? res.intValue() : 0;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    static byte[] hotWeaveZeroHealthBytes(byte[] raw, Set<String> staticHelperSpecs) {
+        if (raw == null || raw.length < 16 || HOT_ZERO_HEALTH_FN == null) {
+            return null;
+        }
+        try {
+            return HOT_ZERO_HEALTH_FN.apply(raw, staticHelperSpecs);
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     static byte[] restoreAgainstBaseline(ClassLoader loader, byte[] runtimeBytes, byte[] baselineBytes) {
@@ -194,6 +244,29 @@ final class MethodDefense {
         }
         if (marked || invoked) {
             CombatHooks.mark("stealth.all_super_fallback");
+        }
+        return invoked;
+    }
+
+    static boolean invokeSuperRemove(Entity target, Entity.RemovalReason reason) {
+        if (target == null || reason == null) {
+            return false;
+        }
+        ensureSuperHandles();
+        boolean invoked = false;
+        if (superDiscardHandle != null) {
+            try {
+                superDiscardHandle.invoke(target, reason);
+                invoked = true;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (target.removalReason == null && superSetRemovedHandle != null) {
+            try {
+                superSetRemovedHandle.invoke(target, reason);
+                invoked = true;
+            } catch (Throwable ignored) {
+            }
         }
         return invoked;
     }

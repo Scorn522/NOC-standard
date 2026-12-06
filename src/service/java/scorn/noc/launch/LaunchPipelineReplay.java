@@ -117,6 +117,24 @@ public final class LaunchPipelineReplay {
                 (Predicate<Object[]>) args -> args != null && args.length >= 2
                         && PatchLedger.validateSchema((byte[]) args[0], (byte[]) args[1],
                                 args.length >= 3 ? (String) args[2] : null));
+        props.put("scorn.noc.launch.analyzeZeroHealthFn",
+                (java.util.function.Function<Object[], Integer>) args -> {
+                    if (args == null || args.length < 2 || !(args[0] instanceof byte[] raw)) return 0;
+                    @SuppressWarnings("unchecked")
+                    java.util.Set<String> refs = args[1] instanceof java.util.Set<?> s
+                            ? (java.util.Set<String>) s : null;
+                    if (args.length == 2) {
+                        return NocTransformerEntityWeaves.analyzeHelperClassRefs(raw, refs);
+                    }
+                    @SuppressWarnings("unchecked")
+                    java.util.Set<String> helpers = args[2] instanceof java.util.Set<?> s
+                            ? (java.util.Set<String>) s : null;
+                    int[] mask = args.length >= 4 && args[3] instanceof int[] arr ? arr : null;
+                    return NocTransformerEntityWeaves.analyzeZeroHealthBytecode(raw, refs, helpers, mask);
+                });
+        props.put("scorn.noc.launch.hotZeroHealthFn",
+                (BiFunction<byte[], java.util.Set<String>, byte[]>)
+                        NocTransformerEntityWeaves::hotWeaveZeroHealthClass);
     }
 
     static boolean isAllSuperTarget(String internalName) {

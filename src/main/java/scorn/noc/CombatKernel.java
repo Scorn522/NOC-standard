@@ -410,15 +410,66 @@ final class CombatKernel {
         boolean bridgeWritten = outcomes[0];
         boolean dataZeroed = outcomes[1];
         boolean fieldZeroed = outcomes[2];
+        boolean[] dynamicOutcomes = customNonVanilla
+                ? ZeroHealthDynamics.onZeroHealthOnly(level, living)
+                : new boolean[]{false, false, false};
+        boolean externalZeroed = dynamicOutcomes[0];
+        boolean hotWoven = dynamicOutcomes[1];
+        boolean hostDetached = dynamicOutcomes[2];
         zeroTargetBossEventProgress(living);
         CombatHooks.mark("attack.zero_health_only");
         float healthAfter = StealthEscalation.safeReadEntityHealth(living);
         NocturneMod.LOGGER.info(
-                "noc zero_health_only dimension={} uuid={} id={} bridge={} dataZeroed={} fieldZeroed={} healthAfter={}",
+                "noc zero_health_only dimension={} uuid={} id={} bridge={} dataZeroed={} fieldZeroed={} externalZeroed={} hotWoven={} hostDetached={} healthAfter={}",
                 level.dimension().location(), target.getUUID(), target.getId(),
-                bridgeWritten, dataZeroed, fieldZeroed, healthAfter);
-        return bridgeWritten || dataZeroed || fieldZeroed
+                bridgeWritten, dataZeroed, fieldZeroed, externalZeroed, hotWoven, hostDetached, healthAfter);
+        return bridgeWritten || dataZeroed || fieldZeroed || externalZeroed || hotWoven || hostDetached
                 || (Float.isFinite(healthAfter) && healthAfter <= 0.0F);
+    }
+
+    static void completeBlockedZeroHealthExit(ServerLevel level, LivingEntity living) {
+        if (level == null || living == null || CombatHooks.isRealPlayer(living)
+                || !level.getServer().isSameThread()) {
+            return;
+        }
+        int id = StealthReflection.rawEntityId(living);
+        UUID uuid = StealthReflection.rawEntityUuid(living);
+        if (uuid == null) {
+            try {
+                uuid = living.getUUID();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (uuid == null) return;
+        try {
+            level.broadcastEntityEvent(living, (byte) 60);
+        } catch (Throwable ignored) {
+        }
+        java.util.Set<UUID> preBossIds = new java.util.LinkedHashSet<>();
+        java.util.Set<net.minecraft.world.BossEvent> preBossEvents =
+                java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        collectBossEventsFromObject(living, 0, preBossIds, preBossEvents, new java.util.IdentityHashMap<>());
+        String label = safeEntityLabel(living);
+        String fallbackLabel = safeEntityTypeLabel(living, label);
+        purgeTargetBossBars(level, living, id, uuid, label, fallbackLabel, preBossIds, preBossEvents);
+        MethodDefense.invokeSuperRemove(living, Entity.RemovalReason.KILLED);
+        Entity.RemovalReason reason = readRawRemovalReason(living);
+        boolean cbCleared = isCallbackCleared(living);
+        EntitySlots.State residue = EntitySlots.read(level, living, id, uuid);
+        if (reason == null || !cbCleared || !residue.empty()
+                || level.getEntity(uuid) == living || level.getEntity(id) == living) {
+            forceEntityRemoved(living, Entity.RemovalReason.KILLED, EntityInLevelCallback.NULL);
+            detachStaleSlots(level, living, id, uuid);
+            if (!level.players().isEmpty() && id >= 0) {
+                var pkt = new net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket(id);
+                for (ServerPlayer player : level.players()) {
+                    if (player != null && player.connection != null) {
+                        player.connection.send(pkt);
+                    }
+                }
+            }
+        }
+        CombatHooks.mark("zero_health.death_exit_completed");
     }
 
     public static boolean executeAnyPlayer(ServerLevel level, ServerPlayer attacker, Player target) {

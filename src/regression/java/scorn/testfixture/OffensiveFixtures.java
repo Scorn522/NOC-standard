@@ -419,6 +419,244 @@ public final class OffensiveFixtures {
         }
     }
 
+    public static final class ProtectedTestWeakHashMap<K, V> extends java.util.WeakHashMap<K, V> {
+        private static final ThreadLocal<Boolean> INTERNAL = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+        @Override
+        public V put(K key, V value) {
+            if (!INTERNAL.get()) return null;
+            return super.put(key, value);
+        }
+
+        @Override
+        public V replace(K key, V value) {
+            if (!INTERNAL.get()) return null;
+            return super.replace(key, value);
+        }
+
+        @Override
+        public V remove(Object key) {
+            if (!INTERNAL.get()) return null;
+            return super.remove(key);
+        }
+
+        public void internalPut(K key, V value) {
+            INTERNAL.set(Boolean.TRUE);
+            try {
+                super.put(key, value);
+            } finally {
+                INTERNAL.set(Boolean.FALSE);
+            }
+        }
+    }
+
+    public static final class ProtectedTestArrayList<E> extends java.util.ArrayList<E> {
+        @Override
+        public boolean remove(Object o) {
+            return false;
+        }
+
+        @Override
+        public E remove(int index) {
+            return null;
+        }
+
+        @Override
+        public void clear() {
+        }
+
+        @Override
+        public boolean removeAll(java.util.Collection<?> c) {
+            return false;
+        }
+    }
+
+    public static final class ExternalProtectedMapBoss extends net.minecraft.world.entity.animal.Sheep {
+        private static final ProtectedTestWeakHashMap<ExternalProtectedMapBoss, Float> HEALTH_MAP =
+                new ProtectedTestWeakHashMap<>();
+        private static final java.util.Map<ExternalProtectedMapBoss, Float> SHADOW_HEALTH =
+                new java.util.HashMap<>();
+
+        @SuppressWarnings("deprecation")
+        public ExternalProtectedMapBoss(
+                EntityType<? extends net.minecraft.world.entity.animal.Sheep> type, Level level) {
+            super(type, level);
+            HEALTH_MAP.internalPut(this, 500.0F);
+            SHADOW_HEALTH.put(this, 500.0F);
+        }
+
+        public static ProtectedTestWeakHashMap<ExternalProtectedMapBoss, Float> rawHealthMap() {
+            return HEALTH_MAP;
+        }
+
+        @Override
+        public void setHealth(float hp) {
+        }
+
+        @Override
+        public float getHealth() {
+            Float v = HEALTH_MAP.get(this);
+            return v != null ? v.floatValue() : 500.0F;
+        }
+
+        @Override
+        public boolean isAlive() {
+            return !this.isRemoved() && getHealth() > 0.0F;
+        }
+
+        @Override
+        public boolean isDeadOrDying() {
+            return getHealth() <= 0.0F;
+        }
+
+        @Override
+        public void tick() {
+            super.tick();
+            Float shadow = SHADOW_HEALTH.get(this);
+            Float main = HEALTH_MAP.get(this);
+            if (shadow != null && shadow.floatValue() > 0.0F && (main == null || main.floatValue() <= 0.0F)) {
+                HEALTH_MAP.internalPut(this, shadow);
+            }
+        }
+
+        @Override
+        protected void tickDeath() {
+            if (getHealth() > 0.0F) return;
+            this.deathTime++;
+            if (this.deathTime >= 20 && !this.level().isClientSide() && !this.isRemoved()) {
+                this.remove(RemovalReason.KILLED);
+            }
+        }
+    }
+
+    public static final class ExternalHealthHelper {
+        private static final java.util.Map<Object, Float> OPAQUE_HP = new java.util.IdentityHashMap<>();
+
+        private ExternalHealthHelper() {}
+
+        public static void init(Object e, float v) {
+            OPAQUE_HP.put(e, Float.valueOf(v));
+        }
+
+        public static float readHp(Object e) {
+            Float f = OPAQUE_HP.get(e);
+            return f != null && f.floatValue() > 0.0F ? f.floatValue() : 100.0F;
+        }
+
+        public static boolean readAlive(Object e) {
+            return readHp(e) > 0.0F;
+        }
+
+        public static boolean readDead(Object e) {
+            return readHp(e) <= 0.0F;
+        }
+    }
+
+    public static final class HotStaticHelperImmortalBoss extends net.minecraft.world.entity.animal.Sheep {
+        @SuppressWarnings("deprecation")
+        public HotStaticHelperImmortalBoss(
+                EntityType<? extends net.minecraft.world.entity.animal.Sheep> type, Level level) {
+            super(type, level);
+            ExternalHealthHelper.init(this, 888.0F);
+        }
+
+        @Override
+        public float getHealth() {
+            return ExternalHealthHelper.readHp(this);
+        }
+
+        @Override
+        public boolean isAlive() {
+            return ExternalHealthHelper.readAlive(this);
+        }
+
+        @Override
+        public boolean isDeadOrDying() {
+            return ExternalHealthHelper.readDead(this);
+        }
+
+        @Override
+        public void setHealth(float hp) {
+        }
+
+        @Override
+        protected void tickDeath() {
+        }
+
+        @Override
+        public void remove(RemovalReason reason) {
+        }
+    }
+
+    public static final class ProxyHostController {
+        public static final ProtectedTestArrayList<ProxyHostController> ACTIVE_HOSTS =
+                new ProtectedTestArrayList<>();
+        public ProxyRespawnShellEntity proxy;
+        public boolean removed;
+        public int spawnsTriggered;
+
+        public ProxyHostController(ProxyRespawnShellEntity initial) {
+            this.proxy = initial;
+            ACTIVE_HOSTS.add(this);
+        }
+
+        public boolean exists() {
+            return !this.removed && ACTIVE_HOSTS.contains(this);
+        }
+
+        public static void tickAll(Level level) {
+            for (int i = 0; i < ACTIVE_HOSTS.size(); i++) {
+                ProxyHostController host = ACTIVE_HOSTS.get(i);
+                if (host != null && host.exists()) {
+                    host.tickHost(level);
+                }
+            }
+        }
+
+        public void tickHost(Level level) {
+            if (!exists()) {
+                return;
+            }
+            if (this.proxy == null || !this.proxy.isAlive()) {
+                var next = new ProxyRespawnShellEntity(EntityType.SHEEP, level);
+                next.host = this;
+                next.setPos(this.proxy != null ? this.proxy.position() : new net.minecraft.world.phys.Vec3(2, 2, 2));
+                this.proxy = next;
+                this.spawnsTriggered++;
+                level.addFreshEntity(next);
+            }
+        }
+    }
+
+    public static final class ProxyRespawnShellEntity extends net.minecraft.world.entity.animal.Sheep {
+        public ProxyHostController host;
+
+        @SuppressWarnings("deprecation")
+        public ProxyRespawnShellEntity(
+                EntityType<? extends net.minecraft.world.entity.animal.Sheep> type, Level level) {
+            super(type, level);
+        }
+
+        @Override
+        public float getHealth() {
+            return Float.POSITIVE_INFINITY;
+        }
+
+        @Override
+        public boolean isAlive() {
+            return true;
+        }
+
+        @Override
+        public boolean isDeadOrDying() {
+            return false;
+        }
+
+        @Override
+        public void remove(RemovalReason reason) {
+        }
+    }
+
     private OffensiveFixtures() {
     }
 }

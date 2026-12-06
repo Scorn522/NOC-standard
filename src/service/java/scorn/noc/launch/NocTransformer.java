@@ -65,7 +65,8 @@ final class NocTransformer implements Opcodes {
             "net/minecraft/client/multiplayer/MultiPlayerGameMode",
             "net/minecraft/world/item/ItemStack",
             "net/minecraft/client/renderer/ItemInHandRenderer",
-            "net/minecraft/client/renderer/entity/player/PlayerRenderer"};
+            "net/minecraft/client/renderer/entity/player/PlayerRenderer",
+            "net/minecraftforge/client/ForgeHooksClient"};
 
     static String[] targets() {
         return TARGETS.clone();
@@ -199,6 +200,8 @@ final class NocTransformer implements Opcodes {
             case "net/minecraft/client/renderer/ItemInHandRenderer" -> NocTransformerClientWeaves.itemInHandRenderer(node);
             case "net/minecraft/client/renderer/entity/player/PlayerRenderer" ->
                     NocTransformerClientWeaves.playerRenderer(node);
+            case "net/minecraftforge/client/ForgeHooksClient" ->
+                    NocTransformerClientWeaves.forgeHooksClient(node);
             default -> {
                 changed = NocTransformerSupport.guardDirectScreenAccess(node);
                 changed |= NocTransformerGuards.guardDynamicInstrumentation(node, true, standardGuards);

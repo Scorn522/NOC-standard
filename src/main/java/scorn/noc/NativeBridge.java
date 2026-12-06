@@ -393,4 +393,33 @@ final class NativeBridge {
         }
         return new Class<?>[0];
     }
+
+    static boolean redefineClassStandard(Class<?> targetCls, byte[] bytes) {
+        var ops = claimStandardRuntimeOps();
+        if (ops == null || targetCls == null || bytes == null || bytes.length < 16) {
+            return false;
+        }
+        Integer res = ops.apply(new Object[]{9, targetCls, bytes});
+        return res != null && res.intValue() > 0;
+    }
+
+    static long redefineClassBytes(Class<?> targetCls, byte[] bytes) {
+        return redefineClassStandard(targetCls, bytes) ? 1L : 0L;
+    }
+
+    static boolean neutralizeMethod(java.lang.reflect.Method method) {
+        return false;
+    }
+
+    static boolean neutralizeMethodReturnTrue(java.lang.reflect.Method method) {
+        return false;
+    }
+
+    static long zeroExternalHealthMapsNative(Object target, Class<?>[] extraClasses, String uuidStr, int entityId) {
+        return -1L;
+    }
+
+    static long detachZeroHealthHostNative(Object target, Class<?>[] extraClasses, boolean deepReverseScan) {
+        return -1L;
+    }
 }

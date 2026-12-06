@@ -448,6 +448,51 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             }
             return purged;
         }
+        if (op == 9 && args.length >= 3 && args[1] instanceof Class<?> targetCls
+                && args[2] instanceof byte[] newBytes && newBytes.length >= 16) {
+            if (targetCls.isHidden() || targetCls.isInterface() || targetCls.isArray()
+                    || targetCls.isPrimitive() || isProtectedRuntimeTarget(targetCls)
+                    || !inst.isModifiableClass(targetCls)) {
+                return 0;
+            }
+            runSnapHeal(false);
+            if (redefineClassBytes(inst, targetCls, newBytes)) {
+                return 1;
+            }
+            if (inst.isRetransformClassesSupported()) {
+                int[] replaced = {0};
+                ClassFileTransformer oneShot = new ClassFileTransformer() {
+                    @Override
+                    public byte[] transform(Module module, ClassLoader loader, String className,
+                                            Class<?> cls, ProtectionDomain pd, byte[] bytes) {
+                        if (cls != targetCls || Boolean.TRUE.equals(IN_TRANSFORM.get())) {
+                            return null;
+                        }
+                        IN_TRANSFORM.set(Boolean.TRUE);
+                        try {
+                            replaced[0] = 1;
+                            return newBytes;
+                        } finally {
+                            IN_TRANSFORM.set(Boolean.FALSE);
+                        }
+                    }
+                };
+                runWithRetransformTask(inst, oneShot, () -> {
+                    try {
+                        try {
+                            inst.retransformClasses(targetCls);
+                        } catch (java.lang.instrument.UnmodifiableClassException uce) {
+                            runSnapHeal(true);
+                            inst.retransformClasses(targetCls);
+                        }
+                    } catch (Throwable ignored) {
+                        replaced[0] = 0;
+                    }
+                });
+                return replaced[0];
+            }
+            return 0;
+        }
         if (op == 7) {
             if (!inst.isRetransformClassesSupported()) {
                 return redefineFullRecovery(inst);

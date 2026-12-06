@@ -435,8 +435,14 @@ final class StealthFieldScrub {
         return false;
     }
 
-    private static Object coerceZeroDataValue(Object curVal, float targetHealth,
+    static Object coerceZeroDataValue(Object curVal, float targetHealth,
             boolean requireMatch, float priorHealth) {
+        if (curVal instanceof java.math.BigDecimal bd && !requireMatch) {
+            return bd.signum() > 0 ? java.math.BigDecimal.ZERO : null;
+        }
+        if (curVal instanceof java.math.BigInteger bi && !requireMatch) {
+            return bi.signum() > 0 ? java.math.BigInteger.ZERO : null;
+        }
         if (curVal instanceof Float fval) {
             float f = fval.floatValue();
             if (requireMatch && !(Float.isFinite(priorHealth) && priorHealth > 0.0F

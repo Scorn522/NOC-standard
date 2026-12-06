@@ -286,6 +286,40 @@ public final class CombatHooks {
                 && (guardRetired(entity) || ZEROED_HEALTH.contains(entity));
     }
 
+    public static boolean guardDeadOrRetired(Entity entity) {
+        return guardRetired(entity) || guardRetiredHealth(entity);
+    }
+
+    public static boolean interceptZeroHealthTickDeath(Entity entity) {
+        if (!(entity instanceof net.minecraft.world.entity.LivingEntity living)
+                || isRealPlayer(living)
+                || !NocConfig.zeroHealthEnabled()
+                || !isZeroedHealth(living)) {
+            return false;
+        }
+        int nextDeathTime = Math.max(1, living.deathTime + 1);
+        living.deathTime = nextDeathTime;
+        if (nextDeathTime >= 20 && !living.isRemoved()
+                && living.level() instanceof net.minecraft.server.level.ServerLevel serverLevel) {
+            CombatKernel.completeBlockedZeroHealthExit(serverLevel, living);
+        }
+        return true;
+    }
+
+    public static boolean shouldBypassCustomRemove(Entity entity, Entity.RemovalReason reason) {
+        if (!(entity instanceof net.minecraft.world.entity.LivingEntity living)
+                || isRealPlayer(living)
+                || !NocConfig.zeroHealthEnabled()
+                || !isZeroedHealth(living)) {
+            return false;
+        }
+        return reason == Entity.RemovalReason.KILLED || reason == Entity.RemovalReason.DISCARDED;
+    }
+
+    static void forEachZeroedHealthLive(java.util.function.Consumer<Entity> action) {
+        ZEROED_HEALTH.forEachLive(action);
+    }
+
     static void markZeroedHealth(net.minecraft.world.entity.LivingEntity entity) {
         if (entity == null || isRealPlayer(entity)) {
             return;
@@ -335,22 +369,11 @@ public final class CombatHooks {
     }
 
     static void maintainZeroedHealth(net.minecraft.server.level.ServerLevel level) {
-        if (level == null || !NocConfig.zeroHealthEnabled() || ZEROED_HEALTH.isEmpty()) {
+        if (level == null || !NocConfig.zeroHealthEnabled()
+                || (ZEROED_HEALTH.isEmpty() && !ZeroHealthDynamics.hasRecentCloneWatch())) {
             return;
         }
-        ZEROED_HEALTH.forEachLive(entity -> {
-            if (!(entity instanceof net.minecraft.world.entity.LivingEntity living)
-                    || living.isRemoved() || living.level() != level || isRetired(living)) {
-                return;
-            }
-            StealthEscalation.runZeroHealthWrite(() -> {
-                StealthEscalation.invokeHealthWriteBridge(living, 0.0F);
-                StealthEscalation.forceZeroSynchedFloatHealth(living, 0.0F);
-                StealthEscalation.scrubZeroHealthInstanceFields(living);
-                CombatKernel.zeroTargetBossEventProgress(living);
-                return Boolean.TRUE;
-            });
-        });
+        ZeroHealthDynamics.maintainZeroedHealthTick(level);
     }
 
     private static boolean isPositiveOrNonFiniteHealthValue(Object value) {
@@ -2994,5 +3017,88 @@ public final class CombatHooks {
             }
         }
         return net.minecraft.world.InteractionResultHolder.sidedSuccess(stack, level != null && level.isClientSide);
+    }
+
+    public static net.minecraft.network.chat.MutableComponent emptyComponent() {
+        return net.minecraft.network.chat.Component.empty();
+    }
+
+    public static void sanitizeTooltipElements(java.util.List<?> elements) {
+        if (elements == null || elements.isEmpty()) {
+            return;
+        }
+        try {
+            var it = elements.iterator();
+            while (it.hasNext()) {
+                Object elem = it.next();
+                if (elem == null) {
+                    it.remove();
+                    continue;
+                }
+                if (elem instanceof com.mojang.datafixers.util.Either<?, ?> either) {
+                    final boolean[] isNullEither = {false};
+                    final Object[] leftHolder = {null};
+                    either.ifLeft(v -> {
+                        if (v == null) isNullEither[0] = true;
+                        else leftHolder[0] = v;
+                    });
+                    either.ifRight(v -> {
+                        if (v == null) isNullEither[0] = true;
+                    });
+                    if (isNullEither[0]) {
+                        it.remove();
+                    } else if (leftHolder[0] instanceof net.minecraft.network.chat.Component comp) {
+                        sanitizeComponentTree(comp, 0);
+                    }
+                } else if (elem instanceof net.minecraft.network.chat.Component comp) {
+                    sanitizeComponentTree(comp, 0);
+                }
+            }
+        } catch (UnsupportedOperationException ignored) {
+            for (Object elem : elements) {
+                if (elem instanceof com.mojang.datafixers.util.Either<?, ?> either) {
+                    either.ifLeft(text -> {
+                        if (text instanceof net.minecraft.network.chat.Component comp) {
+                            sanitizeComponentTree(comp, 0);
+                        }
+                    });
+                } else if (elem instanceof net.minecraft.network.chat.Component comp) {
+                    sanitizeComponentTree(comp, 0);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void sanitizeComponentTree(net.minecraft.network.chat.Component root, int depth) {
+        if (root == null || depth >= 8) {
+            return;
+        }
+        java.util.List<net.minecraft.network.chat.Component> siblings;
+        try {
+            siblings = root.getSiblings();
+        } catch (Throwable ignored) {
+            return;
+        }
+        if (siblings == null || siblings.isEmpty()) {
+            return;
+        }
+        try {
+            var it = siblings.iterator();
+            while (it.hasNext()) {
+                net.minecraft.network.chat.Component child = it.next();
+                if (child == null) {
+                    it.remove();
+                } else {
+                    sanitizeComponentTree(child, depth + 1);
+                }
+            }
+        } catch (UnsupportedOperationException ignored) {
+            for (net.minecraft.network.chat.Component child : siblings) {
+                if (child != null) {
+                    sanitizeComponentTree(child, depth + 1);
+                }
+            }
+        }
     }
 }

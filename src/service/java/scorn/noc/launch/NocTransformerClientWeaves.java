@@ -547,4 +547,18 @@ final class NocTransformerClientWeaves implements Opcodes {
                     new VarInsnNode(ALOAD, 0), new FieldInsnNode(GETFIELD, node.name, idField.name, "I"));
         }
     }
+
+    static void forgeHooksClient(ClassNode node) {
+        MethodNode gather = NocTransformerSupport.optionalMethod(node,
+                "gatherTooltipComponentsFromElements", "gatherTooltipComponentsFromElements",
+                "(Lnet/minecraft/world/item/ItemStack;Ljava/util/List;IIILnet/minecraft/client/gui/Font;)Ljava/util/List;");
+        if (gather != null && !NocTransformerSupport.startsWithCall(
+                gather, HOOKS, "sanitizeTooltipElements", "(Ljava/util/List;)V")) {
+            InsnList head = new InsnList();
+            NocTransformerSupport.append(head,
+                    new VarInsnNode(ALOAD, 1),
+                    NocTransformerSupport.invoke(HOOKS, "sanitizeTooltipElements", "(Ljava/util/List;)V"));
+            gather.instructions.insert(head);
+        }
+    }
 }

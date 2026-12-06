@@ -1378,6 +1378,49 @@ final class StandardPureJavaTestMetaspace {
         check(((Integer) op1Val.invoke(null)).intValue() == 0,
                 "Neutralized Ch4Op1Target.value() via Channel 4 op=1 must return 0");
 
+        // 6b. Verify NocStandardPlugin.handleStandardRuntimeOp op=9 hot-redefines bytecode cleanly via Channel 4
+        org.objectweb.asm.ClassWriter op9Cw = new org.objectweb.asm.ClassWriter(
+                org.objectweb.asm.ClassWriter.COMPUTE_MAXS | org.objectweb.asm.ClassWriter.COMPUTE_FRAMES);
+        op9Cw.visit(org.objectweb.asm.Opcodes.V17, org.objectweb.asm.Opcodes.ACC_PUBLIC,
+                "com/example/round26/Ch4Op9Helper", null, "java/lang/Object", null);
+        org.objectweb.asm.MethodVisitor op9Mv = op9Cw.visitMethod(
+                org.objectweb.asm.Opcodes.ACC_PUBLIC | org.objectweb.asm.Opcodes.ACC_STATIC,
+                "readHp", "(Ljava/lang/Object;)F", null, null);
+        op9Mv.visitCode();
+        op9Mv.visitLdcInsn(444.0F);
+        op9Mv.visitInsn(org.objectweb.asm.Opcodes.FRETURN);
+        op9Mv.visitMaxs(0, 0);
+        op9Mv.visitEnd();
+        op9Cw.visitEnd();
+        byte[] op9RawBytes = op9Cw.toByteArray();
+        String op9Internal = "com/example/round26/Ch4Op9Helper";
+        ClassLoader op9Loader = new ClassLoader(StandardPureJavaTestMetaspace.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if ("com.example.round26.Ch4Op9Helper".equals(name)) {
+                    return defineClass(name, op9RawBytes, 0, op9RawBytes.length);
+                }
+                return super.findClass(name);
+            }
+
+            @Override
+            public java.io.InputStream getResourceAsStream(String name) {
+                if ((op9Internal + ".class").equals(name)) {
+                    return new java.io.ByteArrayInputStream(op9RawBytes);
+                }
+                return super.getResourceAsStream(name);
+            }
+        };
+        Class<?> op9Cls = Class.forName("com.example.round26.Ch4Op9Helper", true, op9Loader);
+        java.util.Set<String> op9Specs = java.util.Set.of(
+                "com/example/round26/Ch4Op9Helper|readHp|(Ljava/lang/Object;)F|ZERO_F|0");
+        byte[] op9HotBytes = MethodDefense.hotWeaveZeroHealthBytes(op9RawBytes, op9Specs);
+        check(op9HotBytes != null, "hotWeaveZeroHealthBytes returned null for Ch4Op9Helper");
+        int op9Result = (Integer) rtOpMethod.invoke(null, ch4, new Object[]{9, op9Cls, op9HotBytes});
+        check(op9Result == 1, "handleStandardRuntimeOp op=9 via Channel 4 must return 1, got " + op9Result);
+        check(((Float) op9Cls.getMethod("readHp", Object.class).invoke(null, "not-entity")).floatValue() == 444.0F,
+                "Redefined Ch4Op9Helper.readHp must preserve normal float return for non-Entity arg");
+
         // 7. Guard against pre-ensureKernel CombatKernel.class literals in packaged standard jar
         try (var srIn = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/StealthReflection.class");
              var msIn = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/MetaspaceSurgery.class")) {

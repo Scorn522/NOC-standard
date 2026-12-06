@@ -252,6 +252,103 @@ final class StandardPureJavaTestWeaving {
                 "woven getAll() with corrupted unanchored lookup must safely return empty iterable");
         check(CombatHooks.observed("level.getter_storage_corrupted_skipped"),
                 "missing mark level.getter_storage_corrupted_skipped for unanchored corrupted getter");
+
+        // Verify ForgeHooksClient.gatherTooltipComponentsFromElements weave + null-Component safety
+        assertWoven("net/minecraftforge/client/ForgeHooksClient",
+                "gatherTooltipComponentsFromElements",
+                "(Lnet/minecraft/world/item/ItemStack;Ljava/util/List;IIILnet/minecraft/client/gui/Font;)Ljava/util/List;",
+                "scorn/noc/CombatHooks.sanitizeTooltipElements(Ljava/util/List;)V");
+        check(CombatHooks.emptyComponent() != null, "CombatHooks.emptyComponent() must be non-null");
+        var tooltipParent = net.minecraft.network.chat.Component.literal("Title");
+        tooltipParent.getSiblings().add(null);
+        var tooltipList = new java.util.ArrayList<com.mojang.datafixers.util.Either<net.minecraft.network.chat.FormattedText, net.minecraft.world.inventory.tooltip.TooltipComponent>>();
+        tooltipList.add(com.mojang.datafixers.util.Either.left(tooltipParent));
+        tooltipList.add(com.mojang.datafixers.util.Either.left(null));
+        tooltipList.add(null);
+        CombatHooks.sanitizeTooltipElements(tooltipList);
+        check(tooltipList.size() == 1 && tooltipParent.getSiblings().isEmpty(),
+                "sanitizeTooltipElements must strip null tooltip elements and null siblings");
+        tooltipParent.visit((st, s) -> java.util.Optional.empty(), net.minecraft.network.chat.Style.EMPTY);
+
+        // Verify neutralizeLoadedClass stubs Component-returning methods with CombatHooks.emptyComponent()
+        ClassWriter compCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        compCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/hostile/CompSupplier", null, "java/lang/Object", null);
+        MethodVisitor cmv = compCw.visitMethod(Opcodes.ACC_PUBLIC, "getLabel",
+                "()Lnet/minecraft/network/chat/Component;", null, null);
+        cmv.visitCode();
+        cmv.visitInsn(Opcodes.ACONST_NULL);
+        cmv.visitInsn(Opcodes.ARETURN);
+        cmv.visitMaxs(0, 0);
+        cmv.visitEnd();
+        compCw.visitEnd();
+        byte[] compNeutralized = (byte[]) invokeTransformer("neutralizeLoadedClass",
+                new Class<?>[]{byte[].class}, compCw.toByteArray());
+        check(compNeutralized != null
+                && collectCalls(compNeutralized, "getLabel", "()Lnet/minecraft/network/chat/Component;")
+                        .contains("scorn/noc/CombatHooks.emptyComponent()Lnet/minecraft/network/chat/MutableComponent;"),
+                "neutralizeLoadedClass must return CombatHooks.emptyComponent() for Component methods");
+
+        // Verify zero-health call-graph bytecode analysis & hot-retransform weaving + schema validation
+        ClassWriter helperCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        helperCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/hostile/StaticHpHelper", null, "java/lang/Object", null);
+        MethodVisitor hmv = helperCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "readHp",
+                "(Ljava/lang/Object;)F", null, null);
+        hmv.visitCode();
+        hmv.visitLdcInsn(999.0F);
+        hmv.visitInsn(Opcodes.FRETURN);
+        hmv.visitMaxs(0, 0);
+        hmv.visitEnd();
+        helperCw.visitEnd();
+        byte[] helperRaw = helperCw.toByteArray();
+
+        ClassWriter bossZeroCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        bossZeroCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/hostile/HotZeroBoss", null,
+                "net/minecraft/world/entity/LivingEntity", null);
+        MethodVisitor ghmv = bossZeroCw.visitMethod(Opcodes.ACC_PUBLIC, "getHealth", "()F", null, null);
+        ghmv.visitCode();
+        ghmv.visitVarInsn(Opcodes.ALOAD, 0);
+        ghmv.visitMethodInsn(Opcodes.INVOKESTATIC, "com/example/hostile/StaticHpHelper", "readHp",
+                "(Ljava/lang/Object;)F", false);
+        ghmv.visitInsn(Opcodes.FRETURN);
+        ghmv.visitMaxs(0, 0);
+        ghmv.visitEnd();
+        MethodVisitor tdmv = bossZeroCw.visitMethod(Opcodes.ACC_PROTECTED, "tickDeath", "()V", null, null);
+        tdmv.visitCode();
+        tdmv.visitInsn(Opcodes.RETURN);
+        tdmv.visitMaxs(0, 0);
+        tdmv.visitEnd();
+        MethodVisitor rmmv = bossZeroCw.visitMethod(Opcodes.ACC_PUBLIC, "remove",
+                "(Lnet/minecraft/world/entity/Entity$RemovalReason;)V", null, null);
+        rmmv.visitCode();
+        rmmv.visitInsn(Opcodes.RETURN);
+        rmmv.visitMaxs(0, 0);
+        rmmv.visitEnd();
+        bossZeroCw.visitEnd();
+        byte[] bossRaw = bossZeroCw.toByteArray();
+
+        Set<String> analyzedRefs = new HashSet<>();
+        Set<String> analyzedHelpers = new HashSet<>();
+        int[] analyzedMask = new int[1];
+        int mask = MethodDefense.analyzeZeroHealthBytecode(bossRaw, analyzedRefs, analyzedHelpers, analyzedMask);
+        check((mask & (1 | 8 | 16)) == (1 | 8 | 16), "analyzeZeroHealthBytecode mask mismatch: " + mask);
+        check(analyzedHelpers.contains("com/example/hostile/StaticHpHelper|readHp|(Ljava/lang/Object;)F|ZERO_F|0"),
+                "analyzeZeroHealthBytecode missed static helper spec: " + analyzedHelpers);
+
+        byte[] hotHelper = MethodDefense.hotWeaveZeroHealthBytes(helperRaw, analyzedHelpers);
+        check(hotHelper != null && MethodDefense.validateSchema(helperRaw, hotHelper, "com/example/hostile/StaticHpHelper")
+                && collectCalls(hotHelper, "readHp", "(Ljava/lang/Object;)F")
+                        .contains("scorn/noc/CombatHooks.guardRetiredHealth(Lnet/minecraft/world/entity/Entity;)Z"),
+                "hotWeaveZeroHealthBytes failed for StaticHpHelper");
+        byte[] hotBoss = MethodDefense.hotWeaveZeroHealthBytes(bossRaw, null);
+        check(hotBoss != null && MethodDefense.validateSchema(bossRaw, hotBoss, "com/example/hostile/HotZeroBoss")
+                && collectCalls(hotBoss, "tickDeath", "()V")
+                        .contains("scorn/noc/CombatHooks.interceptZeroHealthTickDeath(Lnet/minecraft/world/entity/Entity;)Z")
+                && collectCalls(hotBoss, "remove", "(Lnet/minecraft/world/entity/Entity$RemovalReason;)V")
+                        .contains("scorn/noc/CombatHooks.shouldBypassCustomRemove(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/entity/Entity$RemovalReason;)Z"),
+                "hotWeaveZeroHealthBytes failed for HotZeroBoss");
+        Class<?> helperDefined = defineBytes("com.example.hostile.StaticHpHelper", hotHelper);
+        check((float) helperDefined.getMethod("readHp", Object.class).invoke(null, "not-entity") == 999.0F,
+                "hot-woven StaticHpHelper must preserve normal return for non-Entity args");
     }
 
 
