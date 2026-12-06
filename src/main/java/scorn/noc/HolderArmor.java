@@ -971,6 +971,61 @@ final class HolderArmor {
         }));
     }
 
+    static boolean isLegitimatePlayerLoad(Player player) {
+        if (player == null || isTracked(player)) {
+            return false;
+        }
+        return CALLER_WALKER.walk(frames -> {
+            boolean fromPlayerList = false;
+            for (StackWalker.StackFrame frame : frames.toList()) {
+                String cls = frame.getClassName();
+                if (cls.startsWith("net.minecraft.server.players.PlayerList")) {
+                    fromPlayerList = true;
+                }
+                if (!(cls.startsWith("java.") || cls.startsWith("jdk.") || cls.startsWith("sun.")
+                        || cls.startsWith("net.minecraft.") || cls.startsWith("net.minecraftforge.")
+                        || cls.startsWith("com.mojang.") || cls.startsWith("scorn.noc.")
+                        || cls.startsWith("io.netty.") || cls.startsWith("cpw.mods."))) {
+                    return false;
+                }
+            }
+            return fromPlayerList;
+        });
+    }
+
+    static boolean guardNbtLoad(Entity entity, net.minecraft.nbt.CompoundTag tag) {
+        if (!(entity instanceof Player player)) return false;
+        if (!isGuardedHolder(player) && !isTracked(player)) return false;
+        if (isLegitimatePlayerLoad(player)) return false;
+        CombatHooks.mark("holder.nbt_load_blocked");
+        StealthEscalation.onHolderAttacked("entity.nbt_load", 0.0D);
+        return true;
+    }
+
+    static boolean guardEntityUuidWrite(Entity entity, java.util.UUID uuid) {
+        if (!(entity instanceof Player player)) return false;
+        if (!isGuardedHolder(player) && !isTracked(player)) return false;
+        if (isLegitimatePlayerLoad(player)) return false;
+        if (uuid != null && uuid.equals(player.getUUID())) return false;
+        CombatHooks.mark("holder.uuid_tamper_blocked");
+        StealthEscalation.onHolderAttacked("entity.setUUID", 0.0D);
+        return true;
+    }
+
+    static boolean guardAttributeLoad(AttributeInstance inst) {
+        if (inst == null) return false;
+        Player owner;
+        synchronized (LOCK) {
+            owner = ATTR_OWNERS.get(inst);
+        }
+        if (owner != null && isGuardedHolder(owner) && !isLegitimatePlayerLoad(owner)) {
+            CombatHooks.mark("holder.attr_load_blocked");
+            StealthEscalation.onHolderAttacked("attr.load_blocked", 0.0D);
+            return true;
+        }
+        return false;
+    }
+
     static boolean guardHarmfulEffect(Entity entity, MobEffectInstance effect) {
         if (effect == null || effect.getEffect() == null) return false;
         if (effect.getEffect().getCategory() == MobEffectCategory.HARMFUL && isGuardedHolder(entity)) {
