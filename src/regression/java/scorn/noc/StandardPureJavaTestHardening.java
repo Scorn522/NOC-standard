@@ -978,4 +978,205 @@ final class StandardPureJavaTestHardening {
         }
         return StealthEscalation.isCallerDisarmed();
     }
+
+    static void testNoArgAntiDeleteHiddenClassDataAndTimerPurge() throws Throwable {
+        // 1. JVM-layer anti-mod-deletion guards on File, Files, and ProcessImpl
+        Class<?> nocTransCls = Class.forName("scorn.noc.launch.NocTransformer");
+        Method guardJdk5 = nocTransCls.getDeclaredMethod(
+                "guardJdkClass", String.class, byte[].class, boolean.class, boolean.class, String.class);
+        guardJdk5.setAccessible(true);
+
+        String[][] jdkSpecs = {
+                {"java/io/File", "Blocked unauthorized mod archive mutation[file.delete]"},
+                {"java/nio/file/Files", "Blocked unauthorized mod archive mutation[files.delete]"},
+                {"java/lang/ProcessImpl", "powershell.exe"},
+        };
+        for (String[] spec : jdkSpecs) {
+            String internalName = spec[0];
+            String expectedLdc = spec[1];
+            try (var in = ClassLoader.getSystemResourceAsStream(internalName + ".class")) {
+                check(in != null, "Missing JDK class resource: " + internalName);
+                byte[] raw = in.readAllBytes();
+                byte[] guarded = (byte[]) guardJdk5.invoke(null, internalName, raw, true, true, null);
+                check(guarded != null && guarded.length > raw.length,
+                        "guardJdkClass must instrument " + internalName);
+                byte[] guardedTwice = (byte[]) guardJdk5.invoke(null, internalName, guarded, true, true, null);
+                check(guardedTwice == null, "guardJdkClass must be idempotent for " + internalName);
+                boolean[] foundLdc = new boolean[1];
+                new ClassReader(guarded).accept(new ClassVisitor(Opcodes.ASM9) {
+                    @Override
+                    public MethodVisitor visitMethod(
+                            int access, String name, String desc, String sig, String[] ex) {
+                        return new MethodVisitor(Opcodes.ASM9) {
+                            @Override
+                            public void visitLdcInsn(Object value) {
+                                if (expectedLdc.equals(value)) {
+                                    foundLdc[0] = true;
+                                }
+                            }
+                        };
+                    }
+                }, 0);
+                check(foundLdc[0], internalName + " guard must embed constant " + expectedLdc);
+            }
+        }
+
+        // 2. ApplicationShutdownHooks purge
+        ClassWriter hookCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        hookCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/noargtest/EvilShutdownHook",
+                null, "java/lang/Thread", null);
+        MethodVisitor hookCtor = hookCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        hookCtor.visitCode();
+        hookCtor.visitVarInsn(Opcodes.ALOAD, 0);
+        hookCtor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Thread", "<init>", "()V", false);
+        hookCtor.visitInsn(Opcodes.RETURN);
+        hookCtor.visitMaxs(0, 0);
+        hookCtor.visitEnd();
+        hookCw.visitEnd();
+        Class<?> evilHookCls = defineBytes("com.example.noargtest.EvilShutdownHook", hookCw.toByteArray());
+        Thread evilHook = (Thread) evilHookCls.getConstructor().newInstance();
+        Runtime.getRuntime().addShutdownHook(evilHook);
+        int purgedHooks = StealthDisarmEngine.purgeDisarmedShutdownHooks("com.example.noargtest");
+        check(purgedHooks >= 1, "purgeDisarmedShutdownHooks must purge evil shutdown hook");
+        check(CombatHooks.observed("stealth.shutdown_hook_purged"),
+                "purgeDisarmedShutdownHooks must mark stealth.shutdown_hook_purged");
+        check(!Runtime.getRuntime().removeShutdownHook(evilHook),
+                "purged shutdown hook must no longer remain registered in ApplicationShutdownHooks");
+
+        // 3. Class.classData hidden-class state purge
+        ClassWriter carrierCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        carrierCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/noargtest/LookupCarrier",
+                null, "java/lang/Object", null);
+        MethodVisitor defMv = carrierCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "defineHidden", "([BLjava/lang/Object;)Ljava/lang/Class;", null, null);
+        defMv.visitCode();
+        defMv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/invoke/MethodHandles", "lookup",
+                "()Ljava/lang/invoke/MethodHandles$Lookup;", false);
+        defMv.visitVarInsn(Opcodes.ALOAD, 0);
+        defMv.visitVarInsn(Opcodes.ALOAD, 1);
+        defMv.visitInsn(Opcodes.ICONST_1);
+        defMv.visitInsn(Opcodes.ICONST_0);
+        defMv.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/invoke/MethodHandles$Lookup$ClassOption");
+        defMv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/invoke/MethodHandles$Lookup",
+                "defineHiddenClassWithClassData",
+                "([BLjava/lang/Object;Z[Ljava/lang/invoke/MethodHandles$Lookup$ClassOption;)Ljava/lang/invoke/MethodHandles$Lookup;",
+                false);
+        defMv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/invoke/MethodHandles$Lookup",
+                "lookupClass", "()Ljava/lang/Class;", false);
+        defMv.visitInsn(Opcodes.ARETURN);
+        defMv.visitMaxs(0, 0);
+        defMv.visitEnd();
+        carrierCw.visitEnd();
+        Class<?> carrierCls = defineBytes("com.example.noargtest.LookupCarrier", carrierCw.toByteArray());
+
+        ClassWriter hiddenCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        hiddenCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/noargtest/EvilHidden",
+                null, "java/lang/Object", null);
+        MethodVisitor getDataMv = hiddenCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "getData", "()Ljava/lang/Object;", null, null);
+        getDataMv.visitCode();
+        getDataMv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/invoke/MethodHandles", "lookup",
+                "()Ljava/lang/invoke/MethodHandles$Lookup;", false);
+        getDataMv.visitLdcInsn("_");
+        getDataMv.visitLdcInsn(Type.getType("Ljava/lang/Object;"));
+        getDataMv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/invoke/MethodHandles", "classData",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;", false);
+        getDataMv.visitInsn(Opcodes.ARETURN);
+        getDataMv.visitMaxs(0, 0);
+        getDataMv.visitEnd();
+        hiddenCw.visitEnd();
+
+        ClassWriter holderCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        holderCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/noargtest/HiddenStateHolder",
+                null, "java/lang/Object", null);
+        holderCw.visitField(Opcodes.ACC_PUBLIC, "active", "Z", null, null).visitEnd();
+        holderCw.visitField(Opcodes.ACC_PUBLIC, "payload", "Ljava/lang/Object;", null, null).visitEnd();
+        MethodVisitor shCtor = holderCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        shCtor.visitCode();
+        shCtor.visitVarInsn(Opcodes.ALOAD, 0);
+        shCtor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        shCtor.visitVarInsn(Opcodes.ALOAD, 0);
+        shCtor.visitInsn(Opcodes.ICONST_1);
+        shCtor.visitFieldInsn(Opcodes.PUTFIELD, "com/example/noargtest/HiddenStateHolder", "active", "Z");
+        shCtor.visitVarInsn(Opcodes.ALOAD, 0);
+        shCtor.visitLdcInsn("hostile-secret");
+        shCtor.visitFieldInsn(Opcodes.PUTFIELD, "com/example/noargtest/HiddenStateHolder", "payload", "Ljava/lang/Object;");
+        shCtor.visitInsn(Opcodes.RETURN);
+        shCtor.visitMaxs(0, 0);
+        shCtor.visitEnd();
+        holderCw.visitEnd();
+        Class<?> holderCls = defineBytes("com.example.noargtest.HiddenStateHolder", holderCw.toByteArray());
+        Object holder = holderCls.getConstructor().newInstance();
+
+        var hiddenRef = new java.util.concurrent.atomic.AtomicReference<>("live");
+        var hiddenBool = new AtomicBoolean(true);
+        var hiddenList = new java.util.ArrayList<>(List.of("entry"));
+        var hiddenMap = new java.util.HashMap<>(java.util.Map.of("k", "v"));
+        Object[] classDataPayload = new Object[]{hiddenRef, hiddenBool, hiddenList, hiddenMap, holder};
+
+        Class<?> hiddenCls = (Class<?>) carrierCls.getMethod("defineHidden", byte[].class, Object.class)
+                .invoke(null, hiddenCw.toByteArray(), classDataPayload);
+        check(hiddenCls.isHidden() && hiddenCls.getName().startsWith("com.example.noargtest."),
+                "hidden class must live in com.example.noargtest: " + hiddenCls.getName());
+        Method getDataMethod = hiddenCls.getMethod("getData");
+        getDataMethod.setAccessible(true);
+        check(getDataMethod.invoke(null) != null, "hidden classData must be readable before purge");
+
+        check(StealthDisarmEngine.purgeHiddenClassData(hiddenCls, "com.example.noargtest"),
+                "purgeHiddenClassData must purge hidden class data");
+        check(CombatHooks.observed("stealth.class_data_purged"),
+                "purgeHiddenClassData must mark stealth.class_data_purged");
+        check(getDataMethod.invoke(null) == null, "hidden Class.classData must be nulled after purge");
+        check(hiddenRef.get() == null && !hiddenBool.get() && hiddenList.isEmpty() && hiddenMap.isEmpty(),
+                "hidden classData containers and atomics must be cleared");
+        check(!holderCls.getField("active").getBoolean(holder) && holderCls.getField("payload").get(holder) == null,
+                "hidden classData object fields must be scrubbed");
+
+        // 4. java.util.Timer + CompletableFuture$Delayer purge
+        Class<?> timerTaskCls = defineBytes("com.example.noargtest.EvilTimerTask",
+                buildNoArgEmptyTaskBytes("com/example/noargtest/EvilTimerTask", "java/util/TimerTask", null));
+        java.util.TimerTask evilTimerTask = (java.util.TimerTask) timerTaskCls.getConstructor().newInstance();
+
+        Class<?> delayerTaskCls = defineBytes("com.example.noargtest.EvilDelayerTask",
+                buildNoArgEmptyTaskBytes("com/example/noargtest/EvilDelayerTask", "java/lang/Object",
+                        new String[]{"java/lang/Runnable"}));
+        Runnable evilDelayerTask = (Runnable) delayerTaskCls.getConstructor().newInstance();
+
+        java.util.Timer timer = new java.util.Timer("noarg-test-timer", true);
+        try {
+            timer.schedule(evilTimerTask, 5_000L);
+            java.util.concurrent.CompletableFuture.delayedExecutor(5, java.util.concurrent.TimeUnit.SECONDS)
+                    .execute(evilDelayerTask);
+            int purgedTimers = StealthContainerSweep.purgeDisarmedTimersAndDelayers("com.example.noargtest");
+            check(purgedTimers >= 2,
+                    "purgeDisarmedTimersAndDelayers must purge both TimerTask and Delayer task, got=" + purgedTimers);
+            check(CombatHooks.observed("stealth.timer_task_purged")
+                    && CombatHooks.observed("stealth.delayer_task_purged"),
+                    "Timer and Delayer purges must mark CombatHooks");
+            check(!evilTimerTask.cancel(), "already-purged TimerTask must report cancel() == false");
+        } finally {
+            timer.cancel();
+        }
+    }
+
+    private static byte[] buildNoArgEmptyTaskBytes(
+            String internalName, String superName, String[] interfaces) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, superName, interfaces);
+        MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        ctor.visitCode();
+        ctor.visitVarInsn(Opcodes.ALOAD, 0);
+        ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, superName, "<init>", "()V", false);
+        ctor.visitInsn(Opcodes.RETURN);
+        ctor.visitMaxs(0, 0);
+        ctor.visitEnd();
+
+        MethodVisitor runMv = cw.visitMethod(Opcodes.ACC_PUBLIC, "run", "()V", null, null);
+        runMv.visitCode();
+        runMv.visitInsn(Opcodes.RETURN);
+        runMv.visitMaxs(0, 0);
+        runMv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
 }

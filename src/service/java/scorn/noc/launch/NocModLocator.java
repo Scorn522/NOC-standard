@@ -218,6 +218,15 @@ public final class NocModLocator extends AbstractJarFileModLocator {
         }
     }
 
+    static Path resolveSelfArchivePath(Class<?> anchor) {
+        if (anchor == null) return null;
+        try {
+            return codeSourceArchive(anchor);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private static Path codeSourceArchive(Class<?> anchor) throws IOException {
         var source = anchor.getProtectionDomain().getCodeSource();
         if (source == null || source.getLocation() == null) {

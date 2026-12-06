@@ -46,6 +46,13 @@ std::atomic<std::uint64_t> atomic_dr_hits{0};
 std::atomic<std::uint64_t> atomic_blocked_tamper{0};
 std::atomic<std::uint32_t> atomic_blocked_dll_loads{0};
 std::atomic<std::uint32_t> atomic_blocked_injections{0};
+std::mutex self_archive_mutex;
+std::wstring self_archive_path;
+std::vector<unsigned char> self_archive_bytes;
+std::uint64_t self_archive_hash{0};
+HANDLE self_archive_handle = INVALID_HANDLE_VALUE;
+std::atomic<bool> atomic_self_archive_locked{false};
+std::atomic<std::uint32_t> atomic_self_archive_restores{0};
 MetaspaceLockSlot metaspace_slots[kMaxMetaspaceLocks]{};
 PendingMsRestore pending_ms_restores[kMaxStepRestores]{};
 jvmtiEnv* saved_runtime_env = nullptr;
@@ -896,6 +903,9 @@ DWORD WINAPI watchdog_proc(LPVOID stop_param) {
             cb();
         }
         suspend_repeat_rogue_strikers();
+        if ((tick & 1U) == 0U) {
+            audit_self_archive_now();
+        }
         audit_gl_overlay();
         if ((tick & 3U) == 0) {
             // Periodically advance epoch so active threads refresh DR0-DR3 if stripped.
@@ -1292,6 +1302,14 @@ void shutdown_win_guard() {
     restore_java_iat_guards_locked();
     reset_loadlib_iat_installed();
     unregister_ldr_dll_notification();
+    {
+        std::lock_guard<std::mutex> sa_lock(internal::self_archive_mutex);
+        if (internal::self_archive_handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(internal::self_archive_handle);
+            internal::self_archive_handle = INVALID_HANDLE_VALUE;
+        }
+        internal::atomic_self_archive_locked.store(false, std::memory_order_release);
+    }
 }
 
 bool arm_tactical_watchpoint(std::uintptr_t address, std::uint64_t expected_value,
@@ -1547,6 +1565,8 @@ WinGuardMetrics snapshot_metrics() {
     copy.blocked_injections = atomic_blocked_injections.load(std::memory_order_relaxed);
     copy.guarded_region_count = atomic_guarded_region_count.load(std::memory_order_acquire);
     copy.guarded_region_heals = atomic_guarded_region_heals.load(std::memory_order_relaxed);
+    copy.self_archive_locked = internal::atomic_self_archive_locked.load(std::memory_order_acquire);
+    copy.self_archive_restores = internal::atomic_self_archive_restores.load(std::memory_order_relaxed);
     return copy;
 }
 
@@ -1594,6 +1614,191 @@ std::uint64_t guarded_region_stats() {
     const std::uint64_t count = atomic_guarded_region_count.load(std::memory_order_acquire);
     const std::uint64_t heals = atomic_guarded_region_heals.load(std::memory_order_relaxed);
     return (count << 32) | (heals & 0xFFFFFFFFULL);
+}
+
+namespace {
+
+std::uint64_t fnv1a_64_archive(const unsigned char* data, std::size_t len) {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (std::size_t i = 0; i < len; ++i) {
+        h ^= static_cast<std::uint64_t>(data[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+bool read_all_archive_bytes(HANDLE h, std::vector<unsigned char>& out) {
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER fsize{};
+    if (!GetFileSizeEx(h, &fsize) || fsize.QuadPart <= 0 || fsize.QuadPart > 64LL * 1024LL * 1024LL) {
+        return false;
+    }
+    const auto total = static_cast<std::size_t>(fsize.QuadPart);
+    out.resize(total);
+    std::size_t offset = 0;
+    while (offset < total) {
+        const auto chunk = static_cast<DWORD>(
+                (std::min)(static_cast<std::size_t>(1048576U), total - offset));
+        DWORD read_now = 0;
+        if (!ReadFile(h, out.data() + offset, chunk, &read_now, nullptr) || read_now == 0) {
+            out.clear();
+            return false;
+        }
+        offset += read_now;
+    }
+    return true;
+}
+
+bool write_all_to_handle(HANDLE h, const unsigned char* data, std::size_t total) {
+    if (h == INVALID_HANDLE_VALUE || data == nullptr || total == 0) return false;
+    std::size_t offset = 0;
+    while (offset < total) {
+        const auto chunk = static_cast<DWORD>(
+                (std::min)(static_cast<std::size_t>(1048576U), total - offset));
+        DWORD written = 0;
+        if (!WriteFile(h, data + offset, chunk, &written, nullptr) || written == 0) {
+            return false;
+        }
+        offset += written;
+    }
+    FlushFileBuffers(h);
+    return true;
+}
+
+bool restore_archive_bytes_locked() {
+    if (internal::self_archive_path.empty() || internal::self_archive_bytes.empty()) {
+        return false;
+    }
+    if (internal::self_archive_handle != INVALID_HANDLE_VALUE) {
+        CloseHandle(internal::self_archive_handle);
+        internal::self_archive_handle = INVALID_HANDLE_VALUE;
+        internal::atomic_self_archive_locked.store(false, std::memory_order_release);
+    }
+    const std::wstring temp_path = internal::self_archive_path + L".tmp.noc";
+    bool replaced = false;
+    HANDLE th = CreateFileW(temp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (th != INVALID_HANDLE_VALUE) {
+        const bool wrote = write_all_to_handle(
+                th, internal::self_archive_bytes.data(), internal::self_archive_bytes.size());
+        CloseHandle(th);
+        if (wrote) {
+            replaced = (MoveFileExW(temp_path.c_str(), internal::self_archive_path.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE);
+        }
+        if (!replaced) {
+            DeleteFileW(temp_path.c_str());
+        }
+    }
+    if (!replaced) {
+        HANDLE dh = CreateFileW(internal::self_archive_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (dh != INVALID_HANDLE_VALUE) {
+            replaced = write_all_to_handle(
+                    dh, internal::self_archive_bytes.data(), internal::self_archive_bytes.size());
+            CloseHandle(dh);
+        }
+    }
+    HANDLE lock_h = CreateFileW(internal::self_archive_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (lock_h != INVALID_HANDLE_VALUE) {
+        internal::self_archive_handle = lock_h;
+        internal::atomic_self_archive_locked.store(true, std::memory_order_release);
+    }
+    if (replaced) {
+        internal::atomic_self_archive_restores.fetch_add(1, std::memory_order_relaxed);
+    }
+    return replaced;
+}
+
+}  // namespace
+
+bool protect_self_archive(const wchar_t* archive_path) {
+    if (archive_path == nullptr || archive_path[0] == L'\0') {
+        return false;
+    }
+    ScopedSelfProtect auth;
+    std::lock_guard<std::mutex> sa_lock(internal::self_archive_mutex);
+    if (internal::self_archive_handle != INVALID_HANDLE_VALUE) {
+        CloseHandle(internal::self_archive_handle);
+        internal::self_archive_handle = INVALID_HANDLE_VALUE;
+        internal::atomic_self_archive_locked.store(false, std::memory_order_release);
+    }
+
+    HANDLE lock_h = CreateFileW(archive_path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE read_h = lock_h;
+    bool owns_read_h = false;
+    if (read_h == INVALID_HANDLE_VALUE) {
+        read_h = CreateFileW(archive_path, GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        owns_read_h = (read_h != INVALID_HANDLE_VALUE);
+    }
+    if (read_h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    std::vector<unsigned char> buf;
+    const bool read_ok = read_all_archive_bytes(read_h, buf);
+    if (owns_read_h) {
+        CloseHandle(read_h);
+    }
+    if (!read_ok || buf.empty()) {
+        if (lock_h != INVALID_HANDLE_VALUE) {
+            CloseHandle(lock_h);
+        }
+        return false;
+    }
+    internal::self_archive_path = archive_path;
+    internal::self_archive_bytes = std::move(buf);
+    internal::self_archive_hash = fnv1a_64_archive(
+            internal::self_archive_bytes.data(), internal::self_archive_bytes.size());
+    internal::self_archive_handle = lock_h;
+    internal::atomic_self_archive_locked.store(
+            lock_h != INVALID_HANDLE_VALUE, std::memory_order_release);
+    return true;
+}
+
+bool audit_self_archive_now() {
+    ScopedSelfProtect auth;
+    std::lock_guard<std::mutex> sa_lock(internal::self_archive_mutex);
+    if (internal::self_archive_path.empty() || internal::self_archive_bytes.empty()) {
+        return false;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    const bool exists = (GetFileAttributesExW(internal::self_archive_path.c_str(),
+            GetFileExInfoStandard, &fad) != FALSE)
+            && ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0);
+    const std::uint64_t disk_size = exists
+            ? ((static_cast<std::uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow)
+            : 0ULL;
+    const bool size_matches = exists && (disk_size == internal::self_archive_bytes.size());
+
+    if (!size_matches) {
+        return restore_archive_bytes_locked();
+    }
+
+    if (internal::self_archive_handle == INVALID_HANDLE_VALUE) {
+        HANDLE lock_h = CreateFileW(internal::self_archive_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (lock_h != INVALID_HANDLE_VALUE) {
+            internal::self_archive_handle = lock_h;
+            internal::atomic_self_archive_locked.store(true, std::memory_order_release);
+        }
+    }
+    if (internal::self_archive_handle != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER set_pos{};
+        if (SetFilePointerEx(internal::self_archive_handle, set_pos, nullptr, FILE_BEGIN)) {
+            std::vector<unsigned char> probe;
+            if (read_all_archive_bytes(internal::self_archive_handle, probe)) {
+                if (probe.size() != internal::self_archive_bytes.size()
+                        || fnv1a_64_archive(probe.data(), probe.size()) != internal::self_archive_hash) {
+                    return restore_archive_bytes_locked();
+                }
+            }
+        }
+    }
+    return true;
 }
 
 }  // namespace noc::platform

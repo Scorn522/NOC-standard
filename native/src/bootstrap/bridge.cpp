@@ -3,8 +3,10 @@
 #include "noc/hotspot_structs.hpp"
 #include "noc/integrity.hpp"
 #include "noc/jvmti_guard.hpp"
+#include "noc/win_guard.hpp"
 
 #include <cstring>
+#include <string>
 
 namespace noc::detail {
 
@@ -213,6 +215,26 @@ bool owned_endpoint(JNIEnv* jni, jclass host) {
 
 namespace {
 
+jboolean JNICALL protect_self_archive_jni(JNIEnv* jni, jclass, jstring jpath) {
+    if (jni == nullptr || jpath == nullptr) return JNI_FALSE;
+    const jchar* chars = jni->GetStringChars(jpath, nullptr);
+    if (chars == nullptr) {
+        noc::detail::clear_jni_exception(jni);
+        return JNI_FALSE;
+    }
+    const jsize len = jni->GetStringLength(jpath);
+    std::wstring path;
+    if (len > 0) {
+        path.reserve(static_cast<std::size_t>(len));
+        for (jsize i = 0; i < len; ++i) {
+            path.push_back(static_cast<wchar_t>(chars[i]));
+        }
+    }
+    jni->ReleaseStringChars(jpath, chars);
+    if (path.empty()) return JNI_FALSE;
+    return noc::platform::protect_self_archive(path.c_str()) ? JNI_TRUE : JNI_FALSE;
+}
+
 jint init_noc_core(JavaVM* vm, JNIEnv* jni, jclass early_bridge) {
     using namespace noc::detail;
     if (vm == nullptr || jni == nullptr) return JNI_ERR;
@@ -282,6 +304,7 @@ jint init_noc_core(JavaVM* vm, JNIEnv* jni, jclass early_bridge) {
         {const_cast<char*>("startupAnomalyFlags"), const_cast<char*>("()I"), reinterpret_cast<void*>(startup_anomaly_flags)},
         {const_cast<char*>("shutdownGuardForRelaunch"), const_cast<char*>("()V"), reinterpret_cast<void*>(shutdown_guard_for_relaunch)},
         {const_cast<char*>("releaseDeferredWinGuard"), const_cast<char*>("()V"), reinterpret_cast<void*>(release_deferred_win_guard)},
+        {const_cast<char*>("protectSelfArchive"), const_cast<char*>("(Ljava/lang/String;)Z"), reinterpret_cast<void*>(protect_self_archive_jni)},
     };
     const jint status = jni->RegisterNatives(anchor, methods, sizeof(methods) / sizeof(methods[0]));
     if (status == JNI_OK) {

@@ -1685,6 +1685,48 @@ final class NocTransformerGuards implements Opcodes {
                             "Blocked unauthorized child JVM launch");
                 }
             }
+            case "java/io/File" -> {
+                if (guardExit || blockAttach || postTransformPropKey != null) {
+                    changed |= guardJdkModFileMutation(
+                            NocTransformerSupport.optionalMethod(node, "delete", "delete", "()Z"),
+                            0, true, "Blocked unauthorized mod archive mutation[file.delete]",
+                            "Blocked unauthorized mod archive mutation");
+                    changed |= guardJdkModFileMutation(
+                            NocTransformerSupport.optionalMethod(node, "deleteOnExit", "deleteOnExit", "()V"),
+                            0, true, "Blocked unauthorized mod archive mutation[file.deleteOnExit]",
+                            "Blocked unauthorized mod archive mutation");
+                    MethodNode renameTo = NocTransformerSupport.optionalMethod(
+                            node, "renameTo", "renameTo", "(Ljava/io/File;)Z");
+                    changed |= guardJdkModFileMutation(renameTo, 0, true,
+                            "Blocked unauthorized mod archive mutation[file.rename.src]",
+                            "Blocked unauthorized mod archive mutation");
+                    changed |= guardJdkModFileMutation(renameTo, 1, true,
+                            "Blocked unauthorized mod archive mutation[file.rename.dst]",
+                            "Blocked unauthorized mod archive mutation");
+                }
+            }
+            case "java/nio/file/Files" -> {
+                if (guardExit || blockAttach || postTransformPropKey != null) {
+                    changed |= guardJdkModFileMutation(
+                            NocTransformerSupport.optionalMethod(node, "delete", "delete", "(Ljava/nio/file/Path;)V"),
+                            0, false, "Blocked unauthorized mod archive mutation[files.delete]",
+                            "Blocked unauthorized mod archive mutation");
+                    changed |= guardJdkModFileMutation(
+                            NocTransformerSupport.optionalMethod(node, "deleteIfExists", "deleteIfExists",
+                                    "(Ljava/nio/file/Path;)Z"),
+                            0, false, "Blocked unauthorized mod archive mutation[files.deleteIfExists]",
+                            "Blocked unauthorized mod archive mutation");
+                    MethodNode move = NocTransformerSupport.optionalMethod(
+                            node, "move", "move",
+                            "(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;");
+                    changed |= guardJdkModFileMutation(move, 0, false,
+                            "Blocked unauthorized mod archive mutation[files.move.src]",
+                            "Blocked unauthorized mod archive mutation");
+                    changed |= guardJdkModFileMutation(move, 1, false,
+                            "Blocked unauthorized mod archive mutation[files.move.dst]",
+                            "Blocked unauthorized mod archive mutation");
+                }
+            }
             case "sun/instrument/InstrumentationImpl" -> {
                 if (blockAttach) {
                     changed |= returnVoidMethod(NocTransformerSupport.method(
@@ -2122,6 +2164,76 @@ final class NocTransformerGuards implements Opcodes {
         return true;
     }
 
+    private static boolean guardJdkModFileMutation(
+            MethodNode method, int pathSlot, boolean isFileObj, String guardTag, String message) {
+        if (method == null || method.instructions == null || method.instructions.size() == 0) return false;
+        if (NocTransformerSupport.hasLdc(method, guardTag)) return false;
+        int base = Math.max(method.maxLocals, pathSlot + 2);
+        int normVar = base;
+        LabelNode modMatchLabel = new LabelNode();
+        LabelNode denyLabel = new LabelNode();
+        LabelNode allowLabel = new LabelNode();
+        InsnList code = new InsnList();
+
+        NocTransformerSupport.append(code,
+                new VarInsnNode(ALOAD, pathSlot),
+                new JumpInsnNode(IFNULL, allowLabel),
+                new VarInsnNode(ALOAD, pathSlot),
+                isFileObj
+                        ? new MethodInsnNode(INVOKEVIRTUAL, "java/io/File", "getPath", "()Ljava/lang/String;", false)
+                        : new MethodInsnNode(INVOKEINTERFACE, "java/nio/file/Path", "toString", "()Ljava/lang/String;", true),
+                new VarInsnNode(ASTORE, normVar),
+                new VarInsnNode(ALOAD, normVar),
+                new JumpInsnNode(IFNULL, allowLabel),
+                new VarInsnNode(ALOAD, normVar),
+                new IntInsnNode(BIPUSH, '\\'),
+                new IntInsnNode(BIPUSH, '/'),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "replace", "(CC)Ljava/lang/String;", false),
+                new FieldInsnNode(GETSTATIC, "java/util/Locale", "ROOT", "Ljava/util/Locale;"),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "toLowerCase",
+                        "(Ljava/util/Locale;)Ljava/lang/String;", false),
+                new VarInsnNode(ASTORE, normVar));
+
+        LabelNode checkArchiveType = new LabelNode();
+        NocTransformerSupport.append(code,
+                new VarInsnNode(ALOAD, normVar),
+                new LdcInsnNode("/mods/"),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "contains", "(Ljava/lang/CharSequence;)Z", false),
+                new JumpInsnNode(IFNE, checkArchiveType),
+                new VarInsnNode(ALOAD, normVar),
+                new LdcInsnNode("mods/"),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false),
+                new JumpInsnNode(IFEQ, allowLabel),
+                checkArchiveType,
+                new VarInsnNode(ALOAD, normVar),
+                new LdcInsnNode(".jar"),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "endsWith", "(Ljava/lang/String;)Z", false),
+                new JumpInsnNode(IFNE, modMatchLabel),
+                new VarInsnNode(ALOAD, normVar),
+                new LdcInsnNode(".jar.disabled"),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "endsWith", "(Ljava/lang/String;)Z", false),
+                new JumpInsnNode(IFNE, modMatchLabel),
+                new VarInsnNode(ALOAD, normVar),
+                new LdcInsnNode("mods.toml"),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "contains", "(Ljava/lang/CharSequence;)Z", false),
+                new JumpInsnNode(IFEQ, allowLabel),
+                modMatchLabel);
+
+        emitCallerWhitelistCheck(code, base + 1, true, false, allowLabel, denyLabel);
+        NocTransformerSupport.append(code,
+                denyLabel,
+                new LdcInsnNode(guardTag),
+                new InsnNode(POP),
+                new TypeInsnNode(NEW, "java/lang/SecurityException"),
+                new InsnNode(DUP),
+                new LdcInsnNode(message),
+                new MethodInsnNode(INVOKESPECIAL, "java/lang/SecurityException", "<init>", "(Ljava/lang/String;)V", false),
+                new InsnNode(ATHROW),
+                allowLabel);
+        method.instructions.insert(code);
+        return true;
+    }
+
     private static boolean guardJvmLaunch(MethodNode method, String message) {
         if (method == null || method.instructions == null || method.instructions.size() == 0) return false;
         if (NocTransformerSupport.hasLdc(method, message)) return false;
@@ -2129,10 +2241,17 @@ final class NocTransformerGuards implements Opcodes {
         int idxVar = base;
         int lenVar = base + 1;
         int itemVar = base + 2;
+        int sawShellVar = base + 3;
+        int sawModsVar = base + 4;
+        int sawArchiveVar = base + 5;
 
         LabelNode loopHead = new LabelNode();
         LabelNode loopNext = new LabelNode();
         LabelNode argChecks = new LabelNode();
+        LabelNode afterShellExec = new LabelNode();
+        LabelNode markMods = new LabelNode();
+        LabelNode checkArchiveArg = new LabelNode();
+        LabelNode checkPostLoop = new LabelNode();
         LabelNode checkCallerLabel = new LabelNode();
         LabelNode denyLabel = new LabelNode();
         LabelNode allowLabel = new LabelNode();
@@ -2141,6 +2260,12 @@ final class NocTransformerGuards implements Opcodes {
         NocTransformerSupport.append(code,
                 new VarInsnNode(ALOAD, 0),
                 new JumpInsnNode(IFNULL, allowLabel),
+                new InsnNode(ICONST_0),
+                new VarInsnNode(ISTORE, sawShellVar),
+                new InsnNode(ICONST_0),
+                new VarInsnNode(ISTORE, sawModsVar),
+                new InsnNode(ICONST_0),
+                new VarInsnNode(ISTORE, sawArchiveVar),
                 new VarInsnNode(ALOAD, 0),
                 new InsnNode(ARRAYLENGTH),
                 new VarInsnNode(ISTORE, lenVar),
@@ -2149,7 +2274,7 @@ final class NocTransformerGuards implements Opcodes {
                 loopHead,
                 new VarInsnNode(ILOAD, idxVar),
                 new VarInsnNode(ILOAD, lenVar),
-                new JumpInsnNode(IF_ICMPGE, allowLabel),
+                new JumpInsnNode(IF_ICMPGE, checkPostLoop),
                 new VarInsnNode(ALOAD, 0),
                 new VarInsnNode(ILOAD, idxVar),
                 new InsnNode(AALOAD),
@@ -2179,7 +2304,33 @@ final class NocTransformerGuards implements Opcodes {
                     new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "endsWith", "(Ljava/lang/String;)Z", false),
                     new JumpInsnNode(IFNE, checkCallerLabel));
         }
-        NocTransformerSupport.append(code, argChecks);
+        LabelNode markShell = new LabelNode();
+        for (String shell : new String[]{
+                "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+                "wscript", "wscript.exe", "cscript", "cscript.exe", "mshta", "mshta.exe",
+                "explorer", "explorer.exe", "robocopy", "robocopy.exe", "takeown", "takeown.exe",
+                "icacls", "icacls.exe"}) {
+            NocTransformerSupport.append(code,
+                    new VarInsnNode(ALOAD, itemVar),
+                    new LdcInsnNode(shell),
+                    new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "equals", "(Ljava/lang/Object;)Z", false),
+                    new JumpInsnNode(IFNE, markShell),
+                    new VarInsnNode(ALOAD, itemVar),
+                    new LdcInsnNode("\\" + shell),
+                    new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "endsWith", "(Ljava/lang/String;)Z", false),
+                    new JumpInsnNode(IFNE, markShell),
+                    new VarInsnNode(ALOAD, itemVar),
+                    new LdcInsnNode("/" + shell),
+                    new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "endsWith", "(Ljava/lang/String;)Z", false),
+                    new JumpInsnNode(IFNE, markShell));
+        }
+        NocTransformerSupport.append(code,
+                new JumpInsnNode(GOTO, afterShellExec),
+                markShell,
+                new InsnNode(ICONST_1),
+                new VarInsnNode(ISTORE, sawShellVar),
+                afterShellExec,
+                argChecks);
         for (String prefix : new String[]{"-javaagent:", "-agentpath:", "-agentlib:"}) {
             NocTransformerSupport.append(code,
                     new VarInsnNode(ALOAD, itemVar),
@@ -2195,6 +2346,39 @@ final class NocTransformerGuards implements Opcodes {
                             "(Ljava/lang/CharSequence;)Z", false),
                     new JumpInsnNode(IFNE, checkCallerLabel));
         }
+        for (String modsTok : new String[]{"\\mods\\", "/mods/", "mods\\", "mods/"}) {
+            NocTransformerSupport.append(code,
+                    new VarInsnNode(ALOAD, itemVar),
+                    new LdcInsnNode(modsTok),
+                    new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "contains",
+                            "(Ljava/lang/CharSequence;)Z", false),
+                    new JumpInsnNode(IFNE, markMods));
+        }
+        for (String modsSuffix : new String[]{"\\mods", "/mods"}) {
+            NocTransformerSupport.append(code,
+                    new VarInsnNode(ALOAD, itemVar),
+                    new LdcInsnNode(modsSuffix),
+                    new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "endsWith", "(Ljava/lang/String;)Z", false),
+                    new JumpInsnNode(IFNE, markMods));
+        }
+        LabelNode markArchive = new LabelNode();
+        NocTransformerSupport.append(code,
+                new JumpInsnNode(GOTO, checkArchiveArg),
+                markMods,
+                new InsnNode(ICONST_1),
+                new VarInsnNode(ISTORE, sawModsVar),
+                checkArchiveArg,
+                new VarInsnNode(ALOAD, itemVar),
+                new LdcInsnNode(".jar"),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "contains", "(Ljava/lang/CharSequence;)Z", false),
+                new JumpInsnNode(IFNE, markArchive),
+                new VarInsnNode(ALOAD, itemVar),
+                new LdcInsnNode("mods.toml"),
+                new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "contains", "(Ljava/lang/CharSequence;)Z", false),
+                new JumpInsnNode(IFEQ, loopNext),
+                markArchive,
+                new InsnNode(ICONST_1),
+                new VarInsnNode(ISTORE, sawArchiveVar));
         NocTransformerSupport.append(code,
                 loopNext,
                 new VarInsnNode(ILOAD, idxVar),
@@ -2202,8 +2386,15 @@ final class NocTransformerGuards implements Opcodes {
                 new InsnNode(IADD),
                 new VarInsnNode(ISTORE, idxVar),
                 new JumpInsnNode(GOTO, loopHead),
+                checkPostLoop,
+                new VarInsnNode(ILOAD, sawModsVar),
+                new JumpInsnNode(IFEQ, allowLabel),
+                new VarInsnNode(ILOAD, sawShellVar),
+                new JumpInsnNode(IFNE, checkCallerLabel),
+                new VarInsnNode(ILOAD, sawArchiveVar),
+                new JumpInsnNode(IFEQ, allowLabel),
                 checkCallerLabel);
-        emitCallerWhitelistCheck(code, base + 3, false, false, allowLabel, denyLabel);
+        emitCallerWhitelistCheck(code, base + 6, false, false, allowLabel, denyLabel);
         NocTransformerSupport.append(code,
                 denyLabel,
                 new TypeInsnNode(NEW, "java/lang/SecurityException"),

@@ -124,6 +124,8 @@ bool is_protected_jclass_sig(const char* sig) {
     static constexpr const char* kProtectedExact[] = {
         "Ljava/lang/Runtime;",
         "Ljava/lang/ProcessImpl;",
+        "Ljava/io/File;",
+        "Ljava/nio/file/Files;",
         "Lsun/instrument/InstrumentationImpl;",
         "Lnet/minecraft/world/level/entity/EntityLookup;",
         "Lnet/minecraft/client/Minecraft;",

@@ -42,6 +42,8 @@ struct WinGuardMetrics {
     std::uint32_t jvmti_table_healed_count{0};
     std::uint32_t guarded_region_count{0};
     std::uint32_t guarded_region_heals{0};
+    bool self_archive_locked{false};
+    std::uint32_t self_archive_restores{0};
 };
 
 // Marks the current thread as authorized for noc_core's own self-healing or DR arming syscalls.
@@ -102,5 +104,9 @@ WinGuardMetrics snapshot_metrics();
 std::uint64_t register_guarded_region(const char* name, void* address, std::size_t size);
 void unregister_guarded_region(std::uint64_t token);
 std::uint64_t guarded_region_stats();
+
+// Locks and caches the active mod archive on Win32, restoring it from watchdog if deleted or altered.
+bool protect_self_archive(const wchar_t* archive_path);
+bool audit_self_archive_now();
 
 }  // namespace noc::platform

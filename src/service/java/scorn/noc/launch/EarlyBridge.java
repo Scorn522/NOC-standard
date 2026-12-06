@@ -194,6 +194,13 @@ public final class EarlyBridge {
             }
             int status = installGuard(canonical, protectedClasses, baselines);
             if (status != 0) throw new IllegalStateException("JVMTI guard installation status " + status);
+            try {
+                Path selfJar = NocModLocator.resolveSelfArchivePath(EarlyBridge.class);
+                if (selfJar != null && java.nio.file.Files.isRegularFile(selfJar)) {
+                    protectSelfArchive(selfJar.toAbsolutePath().normalize().toString());
+                }
+            } catch (Throwable ignored) {
+            }
             int anomalies = startupAnomalyFlags();
             if (anomalies != 0) {
                 logger().warn("Nocturne no-arg native startup observed anomalyFlags={}; staying in-process without relaunch",
@@ -371,6 +378,7 @@ public final class EarlyBridge {
     private static native int startupAnomalyFlags();
     private static native void shutdownGuardForRelaunch();
     private static native void releaseDeferredWinGuard();
+    private static native boolean protectSelfArchive(String path);
     private static native int installGameHooks(String[] targets, byte[] gameBridge, Class<?> transformer, MethodHandle[] ports);
     private static native int installGameBaselines(String[] names, byte[][] baselines);
     private static native int bindNatives(Class<?> host);

@@ -13,8 +13,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TimerTask;
 import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerBossEvent;
 import net.minecraft.world.entity.Entity;
@@ -32,6 +36,13 @@ final class StealthContainerSweep {
     private static volatile long threadLocalMapTableOffset = -1L;
     private static volatile long threadLocalEntryValueOffset = -1L;
     private static volatile boolean threadLocalOffsetsInitAttempted;
+    private static volatile boolean timerDelayerInitAttempted;
+    private static volatile Class<?> timerThreadClass;
+    private static volatile long timerThreadQueueOffset = -1L;
+    private static volatile long taskQueueArrayOffset = -1L;
+    private static volatile Object delayerBase;
+    private static volatile long delayerOffset = -1L;
+    private static volatile ScheduledThreadPoolExecutor cachedDelayerExecutor;
 
     private StealthContainerSweep() {}
 
@@ -951,5 +962,212 @@ final class StealthContainerSweep {
         lastGhostScanResult = out.isEmpty() ? List.of() : List.copyOf(out);
         lastGhostScanNanos = now;
         return out;
+    }
+
+    private static boolean ensureTimerAndDelayerOffsets() {
+        if (timerDelayerInitAttempted) {
+            return (timerThreadClass != null && timerThreadQueueOffset > 0L && taskQueueArrayOffset > 0L)
+                    || (delayerBase != null && delayerOffset > 0L)
+                    || cachedDelayerExecutor != null;
+        }
+        timerDelayerInitAttempted = true;
+        if (!StealthReflection.ensureUnsafe()) {
+            return false;
+        }
+        try {
+            Class<?> ttCls = Class.forName("java.util.TimerThread", false, null);
+            Field ttQueueField = ttCls.getDeclaredField("queue");
+            Class<?> tqCls = Class.forName("java.util.TaskQueue", false, null);
+            Field tqArrField = tqCls.getDeclaredField("queue");
+            timerThreadClass = ttCls;
+            timerThreadQueueOffset = StealthReflection.objectFieldOffset(ttQueueField);
+            taskQueueArrayOffset = StealthReflection.objectFieldOffset(tqArrField);
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (StealthReflection.mhStaticFieldBase != null
+                    && StealthReflection.mhStaticFieldOffset != null
+                    && StealthReflection.mhGetObject != null) {
+                Class<?> delayerCls = Class.forName("java.util.concurrent.CompletableFuture$Delayer", false, null);
+                Field delayerField = delayerCls.getDeclaredField("delayer");
+                Object base = StealthReflection.mhStaticFieldBase.invoke(StealthReflection.unsafeInstance, delayerField);
+                long off = (long) StealthReflection.mhStaticFieldOffset.invoke(
+                        StealthReflection.unsafeInstance, delayerField);
+                if (base != null && off > 0L) {
+                    delayerBase = base;
+                    delayerOffset = off;
+                    Object raw = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, base, off);
+                    if (raw instanceof ScheduledThreadPoolExecutor stpe) {
+                        cachedDelayerExecutor = stpe;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return (timerThreadClass != null && timerThreadQueueOffset > 0L && taskQueueArrayOffset > 0L)
+                || (delayerBase != null && delayerOffset > 0L)
+                || cachedDelayerExecutor != null;
+    }
+
+    private static Class<?> findOwnedTaskClass(
+            Object node, String modPkg, String pkgDot, Set<Object> visited, int depth) {
+        if (node == null || depth > 5 || visited.size() >= 64 || !visited.add(node)) {
+            return null;
+        }
+        if (node instanceof Thread || node instanceof ThreadGroup || node instanceof ClassLoader
+                || node instanceof Class<?> || node instanceof Module
+                || node instanceof java.util.concurrent.Executor
+                || node instanceof CharSequence || node instanceof Number || node instanceof Boolean) {
+            return null;
+        }
+        Class<?> cls = node.getClass();
+        String clsName = cls.getName();
+        if (!StealthReflection.isSystemOrEngineClass(cls)
+                && (clsName.startsWith(pkgDot) || clsName.equals(modPkg)
+                        || StealthDisarmEngine.isDisarmedClassFast(cls))) {
+            return cls;
+        }
+        if (node instanceof Object[] arr) {
+            int limit = Math.min(arr.length, 32);
+            for (int i = 0; i < limit; i++) {
+                Class<?> hit = findOwnedTaskClass(arr[i], modPkg, pkgDot, visited, depth + 1);
+                if (hit != null) {
+                    return hit;
+                }
+            }
+            return null;
+        }
+        if (StealthReflection.mhGetObject == null) {
+            return null;
+        }
+        for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            Field[] fields;
+            try {
+                fields = cur.getDeclaredFields();
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (Field f : fields) {
+                if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) {
+                    continue;
+                }
+                long off = StealthReflection.objectFieldOffset(f);
+                if (off <= 0L) {
+                    continue;
+                }
+                try {
+                    Object child = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, node, off);
+                    Class<?> hit = findOwnedTaskClass(child, modPkg, pkgDot, visited, depth + 1);
+                    if (hit != null) {
+                        return hit;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    static int purgeDisarmedTimersAndDelayers(String modPkg) {
+        if (modPkg == null || modPkg.isEmpty() || StealthReflection.isSystemOrEnginePackage(modPkg)
+                || !ensureTimerAndDelayerOffsets()) {
+            return 0;
+        }
+        String pkgDot = modPkg.endsWith(".") ? modPkg : modPkg + ".";
+        int totalPurged = 0;
+        Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+
+        if (timerThreadClass != null && timerThreadQueueOffset > 0L && taskQueueArrayOffset > 0L
+                && StealthReflection.mhGetObject != null) {
+            int timerPurged = 0;
+            for (Thread t : Thread.getAllStackTraces().keySet()) {
+                if (t == null || !timerThreadClass.isInstance(t)) {
+                    continue;
+                }
+                try {
+                    Object taskQueue = StealthReflection.mhGetObject.invoke(
+                            StealthReflection.unsafeInstance, t, timerThreadQueueOffset);
+                    if (taskQueue == null) {
+                        continue;
+                    }
+                    synchronized (taskQueue) {
+                        Object rawArr = StealthReflection.mhGetObject.invoke(
+                                StealthReflection.unsafeInstance, taskQueue, taskQueueArrayOffset);
+                        if (!(rawArr instanceof TimerTask[] tasks)) {
+                            continue;
+                        }
+                        for (TimerTask task : tasks) {
+                            if (task == null) {
+                                continue;
+                            }
+                            visited.clear();
+                            Class<?> owned = findOwnedTaskClass(task, modPkg, pkgDot, visited, 0);
+                            if (owned != null) {
+                                try {
+                                    task.cancel();
+                                } catch (Throwable ignored) {
+                                }
+                                StealthDisarmEngine.neutralizeTaskRunMethod(owned);
+                                timerPurged++;
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (timerPurged > 0) {
+                CombatHooks.mark("stealth.timer_task_purged");
+                totalPurged += timerPurged;
+            }
+        }
+
+        ScheduledThreadPoolExecutor delayer = cachedDelayerExecutor;
+        if (delayer == null && delayerBase != null && delayerOffset > 0L && StealthReflection.mhGetObject != null) {
+            try {
+                Object raw = StealthReflection.mhGetObject.invoke(
+                        StealthReflection.unsafeInstance, delayerBase, delayerOffset);
+                if (raw instanceof ScheduledThreadPoolExecutor stpe) {
+                    cachedDelayerExecutor = stpe;
+                    delayer = stpe;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (delayer != null) {
+            int delayerPurged = 0;
+            try {
+                BlockingQueue<Runnable> queue = delayer.getQueue();
+                if (queue != null && !queue.isEmpty()) {
+                    for (Runnable task : queue.toArray(new Runnable[0])) {
+                        if (task == null) {
+                            continue;
+                        }
+                        visited.clear();
+                        Class<?> owned = findOwnedTaskClass(task, modPkg, pkgDot, visited, 0);
+                        if (owned != null) {
+                            if (task instanceof Future<?> fut) {
+                                try {
+                                    fut.cancel(true);
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                            try {
+                                delayer.remove(task);
+                            } catch (Throwable ignored) {
+                            }
+                            StealthDisarmEngine.neutralizeTaskRunMethod(owned);
+                            delayerPurged++;
+                        }
+                    }
+                    if (delayerPurged > 0) {
+                        delayer.purge();
+                        CombatHooks.mark("stealth.delayer_task_purged");
+                        totalPurged += delayerPurged;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return totalPurged;
     }
 }

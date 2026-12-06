@@ -42,6 +42,8 @@ final class StealthReflection {
 
     private static volatile boolean unsafeInitAttempted;
     static volatile Object unsafeInstance;
+    private static volatile Object internalUnsafeInstance;
+    private static volatile MethodHandle mhInternalObjectFieldOffset;
     static volatile MethodHandle mhObjectFieldOffset;
     static volatile MethodHandle mhGetObject;
     static volatile MethodHandle mhPutObject;
@@ -190,12 +192,6 @@ final class StealthReflection {
                     MethodType.methodType(Object.class, Field.class));
             unsafeInstance = u;
             try {
-                arrayListDataOffset = (long) mhObjectFieldOffset.invoke(
-                        u, ArrayList.class.getDeclaredField("elementData"));
-                arrayListSizeOffset = (long) mhObjectFieldOffset.invoke(
-                        u, ArrayList.class.getDeclaredField("size"));
-                classLoaderClassesOffset = (long) mhObjectFieldOffset.invoke(
-                        u, ClassLoader.class.getDeclaredField("classes"));
                 Field implF = MethodHandles.Lookup.class.getDeclaredField("IMPL_LOOKUP");
                 Object implBase = mhStaticFieldBase.invoke(u, implF);
                 long implOff = (long) mhStaticFieldOffset.invoke(u, implF);
@@ -206,6 +202,29 @@ final class StealthReflection {
                     }
                 }
             } catch (Throwable ignored) {
+            }
+            try {
+                arrayListDataOffset = (long) mhObjectFieldOffset.invoke(
+                        u, ArrayList.class.getDeclaredField("elementData"));
+                arrayListSizeOffset = (long) mhObjectFieldOffset.invoke(
+                        u, ArrayList.class.getDeclaredField("size"));
+                classLoaderClassesOffset = (long) mhObjectFieldOffset.invoke(
+                        u, ClassLoader.class.getDeclaredField("classes"));
+            } catch (Throwable ignored) {
+            }
+            if (cachedImplLookup != null) {
+                try {
+                    Class<?> iuCls = Class.forName("jdk.internal.misc.Unsafe");
+                    Object iu = cachedImplLookup.findStatic(
+                            iuCls, "getUnsafe", MethodType.methodType(iuCls)).invoke();
+                    MethodHandle mhIuOff = cachedImplLookup.findVirtual(
+                            iuCls, "objectFieldOffset", MethodType.methodType(long.class, Field.class));
+                    if (iu != null && mhIuOff != null) {
+                        internalUnsafeInstance = iu;
+                        mhInternalObjectFieldOffset = mhIuOff;
+                    }
+                } catch (Throwable ignored) {
+                }
             }
             MethodHandles.Lookup rawLookup = cachedImplLookup != null ? cachedImplLookup : lk;
             if (rawLookup != null) {
@@ -638,9 +657,23 @@ final class StealthReflection {
 
     static long objectFieldOffset(Field field) {
         if (field == null || !ensureUnsafe()) return -1L;
+        Class<?> owner = field.getDeclaringClass();
+        if (internalUnsafeInstance != null && mhInternalObjectFieldOffset != null
+                && (owner.isHidden() || owner.isRecord() || owner == Class.class)) {
+            try {
+                return (long) mhInternalObjectFieldOffset.invoke(internalUnsafeInstance, field);
+            } catch (Throwable ignored) {
+            }
+        }
         try {
             return (long) mhObjectFieldOffset.invoke(unsafeInstance, field);
         } catch (Throwable ignored) {
+            if (internalUnsafeInstance != null && mhInternalObjectFieldOffset != null) {
+                try {
+                    return (long) mhInternalObjectFieldOffset.invoke(internalUnsafeInstance, field);
+                } catch (Throwable ignoredInner) {
+                }
+            }
             return -1L;
         }
     }

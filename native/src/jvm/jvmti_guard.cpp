@@ -246,6 +246,8 @@ bool is_jdk_guard_target(const char* name) {
             || std::strcmp(name, "java/lang/Shutdown") == 0
             || std::strcmp(name, "java/lang/Thread") == 0
             || std::strcmp(name, "java/lang/ProcessImpl") == 0
+            || std::strcmp(name, "java/io/File") == 0
+            || std::strcmp(name, "java/nio/file/Files") == 0
             || std::strcmp(name, "sun/instrument/InstrumentationImpl") == 0
             || std::strcmp(name, "com/sun/tools/attach/VirtualMachine") == 0
             || std::strcmp(name, "sun/tools/attach/AttachProviderImpl") == 0
