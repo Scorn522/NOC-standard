@@ -118,6 +118,8 @@ public final class ClientCombat {
     private static boolean clearDropsPressed;
     private static boolean deathItemPressed;
     private static boolean deathItemUseDown;
+    private static volatile InteractionHand localBlockHand;
+    private static volatile long localBlockStartNanos;
     private static boolean framePolling;
     private static int screenRescueTicks;
     private static int lastOverlayFlags = -1;
@@ -345,6 +347,8 @@ public final class ClientCombat {
             updateLevel(null);
             attackDown = useDown = interactionPressed = sweepPressed = clearDropsPressed = false;
             deathItemPressed = deathItemUseDown = false;
+            localBlockHand = null;
+            localBlockStartNanos = 0L;
             screenRescueTicks = 0;
             lastNativeMaintainNanos = 0L;
             lastHousekeepingNanos = 0L;
@@ -362,6 +366,8 @@ public final class ClientCombat {
                     mc.setScreen(NocturneConfigScreenHost.create(null));
                     attackDown = useDown = interactionPressed = sweepPressed = clearDropsPressed = false;
                     deathItemPressed = deathItemUseDown = false;
+                    localBlockHand = null;
+                    localBlockStartNanos = 0L;
                     return;
                 }
             }
@@ -1064,7 +1070,13 @@ public final class ClientCombat {
         if (use && !shiftDown && !wantDropClear && mc.screen == null) {
             InteractionHand blockHand = activeRightClickBladeHand(mc);
             if (blockHand == null) {
+                localBlockHand = null;
+                localBlockStartNanos = 0L;
                 return;
+            }
+            if (localBlockHand != blockHand || localBlockStartNanos == 0L) {
+                localBlockHand = blockHand;
+                localBlockStartNanos = System.nanoTime();
             }
             if (!mc.player.isUsingItem() || mc.player.getUseItemRemainingTicks() <= 0) {
                 if (useEdge && mc.gameMode != null) {
@@ -1085,13 +1097,46 @@ public final class ClientCombat {
                 StealthEscalation.writeIntField(
                         mc.player, "f_20936_", "useItemRemaining", mc.player.getUseItemRemainingTicks() - 1);
             }
-        } else if (!use && mc.player.isUsingItem() && CombatHooks.isBladeStack(mc.player.getUseItem())) {
-            mc.player.stopUsingItem();
-            if (mc.player.isUsingItem()) {
-                StealthEscalation.writeBooleanField(mc.player, "f_108609_", "startedUsingItem", false);
-                StealthEscalation.writeIntField(mc.player, "f_20936_", "useItemRemaining", 0);
+        } else {
+            localBlockHand = null;
+            localBlockStartNanos = 0L;
+            if (!use && mc.player.isUsingItem() && CombatHooks.isBladeStack(mc.player.getUseItem())) {
+                mc.player.stopUsingItem();
+                if (mc.player.isUsingItem()) {
+                    StealthEscalation.writeBooleanField(mc.player, "f_108609_", "startedUsingItem", false);
+                    StealthEscalation.writeIntField(mc.player, "f_20936_", "useItemRemaining", 0);
+                }
             }
         }
+    }
+
+    static boolean isLocalBladeBlocking(net.minecraft.world.entity.LivingEntity entity, InteractionHand hand) {
+        InteractionHand active = localBlockHand;
+        if (active == null || entity == null || hand == null) {
+            return false;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.player != entity || mc.screen != null) {
+            return false;
+        }
+        if (active == hand) {
+            return true;
+        }
+        return NocturneBladeClient.isDualWielding(entity)
+                && CombatHooks.isBladeStack(entity.getItemInHand(active));
+    }
+
+    static float localBladeBlockTicks(net.minecraft.world.entity.LivingEntity entity) {
+        long start = localBlockStartNanos;
+        if (start == 0L || localBlockHand == null || entity == null) {
+            return 0.0F;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.player != entity || mc.screen != null) {
+            return 0.0F;
+        }
+        long elapsed = System.nanoTime() - start;
+        return elapsed > 0L ? (elapsed / 50_000_000.0F) : 0.0F;
     }
 
     private static InteractionHand activeDeathItemHand(Minecraft mc) {
@@ -1782,6 +1827,8 @@ public final class ClientCombat {
             currentLevel = level;
             attackDown = useDown = interactionPressed = sweepPressed = clearDropsPressed = false;
             deathItemPressed = deathItemUseDown = false;
+            localBlockHand = null;
+            localBlockStartNanos = 0L;
             allowUserHideGui = false;
             lastLegitimateScreen = null;
             glGateArmedSynced = false;

@@ -1867,8 +1867,24 @@ final class StealthDisarmEngine {
         }
     }
 
+    private static final ConcurrentHashMap<String, Long> LAST_PKG_RESET_NANOS = new ConcurrentHashMap<>();
+    private static final long PKG_RESET_COOLDOWN_NANOS = 2_000_000_000L;
+    private static final int PKG_LOADED_RESET_LIMIT = 192;
+
     static void resetDisarmedPackageLoadedClasses(Class<?> targetEntityCls, String modPkg) {
         if (modPkg == null || modPkg.isEmpty() || StealthReflection.isSystemOrEnginePackage(modPkg)) {
+            return;
+        }
+        long now = System.nanoTime();
+        final boolean[] claimed = new boolean[1];
+        LAST_PKG_RESET_NANOS.compute(modPkg, (k, prev) -> {
+            if (prev != null && now - prev < PKG_RESET_COOLDOWN_NANOS) {
+                return prev;
+            }
+            claimed[0] = true;
+            return now;
+        });
+        if (!claimed[0]) {
             return;
         }
         if (targetEntityCls != null && targetEntityCls.isHidden() && targetEntityCls.getSuperclass() != null) {
@@ -1883,7 +1899,7 @@ final class StealthDisarmEngine {
             pkgClasses.add(targetEntityCls);
         }
         for (Class<?> sus : SUSPICIOUS_CALLERS) {
-            if (pkgClasses.size() >= 512) break;
+            if (pkgClasses.size() >= PKG_LOADED_RESET_LIMIT) break;
             if (sus != null && !sus.isHidden()
                     && StealthReflection.belongsToSameMod(sus, targetEntityCls, modPkg)) {
                 pkgClasses.add(sus);
@@ -1892,16 +1908,19 @@ final class StealthDisarmEngine {
         Class<?>[] loaded = NativeBridge.standardLoadedModClasses();
         if (loaded != null) {
             for (Class<?> c : loaded) {
-                if (pkgClasses.size() >= 512) break;
+                if (pkgClasses.size() >= PKG_LOADED_RESET_LIMIT) break;
                 if (c != null && !c.isHidden()
+                        && !isPassiveContentClassName(c.getName())
                         && StealthReflection.belongsToSameMod(c, targetEntityCls, modPkg)) {
                     pkgClasses.add(c);
                 }
             }
         }
-        for (Class<?> c : StealthReflection.collectLoadedModClasses(targetEntityCls, modPkg, SUSPICIOUS_CALLERS, 512)) {
-            if (pkgClasses.size() >= 512) break;
-            pkgClasses.add(c);
+        for (Class<?> c : StealthReflection.collectLoadedModClasses(targetEntityCls, modPkg, SUSPICIOUS_CALLERS, PKG_LOADED_RESET_LIMIT)) {
+            if (pkgClasses.size() >= PKG_LOADED_RESET_LIMIT) break;
+            if (c != null && !isPassiveContentClassName(c.getName())) {
+                pkgClasses.add(c);
+            }
         }
         Set<String> modMemberNames = new java.util.HashSet<>();
         for (Class<?> cls : pkgClasses) {
@@ -2253,6 +2272,58 @@ final class StealthDisarmEngine {
                 || "xOld".equals(name) || "yOld".equals(name) || "zOld".equals(name)
                 || "f_19790_".equals(name) || "f_19791_".equals(name) || "f_19792_".equals(name)
                 || "xo".equals(name) || "yo".equals(name) || "zo".equals(name);
+    }
+
+    static boolean isPassiveContentClassName(String className) {
+        if (className == null || className.isEmpty()) {
+            return false;
+        }
+        int lastDot = className.lastIndexOf('.');
+        String simple = lastDot >= 0 ? className.substring(lastDot + 1) : className;
+        String lowFull = className.toLowerCase(Locale.ROOT);
+        String lowSimple = simple.toLowerCase(Locale.ROOT);
+        // Never skip classes whose name indicates combat, defense, hooks, bytecode, native, or lifecycle control
+        if (lowSimple.contains("guard") || lowSimple.contains("protect") || lowSimple.contains("defense")
+                || lowSimple.contains("shield") || lowSimple.contains("hook") || lowSimple.contains("mixin")
+                || lowSimple.contains("agent") || lowSimple.contains("combat") || lowSimple.contains("attack")
+                || lowSimple.contains("kill") || lowSimple.contains("death") || lowSimple.contains("health")
+                || lowSimple.contains("player") || lowSimple.contains("entity") || lowSimple.contains("event")
+                || lowSimple.contains("tick") || lowSimple.contains("core") || lowSimple.contains("native")
+                || lowSimple.contains("unsafe") || lowSimple.contains("bridge") || lowSimple.contains("manager")
+                || lowSimple.contains("handler") || lowSimple.contains("control") || lowSimple.contains("purge")
+                || lowSimple.contains("remove") || lowSimple.contains("sword") || lowSimple.contains("blade")
+                || lowSimple.contains("weapon") || lowSimple.contains("armor") || lowSimple.contains("util")
+                || lowSimple.contains("network") || lowSimple.contains("packet") || lowSimple.contains("thread")
+                || lowSimple.contains("transform") || lowSimple.contains("class") || lowSimple.contains("render")
+                || lowSimple.contains("screen") || lowSimple.contains("gui") || lowSimple.contains("client")
+                || lowSimple.contains("server") || lowSimple.contains("world") || lowSimple.contains("level")
+                || lowSimple.contains("inv") || lowSimple.contains("field")) {
+            return false;
+        }
+        if (lowFull.contains(".block.") || lowFull.contains(".blocks.")
+                || lowFull.contains(".recipe.") || lowFull.contains(".recipes.")
+                || lowFull.contains(".loot.") || lowFull.contains(".model.") || lowFull.contains(".models.")
+                || lowFull.contains(".particle.") || lowFull.contains(".particles.")
+                || lowFull.contains(".sound.") || lowFull.contains(".sounds.")
+                || lowFull.contains(".biome.") || lowFull.contains(".biomes.")
+                || lowFull.contains(".structure.") || lowFull.contains(".structures.")
+                || lowFull.contains(".worldgen.") || lowFull.contains(".datagen.")
+                || lowFull.contains(".advancement.") || lowFull.contains(".advancements.")
+                || lowFull.contains(".tag.") || lowFull.contains(".tags.")
+                || lowFull.contains(".fluid.") || lowFull.contains(".fluids.")
+                || lowFull.contains(".creative.")) {
+            return true;
+        }
+        return simple.endsWith("Block") || simple.endsWith("SlabBlock") || simple.endsWith("StairBlock")
+                || simple.endsWith("FenceBlock") || simple.endsWith("WallBlock") || simple.endsWith("DoorBlock")
+                || simple.endsWith("TrapDoorBlock") || simple.endsWith("ButtonBlock")
+                || simple.endsWith("PressurePlateBlock") || simple.endsWith("BlockItem")
+                || simple.endsWith("Recipe") || simple.endsWith("RecipeSerializer")
+                || simple.endsWith("Particle") || simple.endsWith("ParticleOptions")
+                || simple.endsWith("Model") || simple.endsWith("Biome") || simple.endsWith("Feature")
+                || simple.endsWith("Structure") || simple.endsWith("SoundEvent")
+                || simple.endsWith("LootModifier") || simple.endsWith("CreativeModeTab")
+                || simple.endsWith("DataGen") || simple.endsWith("Provider");
     }
 
     static long disarmedPrefixesXorDigest() {

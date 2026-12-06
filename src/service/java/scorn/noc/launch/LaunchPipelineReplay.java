@@ -91,6 +91,9 @@ public final class LaunchPipelineReplay {
     );
 
     static final Set<String> ALL_SUPER_CLASSES = ConcurrentHashMap.newKeySet();
+    private static final int REPLAY_CACHE_MAX = 64;
+    private static final byte[] EMPTY_REPLAY_SENTINEL = new byte[0];
+    private static final ConcurrentHashMap<String, byte[]> REPLAY_PLUGINS_CACHE = new ConcurrentHashMap<>();
     private static volatile boolean published;
     private static volatile List<Path> cachedBaselineJars;
     private static volatile boolean baselineJarsResolved;
@@ -314,6 +317,10 @@ public final class LaunchPipelineReplay {
     static byte[] replayPluginsOnly(String internalName, ClassLoader preferredLoader) {
         if (internalName == null || internalName.isEmpty()) return null;
         String normName = internalName.replace('.', '/');
+        byte[] cached = REPLAY_PLUGINS_CACHE.get(normName);
+        if (cached != null) {
+            return cached.length == 0 ? null : cached;
+        }
         byte[] raw = readRawResourceBytes(normName, preferredLoader);
         if (raw == null || raw.length < 16) return null;
         try {
@@ -342,8 +349,15 @@ public final class LaunchPipelineReplay {
             }
             ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
             node.accept(writer);
-            return writer.toByteArray();
+            byte[] result = writer.toByteArray();
+            if (REPLAY_PLUGINS_CACHE.size() < REPLAY_CACHE_MAX) {
+                REPLAY_PLUGINS_CACHE.putIfAbsent(normName, result);
+            }
+            return result;
         } catch (Throwable ignored) {
+            if (REPLAY_PLUGINS_CACHE.size() < REPLAY_CACHE_MAX) {
+                REPLAY_PLUGINS_CACHE.putIfAbsent(normName, EMPTY_REPLAY_SENTINEL);
+            }
             return null;
         }
     }

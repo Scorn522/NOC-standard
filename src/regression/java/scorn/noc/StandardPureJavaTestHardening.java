@@ -4033,5 +4033,53 @@ final class StandardPureJavaTestHardening {
         check(!StealthDisarmEngine.isVanillaPassthroughRedirect("tickDeath",
                         "(Lnet/minecraft/world/entity/LivingEntity;Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V"),
                 "tickDeath(LivingEntity, CallbackInfo)V must NOT be exempted");
+
+        check(StealthDisarmEngine.isPassiveContentClassName("com.example.mod.blocks.FancySlabBlock"),
+                "passive slab block class must be classified passive");
+        check(StealthDisarmEngine.isPassiveContentClassName("com.example.mod.recipe.BrickRecipe"),
+                "passive recipe class must be classified passive");
+        check(StealthDisarmEngine.isPassiveContentClassName("com.example.mod.particle.SparkParticle"),
+                "passive particle class must be classified passive");
+        check(StealthDisarmEngine.isPassiveContentClassName("com.example.mod.worldgen.OreFeature"),
+                "passive worldgen feature class must be classified passive");
+        check(StealthDisarmEngine.isPassiveContentClassName("com.example.mod.model.CustomModel"),
+                "passive model class must be classified passive");
+        check(!StealthDisarmEngine.isPassiveContentClassName("com.example.mod.mixin.EntityMixin"),
+                "mixin class must NOT be classified passive");
+        check(!StealthDisarmEngine.isPassiveContentClassName("com.example.mod.agent.TailGuard"),
+                "agent/guard class must NOT be classified passive");
+        check(!StealthDisarmEngine.isPassiveContentClassName("com.example.mod.protect.PlatformReplay"),
+                "protect class must NOT be classified passive");
+        check(!StealthDisarmEngine.isPassiveContentClassName("com.example.mod.item.GodSword"),
+                "sword item class must NOT be classified passive");
+        check(!StealthDisarmEngine.isPassiveContentClassName("com.example.mod.blocks.GuardBlock"),
+                "guard-named block class must NOT be classified passive");
+
+        check(Float.compare(NocturneBladeClient.computeBlockEase(0, 5.0F, 0.0F), 1.0F) == 0,
+                "local block ticks must supply full 1.0 block ease even when vanilla ticks is 0");
+        check(Float.compare(NocturneBladeClient.computeBlockEase(-1, 5.0F, 0.0F), 1.0F) == 0,
+                "local block ticks must supply full 1.0 block ease even when vanilla isUsingItem is false");
+        check(Float.compare(NocturneBladeClient.computeBlockEase(5, 0.0F, 0.0F), 1.0F) == 0,
+                "normal vanilla blocking ticks must supply full 1.0 block ease");
+        check(Float.compare(NocturneBladeClient.computeBlockEase(0, 0.0F, 0.0F), 0.0F) == 0,
+                "initial frame block ease must start at 0.0F");
+
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/launch/NocTransformerGuards.class")) {
+            check(in != null, "Missing NocTransformerGuards.class resource");
+            byte[] guardsBytes = in.readAllBytes();
+            Set<String> restoreCalls = collectCallsByMethodName(guardsBytes, "restoreStubbedCoreBodies");
+            boolean gatesReplay = false;
+            for (String call : restoreCalls) {
+                if (call.contains("hasSuspiciousCoreTargetBody")) {
+                    gatesReplay = true;
+                    break;
+                }
+            }
+            check(gatesReplay,
+                    "NocTransformerGuards.restoreStubbedCoreBodies must gate replay with hasSuspiciousCoreTargetBody");
+        }
+        Class<?> replayCls = Class.forName("scorn.noc.launch.LaunchPipelineReplay");
+        java.lang.reflect.Field replayCacheField = replayCls.getDeclaredField("REPLAY_PLUGINS_CACHE");
+        check(replayCacheField != null, "LaunchPipelineReplay must declare REPLAY_PLUGINS_CACHE");
     }
 }

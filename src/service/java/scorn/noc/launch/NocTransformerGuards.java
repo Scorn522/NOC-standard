@@ -237,9 +237,52 @@ final class NocTransformerGuards implements Opcodes {
         return disarmed;
     }
 
+    private static boolean hasSuspiciousCoreTargetBody(
+            ClassNode node, Set<String> targetMethods, Set<String> disarmedPrefixes) {
+        if (node == null || node.methods == null || targetMethods == null || targetMethods.isEmpty()) {
+            return false;
+        }
+        for (MethodNode target : node.methods) {
+            if (!targetMethods.contains(target.name) || target.instructions == null) {
+                continue;
+            }
+            AbstractInsnNode first = NocTransformerSupport.opcode(target.instructions.getFirst(), true);
+            if (first == null) {
+                continue;
+            }
+            if (first.getOpcode() == RETURN) {
+                return true;
+            }
+            if ((first.getOpcode() >= ICONST_M1 && first.getOpcode() <= ICONST_5)
+                    || first.getOpcode() == ACONST_NULL || first.getOpcode() == FCONST_0
+                    || first.getOpcode() == FCONST_1 || first.getOpcode() == FCONST_2) {
+                AbstractInsnNode second = NocTransformerSupport.opcode(first.getNext(), true);
+                if (second != null && (second.getOpcode() == IRETURN
+                        || second.getOpcode() == FRETURN || second.getOpcode() == ARETURN)) {
+                    return true;
+                }
+            }
+            if (!disarmedPrefixes.isEmpty() && referencesDisarmedPrefix(target, disarmedPrefixes)) {
+                return true;
+            }
+            if (countEffectiveOpcodes(target) <= 10) {
+                for (AbstractInsnNode insn : target.instructions) {
+                    if (insn instanceof MethodInsnNode mi && !isProtectedRewriteOwner(mi.owner)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     static void restoreStubbedCoreBodies(ClassNode node, byte[] firstLoad, Set<String> targetMethods) {
         if (targetMethods == null || targetMethods.isEmpty()) return;
+        Set<String> disarmedPrefixes = readDisarmedInternalPrefixes();
         if (firstLoad == null) {
+            if (!hasSuspiciousCoreTargetBody(node, targetMethods, disarmedPrefixes)) {
+                return;
+            }
             firstLoad = LaunchPipelineReplay.replayPluginsOnly(
                     node.name, Thread.currentThread().getContextClassLoader());
         }
@@ -247,7 +290,6 @@ final class NocTransformerGuards implements Opcodes {
         ClassNode baseline = new ClassNode();
         new ClassReader(firstLoad).accept(baseline, 0);
         ClassLoader loader = Thread.currentThread().getContextClassLoader();
-        Set<String> disarmedPrefixes = readDisarmedInternalPrefixes();
         for (MethodNode target : node.methods) {
             if (!targetMethods.contains(target.name)) continue;
             MethodNode original = NocTransformerSupport.optionalMethod(baseline, target.name, target.name, target.desc);

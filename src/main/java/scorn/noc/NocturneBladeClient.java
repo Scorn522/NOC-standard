@@ -62,13 +62,22 @@ public final class NocturneBladeClient implements IClientItemExtensions {
                 && CombatHooks.isBladeStack(entity.getOffhandItem());
     }
 
+    static float computeBlockEase(int vanillaTicksUsing, float localBlockTicks, float partialTick) {
+        float vanillaProgress = vanillaTicksUsing >= 0 ? (vanillaTicksUsing + partialTick) : 0.0F;
+        float effectiveTicks = Math.max(Math.max(0.0F, vanillaProgress), Math.max(0.0F, localBlockTicks));
+        float blockProgress = Mth.clamp(effectiveTicks / 5.0F, 0.0F, 1.0F);
+        float blockInv = 1.0F - blockProgress;
+        return 1.0F - blockInv * blockInv * blockInv * blockInv;
+    }
+
     public static HumanoidModel.ArmPose dispatchArmPose(
             IClientItemExtensions ext, LivingEntity entity, InteractionHand hand, ItemStack stack) {
         if (entity != null && CombatHooks.isBladeStack(stack)) {
             boolean dualWielding = isDualWielding(entity);
-            if (entity.isUsingItem()
+            boolean vanillaBlocking = entity.isUsingItem()
                     && (entity.getUsedItemHand() == hand
-                            || (dualWielding && CombatHooks.isBladeStack(entity.getUseItem())))) {
+                            || (dualWielding && CombatHooks.isBladeStack(entity.getUseItem())));
+            if (vanillaBlocking || ClientCombat.isLocalBladeBlocking(entity, hand)) {
                 return HumanoidModel.ArmPose.BLOCK;
             }
             if (dualWielding && entity.swingTime > 0 && hand != entity.swingingArm && DUAL_SWING_POSE != null) {
@@ -88,16 +97,20 @@ public final class NocturneBladeClient implements IClientItemExtensions {
             float effectiveSwing = (dualWielding && swingProcess <= 0.0F)
                     ? player.getAttackAnim(partialTick)
                     : swingProcess;
-            boolean blocking = player.isUsingItem()
+            boolean vanillaBlocking = player.isUsingItem()
                     && player.getUseItemRemainingTicks() > 0
                     && (player.getUsedItemHand() == hand
                             || (dualWielding && CombatHooks.isBladeStack(player.getUseItem())));
+            boolean localBlocking = ClientCombat.isLocalBladeBlocking(player, hand);
+            boolean blocking = vanillaBlocking || localBlocking;
             int horizontal = arm == HumanoidArm.RIGHT ? 1 : -1;
             if (blocking) {
                 poseStack.translate(horizontal * 0.56F, -0.52F + equipProcess * -0.6F, -0.72F);
-                float blockProgress = Mth.clamp((player.getTicksUsingItem() + partialTick) / 5.0F, 0.0F, 1.0F);
-                float blockInv = 1.0F - blockProgress;
-                float blockEase = 1.0F - blockInv * blockInv * blockInv * blockInv;
+                int vanillaTicksUsing = vanillaBlocking
+                        ? Math.max(0, CombatHooks.bladeUseDuration() - player.getUseItemRemainingTicks())
+                        : -1;
+                float blockEase = computeBlockEase(
+                        vanillaTicksUsing, ClientCombat.localBladeBlockTicks(player), partialTick);
                 poseStack.translate(horizontal * -0.14142136F * blockEase, 0.08F * blockEase, 0.14142136F * blockEase);
                 poseStack.mulPose(Axis.XP.rotationDegrees(-102.25F * blockEase));
                 poseStack.mulPose(Axis.YP.rotationDegrees(horizontal * 13.365F * blockEase));
