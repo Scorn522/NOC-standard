@@ -252,14 +252,10 @@ public final class HolderGuard {
 
     public static boolean guardInventoryLoad(Inventory inventory) {
         if (inventory == null) return false;
-        if (protectedSlot(inventory) >= 0 && !HolderArmor.isLegitimatePlayerLoad(inventory.player)) {
-            CombatHooks.mark("holder.inventory_load_blocked");
-            StealthEscalation.onHolderAttacked("inventory.load", 0.0D);
-            return true;
-        }
-        if (inventory.player != null
-                && (HolderArmor.isGuardedHolder(inventory.player) || HolderArmor.isTracked(inventory.player))
-                && !HolderArmor.isLegitimatePlayerLoad(inventory.player)) {
+        boolean guarded = protectedSlot(inventory) >= 0
+                || (inventory.player != null
+                        && (HolderArmor.isGuardedHolder(inventory.player) || HolderArmor.isTracked(inventory.player)));
+        if (guarded && !HolderArmor.isLegitimatePlayerLoad(inventory.player)) {
             CombatHooks.mark("holder.inventory_load_blocked");
             StealthEscalation.onHolderAttacked("inventory.load", 0.0D);
             return true;
