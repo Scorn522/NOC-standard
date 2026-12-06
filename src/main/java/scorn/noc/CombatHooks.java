@@ -592,10 +592,87 @@ public final class CombatHooks {
         return HolderArmor.guardAttributeModifier(inst, modifier);
     }
 
+    public static boolean guardEntityNbtLoad(Entity entity, net.minecraft.nbt.CompoundTag tag) {
+        if (entity == null) {
+            return false;
+        }
+        if (entity instanceof net.minecraft.world.entity.player.Player) {
+            return HolderArmor.guardNbtLoad(entity, tag);
+        }
+        if (isRetired(entity) || (NocConfig.zeroHealthEnabled() && isZeroedHealth(entity))) {
+            mark("target.nbt_load_blocked");
+            return true;
+        }
+        return false;
+    }
+
+    public static boolean guardEntityUuidWrite(Entity entity, java.util.UUID uuid) {
+        if (entity == null) {
+            return false;
+        }
+        if (entity instanceof net.minecraft.world.entity.player.Player) {
+            return HolderArmor.guardEntityUuidWrite(entity, uuid);
+        }
+        if ((isRetired(entity) || (NocConfig.zeroHealthEnabled() && isZeroedHealth(entity)))
+                && (uuid == null || !uuid.equals(entity.getUUID()))) {
+            mark("target.uuid_tamper_blocked");
+            return true;
+        }
+        return false;
+    }
+
+    public static boolean guardHolderAttributeLoad(
+            net.minecraft.world.entity.ai.attributes.AttributeInstance inst) {
+        return HolderArmor.guardAttributeLoad(inst);
+    }
+
+    public static boolean guardSynchedAssignValue(
+            net.minecraft.network.syncher.SynchedEntityData data,
+            net.minecraft.network.syncher.SynchedEntityData.DataItem<?> item,
+            net.minecraft.network.syncher.SynchedEntityData.DataValue<?> entry) {
+        if (entry == null) {
+            return false;
+        }
+        Object value = entry.value();
+        if (item != null && guardDataItemSetValue(item, value)) {
+            return true;
+        }
+        if (item != null && item.getAccessor() != null && guardSynchedDataSet(data, item.getAccessor(), value)) {
+            return true;
+        }
+        if (hasLockedHealthState && NocConfig.zeroHealthEnabled() && !StealthEscalation.isApplyingZeroHealth()
+                && data != null && isLockedHealthAccessorId(data, entry.id())
+                && isPositiveOrNonFiniteHealthValue(value)) {
+            return true;
+        }
+        return false;
+    }
+
     public static java.util.List<net.minecraft.network.syncher.SynchedEntityData.DataValue<?>> filterSynchedAssignValues(
             net.minecraft.network.syncher.SynchedEntityData data,
             java.util.List<net.minecraft.network.syncher.SynchedEntityData.DataValue<?>> entries) {
-        return HolderArmor.filterSynchedAssignValues(data, entries);
+        java.util.List<net.minecraft.network.syncher.SynchedEntityData.DataValue<?>> out =
+                HolderArmor.filterSynchedAssignValues(data, entries);
+        if (out == null || out.isEmpty() || !hasLockedHealthState || !NocConfig.zeroHealthEnabled()
+                || StealthEscalation.isApplyingZeroHealth() || data == null) {
+            return out;
+        }
+        Set<Integer> locked = LOCKED_HEALTH_ACCESSOR_IDS.get(data);
+        if (locked == null || locked.isEmpty()) {
+            return out;
+        }
+        java.util.ArrayList<net.minecraft.network.syncher.SynchedEntityData.DataValue<?>> filtered = null;
+        for (int i = 0; i < out.size(); i++) {
+            var entry = out.get(i);
+            boolean block = entry != null && locked.contains(Integer.valueOf(entry.id()))
+                    && isPositiveOrNonFiniteHealthValue(entry.value());
+            if (block && filtered == null) {
+                filtered = new java.util.ArrayList<>(out.subList(0, i));
+            } else if (!block && filtered != null) {
+                filtered.add(entry);
+            }
+        }
+        return filtered != null ? filtered : out;
     }
 
     public static void pulseHolderServerTick(net.minecraft.server.MinecraftServer server) {

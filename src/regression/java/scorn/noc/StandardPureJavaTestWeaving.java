@@ -82,6 +82,78 @@ final class StandardPureJavaTestWeaving {
                 "startTracking", "(Lnet/minecraft/world/level/entity/EntityAccess;)V", worldEntryHook);
         assertWoven("net/minecraft/world/level/entity/PersistentEntitySectionManager",
                 "startTicking", "(Lnet/minecraft/world/level/entity/EntityAccess;)V", worldEntryHook);
+
+        String nbtLoadHook = "scorn/noc/CombatHooks.guardEntityNbtLoad(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/nbt/CompoundTag;)Z";
+        String nbtLoadDesc = "(Lnet/minecraft/nbt/CompoundTag;)V";
+        assertWoven("net/minecraft/world/entity/Entity", "load", nbtLoadDesc, nbtLoadHook);
+        assertWoven("net/minecraft/world/entity/Entity", "setUUID", "(Ljava/util/UUID;)V",
+                "scorn/noc/CombatHooks.guardEntityUuidWrite(Lnet/minecraft/world/entity/Entity;Ljava/util/UUID;)Z");
+        assertWoven("net/minecraft/world/entity/LivingEntity", "readAdditionalSaveData", nbtLoadDesc, nbtLoadHook);
+        assertWoven("net/minecraft/world/entity/player/Player", "readAdditionalSaveData", nbtLoadDesc, nbtLoadHook);
+        assertWoven("net/minecraft/server/level/ServerPlayer", "readAdditionalSaveData", nbtLoadDesc, nbtLoadHook);
+        assertWoven("net/minecraft/server/level/ServerPlayer", "loadGameTypes", nbtLoadDesc, nbtLoadHook);
+        assertWoven("net/minecraft/world/entity/player/Inventory", "load", "(Lnet/minecraft/nbt/ListTag;)V",
+                "scorn/noc/HolderGuard.guardInventoryLoad(Lnet/minecraft/world/entity/player/Inventory;)Z");
+        String attrInst = "Lnet/minecraft/world/entity/ai/attributes/AttributeInstance;";
+        String attrLoadHook = "scorn/noc/CombatHooks.guardHolderAttributeLoad(" + attrInst + ")Z";
+        assertWoven("net/minecraft/world/entity/ai/attributes/AttributeInstance", "load", nbtLoadDesc, attrLoadHook);
+        assertWoven("net/minecraft/world/entity/ai/attributes/AttributeInstance", "replaceFrom", "(" + attrInst + ")V",
+                attrLoadHook);
+        assertWoven("net/minecraft/world/entity/ai/attributes/AttributeInstance", "addModifier",
+                "(Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;)V",
+                "scorn/noc/CombatHooks.guardHolderAttributeModifier(" + attrInst
+                        + "Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;)Z");
+        assertWoven("net/minecraft/network/syncher/SynchedEntityData", "assignValue",
+                "(Lnet/minecraft/network/syncher/SynchedEntityData$DataItem;Lnet/minecraft/network/syncher/SynchedEntityData$DataValue;)V",
+                "scorn/noc/CombatHooks.guardSynchedAssignValue(Lnet/minecraft/network/syncher/SynchedEntityData;"
+                        + "Lnet/minecraft/network/syncher/SynchedEntityData$DataItem;"
+                        + "Lnet/minecraft/network/syncher/SynchedEntityData$DataValue;)Z");
+
+        // Verify custom non-vanilla LivingEntity subclass gets load + readAdditionalSaveData woven
+        ClassWriter bossCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        bossCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/hostile/CustomNbtBoss", null,
+                "net/minecraft/world/entity/LivingEntity", null);
+        for (String mName : new String[]{"load", "readAdditionalSaveData"}) {
+            MethodVisitor mv = bossCw.visitMethod(Opcodes.ACC_PUBLIC, mName, nbtLoadDesc, null, null);
+            mv.visitCode();
+            mv.visitInsn(Opcodes.RETURN);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+        }
+        bossCw.visitEnd();
+        byte[] wovenBoss = transformViaNoc("com/example/hostile/CustomNbtBoss", bossCw.toByteArray());
+        check(collectCalls(wovenBoss, "load", nbtLoadDesc).contains(nbtLoadHook),
+                "CustomNbtBoss.load missing guardEntityNbtLoad");
+        check(collectCalls(wovenBoss, "readAdditionalSaveData", nbtLoadDesc).contains(nbtLoadHook),
+                "CustomNbtBoss.readAdditionalSaveData missing guardEntityNbtLoad");
+
+        // Verify filterSynchedAssignValues + guardSynchedAssignValue strip/block locked health ids
+        var fakeData = new net.minecraft.network.syncher.SynchedEntityData(null);
+        var lockedVal = new net.minecraft.network.syncher.SynchedEntityData.DataValue<>(13, null, Float.valueOf(20.0F));
+        var otherVal = new net.minecraft.network.syncher.SynchedEntityData.DataValue<>(14, null, Float.valueOf(5.0F));
+        var hasLockedField = CombatHooks.class.getDeclaredField("hasLockedHealthState");
+        hasLockedField.setAccessible(true);
+        boolean prevHasLocked = hasLockedField.getBoolean(null);
+        var mapField = CombatHooks.class.getDeclaredField("LOCKED_HEALTH_ACCESSOR_IDS");
+        mapField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        var lockedMap = (java.util.Map<net.minecraft.network.syncher.SynchedEntityData, Set<Integer>>) mapField.get(null);
+        try {
+            CombatHooks.recordZeroedHealthAccessor(fakeData, 13);
+            List<net.minecraft.network.syncher.SynchedEntityData.DataValue<?>> filtered =
+                    CombatHooks.filterSynchedAssignValues(fakeData, List.of(lockedVal, otherVal));
+            check(filtered.size() == 1 && filtered.get(0) == otherVal,
+                    "filterSynchedAssignValues should drop locked positive float and keep unlocked entry");
+            check(CombatHooks.guardSynchedAssignValue(fakeData, null, lockedVal),
+                    "guardSynchedAssignValue should block locked health id");
+            check(!CombatHooks.guardSynchedAssignValue(fakeData, null, otherVal),
+                    "guardSynchedAssignValue should allow unlocked accessor id");
+        } finally {
+            synchronized (lockedMap) {
+                lockedMap.remove(fakeData);
+            }
+            hasLockedField.setBoolean(null, prevHasLocked);
+        }
     }
 
 

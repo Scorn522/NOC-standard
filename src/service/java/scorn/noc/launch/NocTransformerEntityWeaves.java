@@ -215,6 +215,19 @@ final class NocTransformerEntityWeaves implements Opcodes {
                     new InsnNode(POP));
             restore.instructions.insert(code);
         }
+        String compoundTag = "Lnet/minecraft/nbt/CompoundTag;";
+        MethodNode nbtLoad = NocTransformerSupport.optionalMethod(node, "load", "m_20258_",
+                "(" + compoundTag + ")V");
+        if (nbtLoad != null) {
+            NocTransformerSupport.guard(nbtLoad, "entity.nbt_load.woven", "guardEntityNbtLoad",
+                    "(" + ENTITY + compoundTag + ")Z", RETURN, new VarInsnNode(ALOAD, 0), new VarInsnNode(ALOAD, 1));
+        }
+        MethodNode setUuid = NocTransformerSupport.optionalMethod(node, "setUUID", "m_20084_",
+                "(Ljava/util/UUID;)V");
+        if (setUuid != null) {
+            NocTransformerSupport.guard(setUuid, "entity.uuid_write.woven", "guardEntityUuidWrite",
+                    "(" + ENTITY + "Ljava/util/UUID;)Z", RETURN, new VarInsnNode(ALOAD, 0), new VarInsnNode(ALOAD, 1));
+        }
     }
 
     static void livingEntity(ClassNode node) {
@@ -318,6 +331,13 @@ final class NocTransformerEntityWeaves implements Opcodes {
                 NocTransformerSupport.method(node, "tick", "m_8119_", "()V"), RETURN);
         NocTransformerSupport.guardRetiredBoolean(
                 NocTransformerSupport.method(node, "isAlive", "m_6084_", "()Z"), false);
+        String compoundTag = "Lnet/minecraft/nbt/CompoundTag;";
+        MethodNode readSaveData = NocTransformerSupport.optionalMethod(
+                node, "readAdditionalSaveData", "m_7378_", "(" + compoundTag + ")V");
+        if (readSaveData != null) {
+            NocTransformerSupport.guard(readSaveData, "entity.nbt_read.woven", "guardEntityNbtLoad",
+                    "(" + ENTITY + compoundTag + ")Z", RETURN, new VarInsnNode(ALOAD, 0), new VarInsnNode(ALOAD, 1));
+        }
     }
 
     static boolean holderLife(ClassNode node) {
@@ -470,6 +490,19 @@ final class NocTransformerEntityWeaves implements Opcodes {
         }
         changed |= holderLife(node);
         changed |= isolation(node);
+        String compoundTag = "Lnet/minecraft/nbt/CompoundTag;";
+        MethodNode subLoad = NocTransformerSupport.optionalMethod(node, "load", "m_20258_",
+                "(" + compoundTag + ")V");
+        if (subLoad != null) {
+            changed |= NocTransformerSupport.guard(subLoad, "entity.nbt_load.woven", "guardEntityNbtLoad",
+                    "(" + ENTITY + compoundTag + ")Z", RETURN, new VarInsnNode(ALOAD, 0), new VarInsnNode(ALOAD, 1));
+        }
+        MethodNode subReadSaveData = NocTransformerSupport.optionalMethod(
+                node, "readAdditionalSaveData", "m_7378_", "(" + compoundTag + ")V");
+        if (subReadSaveData != null) {
+            changed |= NocTransformerSupport.guard(subReadSaveData, "entity.nbt_read.woven", "guardEntityNbtLoad",
+                    "(" + ENTITY + compoundTag + ")Z", RETURN, new VarInsnNode(ALOAD, 0), new VarInsnNode(ALOAD, 1));
+        }
         return changed;
     }
 
@@ -779,6 +812,12 @@ final class NocTransformerEntityWeaves implements Opcodes {
         MethodNode pickSlot = NocTransformerSupport.optionalMethod(node, "pickSlot", "m_36038_", "(I)V");
         NocTransformerSupport.appendCallBeforeReturns(
                 pickSlot, HOOKS, "onClientInventorySlotActivity", "(" + inventory + ")V");
+        MethodNode invLoad = NocTransformerSupport.optionalMethod(
+                node, "load", "m_36035_", "(Lnet/minecraft/nbt/ListTag;)V");
+        if (invLoad != null) {
+            NocTransformerSupport.guardOn(invLoad, HOLDER, "holder.inv_load.woven", "guardInventoryLoad",
+                    "(" + inventory + ")Z", RETURN, new VarInsnNode(ALOAD, 0));
+        }
     }
 
     static void connection(ClassNode node) {
@@ -845,6 +884,25 @@ final class NocTransformerEntityWeaves implements Opcodes {
                     "(" + attrInst + "Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;)Z", RETURN,
                     new VarInsnNode(ALOAD, 0), new VarInsnNode(ALOAD, 1));
         }
+        MethodNode addModifier = NocTransformerSupport.optionalMethod(node, "addModifier", "m_22133_",
+                "(Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;)V");
+        if (addModifier != null) {
+            NocTransformerSupport.guard(addModifier, "holder.attr_mod.woven", "guardHolderAttributeModifier",
+                    "(" + attrInst + "Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;)Z", RETURN,
+                    new VarInsnNode(ALOAD, 0), new VarInsnNode(ALOAD, 1));
+        }
+        MethodNode attrLoad = NocTransformerSupport.optionalMethod(node, "load", "m_22113_",
+                "(Lnet/minecraft/nbt/CompoundTag;)V");
+        if (attrLoad != null) {
+            NocTransformerSupport.guard(attrLoad, "holder.attr_load.woven", "guardHolderAttributeLoad",
+                    "(" + attrInst + ")Z", RETURN, new VarInsnNode(ALOAD, 0));
+        }
+        MethodNode attrReplaceFrom = NocTransformerSupport.optionalMethod(node, "replaceFrom", "m_22102_",
+                "(" + attrInst + ")V");
+        if (attrReplaceFrom != null) {
+            NocTransformerSupport.guard(attrReplaceFrom, "holder.attr_replace.woven", "guardHolderAttributeLoad",
+                    "(" + attrInst + ")Z", RETURN, new VarInsnNode(ALOAD, 0));
+        }
         for (MethodNode getter : new MethodNode[]{
                 NocTransformerSupport.optionalMethod(node, "getValue", "m_22135_", "()D"),
                 NocTransformerSupport.optionalMethod(node, "getBaseValue", "m_22115_", "()D")}) {
@@ -886,6 +944,13 @@ final class NocTransformerEntityWeaves implements Opcodes {
                     new VarInsnNode(ASTORE, 1));
             assignValues.instructions.insert(head);
         }
+        MethodNode assignValue = NocTransformerSupport.optionalMethod(node, "assignValue", "m_135375_",
+                "(Lnet/minecraft/network/syncher/SynchedEntityData$DataItem;Lnet/minecraft/network/syncher/SynchedEntityData$DataValue;)V");
+        if (assignValue != null) {
+            NocTransformerSupport.guard(assignValue, "holder.synched_assign_val.woven", "guardSynchedAssignValue",
+                    "(" + data + "Lnet/minecraft/network/syncher/SynchedEntityData$DataItem;Lnet/minecraft/network/syncher/SynchedEntityData$DataValue;)Z",
+                    RETURN, new VarInsnNode(ALOAD, 0), new VarInsnNode(ALOAD, 1), new VarInsnNode(ALOAD, 2));
+        }
         MethodNode getMethod = NocTransformerSupport.optionalMethod(node, "get", "m_135370_",
                 "(" + accessor + ")Ljava/lang/Object;");
         if (getMethod != null && !NocTransformerSupport.startsWithMarker(getMethod, "holder.synched_get.woven")) {
@@ -926,6 +991,13 @@ final class NocTransformerEntityWeaves implements Opcodes {
             NocTransformerSupport.guard(setGameMode, "holder.gamemode.woven", "guardGameMode",
                     "(" + ENTITY + "Lnet/minecraft/world/level/GameType;)Z", IRETURN,
                     new VarInsnNode(ALOAD, 0), new VarInsnNode(ALOAD, 1));
+        }
+        String compoundTag = "Lnet/minecraft/nbt/CompoundTag;";
+        MethodNode loadGameTypes = NocTransformerSupport.optionalMethod(node, "loadGameTypes", "m_143427_",
+                "(" + compoundTag + ")V");
+        if (loadGameTypes != null) {
+            NocTransformerSupport.guard(loadGameTypes, "holder.load_gametypes.woven", "guardEntityNbtLoad",
+                    "(" + ENTITY + compoundTag + ")Z", RETURN, new VarInsnNode(ALOAD, 0), new VarInsnNode(ALOAD, 1));
         }
     }
 
