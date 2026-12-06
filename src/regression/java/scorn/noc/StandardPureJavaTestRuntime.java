@@ -1338,4 +1338,311 @@ final class StandardPureJavaTestRuntime {
         cw.visitEnd();
         return cw.toByteArray();
     }
+
+    static void testRound25HiddenClassDataTimersAndTransformerPurge() throws Throwable {
+        // 1. Class.classData hidden-class state purge
+        ClassWriter carrierCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        carrierCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/round25/LookupCarrier",
+                null, "java/lang/Object", null);
+        MethodVisitor defMv = carrierCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "defineHidden", "([BLjava/lang/Object;)Ljava/lang/Class;", null, null);
+        defMv.visitCode();
+        defMv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/invoke/MethodHandles", "lookup",
+                "()Ljava/lang/invoke/MethodHandles$Lookup;", false);
+        defMv.visitVarInsn(Opcodes.ALOAD, 0);
+        defMv.visitVarInsn(Opcodes.ALOAD, 1);
+        defMv.visitInsn(Opcodes.ICONST_1);
+        defMv.visitInsn(Opcodes.ICONST_0);
+        defMv.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/invoke/MethodHandles$Lookup$ClassOption");
+        defMv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/invoke/MethodHandles$Lookup",
+                "defineHiddenClassWithClassData",
+                "([BLjava/lang/Object;Z[Ljava/lang/invoke/MethodHandles$Lookup$ClassOption;)Ljava/lang/invoke/MethodHandles$Lookup;",
+                false);
+        defMv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/invoke/MethodHandles$Lookup",
+                "lookupClass", "()Ljava/lang/Class;", false);
+        defMv.visitInsn(Opcodes.ARETURN);
+        defMv.visitMaxs(0, 0);
+        defMv.visitEnd();
+        carrierCw.visitEnd();
+        Class<?> carrierCls = defineBytes("com.example.round25.LookupCarrier", carrierCw.toByteArray());
+
+        ClassWriter hiddenCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        hiddenCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/round25/EvilHidden",
+                null, "java/lang/Object", null);
+        MethodVisitor getDataMv = hiddenCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "getData", "()Ljava/lang/Object;", null, null);
+        getDataMv.visitCode();
+        getDataMv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/invoke/MethodHandles", "lookup",
+                "()Ljava/lang/invoke/MethodHandles$Lookup;", false);
+        getDataMv.visitLdcInsn("_");
+        getDataMv.visitLdcInsn(org.objectweb.asm.Type.getType("Ljava/lang/Object;"));
+        getDataMv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/invoke/MethodHandles", "classData",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;", false);
+        getDataMv.visitInsn(Opcodes.ARETURN);
+        getDataMv.visitMaxs(0, 0);
+        getDataMv.visitEnd();
+        hiddenCw.visitEnd();
+
+        ClassWriter stateHolderCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        stateHolderCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/round25/HiddenStateHolder",
+                null, "java/lang/Object", null);
+        stateHolderCw.visitField(Opcodes.ACC_PUBLIC, "active", "Z", null, null).visitEnd();
+        stateHolderCw.visitField(Opcodes.ACC_PUBLIC, "payload", "Ljava/lang/Object;", null, null).visitEnd();
+        MethodVisitor shCtor = stateHolderCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        shCtor.visitCode();
+        shCtor.visitVarInsn(Opcodes.ALOAD, 0);
+        shCtor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        shCtor.visitVarInsn(Opcodes.ALOAD, 0);
+        shCtor.visitInsn(Opcodes.ICONST_1);
+        shCtor.visitFieldInsn(Opcodes.PUTFIELD, "com/example/round25/HiddenStateHolder", "active", "Z");
+        shCtor.visitVarInsn(Opcodes.ALOAD, 0);
+        shCtor.visitLdcInsn("hostile-secret");
+        shCtor.visitFieldInsn(Opcodes.PUTFIELD, "com/example/round25/HiddenStateHolder", "payload", "Ljava/lang/Object;");
+        shCtor.visitInsn(Opcodes.RETURN);
+        shCtor.visitMaxs(0, 0);
+        shCtor.visitEnd();
+        stateHolderCw.visitEnd();
+        Class<?> holderCls = defineBytes("com.example.round25.HiddenStateHolder", stateHolderCw.toByteArray());
+        Object holder = holderCls.getConstructor().newInstance();
+
+        Class<?> hiddenRunnableCls = defineBytes("com.example.round25.EvilHiddenRunnable",
+                buildRound25CountingTaskBytes("com/example/round25/EvilHiddenRunnable", "java/lang/Object",
+                        new String[]{"java/lang/Runnable"}));
+        Runnable hiddenRunnable = (Runnable) hiddenRunnableCls.getConstructor().newInstance();
+
+        var hiddenRef = new java.util.concurrent.atomic.AtomicReference<>("live");
+        var hiddenBool = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var hiddenList = new java.util.ArrayList<>(List.of("entry"));
+        var hiddenMap = new java.util.HashMap<>(java.util.Map.of("k", "v"));
+        Object[] classDataPayload = new Object[]{hiddenRef, hiddenBool, hiddenList, hiddenMap, holder, hiddenRunnable};
+
+        Class<?> hiddenCls = (Class<?>) carrierCls.getMethod("defineHidden", byte[].class, Object.class)
+                .invoke(null, hiddenCw.toByteArray(), classDataPayload);
+        check(hiddenCls.isHidden() && hiddenCls.getName().startsWith("com.example.round25."),
+                "hidden class must live in com.example.round25: " + hiddenCls.getName());
+        Method getDataMethod = hiddenCls.getMethod("getData");
+        getDataMethod.setAccessible(true);
+        check(getDataMethod.invoke(null) != null, "hidden classData must be readable before purge");
+
+        check(StealthDisarmEngine.purgeHiddenClassData(hiddenCls, "com.example.round25"),
+                "purgeHiddenClassData must purge hidden class data");
+        check(CombatHooks.observed("stealth.class_data_purged"),
+                "purgeHiddenClassData must mark stealth.class_data_purged");
+        check(getDataMethod.invoke(null) == null, "hidden Class.classData must be nulled after purge");
+        check(hiddenRef.get() == null && !hiddenBool.get() && hiddenList.isEmpty() && hiddenMap.isEmpty(),
+                "hidden classData containers and atomics must be cleared");
+        check(!holderCls.getField("active").getBoolean(holder) && holderCls.getField("payload").get(holder) == null,
+                "hidden classData object fields must be scrubbed");
+        if (MetaspaceSurgery.isReady()) {
+            hiddenRunnable.run();
+            check(hiddenRunnableCls.getField("hits").getInt(null) == 0,
+                    "Runnable inside hidden classData must be Metaspace-stubbed");
+        }
+
+        // 2. java.util.Timer + CompletableFuture$Delayer purge
+        Class<?> timerTaskCls = defineBytes("com.example.round25.EvilTimerTask",
+                buildRound25CountingTaskBytes("com/example/round25/EvilTimerTask", "java/util/TimerTask", null));
+        java.util.TimerTask evilTimerTask = (java.util.TimerTask) timerTaskCls.getConstructor().newInstance();
+
+        Class<?> delayerTaskCls = defineBytes("com.example.round25.EvilDelayerTask",
+                buildRound25CountingTaskBytes("com/example/round25/EvilDelayerTask", "java/lang/Object",
+                        new String[]{"java/lang/Runnable"}));
+        Runnable evilDelayerTask = (Runnable) delayerTaskCls.getConstructor().newInstance();
+
+        java.util.Timer timer = new java.util.Timer("round25-test-timer", true);
+        try {
+            timer.schedule(evilTimerTask, 5_000L);
+            java.util.concurrent.CompletableFuture.delayedExecutor(5, java.util.concurrent.TimeUnit.SECONDS)
+                    .execute(evilDelayerTask);
+            int purgedTimers = StealthContainerSweep.purgeDisarmedTimersAndDelayers("com.example.round25");
+            check(purgedTimers >= 2,
+                    "purgeDisarmedTimersAndDelayers must purge both TimerTask and Delayer task, got=" + purgedTimers);
+            check(CombatHooks.observed("stealth.timer_task_purged")
+                    && CombatHooks.observed("stealth.delayer_task_purged"),
+                    "Timer and Delayer purges must mark CombatHooks");
+            check(!evilTimerTask.cancel(), "already-purged TimerTask must report cancel() == false");
+            if (MetaspaceSurgery.isReady()) {
+                evilTimerTask.run();
+                evilDelayerTask.run();
+                check(timerTaskCls.getField("hits").getInt(null) == 0
+                        && delayerTaskCls.getField("hits").getInt(null) == 0,
+                        "purged TimerTask and DelayerTask run() must be Metaspace-stubbed");
+            }
+        } finally {
+            timer.cancel();
+        }
+
+        // 3. Hostile ClassFileTransformer chain audit & removal
+        Class<?> evilTransCls = defineBytes("com/example/round25/EvilTransformer".replace('/', '.'),
+                buildRound25TransformerBytes("com/example/round25/EvilTransformer"));
+        Class<?> evilRetransCls = defineBytes("com/example/round25/EvilRetransformTransformer".replace('/', '.'),
+                buildRound25TransformerBytes("com/example/round25/EvilRetransformTransformer"));
+        var evilTrans = (java.lang.instrument.ClassFileTransformer) evilTransCls.getConstructor().newInstance();
+        var evilRetrans = (java.lang.instrument.ClassFileTransformer) evilRetransCls.getConstructor().newInstance();
+        java.lang.instrument.ClassFileTransformer trustedTrans = new java.lang.instrument.ClassFileTransformer() {};
+
+        check(evilTrans.transform(null, null, "x", null, null, new byte[0]) != null,
+                "EvilTransformer.transform must initially return non-null payload");
+
+        var mockInst = new Round25MockInstrumentation(
+                new Round25MockTransformerManager(new Object[]{
+                        new Round25MockTransformerInfo(trustedTrans),
+                        new Round25MockTransformerInfo(evilTrans)
+                }),
+                new Round25MockTransformerManager(new Object[]{
+                        new Round25MockTransformerInfo(evilRetrans)
+                }));
+        Class<?> pluginCls = Class.forName("scorn.noc.launch.NocStandardPlugin");
+        Method handleOp = pluginCls.getDeclaredMethod(
+                "handleStandardRuntimeOp", java.lang.instrument.Instrumentation.class, Object[].class);
+        handleOp.setAccessible(true);
+
+        String rtKey = "scorn.noc.standard.rtBridge";
+        Object prevRt = System.getProperties().remove(rtKey);
+        var rtOpsField = NativeBridge.class.getDeclaredField("standardRuntimeOps");
+        rtOpsField.setAccessible(true);
+        Object prevCachedOps = rtOpsField.get(null);
+        rtOpsField.set(null, null);
+        try {
+            java.util.function.Function<Object[], Integer> bridge = bridgeArgs -> {
+                try {
+                    return (Integer) handleOp.invoke(null, mockInst, bridgeArgs);
+                } catch (Throwable t) {
+                    throw new RuntimeException(t);
+                }
+            };
+            System.getProperties().put(rtKey, bridge);
+            int removedCount = StealthDisarmEngine.purgeDisarmedHostileTransformers("com.example.round25");
+            if (NativeBridge.isStandardEdition()) {
+                check(removedCount == 2,
+                        "purgeDisarmedHostileTransformers must remove both hostile transformers, got=" + removedCount);
+                check(mockInst.removed.contains(evilTrans) && mockInst.removed.contains(evilRetrans),
+                        "Instrumentation.removeTransformer must receive both hostile transformers");
+                check(!mockInst.removed.contains(trustedTrans),
+                        "trusted scorn.noc ClassFileTransformer must never be removed");
+                check(CombatHooks.observed("stealth.hostile_transformer_purged"),
+                        "purgeDisarmedHostileTransformers must mark stealth.hostile_transformer_purged");
+                if (MetaspaceSurgery.isReady()) {
+                    check(evilTrans.transform(null, null, "x", null, null, new byte[0]) == null
+                            && evilRetrans.transform(null, null, "x", null, null, new byte[0]) == null,
+                            "removed hostile ClassFileTransformer.transform must be Metaspace-stubbed");
+                }
+            }
+        } finally {
+            rtOpsField.set(null, prevCachedOps);
+            if (prevRt != null) {
+                System.getProperties().put(rtKey, prevRt);
+            } else {
+                System.getProperties().remove(rtKey);
+            }
+        }
+    }
+
+    private static byte[] buildRound25CountingTaskBytes(
+            String internalName, String superName, String[] interfaces) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, superName, interfaces);
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "hits", "I", null, 0).visitEnd();
+        MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        ctor.visitCode();
+        ctor.visitVarInsn(Opcodes.ALOAD, 0);
+        ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, superName, "<init>", "()V", false);
+        ctor.visitInsn(Opcodes.RETURN);
+        ctor.visitMaxs(0, 0);
+        ctor.visitEnd();
+
+        MethodVisitor runMv = cw.visitMethod(Opcodes.ACC_PUBLIC, "run", "()V", null, null);
+        runMv.visitCode();
+        runMv.visitFieldInsn(Opcodes.GETSTATIC, internalName, "hits", "I");
+        runMv.visitInsn(Opcodes.ICONST_1);
+        runMv.visitInsn(Opcodes.IADD);
+        runMv.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "hits", "I");
+        runMv.visitInsn(Opcodes.RETURN);
+        runMv.visitMaxs(0, 0);
+        runMv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildRound25TransformerBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object",
+                new String[]{"java/lang/instrument/ClassFileTransformer"});
+        MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        ctor.visitCode();
+        ctor.visitVarInsn(Opcodes.ALOAD, 0);
+        ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        ctor.visitInsn(Opcodes.RETURN);
+        ctor.visitMaxs(0, 0);
+        ctor.visitEnd();
+
+        String desc = "(Ljava/lang/Module;Ljava/lang/ClassLoader;Ljava/lang/String;"
+                + "Ljava/lang/Class;Ljava/security/ProtectionDomain;[B)[B";
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "transform", desc, null, null);
+        mv.visitCode();
+        mv.visitInsn(Opcodes.ICONST_1);
+        mv.visitIntInsn(Opcodes.NEWARRAY, Opcodes.T_BYTE);
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static final class Round25MockTransformerInfo {
+        @SuppressWarnings("unused")
+        final java.lang.instrument.ClassFileTransformer mTransformer;
+
+        Round25MockTransformerInfo(java.lang.instrument.ClassFileTransformer t) {
+            this.mTransformer = t;
+        }
+    }
+
+    private static final class Round25MockTransformerManager {
+        @SuppressWarnings("unused")
+        Object[] mTransformerList;
+
+        Round25MockTransformerManager(Object[] list) {
+            this.mTransformerList = list;
+        }
+    }
+
+    private static final class Round25MockInstrumentation implements java.lang.instrument.Instrumentation {
+        @SuppressWarnings("unused")
+        final Round25MockTransformerManager mTransformerManager;
+        @SuppressWarnings("unused")
+        final Round25MockTransformerManager mRetransfomableTransformerManager;
+        final Set<java.lang.instrument.ClassFileTransformer> removed =
+                java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+
+        Round25MockInstrumentation(
+                Round25MockTransformerManager normalMgr, Round25MockTransformerManager retransMgr) {
+            this.mTransformerManager = normalMgr;
+            this.mRetransfomableTransformerManager = retransMgr;
+        }
+
+        @Override public void addTransformer(java.lang.instrument.ClassFileTransformer transformer, boolean canRetransform) {}
+        @Override public void addTransformer(java.lang.instrument.ClassFileTransformer transformer) {}
+        @Override public boolean removeTransformer(java.lang.instrument.ClassFileTransformer transformer) {
+            return transformer != null && removed.add(transformer);
+        }
+        @Override public boolean isRetransformClassesSupported() { return false; }
+        @Override public void retransformClasses(Class<?>... classes) {}
+        @Override public boolean isRedefineClassesSupported() { return false; }
+        @Override public void redefineClasses(java.lang.instrument.ClassDefinition... definitions) {}
+        @Override public boolean isModifiableClass(Class<?> theClass) { return false; }
+        @Override public Class<?>[] getAllLoadedClasses() { return new Class<?>[0]; }
+        @Override public Class<?>[] getInitiatedClasses(ClassLoader loader) { return new Class<?>[0]; }
+        @Override public long getObjectSize(Object objectToSize) { return 0L; }
+        @Override public void appendToBootstrapClassLoaderSearch(java.util.jar.JarFile jarfile) {}
+        @Override public void appendToSystemClassLoaderSearch(java.util.jar.JarFile jarfile) {}
+        @Override public boolean isNativeMethodPrefixSupported() { return false; }
+        @Override public void setNativeMethodPrefix(java.lang.instrument.ClassFileTransformer transformer, String prefix) {}
+        @Override public void redefineModule(Module module, Set<Module> extraReads,
+                java.util.Map<String, Set<Module>> extraExports,
+                java.util.Map<String, Set<Module>> extraOpens,
+                Set<Class<?>> extraUses,
+                java.util.Map<Class<?>, List<Class<?>>> extraProvides) {}
+        @Override public boolean isModifiableModule(Module module) { return false; }
+    }
 }

@@ -436,6 +436,15 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
         if (op == 5) {
             return runRetransformCanary(inst) ? 1 : 0;
         }
+        if (op == 8) {
+            String pkgPrefix = args.length > 1 && args[1] instanceof String s ? s : null;
+            List<Class<?>> removed = new ArrayList<>();
+            int purged = purgeHostileTransformers(inst, pkgPrefix, removed);
+            if (args.length > 2) {
+                args[2] = removed.toArray(Class<?>[]::new);
+            }
+            return purged;
+        }
         if (op == 7) {
             if (!inst.isRetransformClassesSupported()) {
                 return 0;
@@ -784,6 +793,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
         if (jvmtiRecoveryActive) {
             runSnapHeal();
         }
+        purgeHostileTransformers(inst, null, null);
         runWithRetransformTask(inst, oneShot, () -> {
             for (Class<?> target : targets) {
                 try {
@@ -976,5 +986,132 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
         return NocTransformer.transformNode(classNode, internalName, false, null)
                 ? ComputeFlags.COMPUTE_MAXS
                 : ComputeFlags.NO_REWRITE;
+    }
+
+    private static Unsafe resolveUnsafe() {
+        Unsafe unsafe = cachedUnsafe;
+        if (unsafe != null) {
+            return unsafe;
+        }
+        try {
+            Field f = Unsafe.class.getDeclaredField("theUnsafe");
+            f.setAccessible(true);
+            unsafe = (Unsafe) f.get(null);
+            cachedUnsafe = unsafe;
+            return unsafe;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Object readDeclaredField(Unsafe unsafe, Object target, String fieldName) {
+        if (unsafe == null || target == null) {
+            return null;
+        }
+        for (Class<?> cur = target.getClass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            try {
+                Field f = cur.getDeclaredField(fieldName);
+                long off = unsafe.objectFieldOffset(f);
+                return off > 0L ? unsafe.getObject(target, off) : null;
+            } catch (NoSuchFieldException ignored) {
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isTrustedTransformerClassName(String clsName) {
+        if (clsName == null || clsName.isEmpty()) {
+            return true;
+        }
+        return clsName.startsWith("scorn.noc.")
+                || clsName.startsWith("java.")
+                || clsName.startsWith("jdk.")
+                || clsName.startsWith("sun.")
+                || clsName.startsWith("com.sun.")
+                || clsName.startsWith("cpw.mods.")
+                || clsName.startsWith("net.minecraftforge.")
+                || clsName.startsWith("org.spongepowered.")
+                || clsName.startsWith("net.minecraft.")
+                || clsName.startsWith("com.mojang.")
+                || clsName.startsWith("org.objectweb.")
+                || clsName.startsWith("org.apache.")
+                || clsName.startsWith("com.google.")
+                || clsName.startsWith("io.netty.")
+                || clsName.startsWith("org.lwjgl.")
+                || clsName.startsWith("org.slf4j.")
+                || clsName.startsWith("com.electronwill.")
+                || clsName.startsWith("oshi.");
+    }
+
+    private static int purgeTransformersFromManager(
+            Instrumentation inst, Unsafe unsafe, Object mgr, String pkgPrefix, List<Class<?>> removedOut) {
+        if (inst == null || unsafe == null || mgr == null) {
+            return 0;
+        }
+        Object rawList = readDeclaredField(unsafe, mgr, "mTransformerList");
+        if (!(rawList instanceof Object[] infos) || infos.length == 0) {
+            return 0;
+        }
+        String normalizedPrefix = (pkgPrefix == null || pkgPrefix.isEmpty())
+                ? null
+                : (pkgPrefix.endsWith(".") ? pkgPrefix : pkgPrefix + ".");
+        List<ClassFileTransformer> toRemove = new ArrayList<>();
+        for (Object info : infos) {
+            if (info == null) {
+                continue;
+            }
+            Object rawTransformer = readDeclaredField(unsafe, info, "mTransformer");
+            if (!(rawTransformer instanceof ClassFileTransformer transformer)
+                    || transformer == canaryTransformer) {
+                continue;
+            }
+            String clsName = transformer.getClass().getName();
+            if (isTrustedTransformerClassName(clsName)) {
+                continue;
+            }
+            if (normalizedPrefix != null
+                    && !clsName.startsWith(normalizedPrefix)
+                    && !clsName.equals(pkgPrefix)) {
+                continue;
+            }
+            toRemove.add(transformer);
+        }
+        int removed = 0;
+        for (ClassFileTransformer transformer : toRemove) {
+            try {
+                if (inst.removeTransformer(transformer)) {
+                    removed++;
+                    if (removedOut != null) {
+                        removedOut.add(transformer.getClass());
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return removed;
+    }
+
+    private static int purgeHostileTransformers(
+            Instrumentation inst, String pkgPrefix, List<Class<?>> removedOut) {
+        if (inst == null) {
+            return 0;
+        }
+        Unsafe unsafe = resolveUnsafe();
+        if (unsafe == null) {
+            return 0;
+        }
+        int total = 0;
+        total += purgeTransformersFromManager(
+                inst, unsafe, readDeclaredField(unsafe, inst, "mTransformerManager"), pkgPrefix, removedOut);
+        total += purgeTransformersFromManager(
+                inst, unsafe, readDeclaredField(unsafe, inst, "mRetransfomableTransformerManager"),
+                pkgPrefix, removedOut);
+        if (total > 0) {
+            LOGGER.info("Purged {} hostile ClassFileTransformer(s) (prefix={})",
+                    total, pkgPrefix == null ? "*" : pkgPrefix);
+        }
+        return total;
     }
 }

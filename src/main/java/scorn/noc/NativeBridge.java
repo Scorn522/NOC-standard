@@ -365,4 +365,15 @@ final class NativeBridge {
     static int sweepStandardRogueWindows(long glfwWindow) {
         return isStandardEdition() ? StandardNativeShield.sweepRogueProcessWindows(glfwWindow, true) : 0;
     }
+
+    static Class<?>[] purgeStandardHostileTransformers(String pkgPrefix) {
+        var ops = claimStandardRuntimeOps();
+        if (ops == null) return new Class<?>[0];
+        Object[] args = new Object[]{8, pkgPrefix, null};
+        Integer res = ops.apply(args);
+        if (res != null && res.intValue() > 0 && args[2] instanceof Class<?>[] removed) {
+            return removed;
+        }
+        return new Class<?>[0];
+    }
 }

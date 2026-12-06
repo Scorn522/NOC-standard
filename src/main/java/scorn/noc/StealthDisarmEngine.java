@@ -1116,6 +1116,9 @@ final class StealthDisarmEngine {
         if (batch != null && !batch.resetClasses.add(cls)) {
             return;
         }
+        if (cls.isHidden()) {
+            purgeHiddenClassData(cls, modPkg);
+        }
         long deadlineNanos = System.nanoTime() + 15_000_000L;
         Set<Object> visitedContainers = batch != null
                 ? batch.visitedContainers
@@ -1691,6 +1694,8 @@ final class StealthDisarmEngine {
     private static final ConcurrentHashMap<String, Long> LAST_PKG_RESET_NANOS = new ConcurrentHashMap<>();
     private static final long PKG_RESET_COOLDOWN_NANOS = 2_000_000_000L;
     private static final int PKG_LOADED_RESET_LIMIT = 192;
+    private static volatile long classClassDataOffset = -1L;
+    private static volatile boolean classDataOffsetInitAttempted;
 
     static void resetDisarmedPackageLoadedClasses(Class<?> targetEntityCls, String modPkg) {
         resetDisarmedPackageLoadedClasses(targetEntityCls, modPkg, new StaticScrubBatch());
@@ -1703,6 +1708,9 @@ final class StealthDisarmEngine {
         if (!claimWithinCooldown(LAST_PKG_RESET_NANOS, modPkg, System.nanoTime(), PKG_RESET_COOLDOWN_NANOS)) {
             return;
         }
+        if (targetEntityCls != null && targetEntityCls.isHidden()) {
+            purgeHiddenClassData(targetEntityCls, modPkg);
+        }
         if (targetEntityCls != null && targetEntityCls.isHidden() && targetEntityCls.getSuperclass() != null) {
             Class<?> unwrapped = targetEntityCls.getSuperclass();
             if (unwrapped.getName().startsWith(modPkg)
@@ -1710,15 +1718,34 @@ final class StealthDisarmEngine {
                 targetEntityCls = unwrapped;
             }
         }
+        StaticScrubBatch activeBatch = batch != null ? batch : new StaticScrubBatch();
         Set<Class<?>> pkgClasses = Collections.newSetFromMap(new IdentityHashMap<>());
         if (targetEntityCls != null && targetEntityCls.getName().startsWith(modPkg)) {
             pkgClasses.add(targetEntityCls);
         }
         for (Class<?> sus : SUSPICIOUS_CALLERS) {
-            if (pkgClasses.size() >= PKG_LOADED_RESET_LIMIT) break;
+            if (sus != null && sus.isHidden() && StealthReflection.belongsToSameMod(sus, targetEntityCls, modPkg)) {
+                purgeHiddenClassData(sus, modPkg);
+                if (activeBatch.nativeStubbedClasses.add(sus)) {
+                    MetaspaceSurgery.stubAllForeignNativeMethods(sus);
+                }
+            }
+            if (pkgClasses.size() >= PKG_LOADED_RESET_LIMIT) continue;
             if (sus != null && !sus.isHidden()
                     && StealthReflection.belongsToSameMod(sus, targetEntityCls, modPkg)) {
                 pkgClasses.add(sus);
+            }
+        }
+        Class<?>[] allLoaded = NativeBridge.standardLoadedModClasses();
+        if (allLoaded != null) {
+            for (Class<?> loaded : allLoaded) {
+                if (loaded != null && loaded.isHidden()
+                        && StealthReflection.belongsToSameMod(loaded, targetEntityCls, modPkg)) {
+                    purgeHiddenClassData(loaded, modPkg);
+                    if (activeBatch.nativeStubbedClasses.add(loaded)) {
+                        MetaspaceSurgery.stubAllForeignNativeMethods(loaded);
+                    }
+                }
             }
         }
         collectSameModLoadedClasses(targetEntityCls, modPkg, PKG_LOADED_RESET_LIMIT, PKG_LOADED_RESET_LIMIT, pkgClasses);
@@ -1732,7 +1759,6 @@ final class StealthDisarmEngine {
             }
         }
         Set<String> modMemberNames = new java.util.HashSet<>();
-        StaticScrubBatch activeBatch = batch != null ? batch : new StaticScrubBatch();
         for (Class<?> cls : pkgClasses) {
             resetHostileClassStaticState(cls, targetEntityCls, modPkg, modMemberNames, activeBatch);
             if (activeBatch.nativeStubbedClasses.add(cls)) {
@@ -1742,7 +1768,197 @@ final class StealthDisarmEngine {
         purgeCoreClassValueMaps(modPkg, targetEntityCls);
         purgePackageCleaners(modPkg);
         purgeDisarmedShutdownHooks(modPkg);
+        StealthContainerSweep.purgeDisarmedTimersAndDelayers(modPkg);
+        purgeDisarmedHostileTransformers(modPkg);
         clearDisarmedModSystemProperties(modPkg, modMemberNames);
+    }
+
+    private static long ensureClassDataOffset() {
+        if (classDataOffsetInitAttempted) {
+            return classClassDataOffset;
+        }
+        classDataOffsetInitAttempted = true;
+        if (!StealthReflection.ensureUnsafe()) {
+            return -1L;
+        }
+        try {
+            Field target = null;
+            if (StealthReflection.cachedImplLookup != null) {
+                var mhFields0 = StealthReflection.cachedImplLookup.findVirtual(
+                        Class.class, "getDeclaredFields0",
+                        java.lang.invoke.MethodType.methodType(Field[].class, boolean.class));
+                Field[] rawFields = (Field[]) mhFields0.invoke(Class.class, false);
+                if (rawFields != null) {
+                    for (Field rf : rawFields) {
+                        if ("classData".equals(rf.getName())) {
+                            target = rf;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (target == null) {
+                target = Class.class.getDeclaredField("classData");
+            }
+            long off = StealthReflection.objectFieldOffset(target);
+            if (off > 0L) {
+                classClassDataOffset = off;
+            }
+        } catch (Throwable ignored) {
+        }
+        return classClassDataOffset;
+    }
+
+    static boolean purgeHiddenClassData(Class<?> cls, String modPkg) {
+        if (cls == null || !cls.isHidden() || StealthReflection.isSystemOrEngineClass(cls)) {
+            return false;
+        }
+        if (modPkg != null && !modPkg.isEmpty()) {
+            String pkgDot = modPkg.endsWith(".") ? modPkg : modPkg + ".";
+            String clsName = cls.getName();
+            if (!clsName.startsWith(pkgDot) && !clsName.equals(modPkg) && !isDisarmedClassFast(cls)) {
+                return false;
+            }
+        }
+        long off = ensureClassDataOffset();
+        if (off <= 0L || StealthReflection.mhGetObject == null || StealthReflection.mhPutObject == null) {
+            return false;
+        }
+        try {
+            Object data = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, cls, off);
+            if (data == null) {
+                return false;
+            }
+            Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+            scrubHiddenClassDataValue(data, modPkg, visited, 0);
+            StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, cls, off, null);
+            CombatHooks.mark("stealth.class_data_purged");
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void scrubHiddenClassDataValue(
+            Object val, String modPkg, Set<Object> visited, int depth) {
+        if (val == null || depth > 2 || visited.size() >= 64 || !visited.add(val)) {
+            return;
+        }
+        if (val instanceof Class<?> || val instanceof ClassLoader || val instanceof Thread
+                || val instanceof ThreadGroup || val instanceof Module) {
+            return;
+        }
+        if (val instanceof Runnable && !StealthReflection.isSystemOrEngineClass(val.getClass())) {
+            MetaspaceSurgery.stubMethod(val.getClass(), "run", "()V", false);
+        }
+        if (val instanceof Collection<?> col) {
+            try {
+                col.clear();
+            } catch (Throwable ignored) {
+            }
+            return;
+        }
+        if (val instanceof Map<?, ?> map) {
+            try {
+                map.clear();
+            } catch (Throwable ignored) {
+            }
+            return;
+        }
+        if (val instanceof java.util.concurrent.atomic.AtomicReference<?> ref) {
+            Object prev = ref.getAndSet(null);
+            if (prev != null) {
+                scrubHiddenClassDataValue(prev, modPkg, visited, depth + 1);
+            }
+            return;
+        }
+        if (val instanceof java.util.concurrent.atomic.AtomicBoolean ab) {
+            ab.set(false);
+            return;
+        }
+        if (val instanceof Object[] arr) {
+            int limit = Math.min(arr.length, 32);
+            for (int i = 0; i < limit; i++) {
+                Object elem = arr[i];
+                if (elem != null) {
+                    scrubHiddenClassDataValue(elem, modPkg, visited, depth + 1);
+                    if (!StealthReflection.isSystemOrEngineClass(elem.getClass())
+                            || elem instanceof Collection<?>
+                            || elem instanceof Map<?, ?>
+                            || elem instanceof java.util.concurrent.atomic.AtomicReference<?>
+                            || elem instanceof Runnable) {
+                        try {
+                            arr[i] = null;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        Class<?> valCls = val.getClass();
+        String pkgDot = (modPkg != null && !modPkg.isEmpty())
+                ? (modPkg.endsWith(".") ? modPkg : modPkg + ".")
+                : null;
+        if (StealthReflection.isSystemOrEngineClass(valCls)
+                || (pkgDot != null && !valCls.getName().startsWith(pkgDot) && !isDisarmedClassFast(valCls))) {
+            return;
+        }
+        if (StealthReflection.mhObjectFieldOffset == null) {
+            return;
+        }
+        for (Class<?> cur = valCls; cur != null && cur != Object.class
+                && !StealthReflection.isSystemOrEnginePackage(cur.getName()); cur = cur.getSuperclass()) {
+            Field[] fields;
+            try {
+                fields = cur.getDeclaredFields();
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (Field f : fields) {
+                if (Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                try {
+                    long fOff = StealthReflection.objectFieldOffset(f);
+                    if (fOff <= 0L) {
+                        continue;
+                    }
+                    Class<?> fType = f.getType();
+                    if (fType == boolean.class && StealthReflection.mhPutBoolean != null) {
+                        StealthReflection.mhPutBoolean.invoke(StealthReflection.unsafeInstance, val, fOff, false);
+                    } else if (!fType.isPrimitive()
+                            && StealthReflection.mhGetObject != null
+                            && StealthReflection.mhPutObject != null) {
+                        Object child = StealthReflection.mhGetObject.invoke(
+                                StealthReflection.unsafeInstance, val, fOff);
+                        if (child != null) {
+                            scrubHiddenClassDataValue(child, modPkg, visited, depth + 1);
+                            StealthReflection.mhPutObject.invoke(
+                                    StealthReflection.unsafeInstance, val, fOff, null);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    static int purgeDisarmedHostileTransformers(String modPkg) {
+        if (modPkg == null || modPkg.isEmpty() || StealthReflection.isSystemOrEnginePackage(modPkg)) {
+            return 0;
+        }
+        Class<?>[] removed = NativeBridge.purgeStandardHostileTransformers(modPkg);
+        if (removed == null || removed.length == 0) {
+            return 0;
+        }
+        for (Class<?> tCls : removed) {
+            if (tCls != null && !StealthReflection.isSystemOrEngineClass(tCls)) {
+                MetaspaceSurgery.stubMethod(tCls, "transform", null, false);
+            }
+        }
+        CombatHooks.mark("stealth.hostile_transformer_purged");
+        return removed.length;
     }
 
     static int purgeDisarmedShutdownHooks(String modPkg) {
