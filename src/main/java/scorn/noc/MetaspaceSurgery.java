@@ -752,6 +752,44 @@ final class MetaspaceSurgery {
         return patchLen >= 2 && isSingleByteOpcode(b0) && isInvokeOpcode(b1);
     }
 
+    static boolean isMethodHeadStubbed(Class<?> cls, String methodName, String methodDescriptor) {
+        if (cls == null || methodName == null || !isReady()) {
+            return false;
+        }
+        try {
+            long methodPtr = findMethodPtr(cls, methodName, methodDescriptor);
+            if (methodPtr == 0L) {
+                return false;
+            }
+            long cm = UNSAFE.getLong(methodPtr + offMethodConstMethod);
+            if (cm == 0L || !StandardNativeShield.isMemoryAccessible(cm, sizeofConstMethod, false)) {
+                return false;
+            }
+            int codeSize = UNSAFE.getShort(cm + offConstMethodCodeSize) & 0xFFFF;
+            if (codeSize <= 0) {
+                return false;
+            }
+            long codeAddr = cm + sizeofConstMethod;
+            int readLen = Math.min(codeSize, 2);
+            if (!StandardNativeShield.isMemoryAccessible(codeAddr, readLen, false)) {
+                return false;
+            }
+            int b0 = UNSAFE.getByte(codeAddr) & 0xFF;
+            if (b0 == 0xB1 || b0 == 0x00) {
+                return true;
+            }
+            if (readLen >= 2 && b0 >= 0x01 && b0 <= 0x0E) {
+                int b1 = UNSAFE.getByte(codeAddr + 1L) & 0xFF;
+                if (b1 == 0xAC || b1 == 0xAE || b1 == 0xB0) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static boolean overlapsInvokeAtHead(long codeAddr, int codeSize, int patchLen) {
         if (codeSize <= 0 || patchLen <= 0) {
             return false;

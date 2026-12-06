@@ -4081,5 +4081,50 @@ final class StandardPureJavaTestHardening {
         Class<?> replayCls = Class.forName("scorn.noc.launch.LaunchPipelineReplay");
         java.lang.reflect.Field replayCacheField = replayCls.getDeclaredField("REPLAY_PLUGINS_CACHE");
         check(replayCacheField != null, "LaunchPipelineReplay must declare REPLAY_PLUGINS_CACHE");
+
+        Class<?> stdPluginCls = Class.forName("scorn.noc.launch.NocStandardPlugin");
+        check(stdPluginCls.getDeclaredField("ACTIVE_RETRANSFORM_TASK") != null
+                        && stdPluginCls.getDeclaredField("retransformDispatcherInstalled") != null,
+                "NocStandardPlugin must declare reusable retransform dispatcher fields");
+        check(StealthEscalation.classReferencesNocturneHooks(CombatKernel.class),
+                "CombatKernel must reference scorn.noc.* hooks");
+        check(!StealthEscalation.classReferencesNocturneHooks(String.class),
+                "String must not reference scorn.noc.* hooks");
+        check(StealthEscalation.isCoreTargetHealthy(CoreIntegrity.class) == CoreIntegrity.asmActive(),
+                "isCoreTargetHealthy(CoreIntegrity.class) must match CoreIntegrity.asmActive()");
+
+        if (MetaspaceSurgery.ensureInitialized()) {
+            String probeInt = "com/example/metaspace/HeadStubProbe";
+            ClassWriter probeCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+            probeCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, probeInt, null, "java/lang/Object", null);
+            MethodVisitor ctor = probeCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+            ctor.visitCode();
+            ctor.visitVarInsn(Opcodes.ALOAD, 0);
+            ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+            ctor.visitInsn(Opcodes.RETURN);
+            ctor.visitMaxs(0, 0);
+            ctor.visitEnd();
+            MethodVisitor workMv = probeCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "work", "([I)V", null, null);
+            workMv.visitCode();
+            workMv.visitVarInsn(Opcodes.ALOAD, 0);
+            workMv.visitInsn(Opcodes.ICONST_0);
+            workMv.visitInsn(Opcodes.ICONST_1);
+            workMv.visitInsn(Opcodes.IASTORE);
+            workMv.visitInsn(Opcodes.RETURN);
+            workMv.visitMaxs(0, 0);
+            workMv.visitEnd();
+            probeCw.visitEnd();
+
+            Class<?> probeCls = defineBytes("com.example.metaspace.HeadStubProbe", probeCw.toByteArray());
+            int[] arr = new int[]{0};
+            probeCls.getMethod("work", int[].class).invoke(null, (Object) arr);
+            check(arr[0] == 1, "precondition: HeadStubProbe.work sets arr[0] = 1");
+            check(!MetaspaceSurgery.isMethodHeadStubbed(probeCls, "work", "([I)V"),
+                    "isMethodHeadStubbed must return false before stubbing");
+            check(MetaspaceSurgery.stubMethod(probeCls, "work", "([I)V", false),
+                    "MetaspaceSurgery.stubMethod must stub HeadStubProbe.work");
+            check(MetaspaceSurgery.isMethodHeadStubbed(probeCls, "work", "([I)V"),
+                    "isMethodHeadStubbed must return true after stubbing");
+        }
     }
 }

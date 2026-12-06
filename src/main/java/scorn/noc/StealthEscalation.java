@@ -674,7 +674,83 @@ final class StealthEscalation {
         }
     }
 
-    private static int healStandardCoreTargets() {
+    static boolean classReferencesNocturneHooks(Class<?> cls) {
+        if (cls == null) {
+            return false;
+        }
+        if (!StealthReflection.ensureConstantPoolAccess()
+                || StealthReflection.mhGetConstantPool == null
+                || StealthReflection.mhCpGetSize == null
+                || StealthReflection.mhCpGetTagAt == null) {
+            return CoreIntegrity.asmActive();
+        }
+        try {
+            Object cp = StealthReflection.mhGetConstantPool.invoke(StealthReflection.javaLangAccess, cls);
+            if (cp == null) {
+                return false;
+            }
+            int size = (int) StealthReflection.mhCpGetSize.invoke(cp);
+            for (int i = 1; i < size; i++) {
+                try {
+                    Object tag = StealthReflection.mhCpGetTagAt.invoke(cp, i);
+                    if (tag == StealthReflection.cpTagClass && StealthReflection.mhCpGetClassAtIfLoaded != null) {
+                        Class<?> refCls = (Class<?>) StealthReflection.mhCpGetClassAtIfLoaded.invoke(cp, i);
+                        if (refCls != null && refCls.getName().startsWith("scorn.noc.")) {
+                            return true;
+                        }
+                    } else if (StealthReflection.mhCpGetMemberRefInfoAt != null
+                            && (tag == StealthReflection.cpTagMethodRef
+                                    || tag == StealthReflection.cpTagInterfaceMethodRef
+                                    || (StealthReflection.cpTagFieldRef != null
+                                            && tag == StealthReflection.cpTagFieldRef))) {
+                        String[] info = (String[]) StealthReflection.mhCpGetMemberRefInfoAt.invoke(cp, i);
+                        if (info != null && info.length > 0 && info[0] != null
+                                && (info[0].startsWith("scorn/noc/") || info[0].startsWith("scorn.noc."))) {
+                            return true;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return CoreIntegrity.asmActive();
+        }
+    }
+
+    static boolean isCoreTargetHealthy(Class<?> cls) {
+        if (cls == null) {
+            return true;
+        }
+        if (cls == CoreIntegrity.class) {
+            return CoreIntegrity.asmActive();
+        }
+        if (!classReferencesNocturneHooks(cls)) {
+            return false;
+        }
+        if (MetaspaceSurgery.isReady()) {
+            String[] headMethods = switch (cls.getName()) {
+                case "net.minecraft.world.entity.Entity" -> new String[]{"setRemoved", "m_142467_"};
+                case "net.minecraft.world.entity.LivingEntity" ->
+                        new String[]{"setHealth", "m_21153_", "getHealth", "m_21223_"};
+                case "net.minecraft.client.Minecraft" ->
+                        new String[]{"setScreen", "m_91152_", "runTick", "m_91383_"};
+                case "net.minecraft.client.renderer.LevelRenderer" ->
+                        new String[]{"renderEntity", "m_109517_", "renderLevel", "m_109599_"};
+                default -> null;
+            };
+            if (headMethods != null) {
+                for (String mName : headMethods) {
+                    if (MetaspaceSurgery.isMethodHeadStubbed(cls, mName, null)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static List<Class<?>> collectStandardCoreTargets() {
         List<Class<?>> targets = new ArrayList<>();
         Collections.addAll(targets,
                 CoreIntegrity.class,
@@ -707,7 +783,25 @@ final class StealthEscalation {
                 }
             }
         }
-        return NativeBridge.healStandardCoreClasses(targets.toArray(new Class<?>[0]));
+        return targets;
+    }
+
+    private static List<Class<?>> findDamagedStandardCoreTargets(boolean fullIfAsmInactive) {
+        List<Class<?>> targets = collectStandardCoreTargets();
+        if (fullIfAsmInactive && !CoreIntegrity.asmActive()) {
+            return targets;
+        }
+        List<Class<?>> damaged = new ArrayList<>();
+        for (Class<?> c : targets) {
+            if (!isCoreTargetHealthy(c)) {
+                damaged.add(c);
+            }
+        }
+        return damaged;
+    }
+
+    private static int healStandardCoreTargets() {
+        return NativeBridge.healStandardCoreClasses(collectStandardCoreTargets().toArray(new Class<?>[0]));
     }
 
     static void syncAndVerifyNativeStateMirror() {
@@ -790,8 +884,13 @@ final class StealthEscalation {
             }
             long coreIntervalNanos = vigilant ? 5_000_000_000L : 15_000_000_000L;
             boolean duePeriodicCoreAudit = nowNanos - lastCoreHealNanos >= coreIntervalNanos;
-            if (!CoreIntegrity.asmActive() || duePeriodicCoreAudit) {
+            boolean asmBroken = !CoreIntegrity.asmActive();
+            if (asmBroken || duePeriodicCoreAudit) {
                 lastCoreHealNanos = nowNanos;
+                List<Class<?>> damaged = findDamagedStandardCoreTargets(true);
+                if (damaged.isEmpty()) {
+                    return;
+                }
                 if (standardCanaryBlocked
                         && lastStandardCanaryProbeNanos != Long.MIN_VALUE
                         && nowNanos - lastStandardCanaryProbeNanos < 60_000_000_000L) {
@@ -804,7 +903,7 @@ final class StealthEscalation {
                     return;
                 }
                 standardCanaryBlocked = false;
-                if (healStandardCoreTargets() > 0) {
+                if (NativeBridge.healStandardCoreClasses(damaged.toArray(new Class<?>[0])) > 0) {
                     CombatHooks.mark("stealth.standard_core_healed");
                 }
             }
