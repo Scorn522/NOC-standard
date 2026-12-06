@@ -1,17 +1,22 @@
 #include "noc/heap_sweep.hpp"
 #include "noc/bridge_state.hpp"
 #include "noc/hotspot_structs.hpp"
+#include "noc/masked_gref.hpp"
 #include "noc/win_guard.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <vector>
+#include <windows.h>
 
 namespace noc::detail {
 
 std::atomic<bool> heap_sweep_enabled{true};
 std::atomic<std::uint64_t> heap_sweeps_run{0};
 std::atomic<std::uint64_t> heap_refs_detached{0};
+std::atomic<std::uint64_t> stw_walks_skipped{0};
+std::atomic<std::uint64_t> jni_global_escalations{0};
 
 namespace {
 
@@ -29,8 +34,28 @@ constexpr jlong kHeapEntityObjTag = 0x4E4F433CLL;
 constexpr int kMaxTaggedSuspects = 1024;
 
 std::atomic<bool> sweep_in_progress{false};
+std::atomic<std::uint64_t> last_stw_end_ms{0};
+std::atomic<std::uint64_t> last_stw_duration_ms{0};
 std::mutex rogue_thread_mutex;
-std::vector<jobject> rogue_thread_grefs;
+std::vector<MaskedGlobalRef> rogue_thread_grefs;
+
+struct ScopedStwWalk {
+    bool active{false};
+    std::uint64_t start_ms{0};
+
+    explicit ScopedStwWalk(bool high_priority) noexcept {
+        active = try_acquire_stw_walk(high_priority, &start_ms);
+    }
+
+    ~ScopedStwWalk() noexcept {
+        if (active) {
+            release_stw_walk(start_ms);
+        }
+    }
+
+    ScopedStwWalk(const ScopedStwWalk&) = delete;
+    ScopedStwWalk& operator=(const ScopedStwWalk&) = delete;
+};
 
 struct SweepScanState {
     int suspect_count{0};
@@ -422,17 +447,13 @@ jint JNICALL sweep_heap_refs(JNIEnv* jni, jclass, jobject target, jobject exclud
     if (!heap_sweep_enabled.load() || jni == nullptr || target == nullptr || tag_env == nullptr) {
         return 0;
     }
-    bool expected = false;
-    if (!sweep_in_progress.compare_exchange_strong(expected, true)) {
-        return 0;
-    }
-    struct GuardReset {
-        std::atomic<bool>& flag;
-        ~GuardReset() { flag.store(false); }
-    } reset{sweep_in_progress};
 
     jlong target_tag = 0;
     if (tag_env->GetTag(target, &target_tag) != JVMTI_ERROR_NONE || target_tag != retired_tag) {
+        return 0;
+    }
+    ScopedStwWalk stw_guard(true);
+    if (!stw_guard.active) {
         return 0;
     }
     if (jni->PushLocalFrame(128) != JNI_OK) {
@@ -741,16 +762,7 @@ jint JNICALL sweep_heap_refs(JNIEnv* jni, jclass, jobject target, jobject exclud
             }
 
             if (scan_state.jni_global_hits > 0 && runtime != nullptr) {
-                jclass tcls = jni->GetObjectClass(target);
-                if (tcls != nullptr && !jni->ExceptionCheck()) {
-                    JvmtiBuffer<char> tsig;
-                    if (tag_env->GetClassSignature(tcls, &tsig.bytes, nullptr) == JVMTI_ERROR_NONE
-                            && tsig.bytes != nullptr && !is_protected_runtime_class(tsig.bytes)) {
-                        detached += hotspot::direct_neutralize_klass_methods(jni, runtime, tcls, JNI_FALSE);
-                    }
-                    jni->DeleteLocalRef(tcls);
-                }
-                clear_jni_exception(jni);
+                detached += escalate_jni_global_target_hierarchy(jni, target);
             }
         }
     } catch (...) {
@@ -765,18 +777,84 @@ jint JNICALL sweep_heap_refs(JNIEnv* jni, jclass, jobject target, jobject exclud
     return detached;
 }
 
+bool try_acquire_stw_walk(bool high_priority, std::uint64_t* out_start_ms) noexcept {
+    bool expected = false;
+    if (!sweep_in_progress.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        stw_walks_skipped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const std::uint64_t now = static_cast<std::uint64_t>(GetTickCount64());
+    const std::uint64_t last_end = last_stw_end_ms.load(std::memory_order_acquire);
+    const std::uint64_t last_dur = last_stw_duration_ms.load(std::memory_order_acquire);
+    const std::uint64_t min_gap = high_priority
+            ? std::clamp<std::uint64_t>(last_dur * 2ULL, 150ULL, 1500ULL)
+            : std::clamp<std::uint64_t>(last_dur * 4ULL, 400ULL, 3000ULL);
+    if (last_end != 0ULL && now >= last_end && (now - last_end) < min_gap) {
+        sweep_in_progress.store(false, std::memory_order_release);
+        stw_walks_skipped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    if (out_start_ms != nullptr) {
+        *out_start_ms = now;
+    }
+    return true;
+}
+
+void release_stw_walk(std::uint64_t start_ms) noexcept {
+    const std::uint64_t end_ms = static_cast<std::uint64_t>(GetTickCount64());
+    const std::uint64_t dur = end_ms >= start_ms ? (end_ms - start_ms) : 0ULL;
+    last_stw_duration_ms.store(dur, std::memory_order_release);
+    last_stw_end_ms.store(end_ms, std::memory_order_release);
+    sweep_in_progress.store(false, std::memory_order_release);
+}
+
+jint escalate_jni_global_target_hierarchy(JNIEnv* jni, jobject target) {
+    if (jni == nullptr || target == nullptr || runtime == nullptr || tag_env == nullptr) {
+        return 0;
+    }
+    jclass cur = jni->GetObjectClass(target);
+    clear_jni_exception(jni);
+    jint total = 0;
+    for (int hop = 0; hop < 6 && cur != nullptr; ++hop) {
+        bool stop = true;
+        JvmtiBuffer<char> sig;
+        if (tag_env->GetClassSignature(cur, &sig.bytes, nullptr) == JVMTI_ERROR_NONE && sig.bytes != nullptr) {
+            stop = is_protected_runtime_class(sig.bytes);
+        }
+        if (stop) {
+            jni->DeleteLocalRef(cur);
+            cur = nullptr;
+            break;
+        }
+        total += hotspot::direct_neutralize_klass_methods(jni, runtime, cur, JNI_FALSE);
+        clear_jni_exception(jni);
+        jclass next = jni->GetSuperclass(cur);
+        clear_jni_exception(jni);
+        jni->DeleteLocalRef(cur);
+        cur = next;
+    }
+    if (cur != nullptr) {
+        jni->DeleteLocalRef(cur);
+    }
+    if (total > 0) {
+        jni_global_escalations.fetch_add(1, std::memory_order_relaxed);
+    }
+    clear_jni_exception(jni);
+    return total;
+}
+
 void record_rogue_thread_candidate(JNIEnv* jni, jobject thread_obj) {
     if (jni == nullptr || thread_obj == nullptr) return;
     std::lock_guard<std::mutex> lock(rogue_thread_mutex);
-    for (jobject existing : rogue_thread_grefs) {
-        if (existing != nullptr && jni->IsSameObject(existing, thread_obj) == JNI_TRUE) {
+    for (const auto& existing : rogue_thread_grefs) {
+        if (existing.is_same(jni, thread_obj)) {
             return;
         }
     }
     if (rogue_thread_grefs.size() >= 32) return;
-    jobject gref = jni->NewGlobalRef(thread_obj);
-    if (gref != nullptr && !jni->ExceptionCheck()) {
-        rogue_thread_grefs.push_back(gref);
+    MaskedGlobalRef gref;
+    if (gref.reset(jni, thread_obj)) {
+        rogue_thread_grefs.push_back(std::move(gref));
     } else {
         clear_jni_exception(jni);
     }
@@ -784,7 +862,7 @@ void record_rogue_thread_candidate(JNIEnv* jni, jobject thread_obj) {
 
 jobjectArray drain_rogue_thread_candidates(JNIEnv* jni) {
     if (jni == nullptr) return nullptr;
-    std::vector<jobject> drained;
+    std::vector<MaskedGlobalRef> drained;
     {
         std::lock_guard<std::mutex> lock(rogue_thread_mutex);
         drained.swap(rogue_thread_grefs);
@@ -795,11 +873,11 @@ jobjectArray drain_rogue_thread_candidates(JNIEnv* jni) {
             ? jni->NewObjectArray(static_cast<jsize>(drained.size()), thr_cls, nullptr) : nullptr;
     if (arr != nullptr && !jni->ExceptionCheck()) {
         for (jsize i = 0; i < static_cast<jsize>(drained.size()); ++i) {
-            jni->SetObjectArrayElement(arr, i, drained[i]);
+            jni->SetObjectArrayElement(arr, i, drained[i].decode());
         }
     }
-    for (jobject g : drained) {
-        if (g != nullptr) jni->DeleteGlobalRef(g);
+    for (auto& g : drained) {
+        g.clear(jni);
     }
     if (thr_cls != nullptr) jni->DeleteLocalRef(thr_cls);
     clear_jni_exception(jni);
@@ -808,6 +886,10 @@ jobjectArray drain_rogue_thread_candidates(JNIEnv* jni) {
 
 jobjectArray find_heap_entities(JNIEnv* jni, jclass entity_cls, jobject target_level, jint max_count) {
     if (jni == nullptr || entity_cls == nullptr || tag_env == nullptr) return nullptr;
+    ScopedStwWalk stw_guard(false);
+    if (!stw_guard.active) {
+        return nullptr;
+    }
     const jint limit = (max_count > 0 && max_count <= 256) ? max_count : 64;
     if (jni->PushLocalFrame(64) != JNI_OK) {
         clear_jni_exception(jni);
