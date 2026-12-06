@@ -20,7 +20,6 @@ namespace {
 constexpr std::size_t kPoolPageSize = 4096U;
 constexpr std::size_t kSlotSize = 128U;
 constexpr std::size_t kSlotsPerPage = kPoolPageSize / kSlotSize;
-constexpr std::size_t kRelayBytes = 14U;
 constexpr std::size_t kTrampolineOffset = 16U;
 constexpr std::size_t kTrampolineCapacity = kSlotSize - kTrampolineOffset;
 constexpr std::uintptr_t kNearSearchRadius = 0x58000000ULL;  // ~1.375 GB
@@ -32,6 +31,7 @@ constexpr std::size_t kMaxDetourRegistry = 64U;
 struct PoolPage {
     std::uintptr_t base{0};
     std::size_t used_slots{0};
+    bool locked_rx{false};
 };
 
 std::mutex detour_pool_mutex;
@@ -154,12 +154,13 @@ void* alloc_near_pool_page(std::uintptr_t target_addr) noexcept {
     return nullptr;
 }
 
-bool acquire_near_slot_locked(std::uintptr_t target_addr, std::uintptr_t* out_slot_addr, bool* out_is_fresh_page) noexcept {
-    for (auto& page : pool_pages) {
+bool acquire_near_slot_locked(std::uintptr_t target_addr, std::size_t* out_page_idx, std::uintptr_t* out_slot_addr) noexcept {
+    for (std::size_t i = 0; i < pool_pages.size(); ++i) {
+        auto& page = pool_pages[i];
         if (page.used_slots < kSlotsPerPage && within_near_radius(page.base, target_addr)) {
             *out_slot_addr = page.base + (page.used_slots * kSlotSize);
             ++page.used_slots;
-            *out_is_fresh_page = false;
+            *out_page_idx = i;
             return true;
         }
     }
@@ -171,10 +172,28 @@ bool acquire_near_slot_locked(std::uintptr_t target_addr, std::uintptr_t* out_sl
     PoolPage page{};
     page.base = reinterpret_cast<std::uintptr_t>(mem);
     page.used_slots = 1;
+    page.locked_rx = false;
     pool_pages.push_back(page);
+    *out_page_idx = pool_pages.size() - 1U;
     *out_slot_addr = page.base;
-    *out_is_fresh_page = true;
     return true;
+}
+
+void release_slot_locked(std::size_t page_idx, std::uintptr_t slot_addr) noexcept {
+    if (page_idx >= pool_pages.size()) {
+        return;
+    }
+    auto& page = pool_pages[page_idx];
+    if (page.used_slots == 0U) {
+        return;
+    }
+    if (page.base + (page.used_slots - 1U) * kSlotSize == slot_addr) {
+        --page.used_slots;
+        if (page.used_slots == 0U && !page.locked_rx) {
+            VirtualFree(reinterpret_cast<LPVOID>(page.base), 0, MEM_RELEASE);
+            pool_pages.erase(pool_pages.begin() + static_cast<std::ptrdiff_t>(page_idx));
+        }
+    }
 }
 
 void write_abs_jmp14(std::uint8_t* dst, std::uintptr_t addr) noexcept {
@@ -282,7 +301,8 @@ bool build_relocated_trampoline(const std::uint8_t* src, std::size_t span,
         if (dst_off + ilen > dst_cap) return false;
         std::memcpy(dst + dst_off, src + src_off, ilen);
 
-        if ((hs.flags & hde64::F_MODRM) != 0U && hs.modrm_mod == 0U && hs.modrm_rm == 5U) {
+        if ((hs.flags & hde64::F_MODRM) != 0U && hs.modrm_mod == 0U && hs.modrm_rm == 5U
+                && hs.p_67 == 0U) {
             std::size_t imm_bytes = 0;
             if ((hs.flags & hde64::F_IMM8) != 0U) imm_bytes += 1U;
             if ((hs.flags & hde64::F_IMM16) != 0U) imm_bytes += 2U;
@@ -345,15 +365,38 @@ void unregister_detoured_target(std::uintptr_t addr) noexcept {
     }
 }
 
-bool write_target_bytes(void* target, const unsigned char* bytes, std::size_t len) noexcept {
+bool write_target_bytes(void* target, const unsigned char* bytes, std::size_t len, bool restoring = false) noexcept {
+    const auto target_addr = reinterpret_cast<std::uintptr_t>(target);
+    const bool aligned8 = (target_addr & 7ULL) == 0ULL;
+    const std::size_t prot_len = (aligned8 && len <= 8U) ? 8U : len;
     ULONG old_prot = 0;
-    if (!protect_memory(target, len, PAGE_EXECUTE_READWRITE, &old_prot)) {
+    if (!protect_memory(target, prot_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
         return false;
     }
-    std::memcpy(target, bytes, len);
-    FlushInstructionCache(GetCurrentProcess(), target, len);
+    auto* dst = static_cast<unsigned char*>(target);
+    if (aligned8 && len <= 8U) {
+        std::uint64_t merged = 0;
+        std::memcpy(&merged, target, sizeof(merged));
+        std::memcpy(&merged, bytes, len);
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(target), static_cast<LONG64>(merged));
+    } else if (aligned8 && !restoring && bytes[0] == 0xE9U) {
+        std::uint64_t head = 0;
+        std::memcpy(&head, bytes, sizeof(head));
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(target), static_cast<LONG64>(head));
+        if (len > 8U) {
+            std::memcpy(dst + 8U, bytes + 8U, len - 8U);
+        }
+    } else if (aligned8 && restoring && len > 8U) {
+        std::memcpy(dst + 8U, bytes + 8U, len - 8U);
+        std::uint64_t head = 0;
+        std::memcpy(&head, bytes, sizeof(head));
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(target), static_cast<LONG64>(head));
+    } else {
+        std::memcpy(target, bytes, len);
+    }
+    FlushInstructionCache(GetCurrentProcess(), target, prot_len);
     ULONG restore_dummy = 0;
-    protect_memory(target, len, old_prot, &restore_dummy);
+    protect_memory(target, prot_len, old_prot, &restore_dummy);
     return true;
 }
 
@@ -364,7 +407,7 @@ bool install_detour(void* target, void* detour_fn, InlineDetour* out,
     if (target == nullptr || detour_fn == nullptr || out == nullptr || out->patched) {
         return false;
     }
-    if (!is_span_readable_exec(target, 32U)) {
+    if (!is_span_readable_exec(target, 16U)) {
         return false;
     }
 
@@ -375,14 +418,19 @@ bool install_detour(void* target, void* detour_fn, InlineDetour* out,
 
     std::size_t span = hde64::measure_prologue_span(target, 5U, 24U, true);
     bool use_near_relay = false;
+    bool has_slot = false;
+    std::size_t slot_page_idx = 0;
     std::uintptr_t slot_addr = 0;
-    bool fresh_page = false;
 
-    if (span >= 5U && acquire_near_slot_locked(target_addr, &slot_addr, &fresh_page)) {
+    if (span >= 5U && acquire_near_slot_locked(target_addr, &slot_page_idx, &slot_addr)) {
         const std::intptr_t rel = static_cast<std::intptr_t>(slot_addr)
                 - static_cast<std::intptr_t>(target_addr + 5U);
         if (fits_rel32(rel)) {
             use_near_relay = true;
+            has_slot = true;
+        } else {
+            release_slot_locked(slot_page_idx, slot_addr);
+            slot_addr = 0;
         }
     }
 
@@ -391,12 +439,18 @@ bool install_detour(void* target, void* detour_fn, InlineDetour* out,
         if (span < 14U) {
             return false;
         }
-        if (build_trampoline && !acquire_near_slot_locked(target_addr, &slot_addr, &fresh_page)) {
-            return false;
+        if (build_trampoline) {
+            if (!acquire_near_slot_locked(target_addr, &slot_page_idx, &slot_addr)) {
+                return false;
+            }
+            has_slot = true;
         }
     }
 
-    if (span == 0U || span > sizeof(out->orig_bytes)) {
+    if (span == 0U || span > sizeof(out->orig_bytes) || !is_span_readable_exec(target, span)) {
+        if (has_slot) {
+            release_slot_locked(slot_page_idx, slot_addr);
+        }
         return false;
     }
 
@@ -410,11 +464,13 @@ bool install_detour(void* target, void* detour_fn, InlineDetour* out,
     std::memset(slot_buf, 0xCC, sizeof(slot_buf));
     void* tramp_ptr = nullptr;
 
-    if (slot_addr != 0) {
+    if (has_slot) {
         write_abs_jmp14(slot_buf, detour_addr);
         if (build_trampoline) {
             if (!build_relocated_trampoline(static_cast<const std::uint8_t*>(target), span,
                     slot_buf + kTrampolineOffset, slot_addr + kTrampolineOffset, kTrampolineCapacity)) {
+                release_slot_locked(slot_page_idx, slot_addr);
+                std::memset(out, 0, sizeof(*out));
                 return false;
             }
             tramp_ptr = reinterpret_cast<void*>(slot_addr + kTrampolineOffset);
@@ -422,14 +478,17 @@ bool install_detour(void* target, void* detour_fn, InlineDetour* out,
 
         void* page_ptr = reinterpret_cast<void*>(align_down(slot_addr, kPoolPageSize));
         ULONG old_pool_prot = 0;
-        const ULONG rw_prot = fresh_page ? PAGE_READWRITE : PAGE_EXECUTE_READWRITE;
+        const ULONG rw_prot = pool_pages[slot_page_idx].locked_rx ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
         if (!protect_memory(page_ptr, kPoolPageSize, rw_prot, &old_pool_prot)) {
+            release_slot_locked(slot_page_idx, slot_addr);
+            std::memset(out, 0, sizeof(*out));
             return false;
         }
         std::memcpy(reinterpret_cast<void*>(slot_addr), slot_buf, sizeof(slot_buf));
         FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(slot_addr), sizeof(slot_buf));
         ULONG dummy_prot = 0;
         protect_memory(page_ptr, kPoolPageSize, PAGE_EXECUTE_READ, &dummy_prot);
+        pool_pages[slot_page_idx].locked_rx = true;
     }
 
     if (use_near_relay) {
@@ -450,8 +509,11 @@ bool install_detour(void* target, void* detour_fn, InlineDetour* out,
     }
 
     register_detoured_target(target_addr);
-    if (!write_target_bytes(target, out->patch_bytes, span)) {
+    if (!write_target_bytes(target, out->patch_bytes, span, false)) {
         unregister_detoured_target(target_addr);
+        if (has_slot) {
+            release_slot_locked(slot_page_idx, slot_addr);
+        }
         if (out_trampoline_atom != nullptr) {
             out_trampoline_atom->store(nullptr, std::memory_order_release);
         }
@@ -473,7 +535,7 @@ bool verify_and_heal_detour(InlineDetour* slot) noexcept {
     if (std::memcmp(slot->target, slot->patch_bytes, slot->patch_len) == 0) {
         return false;
     }
-    return write_target_bytes(slot->target, slot->patch_bytes, slot->patch_len);
+    return write_target_bytes(slot->target, slot->patch_bytes, slot->patch_len, false);
 }
 
 void remove_detour(InlineDetour* slot) noexcept {
@@ -481,7 +543,7 @@ void remove_detour(InlineDetour* slot) noexcept {
         return;
     }
     if (is_span_readable_exec(slot->target, slot->patch_len)) {
-        write_target_bytes(slot->target, slot->orig_bytes, slot->patch_len);
+        write_target_bytes(slot->target, slot->orig_bytes, slot->patch_len, true);
     }
     unregister_detoured_target(reinterpret_cast<std::uintptr_t>(slot->target));
     slot->patched = false;

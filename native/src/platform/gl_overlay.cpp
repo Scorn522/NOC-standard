@@ -520,18 +520,6 @@ void sample_icd_gl_prologues_locked() {
 }
 
 void repair_patched_slots_locked() {
-    detour::remove_detour(&detour_show_cursor);
-    inline_orig_show_cursor.store(nullptr, std::memory_order_release);
-    detour::remove_detour(&detour_clip_cursor);
-    inline_orig_clip_cursor.store(nullptr, std::memory_order_release);
-    detour::remove_detour(&detour_set_cursor);
-    inline_orig_set_cursor.store(nullptr, std::memory_order_release);
-    detour::remove_detour(&detour_gdi_swap_buffers);
-    inline_orig_gdi_swap_buffers.store(nullptr, std::memory_order_release);
-    detour::remove_detour(&detour_wgl_swap_buffers);
-    inline_orig_wgl_swap_buffers.store(nullptr, std::memory_order_release);
-    detour::remove_detour(&detour_wgl_swap_layer_buffers);
-    inline_orig_wgl_swap_layer_buffers.store(nullptr, std::memory_order_release);
     for (const auto& entry : patched_slots) {
         if (entry.slot != nullptr && is_readable_exec_span(entry.slot, sizeof(void*))
                 && *entry.slot != entry.hook) {
@@ -1014,19 +1002,7 @@ void patch_module_iat(HMODULE mod) {
             }
             void** slot = reinterpret_cast<void**>(&iat_thunk->u1.Function);
             bool already = false;
-            detour::remove_detour(&detour_show_cursor);
-    inline_orig_show_cursor.store(nullptr, std::memory_order_release);
-    detour::remove_detour(&detour_clip_cursor);
-    inline_orig_clip_cursor.store(nullptr, std::memory_order_release);
-    detour::remove_detour(&detour_set_cursor);
-    inline_orig_set_cursor.store(nullptr, std::memory_order_release);
-    detour::remove_detour(&detour_gdi_swap_buffers);
-    inline_orig_gdi_swap_buffers.store(nullptr, std::memory_order_release);
-    detour::remove_detour(&detour_wgl_swap_buffers);
-    inline_orig_wgl_swap_buffers.store(nullptr, std::memory_order_release);
-    detour::remove_detour(&detour_wgl_swap_layer_buffers);
-    inline_orig_wgl_swap_layer_buffers.store(nullptr, std::memory_order_release);
-    for (const auto& entry : patched_slots) {
+            for (const auto& entry : patched_slots) {
                 if (entry.slot == slot) {
                     already = true;
                     break;
@@ -1293,18 +1269,6 @@ void shutdown_gl_overlay() {
         unregister_guarded_region(tok);
     }
     detour_guard_tokens.clear();
-    detour::remove_detour(&detour_show_cursor);
-    inline_orig_show_cursor.store(nullptr, std::memory_order_release);
-    detour::remove_detour(&detour_clip_cursor);
-    inline_orig_clip_cursor.store(nullptr, std::memory_order_release);
-    detour::remove_detour(&detour_set_cursor);
-    inline_orig_set_cursor.store(nullptr, std::memory_order_release);
-    detour::remove_detour(&detour_gdi_swap_buffers);
-    inline_orig_gdi_swap_buffers.store(nullptr, std::memory_order_release);
-    detour::remove_detour(&detour_wgl_swap_buffers);
-    inline_orig_wgl_swap_buffers.store(nullptr, std::memory_order_release);
-    detour::remove_detour(&detour_wgl_swap_layer_buffers);
-    inline_orig_wgl_swap_layer_buffers.store(nullptr, std::memory_order_release);
     for (const auto& entry : patched_slots) {
         unregister_guarded_region(entry.guard_token);
         if (entry.slot != nullptr && *entry.slot == entry.hook) {
@@ -1317,6 +1281,18 @@ void shutdown_gl_overlay() {
         }
     }
     patched_slots.clear();
+    detour::remove_detour(&detour_show_cursor);
+    inline_orig_show_cursor.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_clip_cursor);
+    inline_orig_clip_cursor.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_set_cursor);
+    inline_orig_set_cursor.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_gdi_swap_buffers);
+    inline_orig_gdi_swap_buffers.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_wgl_swap_buffers);
+    inline_orig_wgl_swap_buffers.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_wgl_swap_layer_buffers);
+    inline_orig_wgl_swap_layer_buffers.store(nullptr, std::memory_order_release);
 }
 
 GlOverlayMetrics snapshot_gl_metrics() {
@@ -1509,7 +1485,8 @@ std::uint32_t audit_render_prologues_now() {
 
 bool release_native_cursor_lock() {
     current_state_flags.fetch_and(~8U, std::memory_order_acq_rel);
-    ClipCursorFn orig = real_clip_cursor.load(std::memory_order_acquire);
+    auto orig = reinterpret_cast<ClipCursorFn>(inline_orig_clip_cursor.load(std::memory_order_acquire));
+    if (orig == nullptr) orig = real_clip_cursor.load(std::memory_order_acquire);
     if (orig != nullptr) {
         orig(nullptr);
     } else {

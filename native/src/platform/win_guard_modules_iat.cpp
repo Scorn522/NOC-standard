@@ -666,10 +666,12 @@ void JNICALL hooked_jvm_stop_thread(JNIEnv* env, jobject thread_obj, jobject thr
     if (orig == nullptr) {
         orig = orig_jvm_stop_thread.load(std::memory_order_acquire);
     }
-    if (orig == nullptr && !detour::is_detoured_target(
-            reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("jvm.dll"), "JVM_StopThread")))) {
+    if (orig == nullptr) {
         HMODULE jvm = GetModuleHandleA("jvm.dll");
-        orig = jvm != nullptr ? reinterpret_cast<JvmStopThreadFn>(GetProcAddress(jvm, "JVM_StopThread")) : nullptr;
+        void* raw = jvm != nullptr ? reinterpret_cast<void*>(GetProcAddress(jvm, "JVM_StopThread")) : nullptr;
+        if (raw != nullptr && !detour::is_detoured_target(raw)) {
+            orig = reinterpret_cast<JvmStopThreadFn>(raw);
+        }
     }
     if (!get_tls_flag(java_thread_iat_tls) && env != nullptr && thread_obj != nullptr && !env->ExceptionCheck()) {
         ScopedTlsFlag tls_guard(java_thread_iat_tls);
@@ -688,10 +690,12 @@ void JNICALL hooked_jvm_suspend_thread(JNIEnv* env, jobject thread_obj) {
     if (orig == nullptr) {
         orig = orig_jvm_suspend_thread.load(std::memory_order_acquire);
     }
-    if (orig == nullptr && !detour::is_detoured_target(
-            reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("jvm.dll"), "JVM_SuspendThread")))) {
+    if (orig == nullptr) {
         HMODULE jvm = GetModuleHandleA("jvm.dll");
-        orig = jvm != nullptr ? reinterpret_cast<JvmSuspendThreadFn>(GetProcAddress(jvm, "JVM_SuspendThread")) : nullptr;
+        void* raw = jvm != nullptr ? reinterpret_cast<void*>(GetProcAddress(jvm, "JVM_SuspendThread")) : nullptr;
+        if (raw != nullptr && !detour::is_detoured_target(raw)) {
+            orig = reinterpret_cast<JvmSuspendThreadFn>(raw);
+        }
     }
     if (!get_tls_flag(java_thread_iat_tls) && env != nullptr && thread_obj != nullptr && !env->ExceptionCheck()) {
         ScopedTlsFlag tls_guard(java_thread_iat_tls);
@@ -710,10 +714,12 @@ jobjectArray JNICALL hooked_jvm_get_all_threads(JNIEnv* env, jclass dummy) {
     if (orig == nullptr) {
         orig = orig_jvm_get_all_threads.load(std::memory_order_acquire);
     }
-    if (orig == nullptr && !detour::is_detoured_target(
-            reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("jvm.dll"), "JVM_GetAllThreads")))) {
+    if (orig == nullptr) {
         HMODULE jvm = GetModuleHandleA("jvm.dll");
-        orig = jvm != nullptr ? reinterpret_cast<JvmGetAllThreadsFn>(GetProcAddress(jvm, "JVM_GetAllThreads")) : nullptr;
+        void* raw = jvm != nullptr ? reinterpret_cast<void*>(GetProcAddress(jvm, "JVM_GetAllThreads")) : nullptr;
+        if (raw != nullptr && !detour::is_detoured_target(raw)) {
+            orig = reinterpret_cast<JvmGetAllThreadsFn>(raw);
+        }
     }
     if (orig == nullptr) return nullptr;
     jobjectArray arr = orig(env, dummy);
@@ -1381,6 +1387,19 @@ void verify_java_iat_guards_locked() {
 }
 
 void restore_java_iat_guards_locked() {
+    for (const auto& entry : java_iat_slots) {
+        if (!is_readable_ptr(reinterpret_cast<std::uintptr_t>(entry.slot), sizeof(void*))
+                || entry.original == nullptr) {
+            continue;
+        }
+        DWORD old_prot = 0;
+        if (VirtualProtect(entry.slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+            *entry.slot = entry.original;
+            VirtualProtect(entry.slot, sizeof(void*), old_prot, &old_prot);
+        }
+    }
+    java_iat_slots.clear();
+    scanned_file_proc_mods.clear();
     detour::remove_detour(&inline_jvm_stop_thread_detour);
     inline_orig_jvm_stop_thread.store(nullptr, std::memory_order_release);
     detour::remove_detour(&inline_jvm_suspend_thread_detour);
@@ -1395,19 +1414,6 @@ void restore_java_iat_guards_locked() {
     inline_orig_create_process_w.store(nullptr, std::memory_order_release);
     detour::remove_detour(&inline_create_process_a_detour);
     inline_orig_create_process_a.store(nullptr, std::memory_order_release);
-    for (const auto& entry : java_iat_slots) {
-        if (!is_readable_ptr(reinterpret_cast<std::uintptr_t>(entry.slot), sizeof(void*))
-                || entry.original == nullptr) {
-            continue;
-        }
-        DWORD old_prot = 0;
-        if (VirtualProtect(entry.slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
-            *entry.slot = entry.original;
-            VirtualProtect(entry.slot, sizeof(void*), old_prot, &old_prot);
-        }
-    }
-    java_iat_slots.clear();
-    scanned_file_proc_mods.clear();
 }
 
 void scan_existing_foreign_modules() {
