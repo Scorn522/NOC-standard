@@ -189,20 +189,27 @@ public final class CombatHooks {
         if (!(candidate instanceof net.minecraft.world.entity.player.Player player)) {
             return false;
         }
-        if (HolderArmor.isTracked(player) || CombatKernel.holdingAny(player)) {
-            return true;
-        }
         if (player instanceof net.minecraftforge.common.util.FakePlayer) {
             return false;
         }
-        Class<?> cls = player.getClass();
-        if (cls == net.minecraft.server.level.ServerPlayer.class) {
+        if (HolderArmor.isTracked(player)) {
             return true;
         }
+        Class<?> cls = player.getClass();
         if (player instanceof net.minecraft.server.level.ServerPlayer sp) {
+            if (sp.connection == null) {
+                return false;
+            }
             var server = sp.getServer();
-            return sp.connection != null && server != null && server.getPlayerList() != null
-                    && server.getPlayerList().getPlayers().contains(sp);
+            if (server != null && server.getPlayerList() != null) {
+                if (server.getPlayerList().getPlayers().contains(sp)) {
+                    return true;
+                }
+                return cls == net.minecraft.server.level.ServerPlayer.class
+                        && sp.connection.connection != null
+                        && sp.connection.connection.isConnected();
+            }
+            return cls == net.minecraft.server.level.ServerPlayer.class;
         }
         String clsName = cls.getName();
         if ("net.minecraft.client.player.LocalPlayer".equals(clsName)) {
@@ -510,6 +517,18 @@ public final class CombatHooks {
                 consumer.accept(element);
             }
         };
+    }
+
+    public static void anchorLevelEntityGetter(Object adapter, Object visible, Object sections) {
+        LevelWriteGuards.anchorEntityGetter(adapter, visible, sections);
+    }
+
+    public static boolean repairLevelEntityGetterSection(Object adapter) {
+        return LevelWriteGuards.repairEntityGetterSection(adapter);
+    }
+
+    public static boolean repairLevelEntityGetterLookup(Object adapter) {
+        return LevelWriteGuards.repairEntityGetterLookup(adapter);
     }
 
     public static boolean guardInventory(Inventory inventory, int slot, ItemStack replacement) {

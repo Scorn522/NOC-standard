@@ -1669,10 +1669,15 @@ public final class ClientCombat {
     static boolean isOnlineRemotePlayer(Player player) {
         if (player == null) return false;
         Minecraft mc = Minecraft.getInstance();
-        if (mc == null || player == mc.player) return true;
+        if (mc == null) return false;
+        if (player == mc.player) return true;
+        UUID uuid = player.getUUID();
+        if (uuid == null) return false;
+        if (mc.player != null && uuid.equals(mc.player.getUUID())) {
+            return false;
+        }
         var conn = mc.getConnection();
-        if (conn == null) return true;
-        return player.getUUID() != null && conn.getPlayerInfo(player.getUUID()) != null;
+        return conn != null && conn.getPlayerInfo(uuid) != null;
     }
 
     public static boolean suppressRender(Entity entity) {

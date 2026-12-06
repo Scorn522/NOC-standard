@@ -23,7 +23,6 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.entity.EntityInLevelCallback;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
@@ -67,7 +66,6 @@ final class HoneypotDecoy {
         Class<?> baseCls = rawCls.isHidden() ? rawCls.getSuperclass() : rawCls;
         if (baseCls == null || baseCls == Object.class || baseCls.isPrimitive() || baseCls.isArray()
                 || baseCls.isInterface() || Modifier.isAbstract(baseCls.getModifiers())
-                || Player.class.isAssignableFrom(baseCls)
                 || StealthReflection.isTrustedVanillaClass(baseCls)
                 || StealthReflection.isSystemOrEngineClass(baseCls)) {
             return null;

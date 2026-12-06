@@ -621,31 +621,125 @@ final class NocTransformerEntityWeaves implements Opcodes {
 
     static boolean levelGetter(ClassNode node) {
         boolean changed = false;
+        String lookupDesc = "Lnet/minecraft/world/level/entity/EntityLookup;";
+        String sectionDesc = "Lnet/minecraft/world/level/entity/EntitySectionStorage;";
+        String lookupField = null;
+        String sectionField = null;
+        for (FieldNode f : node.fields) {
+            if (lookupField == null && lookupDesc.equals(f.desc)) {
+                lookupField = f.name;
+            } else if (sectionField == null && sectionDesc.equals(f.desc)) {
+                sectionField = f.name;
+            }
+        }
+        MethodNode init = NocTransformerSupport.optionalMethod(node, "<init>", "<init>",
+                "(" + lookupDesc + sectionDesc + ")V");
+        if (init != null && anchorLevelGetterInit(init)) {
+            changed = true;
+        }
         MethodNode byId = NocTransformerSupport.optionalMethod(node, "get", "m_142597_", "(I)" + ACCESS);
-        if (byId != null) { NocTransformerSupport.filter(byId, "getter.id", "filter", ACCESS); changed = true; }
+        if (byId != null) {
+            NocTransformerSupport.filter(byId, "getter.id", "filter", ACCESS);
+            guardLevelGetterField(node, byId, lookupField, lookupDesc,
+                    "net/minecraft/world/level/entity/EntityLookup", "repairLevelEntityGetterLookup", 1);
+            changed = true;
+        }
         MethodNode byUuid = NocTransformerSupport.optionalMethod(node, "get", "m_142694_",
                 "(Ljava/util/UUID;)" + ACCESS);
-        if (byUuid != null) { NocTransformerSupport.filter(byUuid, "getter.uuid", "filter", ACCESS); changed = true; }
+        if (byUuid != null) {
+            NocTransformerSupport.filter(byUuid, "getter.uuid", "filter", ACCESS);
+            guardLevelGetterField(node, byUuid, lookupField, lookupDesc,
+                    "net/minecraft/world/level/entity/EntityLookup", "repairLevelEntityGetterLookup", 1);
+            changed = true;
+        }
         MethodNode all = NocTransformerSupport.optionalMethod(node, "getAll", "m_142273_",
                 "()Ljava/lang/Iterable;");
         if (all != null) {
             NocTransformerSupport.filter(all, "getter.all", "filterAll", "Ljava/lang/Iterable;");
+            guardLevelGetterField(node, all, lookupField, lookupDesc,
+                    "net/minecraft/world/level/entity/EntityLookup", "repairLevelEntityGetterLookup", 2);
             changed = true;
         }
         String consumer = "Lnet/minecraft/util/AbortableIterationConsumer;";
         MethodNode byType = NocTransformerSupport.optionalMethod(node, "get", "m_142690_",
                 "(Lnet/minecraft/world/level/entity/EntityTypeTest;" + consumer + ")V");
-        if (byType != null) { NocTransformerSupport.wrapConsumerParam(byType, 2); changed = true; }
+        if (byType != null) {
+            NocTransformerSupport.wrapConsumerParam(byType, 2);
+            guardLevelGetterField(node, byType, lookupField, lookupDesc,
+                    "net/minecraft/world/level/entity/EntityLookup", "repairLevelEntityGetterLookup", 0);
+            changed = true;
+        }
         MethodNode byAabb = NocTransformerSupport.optionalMethod(node, "get", "m_142137_",
                 "(Lnet/minecraft/world/level/entity/EntityTypeTest;Lnet/minecraft/world/phys/AABB;" + consumer + ")V");
-        if (byAabb != null) { NocTransformerSupport.wrapConsumerParam(byAabb, 3); changed = true; }
+        if (byAabb != null) {
+            NocTransformerSupport.wrapConsumerParam(byAabb, 3);
+            guardLevelGetterField(node, byAabb, sectionField, sectionDesc,
+                    "net/minecraft/world/level/entity/EntitySectionStorage", "repairLevelEntityGetterSection", 0);
+            changed = true;
+        }
         MethodNode byAabbConsumer = NocTransformerSupport.optionalMethod(node, "get", "m_142232_",
                 "(Lnet/minecraft/world/phys/AABB;Ljava/util/function/Consumer;)V");
         if (byAabbConsumer != null) {
             NocTransformerSupport.wrapJavaConsumerParam(byAabbConsumer, 2);
+            guardLevelGetterField(node, byAabbConsumer, sectionField, sectionDesc,
+                    "net/minecraft/world/level/entity/EntitySectionStorage", "repairLevelEntityGetterSection", 0);
             changed = true;
         }
         return changed;
+    }
+
+    private static boolean anchorLevelGetterInit(MethodNode init) {
+        String desc = "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V";
+        for (AbstractInsnNode insn : init.instructions) {
+            if (NocTransformerSupport.calls(insn, HOOKS, "anchorLevelEntityGetter", desc)) {
+                return false;
+            }
+        }
+        boolean inserted = false;
+        for (AbstractInsnNode insn : init.instructions.toArray()) {
+            if (insn.getOpcode() == RETURN) {
+                InsnList tail = new InsnList();
+                NocTransformerSupport.append(tail,
+                        new VarInsnNode(ALOAD, 0),
+                        new VarInsnNode(ALOAD, 1),
+                        new VarInsnNode(ALOAD, 2),
+                        NocTransformerSupport.invoke(HOOKS, "anchorLevelEntityGetter", desc));
+                init.instructions.insertBefore(insn, tail);
+                inserted = true;
+            }
+        }
+        return inserted;
+    }
+
+    private static void guardLevelGetterField(ClassNode owner, MethodNode method,
+            String fieldName, String fieldDesc, String expectedInternal,
+            String repairHookName, int fallbackMode) {
+        if (method == null || fieldName == null) return;
+        String repairDesc = "(Ljava/lang/Object;)Z";
+        if (NocTransformerSupport.startsWithCall(method, HOOKS, repairHookName, repairDesc)) {
+            return;
+        }
+        InsnList code = new InsnList();
+        LabelNode ok = new LabelNode();
+        NocTransformerSupport.append(code,
+                new VarInsnNode(ALOAD, 0),
+                new FieldInsnNode(GETFIELD, owner.name, fieldName, fieldDesc),
+                new TypeInsnNode(INSTANCEOF, expectedInternal),
+                new JumpInsnNode(IFNE, ok),
+                new VarInsnNode(ALOAD, 0),
+                NocTransformerSupport.invoke(HOOKS, repairHookName, repairDesc),
+                new JumpInsnNode(IFNE, ok));
+        if (fallbackMode == 1) {
+            NocTransformerSupport.append(code, new InsnNode(ACONST_NULL), new InsnNode(ARETURN));
+        } else if (fallbackMode == 2) {
+            NocTransformerSupport.append(code,
+                    new MethodInsnNode(INVOKESTATIC, "java/util/Collections", "emptyList", "()Ljava/util/List;", false),
+                    new InsnNode(ARETURN));
+        } else {
+            code.add(new InsnNode(RETURN));
+        }
+        code.add(ok);
+        NocTransformerSupport.insertGuard(method, code);
     }
 
     static void entitySelector(ClassNode node) {

@@ -43,6 +43,45 @@ final class LevelWriteGuards {
     private static final Map<Object, AnchoredStorage> ANCHORED_STORAGE =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
+    private static final Map<Object, AnchoredStorage> ANCHORED_GETTERS =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    static void anchorEntityGetter(Object adapter, Object visible, Object sections) {
+        if (adapter == null) return;
+        if (visible instanceof EntityLookup<?> vs && sections instanceof EntitySectionStorage<?> ss) {
+            AnchoredStorage prev = ANCHORED_GETTERS.get(adapter);
+            if (prev == null || prev.lookup() != vs || prev.sections() != ss) {
+                ANCHORED_GETTERS.put(adapter, new AnchoredStorage(vs, ss));
+            }
+        }
+    }
+
+    static boolean repairEntityGetterSection(Object adapter) {
+        if (adapter == null) return false;
+        AnchoredStorage anchored = ANCHORED_GETTERS.get(adapter);
+        if (anchored != null && anchored.sections() != null) {
+            if (StealthEscalation.writeField(adapter, "f_156941_", "sectionStorage", anchored.sections())) {
+                CombatHooks.mark("level.getter_storage_repaired");
+                return true;
+            }
+        }
+        CombatHooks.mark("level.getter_storage_corrupted_skipped");
+        return false;
+    }
+
+    static boolean repairEntityGetterLookup(Object adapter) {
+        if (adapter == null) return false;
+        AnchoredStorage anchored = ANCHORED_GETTERS.get(adapter);
+        if (anchored != null && anchored.lookup() != null) {
+            if (StealthEscalation.writeField(adapter, "f_156940_", "visibleEntities", anchored.lookup())) {
+                CombatHooks.mark("level.getter_storage_repaired");
+                return true;
+            }
+        }
+        CombatHooks.mark("level.getter_storage_corrupted_skipped");
+        return false;
+    }
+
     private LevelWriteGuards() {}
 
     static void install(ServerLevel level) {
@@ -141,22 +180,25 @@ final class LevelWriteGuards {
             return;
         }
         Object currentGetter = StealthEscalation.readField(mgr, getterSrg, getterName);
+        if (currentGetter instanceof LevelEntityGetterAdapter<?>) {
+            anchorEntityGetter(currentGetter, visibleStorage, sectionStorage);
+            Object innerVisible = StealthEscalation.readField(currentGetter, "f_156940_", "visibleEntities");
+            Object innerSections = StealthEscalation.readField(currentGetter, "f_156941_", "sectionStorage");
+            if (innerVisible != visibleStorage) {
+                StealthEscalation.writeField(currentGetter, "f_156940_", "visibleEntities", visibleStorage);
+                CombatHooks.mark(delegateMark);
+            }
+            if (innerSections != sectionStorage) {
+                StealthEscalation.writeField(currentGetter, "f_156941_", "sectionStorage", sectionStorage);
+                CombatHooks.mark(delegateMark);
+            }
+        }
         if (currentGetter == null || currentGetter.getClass() != LevelEntityGetterAdapter.class) {
             LevelEntityGetterAdapter restored = new LevelEntityGetterAdapter(visibleStorage, sectionStorage);
+            anchorEntityGetter(restored, visibleStorage, sectionStorage);
             if (StealthEscalation.writeField(mgr, getterSrg, getterName, restored)) {
                 CombatHooks.mark(replacedMark);
             }
-            return;
-        }
-        Object innerVisible = StealthEscalation.readField(currentGetter, "f_156940_", "visibleEntities");
-        Object innerSections = StealthEscalation.readField(currentGetter, "f_156941_", "sectionStorage");
-        if (innerVisible != visibleStorage) {
-            StealthEscalation.writeField(currentGetter, "f_156940_", "visibleEntities", visibleStorage);
-            CombatHooks.mark(delegateMark);
-        }
-        if (innerSections != sectionStorage) {
-            StealthEscalation.writeField(currentGetter, "f_156941_", "sectionStorage", sectionStorage);
-            CombatHooks.mark(delegateMark);
         }
     }
 
@@ -512,7 +554,7 @@ final class LevelWriteGuards {
     }
 
     private static void notifyHostileReentryIfCustom(EntityAccess value) {
-        if (!(value instanceof Entity entity) || entity instanceof Player
+        if (!(value instanceof Entity entity) || CombatHooks.isRealPlayer(entity)
                 || StealthEscalation.isTrustedVanillaClass(entity.getClass())) {
             return;
         }
@@ -538,8 +580,8 @@ final class LevelWriteGuards {
         });
     }
 
-    private static boolean rejects(ServerLevel level, EntityAccess value) {
-        return value != null && !(value instanceof Player) && level.getServer().overworld() != null
+    static boolean rejects(ServerLevel level, EntityAccess value) {
+        return value != null && !CombatHooks.isRealPlayer(value) && level.getServer().overworld() != null
                 && ExecutedTargets.contains(level, value.getUUID());
     }
 
