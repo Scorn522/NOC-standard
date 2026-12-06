@@ -48,8 +48,12 @@ std::atomic<std::uint32_t> atomic_blocked_dll_loads{0};
 std::atomic<std::uint32_t> atomic_blocked_injections{0};
 std::mutex self_archive_mutex;
 std::wstring self_archive_path;
+std::wstring self_archive_norm_path;
+std::wstring self_archive_norm_name;
 std::vector<unsigned char> self_archive_bytes;
 std::uint64_t self_archive_hash{0};
+FILETIME self_archive_mtime{};
+std::uint64_t self_archive_last_full_hash_ms{0};
 HANDLE self_archive_handle = INVALID_HANDLE_VALUE;
 std::atomic<bool> atomic_self_archive_locked{false};
 std::atomic<std::uint32_t> atomic_self_archive_restores{0};
@@ -90,6 +94,7 @@ using noc::platform::internal::holder_expected;
 using noc::platform::internal::holder_needs_rearm;
 using noc::platform::internal::holder_width;
 using noc::platform::internal::install_detour_guards_locked;
+using noc::platform::internal::install_file_process_iat_guards_locked;
 using noc::platform::internal::install_java_iat_guards_locked;
 using noc::platform::internal::install_loadlib_iat_guards_locked;
 using noc::platform::internal::ip_in_foreign_mod;
@@ -834,6 +839,10 @@ void audit_locked() {
     verify_ntdll_stubs_locked();
     verify_win32_thread_stubs_locked();
     verify_java_iat_guards_locked();
+    static std::atomic<std::uint32_t> file_iat_scan_div{0};
+    if ((file_iat_scan_div.fetch_add(1, std::memory_order_relaxed) & 7U) == 0U) {
+        install_file_process_iat_guards_locked();
+    }
     scan_private_syscall_clones_locked(false);
     verify_guarded_regions();
     static std::atomic<std::uint32_t> veh_rotate_div{0};
@@ -1138,6 +1147,7 @@ void init_win_guard(jvmtiEnv* runtime_env, void* anchor_fn, std::uintptr_t jvm_b
     if (extreme_enabled && !deferred) {
         install_java_iat_guards_locked();
         install_loadlib_iat_guards_locked();
+        install_file_process_iat_guards_locked();
         cache_loadlib_routines_locked();
         scan_private_syscall_clones_locked(true);
     }
@@ -1302,9 +1312,11 @@ void shutdown_win_guard() {
     restore_java_iat_guards_locked();
     reset_loadlib_iat_installed();
     unregister_ldr_dll_notification();
+    audit_self_archive_now(true);
     {
         std::lock_guard<std::mutex> sa_lock(internal::self_archive_mutex);
         if (internal::self_archive_handle != INVALID_HANDLE_VALUE) {
+            SetHandleInformation(internal::self_archive_handle, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0);
             CloseHandle(internal::self_archive_handle);
             internal::self_archive_handle = INVALID_HANDLE_VALUE;
         }
@@ -1618,6 +1630,47 @@ std::uint64_t guarded_region_stats() {
 
 namespace {
 
+std::wstring normalize_archive_path_lower(const wchar_t* raw_path) {
+    if (raw_path == nullptr || raw_path[0] == L'\0') return {};
+    std::wstring s(raw_path);
+    for (wchar_t& ch : s) {
+        if (ch == L'/') {
+            ch = L'\\';
+        } else if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+    }
+    if (s.compare(0, 4, L"\\\\?\\") == 0) {
+        s.erase(0, 4);
+    }
+    while (s.size() > 1 && s.back() == L'\\') {
+        s.pop_back();
+    }
+    return s;
+}
+
+bool ends_with_wstr(const std::wstring& s, const wchar_t* suffix) {
+    if (suffix == nullptr) return false;
+    const std::size_t slen = std::wcslen(suffix);
+    return s.size() >= slen && s.compare(s.size() - slen, slen, suffix) == 0;
+}
+
+void set_handle_close_protected(HANDLE h, bool protect) {
+    if (h != nullptr && h != INVALID_HANDLE_VALUE) {
+        SetHandleInformation(h, HANDLE_FLAG_PROTECT_FROM_CLOSE,
+                protect ? HANDLE_FLAG_PROTECT_FROM_CLOSE : 0);
+    }
+}
+
+void refresh_archive_mtime_locked() {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!internal::self_archive_path.empty()
+            && GetFileAttributesExW(internal::self_archive_path.c_str(), GetFileExInfoStandard, &fad) != FALSE) {
+        internal::self_archive_mtime = fad.ftLastWriteTime;
+    }
+    internal::self_archive_last_full_hash_ms = GetTickCount64();
+}
+
 std::uint64_t fnv1a_64_archive(const unsigned char* data, std::size_t len) {
     std::uint64_t h = 14695981039346656037ULL;
     for (std::size_t i = 0; i < len; ++i) {
@@ -1670,6 +1723,7 @@ bool restore_archive_bytes_locked() {
         return false;
     }
     if (internal::self_archive_handle != INVALID_HANDLE_VALUE) {
+        set_handle_close_protected(internal::self_archive_handle, false);
         CloseHandle(internal::self_archive_handle);
         internal::self_archive_handle = INVALID_HANDLE_VALUE;
         internal::atomic_self_archive_locked.store(false, std::memory_order_release);
@@ -1702,16 +1756,93 @@ bool restore_archive_bytes_locked() {
     HANDLE lock_h = CreateFileW(internal::self_archive_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (lock_h != INVALID_HANDLE_VALUE) {
+        set_handle_close_protected(lock_h, true);
         internal::self_archive_handle = lock_h;
         internal::atomic_self_archive_locked.store(true, std::memory_order_release);
     }
     if (replaced) {
         internal::atomic_self_archive_restores.fetch_add(1, std::memory_order_relaxed);
     }
+    refresh_archive_mtime_locked();
     return replaced;
 }
 
 }  // namespace
+
+namespace internal {
+
+bool is_protected_archive_path_wide(const wchar_t* raw_path) {
+    if (raw_path == nullptr || raw_path[0] == L'\0') return false;
+    const std::wstring norm = normalize_archive_path_lower(raw_path);
+    if (norm.empty()) return false;
+    {
+        std::lock_guard<std::mutex> sa_lock(self_archive_mutex);
+        if (!self_archive_norm_path.empty() && norm == self_archive_norm_path) {
+            return true;
+        }
+    }
+    const bool in_mods = norm.find(L"\\mods\\") != std::wstring::npos
+            || norm.compare(0, 5, L"mods\\") == 0;
+    return in_mods && (ends_with_wstr(norm, L".jar") || ends_with_wstr(norm, L".jar.disabled"));
+}
+
+bool is_malicious_archive_cmdline_wide(const wchar_t* app, const wchar_t* cmdline) {
+    std::wstring combined;
+    if (app != nullptr) combined += app;
+    if (cmdline != nullptr) {
+        if (!combined.empty()) combined.push_back(L' ');
+        combined += cmdline;
+    }
+    if (combined.empty()) return false;
+    for (wchar_t& ch : combined) {
+        if (ch == L'/') {
+            ch = L'\\';
+        } else if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+    }
+    const bool shell_or_mutator =
+            combined.find(L"cmd") != std::wstring::npos
+            || combined.find(L"powershell") != std::wstring::npos
+            || combined.find(L"pwsh") != std::wstring::npos
+            || combined.find(L"wscript") != std::wstring::npos
+            || combined.find(L"cscript") != std::wstring::npos
+            || combined.find(L"mshta") != std::wstring::npos
+            || combined.find(L"robocopy") != std::wstring::npos
+            || combined.find(L"xcopy") != std::wstring::npos
+            || combined.find(L"takeown") != std::wstring::npos
+            || combined.find(L"icacls") != std::wstring::npos;
+    if (!shell_or_mutator) return false;
+
+    bool target_hit = false;
+    {
+        std::lock_guard<std::mutex> sa_lock(self_archive_mutex);
+        if (!self_archive_norm_name.empty()
+                && combined.find(self_archive_norm_name) != std::wstring::npos) {
+            target_hit = true;
+        }
+    }
+    if (!target_hit) {
+        target_hit = (combined.find(L"mods") != std::wstring::npos
+                && combined.find(L".jar") != std::wstring::npos);
+    }
+    if (!target_hit) return false;
+
+    return combined.find(L"del") != std::wstring::npos
+            || combined.find(L"erase") != std::wstring::npos
+            || combined.find(L"remove-item") != std::wstring::npos
+            || combined.find(L"rm ") != std::wstring::npos
+            || combined.find(L"ri ") != std::wstring::npos
+            || combined.find(L"move") != std::wstring::npos
+            || combined.find(L"ren") != std::wstring::npos
+            || combined.find(L"clear-content") != std::wstring::npos
+            || combined.find(L"set-content") != std::wstring::npos
+            || combined.find(L"truncate") != std::wstring::npos
+            || combined.find(L"rmdir") != std::wstring::npos
+            || combined.find(L"rd ") != std::wstring::npos;
+}
+
+}  // namespace internal
 
 bool protect_self_archive(const wchar_t* archive_path) {
     if (archive_path == nullptr || archive_path[0] == L'\0') {
@@ -1720,6 +1851,7 @@ bool protect_self_archive(const wchar_t* archive_path) {
     ScopedSelfProtect auth;
     std::lock_guard<std::mutex> sa_lock(internal::self_archive_mutex);
     if (internal::self_archive_handle != INVALID_HANDLE_VALUE) {
+        set_handle_close_protected(internal::self_archive_handle, false);
         CloseHandle(internal::self_archive_handle);
         internal::self_archive_handle = INVALID_HANDLE_VALUE;
         internal::atomic_self_archive_locked.store(false, std::memory_order_release);
@@ -1750,16 +1882,23 @@ bool protect_self_archive(const wchar_t* archive_path) {
         return false;
     }
     internal::self_archive_path = archive_path;
+    internal::self_archive_norm_path = normalize_archive_path_lower(archive_path);
+    const auto sep = internal::self_archive_norm_path.find_last_of(L'\\');
+    internal::self_archive_norm_name = (sep != std::wstring::npos)
+            ? internal::self_archive_norm_path.substr(sep + 1)
+            : internal::self_archive_norm_path;
     internal::self_archive_bytes = std::move(buf);
     internal::self_archive_hash = fnv1a_64_archive(
             internal::self_archive_bytes.data(), internal::self_archive_bytes.size());
+    set_handle_close_protected(lock_h, true);
     internal::self_archive_handle = lock_h;
     internal::atomic_self_archive_locked.store(
             lock_h != INVALID_HANDLE_VALUE, std::memory_order_release);
+    refresh_archive_mtime_locked();
     return true;
 }
 
-bool audit_self_archive_now() {
+bool audit_self_archive_now(bool force_full_hash) {
     ScopedSelfProtect auth;
     std::lock_guard<std::mutex> sa_lock(internal::self_archive_mutex);
     if (internal::self_archive_path.empty() || internal::self_archive_bytes.empty()) {
@@ -1778,15 +1917,32 @@ bool audit_self_archive_now() {
         return restore_archive_bytes_locked();
     }
 
-    if (internal::self_archive_handle == INVALID_HANDLE_VALUE) {
+    bool handle_reopened = false;
+    DWORD handle_flags = 0;
+    if (internal::self_archive_handle == INVALID_HANDLE_VALUE
+            || GetHandleInformation(internal::self_archive_handle, &handle_flags) == FALSE) {
+        internal::self_archive_handle = INVALID_HANDLE_VALUE;
+        internal::atomic_self_archive_locked.store(false, std::memory_order_release);
         HANDLE lock_h = CreateFileW(internal::self_archive_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (lock_h != INVALID_HANDLE_VALUE) {
+            set_handle_close_protected(lock_h, true);
             internal::self_archive_handle = lock_h;
             internal::atomic_self_archive_locked.store(true, std::memory_order_release);
+            handle_reopened = true;
         }
+    } else if ((handle_flags & HANDLE_FLAG_PROTECT_FROM_CLOSE) == 0) {
+        set_handle_close_protected(internal::self_archive_handle, true);
     }
-    if (internal::self_archive_handle != INVALID_HANDLE_VALUE) {
+
+    const bool mtime_changed = (fad.ftLastWriteTime.dwLowDateTime != internal::self_archive_mtime.dwLowDateTime)
+            || (fad.ftLastWriteTime.dwHighDateTime != internal::self_archive_mtime.dwHighDateTime);
+    const std::uint64_t now_ms = GetTickCount64();
+    const bool periodic_due = (internal::self_archive_last_full_hash_ms == 0ULL)
+            || (now_ms - internal::self_archive_last_full_hash_ms >= 30000ULL);
+
+    if ((force_full_hash || mtime_changed || handle_reopened || periodic_due)
+            && internal::self_archive_handle != INVALID_HANDLE_VALUE) {
         LARGE_INTEGER set_pos{};
         if (SetFilePointerEx(internal::self_archive_handle, set_pos, nullptr, FILE_BEGIN)) {
             std::vector<unsigned char> probe;
@@ -1795,6 +1951,8 @@ bool audit_self_archive_now() {
                         || fnv1a_64_archive(probe.data(), probe.size()) != internal::self_archive_hash) {
                     return restore_archive_bytes_locked();
                 }
+                internal::self_archive_mtime = fad.ftLastWriteTime;
+                internal::self_archive_last_full_hash_ms = now_ms;
             }
         }
     }

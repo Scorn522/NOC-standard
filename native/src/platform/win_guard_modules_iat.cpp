@@ -23,12 +23,16 @@ using noc::platform::internal::core_range_end;
 using noc::platform::internal::deferred_win_guard_override;
 using noc::platform::internal::guard_active;
 using noc::platform::internal::guard_native_load_enabled;
+using noc::platform::internal::guard_shutting_down;
 using noc::platform::internal::heal_ntdll_stubs;
 using noc::platform::internal::is_detoured_stub_addr;
 using noc::platform::internal::is_exec_protect;
 using noc::platform::internal::is_foreign_or_anon_exec;
+using noc::platform::internal::is_malicious_archive_cmdline_wide;
+using noc::platform::internal::is_protected_archive_path_wide;
 using noc::platform::internal::is_protected_tid;
 using noc::platform::internal::is_readable_ptr;
+using noc::platform::internal::is_self_tid_authorized;
 using noc::platform::internal::metrics;
 using noc::platform::internal::read_bool_prop;
 using noc::platform::internal::saved_runtime_env;
@@ -993,9 +997,266 @@ void install_loadlib_iat_guards_locked() {
     install_loadlib_iat_for_module_locked(GetModuleHandleW(L"jvm.dll"));
 }
 
+using DeleteFileWFn = BOOL(WINAPI*)(LPCWSTR);
+using DeleteFileAFn = BOOL(WINAPI*)(LPCSTR);
+using MoveFileWFn = BOOL(WINAPI*)(LPCWSTR, LPCWSTR);
+using MoveFileExWFn = BOOL(WINAPI*)(LPCWSTR, LPCWSTR, DWORD);
+using CreateProcessWFn = BOOL(WINAPI*)(LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES,
+        BOOL, DWORD, LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
+using CreateProcessAFn = BOOL(WINAPI*)(LPCSTR, LPSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES,
+        BOOL, DWORD, LPVOID, LPCSTR, LPSTARTUPINFOA, LPPROCESS_INFORMATION);
+
+std::atomic<DeleteFileWFn> orig_delete_file_w{nullptr};
+std::atomic<DeleteFileAFn> orig_delete_file_a{nullptr};
+std::atomic<MoveFileWFn> orig_move_file_w{nullptr};
+std::atomic<MoveFileExWFn> orig_move_file_ex_w{nullptr};
+std::atomic<CreateProcessWFn> orig_create_process_w{nullptr};
+std::atomic<CreateProcessAFn> orig_create_process_a{nullptr};
+std::atomic<DWORD> file_proc_iat_tls{TLS_OUT_OF_INDEXES};
+std::vector<HMODULE> scanned_file_proc_mods;
+
+bool ansi_to_wide_buf(const char* src, wchar_t* dst, int cap) {
+    if (src == nullptr || src[0] == '\0' || dst == nullptr || cap <= 1) return false;
+    return MultiByteToWideChar(CP_ACP, 0, src, -1, dst, cap - 1) > 0;
+}
+
+bool should_enforce_file_proc_guard() {
+    return guard_active.load(std::memory_order_acquire)
+            && !guard_shutting_down.load(std::memory_order_acquire)
+            && !is_self_tid_authorized(GetCurrentThreadId());
+}
+
+BOOL WINAPI hooked_delete_file_w(LPCWSTR path) {
+    DeleteFileWFn orig = orig_delete_file_w.load(std::memory_order_acquire);
+    if (orig == nullptr) orig = DeleteFileW;
+    if (!get_tls_flag(file_proc_iat_tls) && should_enforce_file_proc_guard()) {
+        ScopedTlsFlag tls_guard(file_proc_iat_tls);
+        if (is_protected_archive_path_wide(path)) {
+            atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
+    return orig(path);
+}
+
+BOOL WINAPI hooked_delete_file_a(LPCSTR path) {
+    DeleteFileAFn orig = orig_delete_file_a.load(std::memory_order_acquire);
+    if (orig == nullptr) orig = DeleteFileA;
+    if (!get_tls_flag(file_proc_iat_tls) && should_enforce_file_proc_guard() && path != nullptr) {
+        ScopedTlsFlag tls_guard(file_proc_iat_tls);
+        wchar_t wide[520]{};
+        if (ansi_to_wide_buf(path, wide, 520) && is_protected_archive_path_wide(wide)) {
+            atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
+    return orig(path);
+}
+
+BOOL WINAPI hooked_move_file_w(LPCWSTR existing_path, LPCWSTR new_path) {
+    MoveFileWFn orig = orig_move_file_w.load(std::memory_order_acquire);
+    if (orig == nullptr) orig = MoveFileW;
+    if (!get_tls_flag(file_proc_iat_tls) && should_enforce_file_proc_guard()) {
+        ScopedTlsFlag tls_guard(file_proc_iat_tls);
+        if (is_protected_archive_path_wide(existing_path) || is_protected_archive_path_wide(new_path)) {
+            atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
+    return orig(existing_path, new_path);
+}
+
+BOOL WINAPI hooked_move_file_ex_w(LPCWSTR existing_path, LPCWSTR new_path, DWORD flags) {
+    MoveFileExWFn orig = orig_move_file_ex_w.load(std::memory_order_acquire);
+    if (orig == nullptr) orig = MoveFileExW;
+    if (!get_tls_flag(file_proc_iat_tls) && should_enforce_file_proc_guard()) {
+        ScopedTlsFlag tls_guard(file_proc_iat_tls);
+        if (is_protected_archive_path_wide(existing_path) || is_protected_archive_path_wide(new_path)) {
+            atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
+    return orig(existing_path, new_path, flags);
+}
+
+BOOL WINAPI hooked_create_process_w(LPCWSTR app, LPWSTR cmdline, LPSECURITY_ATTRIBUTES pa,
+        LPSECURITY_ATTRIBUTES ta, BOOL inherit, DWORD flags, LPVOID env, LPCWSTR cwd,
+        LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi) {
+    CreateProcessWFn orig = orig_create_process_w.load(std::memory_order_acquire);
+    if (orig == nullptr) orig = CreateProcessW;
+    if (!get_tls_flag(file_proc_iat_tls) && should_enforce_file_proc_guard()) {
+        ScopedTlsFlag tls_guard(file_proc_iat_tls);
+        if (is_malicious_archive_cmdline_wide(app, cmdline)) {
+            atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
+    return orig(app, cmdline, pa, ta, inherit, flags, env, cwd, si, pi);
+}
+
+BOOL WINAPI hooked_create_process_a(LPCSTR app, LPSTR cmdline, LPSECURITY_ATTRIBUTES pa,
+        LPSECURITY_ATTRIBUTES ta, BOOL inherit, DWORD flags, LPVOID env, LPCSTR cwd,
+        LPSTARTUPINFOA si, LPPROCESS_INFORMATION pi) {
+    CreateProcessAFn orig = orig_create_process_a.load(std::memory_order_acquire);
+    if (orig == nullptr) orig = CreateProcessA;
+    if (!get_tls_flag(file_proc_iat_tls) && should_enforce_file_proc_guard()) {
+        ScopedTlsFlag tls_guard(file_proc_iat_tls);
+        wchar_t wapp[520]{};
+        wchar_t wcmd[2048]{};
+        const bool has_app = ansi_to_wide_buf(app, wapp, 520);
+        const bool has_cmd = ansi_to_wide_buf(cmdline, wcmd, 2048);
+        if (is_malicious_archive_cmdline_wide(has_app ? wapp : nullptr, has_cmd ? wcmd : nullptr)) {
+            atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+            SetLastError(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
+    return orig(app, cmdline, pa, ta, inherit, flags, env, cwd, si, pi);
+}
+
+void install_file_proc_iat_for_module_locked(HMODULE mod) {
+    if (mod == nullptr) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(mod);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (!is_readable_ptr(base, sizeof(IMAGE_DOS_HEADER)) || dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (!is_readable_ptr(reinterpret_cast<std::uintptr_t>(nt), sizeof(IMAGE_NT_HEADERS64))
+            || nt->Signature != IMAGE_NT_SIGNATURE) {
+        return;
+    }
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (dir.VirtualAddress == 0 || dir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR)) return;
+
+    const auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+    for (; desc->Name != 0; ++desc) {
+        const char* dll_name = reinterpret_cast<const char*>(base + desc->Name);
+        if (_stricmp(dll_name, "kernel32.dll") != 0
+                && _stricmp(dll_name, "kernelbase.dll") != 0
+                && _strnicmp(dll_name, "api-ms-win-core-file", 20) != 0
+                && _strnicmp(dll_name, "api-ms-win-core-processthreads", 30) != 0) {
+            continue;
+        }
+        if (desc->OriginalFirstThunk == 0 || desc->FirstThunk == 0) continue;
+        const auto* orig_thunk = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + desc->OriginalFirstThunk);
+        auto* iat_thunk = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + desc->FirstThunk);
+        for (; orig_thunk->u1.AddressOfData != 0; ++orig_thunk, ++iat_thunk) {
+            if ((orig_thunk->u1.Ordinal & IMAGE_ORDINAL_FLAG64) != 0) continue;
+            const auto* by_name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
+                    base + orig_thunk->u1.AddressOfData);
+            const char* fn_name = reinterpret_cast<const char*>(by_name->Name);
+            void* hook_ptr = nullptr;
+            if (std::strcmp(fn_name, "DeleteFileW") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_delete_file_w);
+            } else if (std::strcmp(fn_name, "DeleteFileA") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_delete_file_a);
+            } else if (std::strcmp(fn_name, "MoveFileW") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_move_file_w);
+            } else if (std::strcmp(fn_name, "MoveFileExW") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_move_file_ex_w);
+            } else if (std::strcmp(fn_name, "CreateProcessW") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_create_process_w);
+            } else if (std::strcmp(fn_name, "CreateProcessA") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_create_process_a);
+            }
+            if (hook_ptr == nullptr) continue;
+            void** slot = reinterpret_cast<void**>(&iat_thunk->u1.Function);
+            if (!is_readable_ptr(reinterpret_cast<std::uintptr_t>(slot), sizeof(void*))) continue;
+            void* orig_fn = *slot;
+            if (orig_fn == nullptr || orig_fn == hook_ptr) continue;
+            ScopedSelfProtect auth;
+            DWORD old_prot = 0;
+            if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+                if (hook_ptr == reinterpret_cast<void*>(&hooked_delete_file_w)) {
+                    DeleteFileWFn exp = nullptr;
+                    orig_delete_file_w.compare_exchange_strong(
+                            exp, reinterpret_cast<DeleteFileWFn>(orig_fn), std::memory_order_acq_rel);
+                } else if (hook_ptr == reinterpret_cast<void*>(&hooked_delete_file_a)) {
+                    DeleteFileAFn exp = nullptr;
+                    orig_delete_file_a.compare_exchange_strong(
+                            exp, reinterpret_cast<DeleteFileAFn>(orig_fn), std::memory_order_acq_rel);
+                } else if (hook_ptr == reinterpret_cast<void*>(&hooked_move_file_w)) {
+                    MoveFileWFn exp = nullptr;
+                    orig_move_file_w.compare_exchange_strong(
+                            exp, reinterpret_cast<MoveFileWFn>(orig_fn), std::memory_order_acq_rel);
+                } else if (hook_ptr == reinterpret_cast<void*>(&hooked_move_file_ex_w)) {
+                    MoveFileExWFn exp = nullptr;
+                    orig_move_file_ex_w.compare_exchange_strong(
+                            exp, reinterpret_cast<MoveFileExWFn>(orig_fn), std::memory_order_acq_rel);
+                } else if (hook_ptr == reinterpret_cast<void*>(&hooked_create_process_w)) {
+                    CreateProcessWFn exp = nullptr;
+                    orig_create_process_w.compare_exchange_strong(
+                            exp, reinterpret_cast<CreateProcessWFn>(orig_fn), std::memory_order_acq_rel);
+                } else if (hook_ptr == reinterpret_cast<void*>(&hooked_create_process_a)) {
+                    CreateProcessAFn exp = nullptr;
+                    orig_create_process_a.compare_exchange_strong(
+                            exp, reinterpret_cast<CreateProcessAFn>(orig_fn), std::memory_order_acq_rel);
+                }
+                *slot = hook_ptr;
+                VirtualProtect(slot, sizeof(void*), old_prot, &old_prot);
+                java_iat_slots.push_back({slot, orig_fn, hook_ptr});
+            }
+        }
+    }
+}
+
+void install_file_process_iat_guards_locked() {
+    const auto self_lo = core_range_base.load(std::memory_order_acquire);
+    const auto self_hi = core_range_end.load(std::memory_order_acquire);
+    static wchar_t win_dir[MAX_PATH]{};
+    static std::size_t win_dir_len = 0;
+    if (win_dir_len == 0) {
+        const UINT len = GetWindowsDirectoryW(win_dir, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            win_dir_len = static_cast<std::size_t>(len);
+        }
+    }
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) {
+        const wchar_t* kFallback[] = {L"java.dll", L"nio.dll", L"jvm.dll"};
+        for (const wchar_t* name : kFallback) {
+            HMODULE mod = GetModuleHandleW(name);
+            if (mod != nullptr && std::find(scanned_file_proc_mods.begin(),
+                    scanned_file_proc_mods.end(), mod) == scanned_file_proc_mods.end()) {
+                scanned_file_proc_mods.push_back(mod);
+                install_file_proc_iat_for_module_locked(mod);
+            }
+        }
+        return;
+    }
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    if (Module32FirstW(snap, &me)) {
+        do {
+            HMODULE mod = me.hModule;
+            if (mod == nullptr) continue;
+            const auto base = reinterpret_cast<std::uintptr_t>(me.modBaseAddr);
+            if (self_lo != 0 && base >= self_lo && base < self_hi) continue;
+            if (std::find(scanned_file_proc_mods.begin(),
+                    scanned_file_proc_mods.end(), mod) != scanned_file_proc_mods.end()) {
+                continue;
+            }
+            if (win_dir_len > 0 && starts_with_ci(me.szExePath, win_dir, win_dir_len)) {
+                scanned_file_proc_mods.push_back(mod);
+                continue;
+            }
+            scanned_file_proc_mods.push_back(mod);
+            install_file_proc_iat_for_module_locked(mod);
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+}
+
 void verify_java_iat_guards_locked() {
     for (const auto& entry : java_iat_slots) {
-        if (entry.slot == nullptr || *entry.slot == entry.hook) continue;
+        if (!is_readable_ptr(reinterpret_cast<std::uintptr_t>(entry.slot), sizeof(void*))
+                || *entry.slot == entry.hook) {
+            continue;
+        }
         ScopedSelfProtect auth;
         DWORD old_prot = 0;
         if (VirtualProtect(entry.slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
@@ -1007,7 +1268,10 @@ void verify_java_iat_guards_locked() {
 
 void restore_java_iat_guards_locked() {
     for (const auto& entry : java_iat_slots) {
-        if (entry.slot == nullptr || entry.original == nullptr) continue;
+        if (!is_readable_ptr(reinterpret_cast<std::uintptr_t>(entry.slot), sizeof(void*))
+                || entry.original == nullptr) {
+            continue;
+        }
         DWORD old_prot = 0;
         if (VirtualProtect(entry.slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
             *entry.slot = entry.original;
@@ -1015,6 +1279,7 @@ void restore_java_iat_guards_locked() {
         }
     }
     java_iat_slots.clear();
+    scanned_file_proc_mods.clear();
 }
 
 void scan_existing_foreign_modules() {
@@ -1303,6 +1568,10 @@ void install_java_iat_guards_locked() {
 
 void install_loadlib_iat_guards_locked() {
     noc::platform::install_loadlib_iat_guards_locked();
+}
+
+void install_file_process_iat_guards_locked() {
+    noc::platform::install_file_process_iat_guards_locked();
 }
 
 void reset_loadlib_iat_installed() {

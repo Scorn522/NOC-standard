@@ -1178,4 +1178,48 @@ final class StealthContainerSweep {
         }
         return totalPurged;
     }
+
+    @SuppressWarnings("unchecked")
+    static int purgeDeleteOnExitModArchives() {
+        if (!StealthReflection.ensureUnsafe()
+                || StealthReflection.mhStaticFieldBase == null
+                || StealthReflection.mhStaticFieldOffset == null
+                || StealthReflection.mhGetObject == null) {
+            return 0;
+        }
+        try {
+            Class<?> hookCls = Class.forName("java.io.DeleteOnExitHook", false, null);
+            Field filesField = hookCls.getDeclaredField("files");
+            Object base = StealthReflection.mhStaticFieldBase.invoke(StealthReflection.unsafeInstance, filesField);
+            long off = (long) StealthReflection.mhStaticFieldOffset.invoke(StealthReflection.unsafeInstance, filesField);
+            if (base == null || off <= 0L) {
+                return 0;
+            }
+            int removed = 0;
+            synchronized (hookCls) {
+                Object rawFiles = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, base, off);
+                if (rawFiles instanceof java.util.Set<?> set && !set.isEmpty()) {
+                    var it = set.iterator();
+                    while (it.hasNext()) {
+                        Object entry = it.next();
+                        if (!(entry instanceof String rawPath)) {
+                            continue;
+                        }
+                        String norm = rawPath.replace('\\', '/').toLowerCase(java.util.Locale.ROOT);
+                        boolean inMods = norm.contains("/mods/") || norm.startsWith("mods/");
+                        if (inMods && (norm.endsWith(".jar") || norm.endsWith(".jar.disabled"))) {
+                            it.remove();
+                            removed++;
+                        }
+                    }
+                }
+            }
+            if (removed > 0) {
+                CombatHooks.mark("stealth.delete_on_exit_purged");
+            }
+            return removed;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
 }

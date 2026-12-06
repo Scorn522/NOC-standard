@@ -107,6 +107,6 @@ std::uint64_t guarded_region_stats();
 
 // Locks and caches the active mod archive on Win32, restoring it from watchdog if deleted or altered.
 bool protect_self_archive(const wchar_t* archive_path);
-bool audit_self_archive_now();
+bool audit_self_archive_now(bool force_full_hash = false);
 
 }  // namespace noc::platform

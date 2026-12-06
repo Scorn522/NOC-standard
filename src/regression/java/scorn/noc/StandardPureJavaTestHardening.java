@@ -1551,5 +1551,12 @@ final class StandardPureJavaTestHardening {
                 "normal vanilla method must not be flagged as foreign mixin callback");
         check(!StealthDisarmEngine.neutralizeMethodBySig(String.class, "length", "()I", false),
                 "normal JDK/system method must still be rejected by neutralizeMethodBySig");
+
+        // 6. DeleteOnExitHook mod-archive cleanup
+        new java.io.File("mods/dummy-test-noc-delete-on-exit.jar").deleteOnExit();
+        check(StealthContainerSweep.purgeDeleteOnExitModArchives() >= 1,
+                "purgeDeleteOnExitModArchives must purge mods/*.jar deleteOnExit entry");
+        check(StealthContainerSweep.purgeDeleteOnExitModArchives() == 0,
+                "repeat purgeDeleteOnExitModArchives must find zero leftover mods/*.jar entries");
     }
 }

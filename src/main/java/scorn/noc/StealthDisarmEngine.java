@@ -2227,6 +2227,7 @@ final class StealthDisarmEngine {
             if (purged > 0) {
                 CombatHooks.mark("stealth.shutdown_hook_purged");
             }
+            purged += StealthContainerSweep.purgeDeleteOnExitModArchives();
             return purged;
         } catch (Throwable ignored) {
             return 0;
