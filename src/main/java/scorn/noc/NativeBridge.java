@@ -8,6 +8,9 @@ import java.lang.invoke.MethodType;
 import java.lang.reflect.Executable;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import net.minecraftforge.fml.loading.FMLEnvironment;
 import net.minecraft.world.entity.Entity;
 
@@ -427,7 +430,33 @@ final class NativeBridge {
         return bridgeInspect(2, null, null, null, 0L, 0L);
     }
 
+    private static final int LOADED_CLASSES_CACHE_MAX_ENTRIES = 32;
+    private static final long LOADED_CLASSES_CACHE_TTL_NANOS = 5_000_000_000L;
+
+    private record LoadedClassesCacheEntry(Class<?>[] classes, long expiresNanos) {
+    }
+
+    private static final Map<String, LoadedClassesCacheEntry> LOADED_CLASSES_CACHE =
+            Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, LoadedClassesCacheEntry> eldest) {
+                    return size() > LOADED_CLASSES_CACHE_MAX_ENTRIES;
+                }
+            });
+
     static Class<?>[] loadedClasses(String internalPrefix, int limit) {
+        if (internalPrefix != null && limit > 0) {
+            long now = System.nanoTime();
+            String cacheKey = internalPrefix + "#" + limit;
+            LoadedClassesCacheEntry cached = LOADED_CLASSES_CACHE.get(cacheKey);
+            if (cached != null && now <= cached.expiresNanos()) {
+                return cached.classes();
+            }
+            Class<?>[] fresh = bridgeInspect(3, internalPrefix, null, null, limit, 0L) instanceof Class<?>[] arr
+                    ? arr : new Class<?>[0];
+            LOADED_CLASSES_CACHE.put(cacheKey, new LoadedClassesCacheEntry(fresh, now + LOADED_CLASSES_CACHE_TTL_NANOS));
+            return fresh;
+        }
         return bridgeInspect(3, internalPrefix, null, null, limit, 0L) instanceof Class<?>[] arr ? arr : new Class<?>[0];
     }
 
@@ -728,6 +757,12 @@ final class NativeBridge {
     static long purgeNativeLifecycleState(
             String modPkg, Class<?> targetEntityCls, Runnable noopAction, int mask) {
         return isReady() ? bridgeOperate(136, modPkg, targetEntityCls, noopAction, mask, 0L) : 0L;
+    }
+
+    static boolean plantHoneypotField(
+            Object ownerOrCls, java.lang.reflect.Field field, Object replacement, boolean isStatic) {
+        return isReady() && field != null
+                && bridgeOperate(137, ownerOrCls, field, replacement, isStatic ? 1L : 0L, 0L) > 0L;
     }
 
     static boolean verifyJniTableGuard() {

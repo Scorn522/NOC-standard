@@ -22,4 +22,13 @@ abstract class ClientTickMixin {
             ClientCombat.poll();
         }
     }
+
+    @Inject(
+            method = {"clearLevel(Lnet/minecraft/client/gui/screens/Screen;)V",
+                    "m_91320_(Lnet/minecraft/client/gui/screens/Screen;)V"},
+            at = @At("RETURN"),
+            remap = false)
+    private void noc$afterClearLevel(net.minecraft.client.gui.screens.Screen screen, CallbackInfo callback) {
+        ClientCombat.onAfterClearLevel((Minecraft) (Object) this);
+    }
 }

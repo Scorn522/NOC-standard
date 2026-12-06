@@ -1264,4 +1264,151 @@ final class StandardPureJavaTestHardening {
                     "auditNativeRenderPrologues must return 0 when native bridge is unbound");
         }
     }
+
+    static void testNoArgBatch2HoneypotBatchAndConfigHost() throws Throwable {
+        // 1. HoneypotDecoy + BlackholeContainer replacement via StaticScrubBatch
+        ClassWriter targetCw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        targetCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/noargb2/FakeTargetEntity",
+                null, "java/lang/Object", null);
+        MethodVisitor tCtor = targetCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        tCtor.visitCode();
+        tCtor.visitVarInsn(Opcodes.ALOAD, 0);
+        tCtor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        tCtor.visitInsn(Opcodes.RETURN);
+        tCtor.visitMaxs(0, 0);
+        tCtor.visitEnd();
+        targetCw.visitEnd();
+
+        ClassWriter holderCw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        holderCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/noargb2/HostileTracker",
+                null, "java/lang/Object", null);
+        holderCw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "directRef",
+                "Lcom/example/noargb2/FakeTargetEntity;", null, null).visitEnd();
+        holderCw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "refList",
+                "Ljava/util/List;", null, null).visitEnd();
+        holderCw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "refMap",
+                "Ljava/util/Map;", null, null).visitEnd();
+        holderCw.visitEnd();
+
+        java.util.Map<String, byte[]> defs = new java.util.HashMap<>();
+        defs.put("com.example.noargb2.FakeTargetEntity", targetCw.toByteArray());
+        defs.put("com.example.noargb2.HostileTracker", holderCw.toByteArray());
+        ClassLoader loader = new ClassLoader(StandardPureJavaTestHardening.class.getClassLoader()) {
+            private final java.util.Map<String, Class<?>> loaded = new java.util.HashMap<>();
+            @Override
+            protected Class<?> findClass(String n) throws ClassNotFoundException {
+                Class<?> c = loaded.get(n);
+                if (c != null) return c;
+                byte[] b = defs.get(n);
+                if (b == null) throw new ClassNotFoundException(n);
+                c = defineClass(n, b, 0, b.length);
+                loaded.put(n, c);
+                return c;
+            }
+        };
+        Class<?> targetCls = Class.forName("com.example.noargb2.FakeTargetEntity", true, loader);
+        Class<?> trackerCls = Class.forName("com.example.noargb2.HostileTracker", true, loader);
+        Object originalTarget = targetCls.getConstructor().newInstance();
+        trackerCls.getField("directRef").set(null, originalTarget);
+        java.util.List<Object> list = new java.util.ArrayList<>();
+        list.add(originalTarget);
+        trackerCls.getField("refList").set(null, list);
+        java.util.Map<String, Object> map = new java.util.HashMap<>();
+        map.put("boss", originalTarget);
+        trackerCls.getField("refMap").set(null, map);
+
+        HoneypotDecoy.setSyntheticTestTargetForTest(targetCls);
+        try {
+            StealthDisarmEngine.StaticScrubBatch batch = new StealthDisarmEngine.StaticScrubBatch();
+            StealthDisarmEngine.resetHostileClassStaticState(
+                    trackerCls, targetCls, "com.example.noargb2.", null, batch);
+            check(batch.resetClasses.contains(trackerCls),
+                    "StaticScrubBatch must record reset trackerCls for deduplication");
+            Object afterDirect = trackerCls.getField("directRef").get(null);
+            check(afterDirect != originalTarget && HoneypotDecoy.isDecoy(afterDirect),
+                    "directRef must be replaced with registered HoneypotDecoy");
+            Object afterList = trackerCls.getField("refList").get(null);
+            check(HoneypotDecoy.isBlackholeContainer(afterList),
+                    "refList holding hostile target must be replaced with BlackholeContainer");
+            @SuppressWarnings("unchecked")
+            java.util.List<Object> bhList = (java.util.List<Object>) afterList;
+            check(!bhList.contains(originalTarget),
+                    "blackhole List must not retain original hostile target");
+            bhList.add(originalTarget);
+            check(!bhList.contains(originalTarget),
+                    "blackhole List must swallow subsequent insertions");
+            Object afterMap = trackerCls.getField("refMap").get(null);
+            check(HoneypotDecoy.isBlackholeContainer(afterMap),
+                    "refMap holding hostile target must be replaced with BlackholeContainer");
+        } finally {
+            HoneypotDecoy.setSyntheticTestTargetForTest(null);
+        }
+
+        // 2. Per-package cooldown helper and offline NativeBridge.plantHoneypotField safety
+        java.util.concurrent.ConcurrentHashMap<String, Long> cooldownMap = new java.util.concurrent.ConcurrentHashMap<>();
+        long t0 = 10_000_000_000L;
+        check(StealthDisarmEngine.claimWithinCooldown(cooldownMap, "com.example.pkg.", t0, 2_000_000_000L),
+                "first cooldown claim must succeed");
+        check(!StealthDisarmEngine.claimWithinCooldown(cooldownMap, "com.example.pkg.", t0 + 100_000L, 2_000_000_000L),
+                "repeat claim within 2s window must be suppressed");
+        check(StealthDisarmEngine.claimWithinCooldown(cooldownMap, "com.example.pkg.", t0 + 2_500_000_000L, 2_000_000_000L),
+                "claim after cooldown window expires must succeed");
+        if (!NativeBridge.isReady()) {
+            check(!NativeBridge.plantHoneypotField(
+                    trackerCls, trackerCls.getField("directRef"), null, true),
+                    "plantHoneypotField must return false when native bridge is unbound");
+        }
+
+        // 3. Blade block ease curve + Batch 2 Transformer target/camera guard weave
+        check(Math.abs(NocturneBladeClient.computeBlockEase(0, 0.0F, 0.0F) - 0.0F) < 1.0E-5F,
+                "computeBlockEase(0) must equal 0");
+        check(Math.abs(NocturneBladeClient.computeBlockEase(5, 0.0F, 0.0F) - 1.0F) < 1.0E-5F,
+                "computeBlockEase(5) must equal 1");
+        String[] targetsArr = (String[]) invokeTransformer("targets", new Class<?>[0]);
+        java.util.List<String> targets = java.util.Arrays.asList(targetsArr);
+        check(targets.contains("net/minecraft/client/renderer/ItemInHandRenderer"),
+                "NocTransformer targets must include ItemInHandRenderer");
+        check(targets.contains("net/minecraft/client/renderer/entity/player/PlayerRenderer"),
+                "NocTransformer targets must include PlayerRenderer");
+
+        ClassWriter erdCw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        erdCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC,
+                "net/minecraft/client/renderer/entity/EntityRenderDispatcher",
+                null, "java/lang/Object", null);
+        erdCw.visitField(Opcodes.ACC_PUBLIC, "f_114358_", "Lnet/minecraft/client/Camera;", null, null).visitEnd();
+        MethodVisitor renderM = erdCw.visitMethod(Opcodes.ACC_PUBLIC, "m_114384_",
+                "(Lnet/minecraft/world/entity/Entity;DDDFFLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/MultiBufferSource;I)V",
+                null, null);
+        renderM.visitCode();
+        renderM.visitInsn(Opcodes.RETURN);
+        renderM.visitMaxs(0, 0);
+        renderM.visitEnd();
+        MethodVisitor distM = erdCw.visitMethod(Opcodes.ACC_PUBLIC, "m_114378_", "(DDD)D", null, null);
+        distM.visitCode();
+        distM.visitInsn(Opcodes.DCONST_0);
+        distM.visitInsn(Opcodes.DRETURN);
+        distM.visitMaxs(0, 0);
+        distM.visitEnd();
+        erdCw.visitEnd();
+
+        byte[] transformedErd = transformViaNoc(
+                "net/minecraft/client/renderer/entity/EntityRenderDispatcher", erdCw.toByteArray());
+        check(transformedErd != null, "transformViaNoc must transform EntityRenderDispatcher");
+        org.objectweb.asm.ClassReader erdCr = new org.objectweb.asm.ClassReader(transformedErd);
+        org.objectweb.asm.tree.ClassNode erdNode = new org.objectweb.asm.tree.ClassNode();
+        erdCr.accept(erdNode, 0);
+        boolean hasDistCameraGuard = false;
+        for (org.objectweb.asm.tree.MethodNode mn : erdNode.methods) {
+            if (!"m_114378_".equals(mn.name)) continue;
+            for (org.objectweb.asm.tree.AbstractInsnNode insn = mn.instructions.getFirst();
+                    insn != null; insn = insn.getNext()) {
+                if (insn instanceof org.objectweb.asm.tree.LdcInsnNode ldc
+                        && Double.valueOf(Double.MAX_VALUE).equals(ldc.cst)) {
+                    hasDistCameraGuard = true;
+                    break;
+                }
+            }
+        }
+        check(hasDistCameraGuard, "renderer weave must guard EntityRenderDispatcher.distanceToSqr against null camera");
+    }
 }

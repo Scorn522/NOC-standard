@@ -62,7 +62,9 @@ final class NocTransformer implements Opcodes {
             "net/minecraft/client/KeyMapping",
             "net/minecraft/client/renderer/GameRenderer",
             "net/minecraft/client/player/LocalPlayer",
-            "net/minecraft/client/multiplayer/MultiPlayerGameMode"};
+            "net/minecraft/client/multiplayer/MultiPlayerGameMode",
+            "net/minecraft/client/renderer/ItemInHandRenderer",
+            "net/minecraft/client/renderer/entity/player/PlayerRenderer"};
 
     static String[] targets() {
         return TARGETS.clone();
@@ -192,6 +194,9 @@ final class NocTransformer implements Opcodes {
             case "net/minecraft/client/player/LocalPlayer" -> NocTransformerClientWeaves.localPlayer(node);
             case "net/minecraft/client/multiplayer/MultiPlayerGameMode" ->
                     NocTransformerClientWeaves.multiPlayerGameMode(node);
+            case "net/minecraft/client/renderer/ItemInHandRenderer" -> NocTransformerClientWeaves.itemInHandRenderer(node);
+            case "net/minecraft/client/renderer/entity/player/PlayerRenderer" ->
+                    NocTransformerClientWeaves.playerRenderer(node);
             default -> {
                 changed = NocTransformerSupport.guardDirectScreenAccess(node);
                 changed |= NocTransformerGuards.guardDynamicInstrumentation(node, true, standardGuards);

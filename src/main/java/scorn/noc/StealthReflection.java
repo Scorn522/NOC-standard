@@ -65,6 +65,7 @@ final class StealthReflection {
     static volatile MethodHandle mhGetLong;
     static volatile MethodHandle mhStaticFieldOffset;
     static volatile MethodHandle mhStaticFieldBase;
+    static volatile MethodHandle mhAllocateInstance;
     private static volatile MethodHandle mhGetDeclaredFields0;
     private static volatile MethodHandle mhGetDeclaredMethods0;
     static volatile long arrayListDataOffset = -1L;
@@ -190,6 +191,8 @@ final class StealthReflection {
                     MethodType.methodType(long.class, Field.class));
             mhStaticFieldBase = lk.findVirtual(uCls, "staticFieldBase",
                     MethodType.methodType(Object.class, Field.class));
+            mhAllocateInstance = findUnsafeVirtual(lk, uCls, "allocateInstance",
+                    MethodType.methodType(Object.class, Class.class));
             unsafeInstance = u;
             try {
                 Field implF = MethodHandles.Lookup.class.getDeclaredField("IMPL_LOOKUP");
@@ -655,6 +658,17 @@ final class StealthReflection {
         }
     }
 
+    static Object allocateShellInstance(Class<?> cls) {
+        if (cls == null || !ensureUnsafe() || mhAllocateInstance == null) {
+            return null;
+        }
+        try {
+            return mhAllocateInstance.invoke(unsafeInstance, cls);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     static long objectFieldOffset(Field field) {
         if (field == null || !ensureUnsafe()) return -1L;
         Class<?> owner = field.getDeclaringClass();
@@ -1106,6 +1120,51 @@ final class StealthReflection {
             return !TRUSTED_FRAMEWORK_MODULES.contains(modName);
         }
         return true;
+    }
+
+    static boolean belongsToSameMod(Class<?> candidate, Class<?> anchorCls, String pkgPrefix) {
+        if (candidate == null || candidate.isArray() || candidate.isPrimitive()) return false;
+        String name = candidate.getName();
+        if (isSystemOrEnginePackage(name)) return false;
+        if (pkgPrefix != null && !pkgPrefix.isEmpty()) {
+            String dot = pkgPrefix.endsWith(".") ? pkgPrefix : pkgPrefix + ".";
+            if (name.startsWith(dot)) return true;
+        }
+        if (anchorCls == null) return false;
+        Class<?> effAnchor = (anchorCls.isHidden() && anchorCls.getSuperclass() != null)
+                ? anchorCls.getSuperclass() : anchorCls;
+        if (effAnchor == StealthReflection.class || isSystemOrEnginePackage(effAnchor.getName())) {
+            return false;
+        }
+        Module am = effAnchor.getModule();
+        Module cm = candidate.getModule();
+        if (am != null && am == cm && am.isNamed() && am != StealthReflection.class.getModule()) {
+            String mn = am.getName();
+            if (mn != null && !mn.startsWith("java.") && !mn.startsWith("jdk.")
+                    && !mn.startsWith("cpw.") && !mn.startsWith("org.")
+                    && !mn.startsWith("com.mojang") && !mn.startsWith("minecraft")
+                    && !mn.startsWith("forge") && !mn.startsWith("fml")
+                    && !mn.startsWith("noc") && !TRUSTED_FRAMEWORK_MODULES.contains(mn)) {
+                return true;
+            }
+        }
+        try {
+            var aPd = effAnchor.getProtectionDomain();
+            var cPd = candidate.getProtectionDomain();
+            var sPd = StealthReflection.class.getProtectionDomain();
+            var aCs = aPd == null ? null : aPd.getCodeSource();
+            var cCs = cPd == null ? null : cPd.getCodeSource();
+            var sCs = sPd == null ? null : sPd.getCodeSource();
+            java.net.URL aUrl = aCs == null ? null : aCs.getLocation();
+            java.net.URL cUrl = cCs == null ? null : cCs.getLocation();
+            java.net.URL sUrl = sCs == null ? null : sCs.getLocation();
+            if (aUrl != null && aUrl.equals(cUrl) && !aUrl.equals(sUrl)
+                    && aUrl.getPath() != null && aUrl.getPath().toLowerCase(Locale.ROOT).endsWith(".jar")) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     static boolean isTrustedVanillaClass(Class<?> cls) {

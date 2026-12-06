@@ -29,7 +29,9 @@ final class NocturneBladeItem extends Item {
 
     @Override
     public Multimap<Attribute, AttributeModifier> getDefaultAttributeModifiers(EquipmentSlot slot) {
-        return slot == EquipmentSlot.MAINHAND ? this.defaultModifiers : super.getDefaultAttributeModifiers(slot);
+        return slot == EquipmentSlot.MAINHAND && this.defaultModifiers != null
+                ? this.defaultModifiers
+                : super.getDefaultAttributeModifiers(slot);
     }
 
     @Override

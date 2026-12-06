@@ -48,6 +48,11 @@ final class StealthDisarmEngine {
     private static final StackWalker EVENTBUS_CALLER_WALKER =
             StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
 
+    private static final Set<String> DISCOVERED_HOSTILE_CALLERS = ConcurrentHashMap.newKeySet();
+    private static final Set<String> DISCOVERED_CALLER_PACKAGES = ConcurrentHashMap.newKeySet();
+    private static final ConcurrentHashMap<String, Long> LAST_PKG_RESET_NANOS = new ConcurrentHashMap<>();
+    private static final long PKG_RESET_COOLDOWN_NANOS = 2_000_000_000L;
+    private static final int PKG_LOADED_RESET_LIMIT = 192;
     static final ConcurrentHashMap<Class<?>, Long> LAST_CLASS_SWEEP_NANOS = new ConcurrentHashMap<>();
     static final ConcurrentHashMap<Class<?>, Long> LAST_STATIC_PURGE_NANOS = new ConcurrentHashMap<>();
     static final ConcurrentHashMap<Class<?>, Long> LAST_RENDERER_SWEEP_NANOS = new ConcurrentHashMap<>();
@@ -799,6 +804,66 @@ final class StealthDisarmEngine {
         }
     }
 
+    static boolean neutralizeMethodBySig(Class<?> cls, String methodName, String methodDesc) {
+        if (cls == null || methodName == null || methodName.isEmpty()
+                || StealthReflection.isSystemOrEngineClass(cls)) {
+            return false;
+        }
+        if (NativeBridge.isReady()) {
+            boolean neutralized = false;
+            for (Method m : StealthReflection.declaredMethodsRaw(cls)) {
+                int mod = m.getModifiers();
+                if (Modifier.isAbstract(mod) || Modifier.isNative(mod)) {
+                    continue;
+                }
+                if (!methodName.equals(m.getName())) {
+                    continue;
+                }
+                if (methodDesc != null && !methodDesc.isEmpty()
+                        && !methodDesc.equals(StealthReflection.jvmMethodDescriptor(m))) {
+                    continue;
+                }
+                if (NativeBridge.neutralizeMethod(m)) {
+                    neutralized = true;
+                }
+            }
+            if (neutralized) {
+                return true;
+            }
+        }
+        return !cls.isHidden() && NativeBridge.isStandardAgentReady()
+                && NativeBridge.neutralizeStandardMethod(cls, methodName, methodDesc);
+    }
+
+    static void onHostileCallerDiscovered(Class<?> callerCls, String methodName, String methodDesc,
+                                          Class<?> targetEntityCls) {
+        if (callerCls == null || callerCls.isHidden()
+                || StealthReflection.isSystemOrEnginePackage(callerCls.getName())) {
+            return;
+        }
+        String key = callerCls.getName() + "#" + (methodName == null ? "" : methodName)
+                + (methodDesc == null ? "" : methodDesc);
+        if (DISCOVERED_HOSTILE_CALLERS.size() >= 128 && !DISCOVERED_HOSTILE_CALLERS.contains(key)) {
+            return;
+        }
+        if (!DISCOVERED_HOSTILE_CALLERS.add(key)) {
+            return;
+        }
+        CombatHooks.mark("stealth.hostile_caller_discovered");
+        if (methodName != null && !methodName.isEmpty() && methodDesc != null && !methodDesc.isEmpty()) {
+            neutralizeMethodBySig(callerCls, methodName, methodDesc);
+        }
+        String pkgPrefix = StealthReflection.modPackagePrefix(callerCls.getName());
+        if (pkgPrefix != null && !StealthReflection.isSystemOrEnginePackage(pkgPrefix)
+                && DISCOVERED_CALLER_PACKAGES.size() < 32
+                && DISCOVERED_CALLER_PACKAGES.add(pkgPrefix)) {
+            disarmEventBusAndMutePrefix(callerCls);
+            resetDisarmedPackageLoadedClasses(callerCls, pkgPrefix);
+        } else {
+            analyzeAndRedirectCaller(callerCls, targetEntityCls);
+        }
+    }
+
     static void analyzeAndRedirectCaller(Class<?> callerCls, Class<?> targetCls) {
         if (callerCls == null || callerCls.isHidden()
                 || StealthReflection.isSystemOrEnginePackage(callerCls.getName())) {
@@ -1074,24 +1139,103 @@ final class StealthDisarmEngine {
         }
     }
 
+    static final class StaticScrubBatch {
+        final Set<Object> visitedContainers = Collections.newSetFromMap(new IdentityHashMap<>());
+        final Set<Class<?>> resetClasses = Collections.newSetFromMap(new IdentityHashMap<>());
+    }
+
+    static <K> boolean claimWithinCooldown(ConcurrentHashMap<K, Long> map, K key, long now, long cooldownNanos) {
+        final boolean[] claimed = new boolean[1];
+        map.compute(key, (k, prev) -> {
+            if (prev != null && now - prev < cooldownNanos) {
+                return prev;
+            }
+            claimed[0] = true;
+            return now;
+        });
+        return claimed[0];
+    }
+
+    static boolean isNativeBufferOrHandleOwner(Class<?> cls) {
+        if (cls == null) {
+            return false;
+        }
+        if (java.nio.Buffer.class.isAssignableFrom(cls)) {
+            return true;
+        }
+        try {
+            if (org.lwjgl.system.Pointer.class.isAssignableFrom(cls)
+                    || org.lwjgl.system.NativeResource.class.isAssignableFrom(cls)) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            if ("com.sun.jna.Pointer".equals(cur.getName())) {
+                return true;
+            }
+            for (Class<?> iface : cur.getInterfaces()) {
+                if ("com.sun.jna.Pointer".equals(iface.getName())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean plantObjectField(
+            Object ownerOrCls, Object base, long offset, Field field, Object replacement, boolean isStatic) {
+        if (NativeBridge.plantHoneypotField(ownerOrCls, field, replacement, isStatic)) {
+            return true;
+        }
+        if (base == null || offset <= 0L || StealthReflection.mhPutObject == null) {
+            return false;
+        }
+        try {
+            StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, base, offset, replacement);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     static void resetHostileClassStaticState(Class<?> cls, Class<?> targetEntityCls) {
         String modPkg = cls == null ? null : StealthReflection.modPackagePrefix(cls.getName());
-        resetHostileClassStaticState(cls, targetEntityCls, modPkg, null);
+        resetHostileClassStaticState(cls, targetEntityCls, modPkg, null, null);
     }
 
     static void resetHostileClassStaticState(Class<?> cls, Class<?> targetEntityCls,
             String modPkg, Set<String> collectedMemberNames) {
+        resetHostileClassStaticState(cls, targetEntityCls, modPkg, collectedMemberNames, null);
+    }
+
+    static void resetHostileClassStaticState(Class<?> cls, Class<?> targetEntityCls,
+            String modPkg, Set<String> collectedMemberNames, StaticScrubBatch batch) {
         if (cls == null || !StealthReflection.ensureUnsafe()
                 || StealthReflection.mhStaticFieldBase == null || StealthReflection.mhStaticFieldOffset == null) {
+            return;
+        }
+        if (batch != null && !batch.resetClasses.add(cls)) {
             return;
         }
         if (cls.isHidden()) {
             purgeHiddenClassData(cls, modPkg);
         }
-        Set<Object> visitedContainers = Collections.newSetFromMap(new IdentityHashMap<>());
+        long deadlineNanos = System.nanoTime() + 15_000_000L;
+        Set<Object> visitedContainers = batch != null
+                ? batch.visitedContainers
+                : Collections.newSetFromMap(new IdentityHashMap<>());
+        int nodeCap = batch != null ? Math.max(MAX_BFS_VISITED_NODES * 4, 8192) : MAX_BFS_VISITED_NODES;
         for (Class<?> cur = cls; cur != null && cur != Object.class
                 && !StealthReflection.isSystemOrEnginePackage(cur.getName()); cur = cur.getSuperclass()) {
+            if (batch != null && cur != cls && !batch.resetClasses.add(cur)) {
+                break;
+            }
+            if (visitedContainers.size() >= nodeCap) {
+                break;
+            }
             recordDeclaredMembers(cur, collectedMemberNames);
+            boolean skipOffHeapFlags = isNativeBufferOrHandleOwner(cur);
             Field[] fields;
             try {
                 fields = cur.getDeclaredFields();
@@ -1099,6 +1243,9 @@ final class StealthDisarmEngine {
                 continue;
             }
             for (Field f : fields) {
+                if (visitedContainers.size() >= nodeCap) {
+                    break;
+                }
                 int mod = f.getModifiers();
                 if (!Modifier.isStatic(mod) || f.isSynthetic()) continue;
                 try {
@@ -1106,30 +1253,47 @@ final class StealthDisarmEngine {
                     long off = (long) StealthReflection.mhStaticFieldOffset.invoke(StealthReflection.unsafeInstance, f);
                     if (base == null || off <= 0L) continue;
                     Class<?> type = f.getType();
-                    if (!Modifier.isFinal(mod)) {
+                    if (type == long.class && StealthReflection.mhGetLong != null) {
+                        if (!skipOffHeapFlags) {
+                            long addr = (long) StealthReflection.mhGetLong.invoke(StealthReflection.unsafeInstance, base, off);
+                            if (addr >= 0x10000L && addr < 0x00007FFFFFFFFFFFL
+                                    && NativeBridge.clearOffHeapFlagByteIfPrivateRw(addr)) {
+                                CombatHooks.mark("stealth.offheap_flag_reset");
+                            }
+                        }
+                    } else if (!Modifier.isFinal(mod)) {
                         if (type == boolean.class && StealthReflection.mhPutBoolean != null) {
                             StealthReflection.mhPutBoolean.invoke(StealthReflection.unsafeInstance, base, off, false);
                             CombatHooks.mark("stealth.static_flag_reset");
                         } else if (!type.isPrimitive() && StealthReflection.mhGetObject != null
                                 && StealthReflection.mhPutObject != null) {
                             Object val = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, base, off);
-                            if (val != null && (val instanceof Entity
-                                    || val instanceof Level
-                                    || val instanceof net.minecraft.server.MinecraftServer
-                                    || (targetEntityCls != null && targetEntityCls.isInstance(val))
-                                    || isEntityRendererClass(val.getClass()))) {
-                                StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, base, off, null);
-                                CombatHooks.mark("stealth.static_ref_cleared");
-                            } else if (shouldTraverseContainerValue(val, modPkg)) {
-                                resetHostileContainerInstance(val, targetEntityCls, modPkg, 0,
-                                        visitedContainers, collectedMemberNames);
+                            if (val != null && !HoneypotDecoy.isDecoy(val) && !HoneypotDecoy.isBlackholeContainer(val)) {
+                                if (isDirectHostileRef(val, targetEntityCls)) {
+                                    Object decoy = HoneypotDecoy.getOrCreateDecoy(val, type, targetEntityCls);
+                                    if (plantObjectField(cur, base, off, f, decoy, true)) {
+                                        CombatHooks.mark("stealth.static_ref_cleared");
+                                    }
+                                } else {
+                                    scrubHostileRefOrContainer(val, cur, f, base, off, type, true,
+                                            targetEntityCls, modPkg, 0,
+                                            visitedContainers, collectedMemberNames, deadlineNanos, nodeCap);
+                                }
                             }
                         }
                     } else if (!type.isPrimitive() && StealthReflection.mhGetObject != null) {
                         Object val = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, base, off);
-                        if (shouldTraverseContainerValue(val, modPkg)) {
-                            resetHostileContainerInstance(val, targetEntityCls, modPkg, 0,
-                                    visitedContainers, collectedMemberNames);
+                        if (val != null && !HoneypotDecoy.isDecoy(val) && !HoneypotDecoy.isBlackholeContainer(val)) {
+                            if (isDirectHostileRef(val, targetEntityCls)) {
+                                Object decoy = HoneypotDecoy.getOrCreateDecoy(val, type, targetEntityCls);
+                                if (plantObjectField(cur, base, off, f, decoy, true)) {
+                                    CombatHooks.mark("stealth.static_ref_cleared");
+                                }
+                            } else {
+                                scrubHostileRefOrContainer(val, cur, f, base, off, type, true,
+                                        targetEntityCls, modPkg, 0,
+                                        visitedContainers, collectedMemberNames, deadlineNanos, nodeCap);
+                            }
                         }
                     }
                 } catch (Throwable ignored) {
@@ -1139,14 +1303,21 @@ final class StealthDisarmEngine {
     }
 
     private static void resetHostileContainerInstance(Object obj, Class<?> targetEntityCls, String modPkg,
-            int depth, Set<Object> visited, Set<String> collectedMemberNames) {
-        if (obj == null || depth > 2 || !visited.add(obj)
+            int depth, Set<Object> visited, Set<String> collectedMemberNames, long deadlineNanos, int nodeCap) {
+        if (obj == null || depth > 4 || visited.size() >= nodeCap
+                || (depth >= 2 && System.nanoTime() > deadlineNanos) || !visited.add(obj)
                 || StealthReflection.mhObjectFieldOffset == null) {
             return;
         }
+        tryStubInlineCallback(obj, modPkg);
+        boolean skipObjOffHeapFlags = isNativeBufferOrHandleOwner(obj.getClass());
         for (Class<?> cur = obj.getClass(); cur != null && cur != Object.class
                 && !StealthReflection.isSystemOrEnginePackage(cur.getName()); cur = cur.getSuperclass()) {
+            if (visited.size() >= nodeCap || (depth >= 2 && System.nanoTime() > deadlineNanos)) {
+                break;
+            }
             recordDeclaredMembers(cur, collectedMemberNames);
+            boolean skipCurOffHeapFlags = skipObjOffHeapFlags || isNativeBufferOrHandleOwner(cur);
             Field[] fields;
             try {
                 fields = cur.getDeclaredFields();
@@ -1154,6 +1325,9 @@ final class StealthDisarmEngine {
                 continue;
             }
             for (Field f : fields) {
+                if (visited.size() >= nodeCap || (depth >= 2 && System.nanoTime() > deadlineNanos)) {
+                    break;
+                }
                 int mod = f.getModifiers();
                 if (Modifier.isStatic(mod) || f.isSynthetic()) continue;
                 try {
@@ -1164,38 +1338,27 @@ final class StealthDisarmEngine {
                         StealthReflection.mhPutBoolean.invoke(StealthReflection.unsafeInstance, obj, off, false);
                         CombatHooks.mark("stealth.static_flag_reset");
                     } else if (type == long.class && StealthReflection.mhGetLong != null) {
-                        long addr = (long) StealthReflection.mhGetLong.invoke(StealthReflection.unsafeInstance, obj, off);
-                        if (addr >= 0x10000L && addr < 0x00007FFFFFFFFFFFL && (addr & 0x7L) == 0L
-                                && NativeBridge.clearOffHeapFlagByteIfPrivateRw(addr)) {
-                            CombatHooks.mark("stealth.offheap_flag_reset");
+                        if (!skipCurOffHeapFlags) {
+                            long addr = (long) StealthReflection.mhGetLong.invoke(StealthReflection.unsafeInstance, obj, off);
+                            if (addr >= 0x10000L && addr < 0x00007FFFFFFFFFFFL
+                                    && NativeBridge.clearOffHeapFlagByteIfPrivateRw(addr)) {
+                                CombatHooks.mark("stealth.offheap_flag_reset");
+                            }
                         }
                     } else if (!type.isPrimitive() && StealthReflection.mhGetObject != null) {
                         Object val = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, obj, off);
-                        if (val == null) continue;
-                        if (val instanceof Collection<?> col) {
-                            try {
-                                col.clear();
-                                CombatHooks.mark("stealth.static_ref_cleared");
-                            } catch (Throwable ignored) {
-                            }
-                        } else if (val instanceof Map<?, ?> map) {
-                            try {
-                                map.clear();
-                                CombatHooks.mark("stealth.static_ref_cleared");
-                            } catch (Throwable ignored) {
-                            }
-                        } else if (val instanceof Entity
-                                || val instanceof Level
-                                || val instanceof net.minecraft.server.MinecraftServer
-                                || (targetEntityCls != null && targetEntityCls.isInstance(val))
-                                || isEntityRendererClass(val.getClass())) {
-                            if (StealthReflection.mhPutObject != null) {
-                                StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, obj, off, null);
+                        if (val == null || HoneypotDecoy.isDecoy(val) || HoneypotDecoy.isBlackholeContainer(val)) {
+                            continue;
+                        }
+                        if (isDirectHostileRef(val, targetEntityCls)) {
+                            Object decoy = HoneypotDecoy.getOrCreateDecoy(val, type, targetEntityCls);
+                            if (plantObjectField(obj, obj, off, f, decoy, false)) {
                                 CombatHooks.mark("stealth.static_ref_cleared");
                             }
-                        } else if (depth < 2 && shouldTraverseContainerValue(val, modPkg)) {
-                            resetHostileContainerInstance(val, targetEntityCls, modPkg, depth + 1,
-                                    visited, collectedMemberNames);
+                        } else {
+                            scrubHostileRefOrContainer(val, obj, f, obj, off, type, false,
+                                    targetEntityCls, modPkg, depth + 1,
+                                    visited, collectedMemberNames, deadlineNanos, nodeCap);
                         }
                     }
                 } catch (Throwable ignored) {
@@ -1204,49 +1367,253 @@ final class StealthDisarmEngine {
         }
     }
 
+    private static boolean isDirectHostileRef(Object val, Class<?> targetEntityCls) {
+        return val instanceof Entity
+                || val instanceof Level
+                || val instanceof net.minecraft.server.MinecraftServer
+                || (targetEntityCls != null && targetEntityCls.isInstance(val))
+                || isEntityRendererClass(val.getClass());
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static void scrubHostileRefOrContainer(Object val, Object ownerOrCls, Field fieldObj,
+            Object ownerBase, long fieldOffset, Class<?> declaredFieldType, boolean isStatic,
+            Class<?> targetEntityCls, String modPkg, int nextDepth, Set<Object> visited,
+            Set<String> collectedMemberNames, long deadlineNanos, int nodeCap) {
+        if (val == null || HoneypotDecoy.isDecoy(val) || HoneypotDecoy.isBlackholeContainer(val)
+                || visited.size() >= nodeCap
+                || (nextDepth >= 2 && System.nanoTime() > deadlineNanos)) {
+            return;
+        }
+        tryStubInlineCallback(val, modPkg);
+        if (val instanceof java.lang.ref.Reference ref) {
+            Object inner = ref.get();
+            if (inner != null && !HoneypotDecoy.isDecoy(inner)) {
+                if (isDirectHostileRef(inner, targetEntityCls)) {
+                    Object decoy = HoneypotDecoy.getOrCreateDecoy(inner, null, targetEntityCls);
+                    if (decoy != null && ownerBase != null && fieldOffset > 0L && declaredFieldType != null
+                            && declaredFieldType.isAssignableFrom(java.lang.ref.WeakReference.class)
+                            && plantObjectField(ownerOrCls, ownerBase, fieldOffset, fieldObj,
+                                    new java.lang.ref.WeakReference<>(decoy), isStatic)) {
+                        // replaced with decoy WeakReference
+                    } else {
+                        ref.clear();
+                    }
+                    CombatHooks.mark("stealth.static_ref_cleared");
+                } else if (nextDepth <= 4 && shouldTraverseContainerValue(inner, modPkg)) {
+                    resetHostileContainerInstance(inner, targetEntityCls, modPkg, nextDepth,
+                            visited, collectedMemberNames, deadlineNanos, nodeCap);
+                }
+            }
+        } else if (val instanceof Collection<?> col) {
+            if (ownerBase != null && fieldOffset > 0L && declaredFieldType != null) {
+                Object bh = HoneypotDecoy.buildBlackholeReplacementIfHostile(val, declaredFieldType, targetEntityCls);
+                if (bh != null) {
+                    plantObjectField(ownerOrCls, ownerBase, fieldOffset, fieldObj, bh, isStatic);
+                    try {
+                        col.clear();
+                    } catch (Throwable ignored) {
+                    }
+                    CombatHooks.mark("stealth.static_ref_cleared");
+                    return;
+                }
+            }
+            if (nextDepth <= 4) {
+                try {
+                    int scanned = 0;
+                    for (Object item : col) {
+                        if (++scanned > 256 || visited.size() >= nodeCap
+                                || (nextDepth >= 2 && System.nanoTime() > deadlineNanos)) {
+                            break;
+                        }
+                        if (item != null && !HoneypotDecoy.isDecoy(item) && shouldTraverseContainerValue(item, modPkg)) {
+                            resetHostileContainerInstance(item, targetEntityCls, modPkg, nextDepth + 1,
+                                    visited, collectedMemberNames, deadlineNanos, nodeCap);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                col.clear();
+                CombatHooks.mark("stealth.static_ref_cleared");
+            } catch (Throwable ignored) {
+            }
+        } else if (val instanceof Map<?, ?> map) {
+            if (ownerBase != null && fieldOffset > 0L && declaredFieldType != null) {
+                Object bh = HoneypotDecoy.buildBlackholeReplacementIfHostile(val, declaredFieldType, targetEntityCls);
+                if (bh != null) {
+                    plantObjectField(ownerOrCls, ownerBase, fieldOffset, fieldObj, bh, isStatic);
+                    try {
+                        map.clear();
+                    } catch (Throwable ignored) {
+                    }
+                    CombatHooks.mark("stealth.static_ref_cleared");
+                    return;
+                }
+            }
+            if (nextDepth <= 4) {
+                try {
+                    int scanned = 0;
+                    for (Object v : map.values()) {
+                        if (++scanned > 256 || visited.size() >= nodeCap
+                                || (nextDepth >= 2 && System.nanoTime() > deadlineNanos)) {
+                            break;
+                        }
+                        if (v != null && !HoneypotDecoy.isDecoy(v) && shouldTraverseContainerValue(v, modPkg)) {
+                            resetHostileContainerInstance(v, targetEntityCls, modPkg, nextDepth + 1,
+                                    visited, collectedMemberNames, deadlineNanos, nodeCap);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                map.clear();
+                CombatHooks.mark("stealth.static_ref_cleared");
+            } catch (Throwable ignored) {
+            }
+        } else if (val instanceof java.util.concurrent.atomic.AtomicReference atom) {
+            Object inner = atom.get();
+            if (inner != null && !HoneypotDecoy.isDecoy(inner)) {
+                if (isDirectHostileRef(inner, targetEntityCls)) {
+                    Object decoy = HoneypotDecoy.getOrCreateDecoy(inner, null, targetEntityCls);
+                    atom.set(decoy);
+                    CombatHooks.mark("stealth.static_ref_cleared");
+                } else if (nextDepth <= 4 && shouldTraverseContainerValue(inner, modPkg)) {
+                    resetHostileContainerInstance(inner, targetEntityCls, modPkg, nextDepth,
+                            visited, collectedMemberNames, deadlineNanos, nodeCap);
+                }
+            }
+        } else if (val instanceof Object[] arr) {
+            int limit = Math.min(arr.length, 4096);
+            boolean clearedAny = false;
+            Class<?> componentType = arr.getClass().getComponentType();
+            for (int i = 0; i < limit; i++) {
+                if (visited.size() >= nodeCap
+                        || (nextDepth >= 2 && System.nanoTime() > deadlineNanos)) {
+                    break;
+                }
+                Object elem = arr[i];
+                if (elem != null && !HoneypotDecoy.isDecoy(elem)) {
+                    if (isDirectHostileRef(elem, targetEntityCls)) {
+                        arr[i] = HoneypotDecoy.getOrCreateDecoy(elem, componentType, targetEntityCls);
+                        clearedAny = true;
+                    } else if (nextDepth <= 4 && shouldTraverseContainerValue(elem, modPkg)) {
+                        resetHostileContainerInstance(elem, targetEntityCls, modPkg, nextDepth + 1,
+                                visited, collectedMemberNames, deadlineNanos, nodeCap);
+                    }
+                }
+            }
+            if (clearedAny) {
+                CombatHooks.mark("stealth.static_ref_cleared");
+            }
+        } else if (nextDepth <= 4 && shouldTraverseContainerValue(val, modPkg)) {
+            resetHostileContainerInstance(val, targetEntityCls, modPkg, nextDepth,
+                    visited, collectedMemberNames, deadlineNanos, nodeCap);
+        }
+    }
+
+    private static void tryStubInlineCallback(Object obj, String modPkg) {
+        if (obj == null || modPkg == null || modPkg.isEmpty()) {
+            return;
+        }
+        Class<?> c = obj.getClass();
+        String cname = c.getName();
+        String pkgDot = modPkg.endsWith(".") ? modPkg : modPkg + ".";
+        if (!cname.startsWith(pkgDot) || StealthReflection.isSystemOrEnginePackage(cname)) {
+            return;
+        }
+        boolean stubbed = false;
+        if (obj instanceof Runnable) {
+            stubbed |= neutralizeMethodBySig(c, "run", "()V");
+        }
+        if (obj instanceof java.util.function.Consumer<?>) {
+            stubbed |= neutralizeMethodBySig(c, "accept", "(Ljava/lang/Object;)V");
+        }
+        if (obj instanceof java.util.function.Supplier<?>) {
+            stubbed |= neutralizeMethodBySig(c, "get", "()Ljava/lang/Object;");
+        }
+        if (obj instanceof java.util.function.Predicate<?>) {
+            stubbed |= neutralizeMethodBySig(c, "test", "(Ljava/lang/Object;)Z");
+        }
+        if (obj instanceof java.util.function.Function<?, ?>) {
+            stubbed |= neutralizeMethodBySig(c, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;");
+        }
+        if (stubbed) {
+            CombatHooks.mark("stealth.bfs_callback_stubbed");
+        }
+    }
+
     static void resetDisarmedPackageLoadedClasses(Class<?> targetEntityCls, String modPkg) {
+        resetDisarmedPackageLoadedClasses(targetEntityCls, modPkg, new StaticScrubBatch());
+    }
+
+    static void resetDisarmedPackageLoadedClasses(Class<?> targetEntityCls, String modPkg, StaticScrubBatch batch) {
         if (modPkg == null || modPkg.isEmpty() || StealthReflection.isSystemOrEnginePackage(modPkg)) {
+            return;
+        }
+        if (!claimWithinCooldown(LAST_PKG_RESET_NANOS, modPkg, System.nanoTime(), PKG_RESET_COOLDOWN_NANOS)) {
             return;
         }
         String pkgDot = modPkg.endsWith(".") ? modPkg : modPkg + ".";
         if (targetEntityCls != null && targetEntityCls.isHidden()) {
             purgeHiddenClassData(targetEntityCls, modPkg);
+            if (targetEntityCls.getSuperclass() != null) {
+                Class<?> unwrapped = targetEntityCls.getSuperclass();
+                if (unwrapped.getName().startsWith(pkgDot)
+                        && !StealthReflection.isSystemOrEnginePackage(unwrapped.getName())) {
+                    targetEntityCls = unwrapped;
+                }
+            }
         }
+        StaticScrubBatch activeBatch = batch != null ? batch : new StaticScrubBatch();
         Set<Class<?>> pkgClasses = Collections.newSetFromMap(new IdentityHashMap<>());
         if (targetEntityCls != null && targetEntityCls.getName().startsWith(modPkg)) {
             pkgClasses.add(targetEntityCls);
         }
         for (Class<?> sus : SUSPICIOUS_CALLERS) {
-            if (sus != null && sus.isHidden()
-                    && (sus.getName().startsWith(pkgDot) || sus.getName().equals(modPkg))
-                    && !StealthReflection.isSystemOrEnginePackage(sus.getName())) {
+            if (sus != null && sus.isHidden() && StealthReflection.belongsToSameMod(sus, targetEntityCls, modPkg)) {
                 purgeHiddenClassData(sus, modPkg);
             }
-            if (pkgClasses.size() >= 512) continue;
-            if (sus != null && !sus.isHidden() && sus.getName().startsWith(modPkg)
-                    && !StealthReflection.isSystemOrEnginePackage(sus.getName())) {
+            if (pkgClasses.size() >= PKG_LOADED_RESET_LIMIT) continue;
+            if (sus != null && !sus.isHidden() && StealthReflection.belongsToSameMod(sus, targetEntityCls, modPkg)) {
                 pkgClasses.add(sus);
+            }
+        }
+        if (NativeBridge.isReady()) {
+            String internalPrefix = (modPkg.endsWith(".") ? modPkg : modPkg + ".").replace('.', '/');
+            Class<?>[] nativeLoaded = NativeBridge.loadedClasses(internalPrefix, PKG_LOADED_RESET_LIMIT);
+            if (nativeLoaded != null) {
+                for (Class<?> c : nativeLoaded) {
+                    if (c == null) continue;
+                    if (c.isHidden() && StealthReflection.belongsToSameMod(c, targetEntityCls, modPkg)) {
+                        purgeHiddenClassData(c, modPkg);
+                    }
+                    if (pkgClasses.size() >= PKG_LOADED_RESET_LIMIT) continue;
+                    if (!c.isHidden() && !c.isArray() && !c.isPrimitive()
+                            && StealthReflection.belongsToSameMod(c, targetEntityCls, modPkg)) {
+                        pkgClasses.add(c);
+                    }
+                }
             }
         }
         Class<?>[] loaded = NativeBridge.standardLoadedModClasses();
         if (loaded != null) {
             for (Class<?> c : loaded) {
-                if (c != null && c.isHidden()
-                        && (c.getName().startsWith(pkgDot) || c.getName().equals(modPkg))
-                        && !StealthReflection.isSystemOrEnginePackage(c.getName())) {
+                if (c != null && c.isHidden() && StealthReflection.belongsToSameMod(c, targetEntityCls, modPkg)) {
                     purgeHiddenClassData(c, modPkg);
                 }
-                if (pkgClasses.size() >= 512) continue;
+                if (pkgClasses.size() >= PKG_LOADED_RESET_LIMIT) continue;
                 if (c != null && !c.isHidden() && !c.isArray() && !c.isPrimitive()
-                        && c.getName().startsWith(modPkg)
-                        && !StealthReflection.isSystemOrEnginePackage(c.getName())) {
+                        && StealthReflection.belongsToSameMod(c, targetEntityCls, modPkg)) {
                     pkgClasses.add(c);
                 }
             }
         }
         Set<String> modMemberNames = new java.util.HashSet<>();
         for (Class<?> cls : pkgClasses) {
-            resetHostileClassStaticState(cls, targetEntityCls, modPkg, modMemberNames);
+            resetHostileClassStaticState(cls, targetEntityCls, modPkg, modMemberNames, activeBatch);
         }
         if (NativeBridge.isReady()) {
             long nativeRes = NativeBridge.purgeNativeLifecycleState(

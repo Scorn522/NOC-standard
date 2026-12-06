@@ -113,6 +113,11 @@ final class ClientIsolation {
     private static final Set<UUID> SUPPRESSED_BOSS_UUIDS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<Integer> SUPPRESSED_BOSS_ENTITY_IDS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<String> SUPPRESSED_BOSS_LABELS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Map<net.minecraft.world.entity.EntityType<?>, net.minecraft.client.renderer.entity.EntityRenderer<?>> ORIGINAL_RENDERERS =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<>());
+    private static final Map<net.minecraft.world.entity.EntityType<?>, BlackholeSpyRenderer> BLACKHOLE_RENDERERS =
+            Collections.synchronizedMap(new java.util.IdentityHashMap<>());
+    private static final Set<String> BLACKHOLE_SPOTTED_CALLERS = ConcurrentHashMap.newKeySet();
     private static volatile Object removeOpSentinel;
     private static volatile boolean removeOpResolved;
     private static volatile Object attackActionSentinel;
@@ -160,6 +165,7 @@ final class ClientIsolation {
         SUPPRESSED_BOSS_UUIDS.clear();
         SUPPRESSED_BOSS_ENTITY_IDS.clear();
         SUPPRESSED_BOSS_LABELS.clear();
+        BLACKHOLE_SPOTTED_CALLERS.clear();
         baselineClientLevel = null;
         baselineClientPlayer = null;
     }
@@ -476,7 +482,10 @@ final class ClientIsolation {
     }
 
     static void collapseEntityGeometry(Entity target) {
-        if (target == null || target instanceof Player) return;
+        if (target == null || target instanceof Player
+                || StealthEscalation.rawEntityLevel(target) instanceof net.minecraft.server.level.ServerLevel) {
+            return;
+        }
         StealthEscalation.writeField(target, "f_19825_", "position", COLLAPSED_POS);
         StealthEscalation.writeField(target, "f_19828_", "bb", COLLAPSED_AABB);
         StealthEscalation.writeField(target, "f_19815_", "dimensions", COLLAPSED_DIMS);
@@ -709,7 +718,7 @@ final class ClientIsolation {
             StealthEscalation.writeBooleanField(mc, "f_91079_", "noRender", false);
             CombatHooks.mark("holder.no_render_cleared");
         }
-        if (mc.player != null) {
+        if (mc.player != null && mc.level != null && !ClientCombat.isIntentionalClientDisconnect()) {
             Entity cam = mc.getCameraEntity();
             if (cam == null || (cam != mc.player && (cam.isRemoved()
                     || StealthEscalation.isDisarmedClassFast(cam.getClass())
@@ -718,6 +727,195 @@ final class ClientIsolation {
                 CombatHooks.mark("holder.camera_restored");
             }
         }
+        var disp = mc.getEntityRenderDispatcher();
+        if (disp != null && mc.gameRenderer != null
+                && StealthEscalation.readField(disp, "f_114358_", "camera") == null) {
+            var mainCam = mc.gameRenderer.getMainCamera();
+            if (mainCam != null) {
+                StealthEscalation.writeField(disp, "f_114358_", "camera", mainCam);
+            }
+        }
+        reapplyBlackholeRenderers(mc);
+    }
+
+    static void ensureEntityRenderCameraNonNull(Minecraft mc) {
+        if (mc == null || mc.gameRenderer == null) {
+            return;
+        }
+        var disp = mc.getEntityRenderDispatcher();
+        if (disp == null) {
+            return;
+        }
+        if (StealthEscalation.readField(disp, "f_114358_", "camera") == null) {
+            var mainCam = mc.gameRenderer.getMainCamera();
+            if (mainCam != null) {
+                StealthEscalation.writeField(disp, "f_114358_", "camera", mainCam);
+                CombatHooks.mark("client.erd_camera_restored");
+            }
+        }
+    }
+
+    private static final class BlackholeSpyRenderer extends net.minecraft.client.renderer.entity.EntityRenderer<Entity> {
+        BlackholeSpyRenderer(net.minecraft.client.renderer.entity.EntityRendererProvider.Context ctx) {
+            super(ctx);
+            this.shadowRadius = 0.0F;
+        }
+
+        private void captureHostileCaller(Entity entity) {
+            if (entity == null || BLACKHOLE_SPOTTED_CALLERS.size() >= 128) {
+                return;
+            }
+            Class<?> targetCls = entity.getClass();
+            Class<?> effectiveTarget = targetCls.isHidden() ? targetCls.getSuperclass() : targetCls;
+            RENDER_WALKER.walk(frames -> {
+                frames.skip(2).limit(16).forEach(f -> {
+                    Class<?> callerCls = f.getDeclaringClass();
+                    if (callerCls == null || callerCls == BlackholeSpyRenderer.class || callerCls.isHidden()) {
+                        return;
+                    }
+                    String name = callerCls.getName();
+                    if (StealthReflection.isSystemOrEnginePackage(name)) {
+                        return;
+                    }
+                    String mname = f.getMethodName();
+                    String desc = f.getMethodType().toMethodDescriptorString();
+                    String key = name + "#" + mname + desc;
+                    if (BLACKHOLE_SPOTTED_CALLERS.add(key)) {
+                        CombatHooks.mark("client.blackhole_renderer_caught");
+                        StealthDisarmEngine.onHostileCallerDiscovered(callerCls, mname, desc, effectiveTarget);
+                    }
+                });
+                return null;
+            });
+        }
+
+        @Override
+        public void render(Entity entity, float entityYaw, float partialTicks,
+                           com.mojang.blaze3d.vertex.PoseStack poseStack,
+                           MultiBufferSource buffer, int packedLight) {
+            captureHostileCaller(entity);
+        }
+
+        @Override
+        protected boolean shouldShowName(Entity entity) {
+            captureHostileCaller(entity);
+            return false;
+        }
+
+        @Override
+        public boolean shouldRender(Entity entity, net.minecraft.client.renderer.culling.Frustum frustum,
+                                    double camX, double camY, double camZ) {
+            captureHostileCaller(entity);
+            return false;
+        }
+
+        @Override
+        public net.minecraft.resources.ResourceLocation getTextureLocation(Entity entity) {
+            return net.minecraft.client.renderer.texture.TextureAtlas.LOCATION_BLOCKS;
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static Map<net.minecraft.world.entity.EntityType<?>, net.minecraft.client.renderer.entity.EntityRenderer<?>> ensureMutableRenderersMap(
+            Minecraft mc) {
+        if (mc == null) {
+            return null;
+        }
+        var disp = mc.getEntityRenderDispatcher();
+        if (disp == null) {
+            return null;
+        }
+        Object raw = StealthEscalation.readField(disp, "f_114362_", "renderers");
+        if (!(raw instanceof Map rawMap)) {
+            return null;
+        }
+        if (rawMap instanceof ConcurrentHashMap<?, ?>) {
+            return (Map) rawMap;
+        }
+        ConcurrentHashMap<Object, Object> mutable = new ConcurrentHashMap<>();
+        try {
+            rawMap.forEach((k, v) -> {
+                if (k != null && v != null) {
+                    mutable.put(k, v);
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+        if (StealthEscalation.writeField(disp, "f_114362_", "renderers", mutable)) {
+            return (Map) mutable;
+        }
+        return null;
+    }
+
+    static void installBlackholeRenderer(Minecraft mc, net.minecraft.world.entity.EntityType<?> type,
+                                         Class<?> entityCls) {
+        if (mc == null || type == null || type == net.minecraft.world.entity.EntityType.PLAYER) {
+            return;
+        }
+        Class<?> effectiveCls = (entityCls != null && entityCls.isHidden())
+                ? entityCls.getSuperclass() : entityCls;
+        if (effectiveCls != null && StealthReflection.isTrustedVanillaClass(effectiveCls)) {
+            return;
+        }
+        var disp = mc.getEntityRenderDispatcher();
+        if (disp == null) {
+            return;
+        }
+        Map<net.minecraft.world.entity.EntityType<?>, net.minecraft.client.renderer.entity.EntityRenderer<?>> map =
+                ensureMutableRenderersMap(mc);
+        if (map == null) {
+            return;
+        }
+        Object existing = map.get(type);
+        if (!(existing instanceof BlackholeSpyRenderer)) {
+            if (existing instanceof net.minecraft.client.renderer.entity.EntityRenderer<?> orig) {
+                ORIGINAL_RENDERERS.putIfAbsent(type, orig);
+            }
+            var spy = new BlackholeSpyRenderer(
+                    new net.minecraft.client.renderer.entity.EntityRendererProvider.Context(
+                            disp, null, null, null, null, null, mc.font));
+            BLACKHOLE_RENDERERS.put(type, spy);
+            map.put(type, spy);
+            CombatHooks.mark("client.blackhole_renderer_installed");
+        }
+    }
+
+    static void reapplyBlackholeRenderers(Minecraft mc) {
+        if (mc == null || BLACKHOLE_RENDERERS.isEmpty()) {
+            return;
+        }
+        Map<net.minecraft.world.entity.EntityType<?>, net.minecraft.client.renderer.entity.EntityRenderer<?>> map =
+                ensureMutableRenderersMap(mc);
+        if (map == null) {
+            return;
+        }
+        synchronized (BLACKHOLE_RENDERERS) {
+            for (var entry : BLACKHOLE_RENDERERS.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null
+                        && map.get(entry.getKey()) != entry.getValue()) {
+                    map.put(entry.getKey(), entry.getValue());
+                }
+            }
+        }
+    }
+
+    static void resetBlackholeRenderersOnWorldEnter(Minecraft mc) {
+        if (mc != null && !ORIGINAL_RENDERERS.isEmpty()) {
+            Map<net.minecraft.world.entity.EntityType<?>, net.minecraft.client.renderer.entity.EntityRenderer<?>> map =
+                    ensureMutableRenderersMap(mc);
+            if (map != null) {
+                synchronized (ORIGINAL_RENDERERS) {
+                    for (var entry : ORIGINAL_RENDERERS.entrySet()) {
+                        if (entry.getKey() != null && entry.getValue() != null) {
+                            map.put(entry.getKey(), entry.getValue());
+                        }
+                    }
+                }
+            }
+        }
+        BLACKHOLE_RENDERERS.clear();
+        ORIGINAL_RENDERERS.clear();
+        BLACKHOLE_SPOTTED_CALLERS.clear();
     }
 
     private static Object getRemoveOperationSentinel() {

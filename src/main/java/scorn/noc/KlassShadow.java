@@ -81,8 +81,13 @@ final class KlassShadow {
 
     static MethodHandles.Lookup implLookup() {
         MethodHandles.Lookup cached = CACHED_IMPL_LOOKUP.get();
-        if (cached == null && NativeBridge.isReady()) {
-            cached = NativeBridge.implLookup();
+        if (cached == null) {
+            if (NativeBridge.isReady()) {
+                cached = NativeBridge.implLookup();
+            }
+            if (cached == null && StealthReflection.ensureUnsafe()) {
+                cached = StealthReflection.cachedImplLookup;
+            }
             if (cached != null) {
                 CACHED_IMPL_LOOKUP.compareAndSet(null, cached);
                 cached = CACHED_IMPL_LOOKUP.get();

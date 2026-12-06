@@ -548,6 +548,9 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
         case kOpPurgeHiddenAndLifecycleState: {
             return internal::purge_hidden_and_lifecycle_state(jni, runtime, a, b, c, d);
         }
+        case kOpPlantHoneypotField: {
+            return internal::plant_honeypot_field(jni, a, b, c, d);
+        }
         default:
             return -1;
     }

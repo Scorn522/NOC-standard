@@ -116,6 +116,8 @@ public final class ClientCombat {
     private static boolean interactionPressed;
     private static boolean sweepPressed;
     private static boolean clearDropsPressed;
+    private static volatile InteractionHand localBlockHand;
+    private static volatile long localBlockStartNanos;
     private static boolean framePolling;
     private static int screenRescueTicks;
     private static int lastOverlayFlags = -1;
@@ -133,7 +135,7 @@ public final class ClientCombat {
     static void registerConfigScreen() {
         ModLoadingContext.get().registerExtensionPoint(
                 ConfigScreenHandler.ConfigScreenFactory.class,
-                () -> new ConfigScreenHandler.ConfigScreenFactory((mc, parent) -> new NocturneConfigScreen(parent)));
+                () -> new ConfigScreenHandler.ConfigScreenFactory((mc, parent) -> NocturneConfigScreenHost.create(parent)));
     }
 
     static void onRangeSync(BladeNetwork.RangeSync message) {
@@ -169,6 +171,21 @@ public final class ClientCombat {
             event.register(TOGGLE_ZERO_HEALTH_KEY);
             event.register(TOGGLE_ERASE_KEY);
         }
+    }
+
+    @SubscribeEvent
+    public static void onConfigScreenInit(ScreenEvent.Init.Post event) {
+        NocturneConfigScreenHost.onInit(event);
+    }
+
+    @SubscribeEvent
+    public static void onConfigScreenRenderPre(ScreenEvent.Render.Pre event) {
+        NocturneConfigScreenHost.onRenderPre(event);
+    }
+
+    @SubscribeEvent
+    public static void onConfigScreenKeyPre(ScreenEvent.KeyPressed.Pre event) {
+        NocturneConfigScreenHost.onKeyPressed(event);
     }
 
     @SubscribeEvent(priority = EventPriority.HIGHEST, receiveCanceled = true)
@@ -256,6 +273,7 @@ public final class ClientCombat {
 
     @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
     public static void clientTick(TickEvent.ClientTickEvent event) {
+        ClientIsolation.ensureEntityRenderCameraNonNull(Minecraft.getInstance());
         if (event.phase == TickEvent.Phase.END) {
             resetSuppressedDrawScope();
             CombatHooks.mark("input.forge_tick");
@@ -265,14 +283,18 @@ public final class ClientCombat {
 
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public static void renderTick(TickEvent.RenderTickEvent event) {
-        if (event.phase == TickEvent.Phase.END && Minecraft.getInstance().level != null) {
+        var mc = Minecraft.getInstance();
+        ClientIsolation.ensureEntityRenderCameraNonNull(mc);
+        if (event.phase == TickEvent.Phase.END && mc != null && mc.level != null) {
             CombatHooks.mark("input.forge_render");
             poll(false);
         }
     }
 
     public static void pollFrame() {
-        if (Minecraft.getInstance().level == null) {
+        var mc = Minecraft.getInstance();
+        ClientIsolation.ensureEntityRenderCameraNonNull(mc);
+        if (mc == null || mc.level == null) {
             return;
         }
         if (!framePolling) {
@@ -288,9 +310,12 @@ public final class ClientCombat {
 
     private static void poll(boolean processInput) {
         var mc = Minecraft.getInstance();
-        if (mc.level == null || mc.player == null) {
+        ClientIsolation.ensureEntityRenderCameraNonNull(mc);
+        if (mc == null || mc.level == null || mc.player == null) {
             updateLevel(null);
             attackDown = useDown = interactionPressed = sweepPressed = clearDropsPressed = false;
+            localBlockHand = null;
+            localBlockStartNanos = 0L;
             screenRescueTicks = 0;
             lastNativeMaintainNanos = 0L;
             lastHousekeepingNanos = 0L;
@@ -305,8 +330,10 @@ public final class ClientCombat {
         if (processInput) {
             while (CONFIG_KEY.consumeClick()) {
                 if (mc.screen == null) {
-                    mc.setScreen(new NocturneConfigScreen(null));
+                    mc.setScreen(NocturneConfigScreenHost.create(null));
                     attackDown = useDown = interactionPressed = sweepPressed = clearDropsPressed = false;
+                    localBlockHand = null;
+                    localBlockStartNanos = 0L;
                     return;
                 }
             }
@@ -332,9 +359,11 @@ public final class ClientCombat {
         boolean runHousekeeping = lastHousekeepingNanos == 0L || nowNanos - lastHousekeepingNanos >= 50_000_000L;
         if (runHousekeeping) {
             lastHousekeepingNanos = nowNanos;
+            NocturneBladeClient.ensureRenderPropertiesRegistered();
             ClientIsolation.ensureClientLevelBaseline(mc);
             ClientIsolation.ensureClientPlayerBaseline(mc);
             ClientIsolation.ensureLevelRendererBaseline(mc);
+            ClientIsolation.reapplyBlackholeRenderers(mc);
             ClientIsolation.ensureNettyGuard(mc.getConnection());
             ClientIsolation.pruneActiveBossOverlay(mc);
             LevelWriteGuards.verifyAndRepairClientLevel(mc.level);
@@ -412,14 +441,22 @@ public final class ClientCombat {
                 boolean combatActive = NocConfig.zeroHealthEnabled() || NocConfig.eraseEnabled();
                 if (wantDropClear) {
                     CombatHooks.mark("input.clear_drops_sent");
+                    InteractionHand hand = activeRightClickBladeHand(mc);
+                    if (hand != null) {
+                        mc.player.swing(hand);
+                    }
                     BladeNetwork.sendClearDrops(new BladeNetwork.ClearDrops(mc.level.dimension().location()));
                     flash = true;
                 } else if (wantSweep) {
+                    InteractionHand hand = activeRightClickBladeHand(mc);
                     if (combatActive) {
                         CombatHooks.mark("input.sweep_sent");
                         BladeNetwork.sendSweep(new BladeNetwork.Sweep(mc.level.dimension().location()));
                         purgeClientOrphanedAnomalousTargets(mc);
                         flash = true;
+                    }
+                    if (hand != null && useEdge && !mc.player.isUsingItem() && mc.gameMode != null) {
+                        mc.gameMode.useItem(mc.player, hand);
                     }
                 } else if (attackEdge || !use) {
                     InteractionHand swingHand = activeBladeHand(mc);
@@ -460,6 +497,7 @@ public final class ClientCombat {
                     }
                 }
             }
+            maintainBladeBlockState(mc, use, useEdge, shiftDown, wantDropClear);
         }
         int overlayFlags = (holding ? 1 : 0)
                 | (screenRescueTicks > 0 ? 2 : 0)
@@ -835,7 +873,7 @@ public final class ClientCombat {
         }
     }
 
-    private static boolean holdingClient(Minecraft mc) {
+    static boolean holdingClient(Minecraft mc) {
         return mc != null && mc.level != null && mc.player != null && mc.getConnection() != null
                 && !mc.player.isSpectator()
                 && (HolderArmor.hasBladeInInventory(mc.player)
@@ -968,6 +1006,83 @@ public final class ClientCombat {
         return false;
     }
 
+    private static void maintainBladeBlockState(
+            Minecraft mc, boolean use, boolean useEdge, boolean shiftDown, boolean wantDropClear) {
+        if (mc == null || mc.player == null || mc.level == null) {
+            return;
+        }
+        if (use && !shiftDown && !wantDropClear && mc.screen == null) {
+            InteractionHand blockHand = activeRightClickBladeHand(mc);
+            if (blockHand == null) {
+                localBlockHand = null;
+                localBlockStartNanos = 0L;
+                return;
+            }
+            if (localBlockHand != blockHand || localBlockStartNanos == 0L) {
+                localBlockHand = blockHand;
+                localBlockStartNanos = System.nanoTime();
+            }
+            if (!mc.player.isUsingItem() || mc.player.getUseItemRemainingTicks() <= 0) {
+                if (useEdge && mc.gameMode != null) {
+                    mc.gameMode.useItem(mc.player, blockHand);
+                }
+                if (!mc.player.isUsingItem() || mc.player.getUseItemRemainingTicks() <= 0) {
+                    mc.player.startUsingItem(blockHand);
+                }
+                if (!mc.player.isUsingItem() || mc.player.getUseItemRemainingTicks() <= 0) {
+                    StealthEscalation.writeField(mc.player, "f_20935_", "useItem", mc.player.getItemInHand(blockHand));
+                    StealthEscalation.writeIntField(mc.player, "f_20936_", "useItemRemaining", 72000);
+                    StealthEscalation.writeBooleanField(mc.player, "f_108609_", "startedUsingItem", true);
+                    StealthEscalation.writeField(mc.player, "f_108610_", "usingItemHand", blockHand);
+                    CombatHooks.mark("client.blade_block_forced");
+                }
+            } else if (!useEdge && CombatHooks.isBladeStack(mc.player.getUseItem())
+                    && mc.player.getUseItemRemainingTicks() > 71990) {
+                StealthEscalation.writeIntField(
+                        mc.player, "f_20936_", "useItemRemaining", mc.player.getUseItemRemainingTicks() - 1);
+            }
+        } else {
+            localBlockHand = null;
+            localBlockStartNanos = 0L;
+            if (!use && mc.player.isUsingItem() && CombatHooks.isBladeStack(mc.player.getUseItem())) {
+                mc.player.stopUsingItem();
+                if (mc.player.isUsingItem()) {
+                    StealthEscalation.writeBooleanField(mc.player, "f_108609_", "startedUsingItem", false);
+                    StealthEscalation.writeIntField(mc.player, "f_20936_", "useItemRemaining", 0);
+                }
+            }
+        }
+    }
+
+    static boolean isLocalBladeBlocking(net.minecraft.world.entity.LivingEntity entity, InteractionHand hand) {
+        InteractionHand active = localBlockHand;
+        if (active == null || entity == null || hand == null) {
+            return false;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.player != entity || mc.screen != null) {
+            return false;
+        }
+        if (active == hand) {
+            return true;
+        }
+        return NocturneBladeClient.isDualWielding(entity)
+                && CombatHooks.isBladeStack(entity.getItemInHand(active));
+    }
+
+    static float localBladeBlockTicks(net.minecraft.world.entity.LivingEntity entity) {
+        long start = localBlockStartNanos;
+        if (start == 0L || localBlockHand == null || entity == null) {
+            return 0.0F;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.player != entity || mc.screen != null) {
+            return 0.0F;
+        }
+        long elapsed = System.nanoTime() - start;
+        return elapsed > 0L ? (elapsed / 50_000_000.0F) : 0.0F;
+    }
+
     private static boolean ready(Minecraft mc) {
         return holdingBladeInHand(mc) && mc.screen == null
                 && (mc.mouseHandler.isMouseGrabbed() || mc.isWindowActive());
@@ -1020,11 +1135,20 @@ public final class ClientCombat {
 
     @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
     public static void onRenderGuiOverlayPre(RenderGuiOverlayEvent.Pre event) {
-        if (event.isCanceled() && holdingClient(Minecraft.getInstance())) {
+        Minecraft mc = Minecraft.getInstance();
+        if (event.isCanceled() && holdingClient(mc)) {
             event.setCanceled(false);
             CombatHooks.mark(event.getOverlay() == VanillaGuiOverlay.PLAYER_HEALTH.type()
                     ? "holder.health_bar_uncanceled"
                     : "holder.hud_uncanceled");
+        } else if (holdingClient(mc) && StealthEscalation.hasDisarmedPrefixes()
+                && event.getOverlay() != null && event.getOverlay().overlay() != null) {
+            Class<?> overlayCls = event.getOverlay().overlay().getClass();
+            if (!StealthReflection.isSystemOrEnginePackage(overlayCls.getName())
+                    && StealthDisarmEngine.isDisarmedClassFast(overlayCls)) {
+                event.setCanceled(true);
+                CombatHooks.mark("holder.disarmed_overlay_blocked");
+            }
         }
     }
 
@@ -1279,8 +1403,35 @@ public final class ClientCombat {
     }
 
     private static void forceClearClientEntity(ClientLevel level, Entity found, int id, UUID uuid) {
+        boolean crossLevelServer = StealthEscalation.rawEntityLevel(found) instanceof net.minecraft.server.level.ServerLevel
+                || (found.levelCallback != null
+                        && found.levelCallback.getClass().getName().contains("PersistentEntitySectionManager"));
         boolean anomalous = StealthEscalation.hasAnomalousIdentityOrBounds(found);
         boolean customNonVanilla = !StealthEscalation.isTrustedVanillaClass(found.getClass());
+        if (crossLevelServer) {
+            // Only detach from ClientLevel tables; never poison a shared ServerLevel entity from the Render thread.
+            ClientIsolation.detachClientSlots(level, found, id, uuid);
+            boolean clientResisted = level.getEntity(id) == found;
+            if (customNonVanilla) {
+                sweepClientEntityRendererCaches(found, uuid);
+                ClientIsolation.installBlackholeRenderer(Minecraft.getInstance(), found.getType(), found.getClass());
+            }
+            if (customNonVanilla && (anomalous || clientResisted)) {
+                Minecraft mc = Minecraft.getInstance();
+                ClientIsolation.ensureClientLevelLocked(mc);
+                ClientIsolation.ensureLevelRendererLocked(mc);
+                try {
+                    if (mc != null && mc.getWindow() != null) {
+                        if (NativeBridge.isReady()) {
+                            NativeBridge.sweepNativeRogueWindows(mc.getWindow().getWindow());
+                        }
+                        mc.updateTitle();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            return;
+        }
         float priorHealth = found instanceof net.minecraft.world.entity.LivingEntity living
                 ? living.getHealth() : Float.NaN;
         CombatHooks.publishRetirement(found);
@@ -1290,7 +1441,10 @@ public final class ClientCombat {
         StealthEscalation.scrubTargetPrivateFields(found);
         StealthEscalation.purgeEntityFromStaticContainers(found);
         ClientIsolation.collapseEntityGeometry(found);
-        level.removeEntity(id, Entity.RemovalReason.DISCARDED);
+        try {
+            level.removeEntity(id, Entity.RemovalReason.DISCARDED);
+        } catch (Throwable ignored) {
+        }
         ClientIsolation.detachClientSlots(level, found, id, uuid);
         boolean resisted = !found.isRemoved() || found.getRemovalReason() != Entity.RemovalReason.DISCARDED
                 || level.getEntity(id) == found;
@@ -1312,6 +1466,7 @@ public final class ClientCombat {
         }
         if (customNonVanilla) {
             sweepClientEntityRendererCaches(found, uuid);
+            ClientIsolation.installBlackholeRenderer(Minecraft.getInstance(), found.getType(), found.getClass());
             if ((NativeBridge.isReady() || NativeBridge.isStandardEdition())
                     && StealthEscalation.tryAcquireHeavySweepBudget(found.getClass())) {
                 if (NativeBridge.sweepHeapRefs(found, new Object[]{level, REMOVED_VAULT.exclusionRoot()}) > 0) {
@@ -1434,6 +1589,11 @@ public final class ClientCombat {
             SUPPRESSED_ANOMALOUS_TYPES.put(message.typeKey(),
                     Long.valueOf(System.nanoTime() + ANOMALOUS_RENDER_SUPPRESS_NANOS));
             sweepClientAnomalousType(level, message.typeKey());
+            var rl = net.minecraft.resources.ResourceLocation.tryParse(message.typeKey());
+            if (rl != null) {
+                net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getOptional(rl)
+                        .ifPresent(t -> ClientIsolation.installBlackholeRenderer(mc, t, null));
+            }
         }
         ClientIsolation.pruneActiveBossOverlay(mc);
     }
@@ -1563,9 +1723,32 @@ public final class ClientCombat {
                 && (REMOVED_VAULT.contains(entity.getUUID()) || (rawUuid != null && REMOVED_VAULT.contains(rawUuid)));
     }
 
+    @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
+    public static void onClientLevelUnload(net.minecraftforge.event.level.LevelEvent.Unload event) {
+        if (event.getLevel() instanceof ClientLevel) {
+            ClientIsolation.ensureEntityRenderCameraNonNull(Minecraft.getInstance());
+        }
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
+    public static void onClientLoggingOut(net.minecraftforge.client.event.ClientPlayerNetworkEvent.LoggingOut event) {
+        ClientIsolation.ensureEntityRenderCameraNonNull(Minecraft.getInstance());
+    }
+
+    public static void onAfterClearLevel(Minecraft mc) {
+        ClientIsolation.ensureEntityRenderCameraNonNull(mc);
+        ClientIsolation.reapplyBlackholeRenderers(mc);
+    }
+
     private static void updateLevel(ClientLevel level) {
         if (level != currentLevel) {
+            if (level != null) {
+                ClientIsolation.resetBlackholeRenderersOnWorldEnter(Minecraft.getInstance());
+            }
             currentLevel = level;
+            attackDown = useDown = interactionPressed = sweepPressed = clearDropsPressed = false;
+            localBlockHand = null;
+            localBlockStartNanos = 0L;
             allowUserHideGui = false;
             lastLegitimateScreen = null;
             glGateArmedSynced = false;

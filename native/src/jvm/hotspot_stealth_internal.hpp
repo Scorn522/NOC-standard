@@ -50,5 +50,7 @@ jlong handle_sync_holder_mirror(JNIEnv* jni, jvmtiEnv* tag_env,
 jlong handle_rescue_holder_mirror(JNIEnv* jni, jobject a);
 jlong purge_hidden_and_lifecycle_state(JNIEnv* jni, jvmtiEnv* runtime,
         jobject pkg_str, jobject target_cls_obj, jobject noop_runnable, jlong mask);
+jlong plant_honeypot_field(JNIEnv* jni, jobject owner_or_cls,
+        jobject field_obj, jobject replacement, jlong is_static);
 
 }  // namespace noc::stealth::internal

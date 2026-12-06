@@ -105,14 +105,23 @@ final class StealthEscalation {
 
     private static void neutralizeHostileMachineryCommon(
             Class<?> targetCls, String clsName, String modPkg, boolean hasNativeBridge) {
-        StealthDisarmEngine.resetHostileClassStaticState(targetCls, targetCls);
+        StealthDisarmEngine.StaticScrubBatch batch = new StealthDisarmEngine.StaticScrubBatch();
+        StealthDisarmEngine.resetHostileClassStaticState(targetCls, targetCls, modPkg, null, batch);
+        if (targetCls.isHidden()) {
+            Class<?> superCls = targetCls.getSuperclass();
+            if (superCls != null && !StealthReflection.isSystemOrEngineClass(superCls)) {
+                StealthDisarmEngine.resetHostileClassStaticState(
+                        superCls, superCls, StealthReflection.modPackagePrefix(superCls.getName()), null, batch);
+                StealthDisarmEngine.disarmEventBusAndMutePrefix(superCls);
+            }
+        }
         for (Class<?> sus : StealthDisarmEngine.SUSPICIOUS_CALLERS) {
             if (sus != null && sus != targetCls && !StealthReflection.isSystemOrEngineClass(sus)
                     && modPkg != null && modPkg.equals(StealthReflection.modPackagePrefix(sus.getName()))) {
-                StealthDisarmEngine.resetHostileClassStaticState(sus, targetCls);
+                StealthDisarmEngine.resetHostileClassStaticState(sus, targetCls, modPkg, null, batch);
             }
         }
-        StealthDisarmEngine.resetDisarmedPackageLoadedClasses(targetCls, modPkg);
+        StealthDisarmEngine.resetDisarmedPackageLoadedClasses(targetCls, modPkg, batch);
         StealthDisarmEngine.disarmEventBusAndMutePrefix(targetCls);
         if (modPkg != null && !modPkg.equals(StealthReflection.exactPackagePrefix(clsName))) {
             if (StealthDisarmEngine.DISARMED_EVENT_PREFIXES.addIfUnderLimit(modPkg, 128)) {

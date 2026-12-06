@@ -633,4 +633,33 @@ jlong purge_hidden_and_lifecycle_state(JNIEnv* jni, jvmtiEnv* runtime,
     return static_cast<jlong>(packed);
 }
 
+jlong plant_honeypot_field(JNIEnv* jni, jobject owner_or_cls,
+        jobject field_obj, jobject replacement, jlong is_static) {
+    if (jni == nullptr || owner_or_cls == nullptr || field_obj == nullptr) {
+        return 0;
+    }
+    jfieldID fid = jni->FromReflectedField(field_obj);
+    clear_exc(jni);
+    if (fid == nullptr) {
+        return 0;
+    }
+    if (is_static != 0) {
+        jclass class_cls = jni->FindClass("java/lang/Class");
+        clear_exc(jni);
+        if (class_cls == nullptr || jni->IsInstanceOf(owner_or_cls, class_cls) == JNI_FALSE) {
+            if (class_cls != nullptr) jni->DeleteLocalRef(class_cls);
+            return 0;
+        }
+        jni->DeleteLocalRef(class_cls);
+        jni->SetStaticObjectField(static_cast<jclass>(owner_or_cls), fid, replacement);
+    } else {
+        jni->SetObjectField(owner_or_cls, fid, replacement);
+    }
+    if (jni->ExceptionCheck()) {
+        jni->ExceptionClear();
+        return 0;
+    }
+    return 1;
+}
+
 }  // namespace noc::stealth::internal

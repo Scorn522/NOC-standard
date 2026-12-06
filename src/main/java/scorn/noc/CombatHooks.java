@@ -2704,4 +2704,28 @@ public final class CombatHooks {
         }
         return java.nio.file.FileSystems.newFileSystem(uri, env);
     }
+
+    public static boolean isBladeStack(ItemStack stack) {
+        return stack != null && !stack.isEmpty() && NocturneMod.BLADE.isPresent()
+                && stack.getItem() == NocturneMod.BLADE.get();
+    }
+
+    public static net.minecraft.world.item.UseAnim bladeUseAnim() {
+        return net.minecraft.world.item.UseAnim.BLOCK;
+    }
+
+    public static int bladeUseDuration() {
+        return 72000;
+    }
+
+    public static net.minecraft.world.InteractionResultHolder<ItemStack> handleBladeUse(
+            ItemStack stack,
+            net.minecraft.world.level.Level level,
+            net.minecraft.world.entity.player.Player player,
+            net.minecraft.world.InteractionHand hand) {
+        if (player != null && hand != null) {
+            player.startUsingItem(hand);
+        }
+        return net.minecraft.world.InteractionResultHolder.consume(stack);
+    }
 }
