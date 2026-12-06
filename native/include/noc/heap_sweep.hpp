@@ -13,8 +13,8 @@ extern std::atomic<std::uint64_t> stw_walks_skipped;
 extern std::atomic<std::uint64_t> jni_global_escalations;
 
 // Coordinates Safepoint STW walks across heap_sweep/find_heap_entities/purge_oop_references with adaptive cooldown.
-bool try_acquire_stw_walk(bool high_priority, std::uint64_t* out_start_ms) noexcept;
-void release_stw_walk(std::uint64_t start_ms) noexcept;
+bool try_acquire_stw_walk(bool high_priority) noexcept;
+void release_stw_walk(std::uint64_t stw_start_ms, std::uint64_t stw_end_ms, bool did_stw) noexcept;
 
 // Walks non-protected target superclasses (up to 6 hops) and neutralizes methods when pinned via JNI_GLOBAL.
 jint escalate_jni_global_target_hierarchy(JNIEnv* jni, jobject target);

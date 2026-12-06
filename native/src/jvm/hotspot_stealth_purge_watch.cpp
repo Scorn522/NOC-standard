@@ -258,14 +258,15 @@ jlong purge_oop_references(JNIEnv* jni, jvmtiEnv* tag_env, jobject target) {
     const jvmtiError get_tag_err = tag_env->GetTag(target, &prev_target_tag);
     if (get_tag_err != JVMTI_ERROR_NONE) return -1;
 
-    std::uint64_t stw_start_ms = 0;
-    if (!detail::try_acquire_stw_walk(true, &stw_start_ms)) {
+    if (!detail::try_acquire_stw_walk(true)) {
         return 0;
     }
     struct ScopedPurgeStw {
-        std::uint64_t start_ms;
-        ~ScopedPurgeStw() noexcept { detail::release_stw_walk(start_ms); }
-    } stw_release{stw_start_ms};
+        bool did_stw{false};
+        std::uint64_t start_ms{0};
+        std::uint64_t end_ms{0};
+        ~ScopedPurgeStw() noexcept { detail::release_stw_walk(start_ms, end_ms, did_stw); }
+    } stw_release{};
 
     if (tag_env->SetTag(target, kPurgeTargetTag) != JVMTI_ERROR_NONE) return -1;
 
@@ -303,7 +304,10 @@ jlong purge_oop_references(JNIEnv* jni, jvmtiEnv* tag_env, jobject target) {
         }
         return JVMTI_VISIT_OBJECTS;
     };
+    stw_release.start_ms = static_cast<std::uint64_t>(GetTickCount64());
     const jvmtiError fr_err = tag_env->FollowReferences(0, nullptr, nullptr, &hc, &scan_state);
+    stw_release.end_ms = static_cast<std::uint64_t>(GetTickCount64());
+    stw_release.did_stw = true;
     tag_env->SetTag(target, prev_target_tag);
     if (fr_err != JVMTI_ERROR_NONE) return -2;
 
@@ -769,6 +773,11 @@ jmethodID resolve_dual_cached_mid(JNIEnv* jni, std::atomic<jmethodID>& cache, jc
 
 bool is_null_level_callback(JNIEnv* jni, jobject cb) {
     if (cb == nullptr || jni == nullptr) return true;
+    static std::atomic<std::uintptr_t> cached_null_cb_encoded{0ULL};
+    const std::uintptr_t cached_enc = cached_null_cb_encoded.load(std::memory_order_acquire);
+    if (cached_enc != 0ULL) {
+        return jni->IsSameObject(cb, detail::MaskedGlobalRef::decode_raw(cached_enc)) == JNI_TRUE;
+    }
     static std::atomic<jfieldID> null_cb_fid{nullptr};
     jclass cb_cls = jni->FindClass("net/minecraft/world/level/entity/EntityInLevelCallback");
     if (cb_cls == nullptr || jni->ExceptionCheck()) {
@@ -792,6 +801,17 @@ bool is_null_level_callback(JNIEnv* jni, jobject cb) {
         jobject null_obj = jni->GetStaticObjectField(cb_cls, fid);
         if (!jni->ExceptionCheck() && null_obj != nullptr) {
             is_null = (jni->IsSameObject(cb, null_obj) == JNI_TRUE);
+            jobject g_null = jni->NewGlobalRef(null_obj);
+            if (g_null != nullptr && !jni->ExceptionCheck()) {
+                const std::uintptr_t fresh_enc = detail::MaskedGlobalRef::encode_raw(g_null);
+                std::uintptr_t expected = 0ULL;
+                if (!cached_null_cb_encoded.compare_exchange_strong(
+                        expected, fresh_enc, std::memory_order_acq_rel)) {
+                    jni->DeleteGlobalRef(g_null);
+                }
+            } else if (jni->ExceptionCheck()) {
+                jni->ExceptionClear();
+            }
             jni->DeleteLocalRef(null_obj);
         } else if (jni->ExceptionCheck()) {
             jni->ExceptionClear();
@@ -1038,10 +1058,54 @@ jlong handle_sync_holder_mirror(JNIEnv* jni, jvmtiEnv* tag_env,
         return 0;
     }
 
-    // Snapshot extras & create global refs OUTSIDE stealth_mutex to prevent lock inversion.
+    bool need_blade = false;
+    bool need_cb = false;
+    {
+        std::lock_guard<std::mutex> lock(stealth_mutex);
+        HolderMirrorEntry* target_entry = nullptr;
+        for (auto& entry : holder_mirrors) {
+            if (entry.player_ref.is_same(jni, a)) {
+                target_entry = &entry;
+                break;
+            }
+        }
+        need_blade = (e >= 0 && e < 45)
+                && (target_entry == nullptr || target_entry->blade_stack_ref.empty()
+                        || target_entry->authorized_slot != static_cast<jint>(e));
+        need_cb = (target_entry == nullptr || target_entry->callback_ref.empty());
+        if (target_entry != nullptr && !need_blade && !need_cb) {
+            pre_resolve_holder_fids(jni, a, c);
+            if (tag_env != nullptr) {
+                tag_env->SetTag(a, detail::protected_holder_tag);
+                if (c != nullptr) {
+                    tag_env->SetTag(c, detail::protected_holder_tag);
+                }
+            }
+            detail::has_protected_holder.store(true, std::memory_order_release);
+            if (b != nullptr && !target_entry->inventory_ref.is_same(jni, b)) {
+                target_entry->inventory_ref.reset(jni, b);
+            }
+            if (c != nullptr && !target_entry->entity_data_ref.is_same(jni, c)) {
+                target_entry->entity_data_ref.reset(jni, c);
+            }
+            if (e >= 0 && e < 45) {
+                target_entry->authorized_slot = static_cast<jint>(e);
+            } else {
+                target_entry->authorized_slot = -1;
+                target_entry->blade_stack_ref.clear(jni);
+            }
+            clear_exc(jni);
+            return 1;
+        }
+    }
+
+    // Snapshot extras & create global refs OUTSIDE stealth_mutex only on new entry / slot change / missing ref.
     detail::MaskedGlobalRef captured_blade;
     detail::MaskedGlobalRef captured_callback;
-    capture_holder_extras_unlocked(jni, a, b, static_cast<jint>(e), &captured_blade, &captured_callback);
+    capture_holder_extras_unlocked(jni, a,
+            need_blade ? b : nullptr, need_blade ? static_cast<jint>(e) : -1,
+            need_blade ? &captured_blade : nullptr,
+            need_cb ? &captured_callback : nullptr);
 
     std::lock_guard<std::mutex> lock(stealth_mutex);
     HolderMirrorEntry* target_entry = nullptr;
@@ -1082,16 +1146,20 @@ jlong handle_sync_holder_mirror(JNIEnv* jni, jvmtiEnv* tag_env,
     if (c != nullptr && !target_entry->entity_data_ref.is_same(jni, c)) {
         target_entry->entity_data_ref.reset(jni, c);
     }
-    if (!captured_blade.empty()) {
+    if (e >= 0 && e < 45) {
+        target_entry->authorized_slot = static_cast<jint>(e);
+        if (!captured_blade.empty()) {
+            target_entry->blade_stack_ref.clear(jni);
+            target_entry->blade_stack_ref = std::move(captured_blade);
+        }
+    } else {
+        target_entry->authorized_slot = -1;
         target_entry->blade_stack_ref.clear(jni);
-        target_entry->blade_stack_ref = std::move(captured_blade);
+        captured_blade.clear(jni);
     }
     if (!captured_callback.empty()) {
         target_entry->callback_ref.clear(jni);
         target_entry->callback_ref = std::move(captured_callback);
-    }
-    if (e >= 0 && e < 45) {
-        target_entry->authorized_slot = static_cast<jint>(e);
     }
     clear_exc(jni);
     return 1;

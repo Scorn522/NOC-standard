@@ -41,15 +41,30 @@ std::vector<MaskedGlobalRef> rogue_thread_grefs;
 
 struct ScopedStwWalk {
     bool active{false};
-    std::uint64_t start_ms{0};
+    bool did_stw{false};
+    std::uint64_t stw_start_ms{0};
+    std::uint64_t stw_end_ms{0};
 
     explicit ScopedStwWalk(bool high_priority) noexcept {
-        active = try_acquire_stw_walk(high_priority, &start_ms);
+        active = try_acquire_stw_walk(high_priority);
+    }
+
+    void begin_stw() noexcept {
+        if (active) {
+            stw_start_ms = static_cast<std::uint64_t>(GetTickCount64());
+        }
+    }
+
+    void end_stw() noexcept {
+        if (active) {
+            stw_end_ms = static_cast<std::uint64_t>(GetTickCount64());
+            did_stw = true;
+        }
     }
 
     ~ScopedStwWalk() noexcept {
         if (active) {
-            release_stw_walk(start_ms);
+            release_stw_walk(stw_start_ms, stw_end_ms, did_stw);
         }
     }
 
@@ -577,7 +592,9 @@ jint JNICALL sweep_heap_refs(JNIEnv* jni, jclass, jobject target, jobject exclud
         SweepScanState scan_state{};
         jvmtiHeapCallbacks callbacks{};
         callbacks.heap_reference_callback = heap_reference_cb;
+        stw_guard.begin_stw();
         const jvmtiError walk_err = tag_env->FollowReferences(0, nullptr, nullptr, &callbacks, &scan_state);
+        stw_guard.end_stw();
 
         if (walk_err == JVMTI_ERROR_NONE) {
             auto cancel_matching_futures = [&]() {
@@ -777,7 +794,7 @@ jint JNICALL sweep_heap_refs(JNIEnv* jni, jclass, jobject target, jobject exclud
     return detached;
 }
 
-bool try_acquire_stw_walk(bool high_priority, std::uint64_t* out_start_ms) noexcept {
+bool try_acquire_stw_walk(bool high_priority) noexcept {
     bool expected = false;
     if (!sweep_in_progress.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         stw_walks_skipped.fetch_add(1, std::memory_order_relaxed);
@@ -794,17 +811,15 @@ bool try_acquire_stw_walk(bool high_priority, std::uint64_t* out_start_ms) noexc
         stw_walks_skipped.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    if (out_start_ms != nullptr) {
-        *out_start_ms = now;
-    }
     return true;
 }
 
-void release_stw_walk(std::uint64_t start_ms) noexcept {
-    const std::uint64_t end_ms = static_cast<std::uint64_t>(GetTickCount64());
-    const std::uint64_t dur = end_ms >= start_ms ? (end_ms - start_ms) : 0ULL;
-    last_stw_duration_ms.store(dur, std::memory_order_release);
-    last_stw_end_ms.store(end_ms, std::memory_order_release);
+void release_stw_walk(std::uint64_t stw_start_ms, std::uint64_t stw_end_ms, bool did_stw) noexcept {
+    if (did_stw) {
+        const std::uint64_t dur = stw_end_ms >= stw_start_ms ? (stw_end_ms - stw_start_ms) : 0ULL;
+        last_stw_duration_ms.store(dur, std::memory_order_release);
+        last_stw_end_ms.store(stw_end_ms, std::memory_order_release);
+    }
     sweep_in_progress.store(false, std::memory_order_release);
 }
 
@@ -944,7 +959,10 @@ jobjectArray find_heap_entities(JNIEnv* jni, jclass entity_cls, jobject target_l
             }
             return st->count < st->limit ? JVMTI_VISIT_OBJECTS : JVMTI_VISIT_ABORT;
         };
-        if (tag_env->IterateThroughHeap(0, nullptr, &cbs, &iter_state) == JVMTI_ERROR_NONE && iter_state.count > 0) {
+        stw_guard.begin_stw();
+        const jvmtiError iter_err = tag_env->IterateThroughHeap(0, nullptr, &cbs, &iter_state);
+        stw_guard.end_stw();
+        if (iter_err == JVMTI_ERROR_NONE && iter_state.count > 0) {
             jint found = 0;
             jobject* objs = nullptr;
             const jlong qtag = kHeapEntityObjTag;
