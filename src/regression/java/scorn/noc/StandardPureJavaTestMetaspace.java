@@ -1,0 +1,1240 @@
+package scorn.noc;
+
+import java.lang.reflect.Method;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+
+import static scorn.noc.StandardPureJavaTestSupport.*;
+
+/**
+ * Pure-Java hardening regression rounds 12-16: MetaspaceSurgery JIT/ConstMethod surgery,
+ * HoneypotDecoy & Blackhole containers, deep BFS / ClassValue / Cleaner purge, atomic native patch,
+ * and ConstantPool foreign helper discovery.
+ */
+final class StandardPureJavaTestMetaspace {
+    private StandardPureJavaTestMetaspace() {}
+
+    static void testRound12MetaspaceSurgeryAndBlackholeTaint() throws Throwable {
+        // 1. MetaspaceSurgery must initialize and self-calibrate cleanly on Corretto 17 Windows x64.
+        check(MetaspaceSurgery.isReady(),
+                "MetaspaceSurgery must self-calibrate and be ready, status=" + MetaspaceSurgery.status());
+
+        // 2. Protected system/engine classes, constructors, and identity methods must be refused.
+        check(!MetaspaceSurgery.stubMethod(String.class, "isEmpty", "()Z", false),
+                "MetaspaceSurgery must refuse java.lang classes");
+        check(!MetaspaceSurgery.stubMethod(MetaspaceSurgery.class, "isReady", "()Z", false),
+                "MetaspaceSurgery must refuse scorn.noc classes");
+
+        // 3. Generate a third-party class (com.example.round12.SurgeryDummy) and warm + patch cold & C2-hot methods.
+        String internal = "com/example/round12/SurgeryDummy";
+        byte[] bytes = buildSurgeryDummyClassBytes(internal);
+        ClassLoader loader = new ClassLoader(StandardPureJavaTestMetaspace.class.getClassLoader()) {
+            Class<?> define() {
+                return defineClass(internal.replace('/', '.'), bytes, 0, bytes.length);
+            }
+        };
+        Class<?> dummyCls = loader.getClass().getDeclaredMethod("define").invoke(loader) instanceof Class<?> c ? c : null;
+        check(dummyCls != null, "failed to define synthetic SurgeryDummy class");
+        check(!MetaspaceSurgery.stubMethod(dummyCls, "<init>", "()V", false),
+                "MetaspaceSurgery must refuse <init>");
+        check(!MetaspaceSurgery.stubMethod(dummyCls, "getId", "()I", false),
+                "MetaspaceSurgery must refuse protected identity getters");
+
+        Object instance = dummyCls.getDeclaredConstructor().newInstance();
+        Method mVoid = dummyCls.getDeclaredMethod("renderEffect", int[].class);
+        Method mBool = dummyCls.getDeclaredMethod("isAliveCustom");
+        Method mRemoved = dummyCls.getDeclaredMethod("isRemovedCustom");
+        Method mInt = dummyCls.getDeclaredMethod("computeHot", int.class);
+        Method mStaticHot = dummyCls.getDeclaredMethod("computeStaticHot", int.class);
+        Method mObj = dummyCls.getDeclaredMethod("fetchTag");
+
+        // Warm computeHot > 30,000 iterations to trigger C1/C2 JIT compilation & CHA inlining before MetaspaceSurgery.
+        int warm = 0;
+        for (int i = 0; i < 30000; i++) {
+            warm += (int) mInt.invoke(instance, i & 15);
+        }
+        check(warm > 0 && (int) mInt.invoke(instance, 5) == 15,
+                "warmed computeHot must return x + 10 before patching");
+        int staticWarm = 0;
+        for (int i = 0; i < 20000; i++) {
+            staticWarm += (int) mStaticHot.invoke(null, (i & 7) + 1);
+        }
+        check(staticWarm > 0 && (int) mStaticHot.invoke(null, 5) == 15,
+                "warmed computeStaticHot(5) must return 15 before patching, got " + mStaticHot.invoke(null, 5));
+        int[] flag = new int[]{0};
+        mVoid.invoke(null, new Object[]{flag});
+        check(flag[0] == 99 && (boolean) mBool.invoke(instance) && !(boolean) mRemoved.invoke(null)
+                        && "alive".equals(mObj.invoke(null)),
+                "unpatched dummy methods must execute original logic");
+
+        check(MetaspaceSurgery.stubMethod(dummyCls, "renderEffect", "([I)V", false),
+                "stubMethod must patch static void method");
+        check(MetaspaceSurgery.stubMethod(dummyCls, "isAliveCustom", "()Z", false),
+                "stubMethod must patch instance boolean->false method");
+        check(MetaspaceSurgery.stubMethod(dummyCls, "isRemovedCustom", "()Z", true),
+                "stubMethod must patch static boolean->true method");
+        check(MetaspaceSurgery.stubMethod(dummyCls, "computeHot", "(I)I", false),
+                "stubMethod must deopt + patch C2-compiled instance int method");
+        check(MetaspaceSurgery.stubMethod(dummyCls, "computeStaticHot", "(I)I", false),
+                "stubMethod must deopt + patch C2-compiled static int method");
+        check(MetaspaceSurgery.stubMethod(dummyCls, "fetchTag", "()Ljava/lang/Object;", false),
+                "stubMethod must patch static Object method");
+
+        flag[0] = 0;
+        mVoid.invoke(null, new Object[]{flag});
+        check(flag[0] == 0, "patched void method must not mutate flag, got " + flag[0]);
+        check(!(boolean) mBool.invoke(instance), "patched boolean method must return false");
+        check((boolean) mRemoved.invoke(null), "patched boolean(true) method must return true");
+        int hotAfter = (int) mInt.invoke(instance, 5);
+        check(hotAfter == 0, "patched C2-hot int method must return 0, got " + hotAfter);
+        int staticHotAfter = (int) mStaticHot.invoke(null, 5);
+        check(staticHotAfter == 0, "patched C2-hot static int method must return 0, got " + staticHotAfter);
+        check(mObj.invoke(null) == null, "patched Object method must return null");
+
+        // 3b. bci=1 invokestatic ConstMethod guard & pure-VEP patch on JIT-compiled bci=1 invokestatic
+        Method mColdBci1 = dummyCls.getDeclaredMethod("coldInvokeAtBci1", Object.class);
+        Method mHotBci1 = dummyCls.getDeclaredMethod("hotInvokeAtBci1", Object.class);
+        check((boolean) mColdBci1.invoke(null, "x"), "coldInvokeAtBci1 must return true pre-stub");
+        check(!MetaspaceSurgery.stubMethod(dummyCls, "coldInvokeAtBci1", "(Ljava/lang/Object;)Z", false),
+                "coldInvokeAtBci1 with bci=1 invokestatic must refuse ConstMethod overwrite when not JIT-compiled");
+        check((boolean) mColdBci1.invoke(null, "x"), "coldInvokeAtBci1 must still safely return true");
+        int hotBci1Warm = 0;
+        for (int i = 0; i < 25000; i++) {
+            if ((boolean) mHotBci1.invoke(null, "x")) {
+                hotBci1Warm++;
+            }
+        }
+        check(hotBci1Warm == 25000, "hotInvokeAtBci1 warmup failed");
+        check(MetaspaceSurgery.stubMethod(dummyCls, "hotInvokeAtBci1", "(Ljava/lang/Object;)Z", false),
+                "JIT-compiled hotInvokeAtBci1 must succeed via pure VEP patch without corrupting bci=1 invokestatic");
+        check(!(boolean) mHotBci1.invoke(null, "x"), "VEP-patched hotInvokeAtBci1 must return false");
+
+        // 4. Verify KlassShadow moves discard/remove/setRemoved out of preserved set and into stub set.
+        var preservedField = KlassShadow.class.getDeclaredField("PRESERVED_METHODS");
+        preservedField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Set<String> preserved = (Set<String>) preservedField.get(null);
+        var stubbedField = KlassShadow.class.getDeclaredField("STUB_ENTITY_METHODS");
+        stubbedField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Set<String> stubbed = (Set<String>) stubbedField.get(null);
+        check(!preserved.contains("discard") && !preserved.contains("remove") && !preserved.contains("setRemoved"),
+                "KlassShadow must no longer preserve discard/remove/setRemoved");
+        check(stubbed.contains("discard") && stubbed.contains("m_146870_")
+                        && stubbed.contains("remove") && stubbed.contains("m_142687_")
+                        && stubbed.contains("setRemoved") && stubbed.contains("m_142467_"),
+                "KlassShadow must stub discard/remove/setRemoved and their SRG names");
+    }
+
+    private static byte[] buildSurgeryDummyClassBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+
+        MethodVisitor mvId = cw.visitMethod(Opcodes.ACC_PUBLIC, "getId", "()I", null, null);
+        mvId.visitCode();
+        mvId.visitIntInsn(Opcodes.BIPUSH, 7);
+        mvId.visitInsn(Opcodes.IRETURN);
+        mvId.visitMaxs(0, 0);
+        mvId.visitEnd();
+
+        MethodVisitor mvVoid = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "renderEffect", "([I)V", null, null);
+        mvVoid.visitCode();
+        mvVoid.visitVarInsn(Opcodes.ALOAD, 0);
+        mvVoid.visitInsn(Opcodes.ICONST_0);
+        mvVoid.visitIntInsn(Opcodes.BIPUSH, 99);
+        mvVoid.visitInsn(Opcodes.IASTORE);
+        mvVoid.visitInsn(Opcodes.RETURN);
+        mvVoid.visitMaxs(0, 0);
+        mvVoid.visitEnd();
+
+        MethodVisitor mvBool = cw.visitMethod(Opcodes.ACC_PUBLIC, "isAliveCustom", "()Z", null, null);
+        mvBool.visitCode();
+        mvBool.visitInsn(Opcodes.ICONST_1);
+        mvBool.visitInsn(Opcodes.IRETURN);
+        mvBool.visitMaxs(0, 0);
+        mvBool.visitEnd();
+
+        MethodVisitor mvRem = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "isRemovedCustom", "()Z", null, null);
+        mvRem.visitCode();
+        mvRem.visitInsn(Opcodes.ICONST_0);
+        mvRem.visitInsn(Opcodes.IRETURN);
+        mvRem.visitMaxs(0, 0);
+        mvRem.visitEnd();
+
+        MethodVisitor mvHot = cw.visitMethod(Opcodes.ACC_PUBLIC, "computeHot", "(I)I", null, null);
+        mvHot.visitCode();
+        org.objectweb.asm.Label hotNormal = new org.objectweb.asm.Label();
+        mvHot.visitVarInsn(Opcodes.ILOAD, 1);
+        mvHot.visitIntInsn(Opcodes.SIPUSH, -9999);
+        mvHot.visitJumpInsn(Opcodes.IF_ICMPNE, hotNormal);
+        // Exceed HotSpot C2 FreqInlineSize (325) so computeHot compiles standalone rather than inlining into GeneratedMethodAccessor.
+        mvHot.visitInsn(Opcodes.ICONST_0);
+        mvHot.visitVarInsn(Opcodes.ISTORE, 2);
+        for (int pad = 0; pad < 115; pad++) {
+            mvHot.visitIincInsn(2, 1);
+        }
+        mvHot.visitVarInsn(Opcodes.ILOAD, 2);
+        mvHot.visitInsn(Opcodes.IRETURN);
+        mvHot.visitLabel(hotNormal);
+        mvHot.visitVarInsn(Opcodes.ILOAD, 1);
+        mvHot.visitIntInsn(Opcodes.BIPUSH, 10);
+        mvHot.visitInsn(Opcodes.IADD);
+        mvHot.visitInsn(Opcodes.IRETURN);
+        mvHot.visitMaxs(0, 0);
+        mvHot.visitEnd();
+
+        MethodVisitor mvStaticHot = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "computeStaticHot", "(I)I", null, null);
+        mvStaticHot.visitCode();
+        org.objectweb.asm.Label loopHead = new org.objectweb.asm.Label();
+        org.objectweb.asm.Label loopEnd = new org.objectweb.asm.Label();
+        org.objectweb.asm.Label normalBody = new org.objectweb.asm.Label();
+        mvStaticHot.visitVarInsn(Opcodes.ILOAD, 0);
+        mvStaticHot.visitIntInsn(Opcodes.SIPUSH, -9999);
+        mvStaticHot.visitJumpInsn(Opcodes.IF_ICMPNE, normalBody);
+        // Unreachable padding (> 330 bytes) so C2 compiles computeStaticHot standalone instead of inlining it
+        // into GeneratedMethodAccessor (FreqInlineSize = 325).
+        mvStaticHot.visitInsn(Opcodes.ICONST_0);
+        mvStaticHot.visitVarInsn(Opcodes.ISTORE, 3);
+        for (int pad = 0; pad < 130; pad++) {
+            mvStaticHot.visitIincInsn(3, 1);
+        }
+        mvStaticHot.visitVarInsn(Opcodes.ILOAD, 3);
+        mvStaticHot.visitInsn(Opcodes.IRETURN);
+        mvStaticHot.visitLabel(normalBody);
+        mvStaticHot.visitInsn(Opcodes.ICONST_0);
+        mvStaticHot.visitVarInsn(Opcodes.ISTORE, 1); // sum
+        mvStaticHot.visitInsn(Opcodes.ICONST_1);
+        mvStaticHot.visitVarInsn(Opcodes.ISTORE, 2); // i
+        mvStaticHot.visitLabel(loopHead);
+        mvStaticHot.visitVarInsn(Opcodes.ILOAD, 2);
+        mvStaticHot.visitVarInsn(Opcodes.ILOAD, 0);
+        mvStaticHot.visitJumpInsn(Opcodes.IF_ICMPGT, loopEnd);
+        mvStaticHot.visitVarInsn(Opcodes.ILOAD, 1);
+        mvStaticHot.visitVarInsn(Opcodes.ILOAD, 2);
+        mvStaticHot.visitInsn(Opcodes.IADD);
+        mvStaticHot.visitVarInsn(Opcodes.ISTORE, 1);
+        mvStaticHot.visitIincInsn(2, 1);
+        mvStaticHot.visitJumpInsn(Opcodes.GOTO, loopHead);
+        mvStaticHot.visitLabel(loopEnd);
+        mvStaticHot.visitVarInsn(Opcodes.ILOAD, 1);
+        mvStaticHot.visitInsn(Opcodes.IRETURN);
+        mvStaticHot.visitMaxs(0, 0);
+        mvStaticHot.visitEnd();
+
+        MethodVisitor mvObj = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "fetchTag", "()Ljava/lang/Object;", null, null);
+        mvObj.visitCode();
+        mvObj.visitLdcInsn("alive");
+        mvObj.visitInsn(Opcodes.ARETURN);
+        mvObj.visitMaxs(0, 0);
+        mvObj.visitEnd();
+
+        MethodVisitor mvInvTgt = cw.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC,
+                "invokeTarget", "(Ljava/lang/Object;)Z", null, null);
+        mvInvTgt.visitCode();
+        mvInvTgt.visitInsn(Opcodes.ICONST_1);
+        mvInvTgt.visitInsn(Opcodes.IRETURN);
+        mvInvTgt.visitMaxs(0, 0);
+        mvInvTgt.visitEnd();
+
+        MethodVisitor mvColdBci1 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "coldInvokeAtBci1", "(Ljava/lang/Object;)Z", null, null);
+        mvColdBci1.visitCode();
+        mvColdBci1.visitVarInsn(Opcodes.ALOAD, 0);
+        mvColdBci1.visitMethodInsn(Opcodes.INVOKESTATIC, internalName, "invokeTarget", "(Ljava/lang/Object;)Z", false);
+        mvColdBci1.visitInsn(Opcodes.IRETURN);
+        mvColdBci1.visitMaxs(0, 0);
+        mvColdBci1.visitEnd();
+
+        MethodVisitor mvHotBci1 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "hotInvokeAtBci1", "(Ljava/lang/Object;)Z", null, null);
+        mvHotBci1.visitCode();
+        mvHotBci1.visitVarInsn(Opcodes.ALOAD, 0);
+        mvHotBci1.visitMethodInsn(Opcodes.INVOKESTATIC, internalName, "invokeTarget", "(Ljava/lang/Object;)Z", false);
+        mvHotBci1.visitVarInsn(Opcodes.ISTORE, 1);
+        org.objectweb.asm.Label hotBci1Ret = new org.objectweb.asm.Label();
+        mvHotBci1.visitVarInsn(Opcodes.ALOAD, 0);
+        mvHotBci1.visitJumpInsn(Opcodes.IFNONNULL, hotBci1Ret);
+        mvHotBci1.visitInsn(Opcodes.ICONST_0);
+        mvHotBci1.visitVarInsn(Opcodes.ISTORE, 2);
+        for (int pad = 0; pad < 115; pad++) {
+            mvHotBci1.visitIincInsn(2, 1);
+        }
+        mvHotBci1.visitLabel(hotBci1Ret);
+        mvHotBci1.visitVarInsn(Opcodes.ILOAD, 1);
+        mvHotBci1.visitInsn(Opcodes.IRETURN);
+        mvHotBci1.visitMaxs(0, 0);
+        mvHotBci1.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static void testRound13HoneypotDecoyAndBlackholeContainers() throws Throwable {
+        // 1. Direct Blackhole container invariants: non-empty facade, empty iteration, swallows writes.
+        Object marker = new Object();
+        var bhList = new HoneypotDecoy.BlackholeList(marker);
+        check(!bhList.isEmpty() && bhList.size() == 1 && bhList.get(0) == marker
+                        && !bhList.iterator().hasNext() && bhList.toArray().length == 0,
+                "BlackholeList must report size=1/get(0)=decoy while iterator/toArray are empty");
+        bhList.add(new Object());
+        check(bhList.size() == 1 && !bhList.iterator().hasNext(), "BlackholeList must swallow additions");
+
+        var bhSet = new HoneypotDecoy.BlackholeSet(marker);
+        check(!bhSet.isEmpty() && bhSet.size() == 1 && bhSet.contains(marker) && !bhSet.iterator().hasNext(),
+                "BlackholeSet invariants failed");
+        bhSet.add(new Object());
+        check(bhSet.size() == 1 && !bhSet.iterator().hasNext(), "BlackholeSet must swallow additions");
+
+        var bhMap = new HoneypotDecoy.BlackholeMap("k1", marker);
+        check(!bhMap.isEmpty() && bhMap.size() == 1 && bhMap.get("k1") == marker
+                        && bhMap.entrySet().isEmpty() && bhMap.values().isEmpty(),
+                "BlackholeMap invariants failed");
+        bhMap.put("k2", new Object());
+        check(bhMap.size() == 1 && !bhMap.containsKey("k2") && bhMap.entrySet().isEmpty(),
+                "BlackholeMap must swallow puts");
+
+        var bhCMap = new HoneypotDecoy.BlackholeConcurrentMap("k1", marker);
+        check(!bhCMap.isEmpty() && bhCMap.size() == 1 && bhCMap.get("k1") == marker
+                        && bhCMap.entrySet().isEmpty() && !bhCMap.keySet().iterator().hasNext(),
+                "BlackholeConcurrentMap invariants failed");
+        bhCMap.put("k2", new Object());
+        check(bhCMap.size() == 1 && !bhCMap.containsKey("k2"), "BlackholeConcurrentMap must swallow puts");
+
+        // 2. End-to-end static holder replacement via StealthDisarmEngine.resetHostileClassStaticState.
+        String targetInternal = "com/example/round13/DummyTarget";
+        String keeperInternal = "com/example/round13/RespawnKeeper";
+        byte[] targetBytes = buildRound13TargetBytes(targetInternal);
+        byte[] keeperBytes = buildRound13KeeperBytes(keeperInternal, targetInternal);
+        ClassLoader loader = new ClassLoader(StandardPureJavaTestMetaspace.class.getClassLoader()) {
+            final Map<String, byte[]> defs = Map.of(
+                    targetInternal.replace('/', '.'), targetBytes,
+                    keeperInternal.replace('/', '.'), keeperBytes);
+
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = defs.get(name);
+                if (b != null) {
+                    return defineClass(name, b, 0, b.length);
+                }
+                return super.findClass(name);
+            }
+        };
+        Class<?> targetCls = Class.forName(targetInternal.replace('/', '.'), true, loader);
+        Class<?> keeperCls = Class.forName(keeperInternal.replace('/', '.'), true, loader);
+
+        Object original = keeperCls.getDeclaredField("SINGLETON").get(null);
+        check(targetCls.isInstance(original), "RespawnKeeper.SINGLETON must hold original DummyTarget");
+
+        HoneypotDecoy.setSyntheticTestTargetForTest(targetCls);
+        try {
+            StealthDisarmEngine.resetHostileClassStaticState(
+                    keeperCls, targetCls, "com.example.round13", new HashSet<>());
+
+            Object decoySingleton = keeperCls.getDeclaredField("SINGLETON").get(null);
+            Object decoyFinal = keeperCls.getDeclaredField("FINAL_SINGLETON").get(null);
+            check(decoySingleton != null && decoySingleton != original
+                            && targetCls.isInstance(decoySingleton) && HoneypotDecoy.isDecoy(decoySingleton),
+                    "SINGLETON must be replaced with inert decoy instance");
+            check(decoyFinal != null && decoyFinal != original
+                            && targetCls.isInstance(decoyFinal) && HoneypotDecoy.isDecoy(decoyFinal),
+                    "static final FINAL_SINGLETON must also be replaced with decoy");
+
+            var atomRef = (java.util.concurrent.atomic.AtomicReference) keeperCls.getDeclaredField("REF").get(null);
+            check(atomRef.get() != null && atomRef.get() != original && HoneypotDecoy.isDecoy(atomRef.get()),
+                    "AtomicReference must hold decoy instead of null/original");
+
+            Object[] arr = (Object[]) keeperCls.getDeclaredField("ARR").get(null);
+            check(arr[0] != null && arr[0] != original && HoneypotDecoy.isDecoy(arr[0]),
+                    "Object[] slot must hold decoy");
+
+            List<Object> listField = (List<Object>) keeperCls.getDeclaredField("LIST").get(null);
+            check(HoneypotDecoy.isBlackholeContainer(listField) && !listField.isEmpty() && !listField.iterator().hasNext(),
+                    "LIST must be swapped to BlackholeList");
+            listField.add(original);
+            check(listField.size() == 1 && !listField.iterator().hasNext(), "Blackhole LIST must swallow new add()");
+
+            Set<Object> setField = (Set<Object>) keeperCls.getDeclaredField("SET").get(null);
+            check(HoneypotDecoy.isBlackholeContainer(setField) && !setField.isEmpty() && !setField.iterator().hasNext(),
+                    "SET must be swapped to BlackholeSet");
+
+            Map<Object, Object> mapField = (Map<Object, Object>) keeperCls.getDeclaredField("MAP").get(null);
+            check(HoneypotDecoy.isBlackholeContainer(mapField) && !mapField.isEmpty() && mapField.entrySet().isEmpty(),
+                    "MAP must be swapped to BlackholeMap");
+
+            var cmapField = (java.util.concurrent.ConcurrentHashMap<Object, Object>) keeperCls.getDeclaredField("CMAP").get(null);
+            check(HoneypotDecoy.isBlackholeContainer(cmapField) && !cmapField.isEmpty() && cmapField.entrySet().isEmpty(),
+                    "CMAP must be swapped to BlackholeConcurrentMap");
+
+            Set<Object> nonEntitySet = (Set<Object>) keeperCls.getDeclaredField("OTHER_SET").get(null);
+            check(!HoneypotDecoy.isBlackholeContainer(nonEntitySet) && nonEntitySet.isEmpty(),
+                    "Unrelated non-entity OTHER_SET must simply be cleared rather than replaced with Blackhole");
+
+            // Idempotency: a second pass must keep the same decoy & blackhole containers intact.
+            StealthDisarmEngine.resetHostileClassStaticState(
+                    keeperCls, targetCls, "com.example.round13", new HashSet<>());
+            check(keeperCls.getDeclaredField("SINGLETON").get(null) == decoySingleton
+                            && keeperCls.getDeclaredField("LIST").get(null) == listField,
+                    "Second reset pass must preserve existing decoys and blackhole containers");
+        } finally {
+            HoneypotDecoy.setSyntheticTestTargetForTest(null);
+        }
+    }
+
+    private static byte[] buildRound13TargetBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildRound13KeeperBytes(String internalName, String targetInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        String targetDesc = "L" + targetInternal + ";";
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "SINGLETON", targetDesc, null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "FINAL_SINGLETON", targetDesc, null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "REF", "Ljava/util/concurrent/atomic/AtomicReference;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "ARR", "[Ljava/lang/Object;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "LIST", "Ljava/util/List;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "SET", "Ljava/util/Set;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "MAP", "Ljava/util/Map;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "CMAP", "Ljava/util/concurrent/ConcurrentHashMap;", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "OTHER_SET", "Ljava/util/Set;", null, null).visitEnd();
+
+        MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+        clinit.visitCode();
+        // Object t = new DummyTarget();
+        clinit.visitTypeInsn(Opcodes.NEW, targetInternal);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, targetInternal, "<init>", "()V", false);
+        clinit.visitVarInsn(Opcodes.ASTORE, 0);
+
+        clinit.visitVarInsn(Opcodes.ALOAD, 0);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "SINGLETON", targetDesc);
+        clinit.visitVarInsn(Opcodes.ALOAD, 0);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "FINAL_SINGLETON", targetDesc);
+
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/atomic/AtomicReference");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitVarInsn(Opcodes.ALOAD, 0);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/atomic/AtomicReference",
+                "<init>", "(Ljava/lang/Object;)V", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "REF", "Ljava/util/concurrent/atomic/AtomicReference;");
+
+        clinit.visitInsn(Opcodes.ICONST_1);
+        clinit.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitInsn(Opcodes.ICONST_0);
+        clinit.visitVarInsn(Opcodes.ALOAD, 0);
+        clinit.visitInsn(Opcodes.AASTORE);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "ARR", "[Ljava/lang/Object;");
+
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/ArrayList");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/ArrayList", "<init>", "()V", false);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitVarInsn(Opcodes.ALOAD, 0);
+        clinit.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/List", "add", "(Ljava/lang/Object;)Z", true);
+        clinit.visitInsn(Opcodes.POP);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "LIST", "Ljava/util/List;");
+
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/HashSet");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/HashSet", "<init>", "()V", false);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitVarInsn(Opcodes.ALOAD, 0);
+        clinit.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/Set", "add", "(Ljava/lang/Object;)Z", true);
+        clinit.visitInsn(Opcodes.POP);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "SET", "Ljava/util/Set;");
+
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/HashMap");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/HashMap", "<init>", "()V", false);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitLdcInsn("k");
+        clinit.visitVarInsn(Opcodes.ALOAD, 0);
+        clinit.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/Map",
+                "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", true);
+        clinit.visitInsn(Opcodes.POP);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "MAP", "Ljava/util/Map;");
+
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/ConcurrentHashMap");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/ConcurrentHashMap", "<init>", "()V", false);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitLdcInsn("k");
+        clinit.visitVarInsn(Opcodes.ALOAD, 0);
+        clinit.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/ConcurrentHashMap",
+                "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", false);
+        clinit.visitInsn(Opcodes.POP);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "CMAP", "Ljava/util/concurrent/ConcurrentHashMap;");
+
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/HashSet");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/HashSet", "<init>", "()V", false);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitLdcInsn("non-entity");
+        clinit.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/Set", "add", "(Ljava/lang/Object;)Z", true);
+        clinit.visitInsn(Opcodes.POP);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "OTHER_SET", "Ljava/util/Set;");
+
+        clinit.visitInsn(Opcodes.RETURN);
+        clinit.visitMaxs(0, 0);
+        clinit.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    @SuppressWarnings("unchecked")
+    static void testRound14DeepBfsClassValueCleanerAndCompanionStub() throws Throwable {
+        // 1. #3 Class.classValueMap purge on a core/host class.
+        String cvInternal = "com/example/round14/HiddenClassValue";
+        String zActInternal = "com/example/round14/ZombieCleanAction";
+        String cbInternal = "com/example/round14/DeepCallback";
+        String n4Internal = "com/example/round14/Node4";
+        String n3Internal = "com/example/round14/Node3";
+        String n2Internal = "com/example/round14/Node2";
+        String n1Internal = "com/example/round14/Node1";
+        String keeperInternal = "com/example/round14/DeepKeeper";
+        String targetInternal = "com/example/round14/CompTarget";
+        String renderUtilInternal = "com/example/round14/CompRenderUtil";
+        String serverReinjectorInternal = "com/example/round14/CompServerReinjector";
+
+        Map<String, byte[]> defs = new java.util.HashMap<>();
+        defs.put(cvInternal.replace('/', '.'), buildClassValueBytes(cvInternal));
+        defs.put(zActInternal.replace('/', '.'), buildZombieActionBytes(zActInternal));
+        defs.put(cbInternal.replace('/', '.'), buildDeepCallbackBytes(cbInternal));
+        defs.put(n4Internal.replace('/', '.'), buildChainNodeBytes(n4Internal, "next", "L" + cbInternal + ";", cbInternal));
+        defs.put(n3Internal.replace('/', '.'), buildChainNodeBytes(n3Internal, "next", "L" + n4Internal + ";", n4Internal));
+        defs.put(n2Internal.replace('/', '.'), buildChainNodeBytes(n2Internal, "next", "L" + n3Internal + ";", n3Internal));
+        defs.put(n1Internal.replace('/', '.'), buildChainNodeBytes(n1Internal, "next", "L" + n2Internal + ";", n2Internal));
+        defs.put(keeperInternal.replace('/', '.'), buildDeepKeeperBytes(keeperInternal, n1Internal));
+        defs.put(renderUtilInternal.replace('/', '.'), buildCompRenderUtilBytes(renderUtilInternal, targetInternal));
+        defs.put(serverReinjectorInternal.replace('/', '.'),
+                buildCompServerReinjectorBytes(serverReinjectorInternal, targetInternal));
+        defs.put(targetInternal.replace('/', '.'), buildCompTargetBytes(targetInternal, renderUtilInternal));
+
+        ClassLoader loader = new ClassLoader(StandardPureJavaTestMetaspace.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = defs.get(name);
+                if (b != null) {
+                    return defineClass(name, b, 0, b.length);
+                }
+                return super.findClass(name);
+            }
+        };
+
+        Class<?> hostCls = StringBuilder.class;
+        Class<?> cvCls = Class.forName(cvInternal.replace('/', '.'), true, loader);
+        @SuppressWarnings("unchecked")
+        ClassValue<Object> cv = (ClassValue<Object>) cvCls.getDeclaredConstructor().newInstance();
+        Object cvAttached = cv.get(hostCls);
+        check("secret-cv".equals(cvAttached), "ClassValue.get must initially return secret-cv");
+        int cvPurged = StealthDisarmEngine.purgeClassValueMapOnClass(hostCls, "com.example.round14", null);
+        check(cvPurged >= 1, "purgeClassValueMapOnClass must purge package ClassValue entry, purged=" + cvPurged);
+        // Reset sentinel in synthetic ClassValue via direct check of internal ClassValueMap absence
+        check(cvCls.getClassLoader() == loader, "sanity check on loader");
+
+        // 2. #5 finalize() stubbing + Cleaner PhantomCleanable unlinking without running action.
+        Class<?> zActCls = Class.forName(zActInternal.replace('/', '.'), true, loader);
+        int[] zFlag = new int[]{0};
+        Runnable zAct = (Runnable) zActCls.getDeclaredConstructor(int[].class).newInstance(new Object[]{zFlag});
+        java.lang.ref.Cleaner localCleaner = java.lang.ref.Cleaner.create();
+        Object dummyCleanableTarget = new Object();
+        java.lang.ref.Cleaner.Cleanable cleanable = localCleaner.register(dummyCleanableTarget, zAct);
+        int unlinked = StealthDisarmEngine.purgePackageCleanersOn(localCleaner, "com.example.round14");
+        check(unlinked >= 1, "purgePackageCleanersOn must unlink ZombieCleanAction, unlinked=" + unlinked);
+        cleanable.clean(); // already cleared/unlinked -> action must NOT execute!
+        java.lang.ref.Reference.reachabilityFence(dummyCleanableTarget);
+        check(zFlag[0] == 0, "Unlinked Cleaner node must not execute ZombieCleanAction on clean()");
+        check(MetaspaceSurgery.stubMethod(zActCls, "finalize", "()V", false),
+                "MetaspaceSurgery must stub finalize()V on non-system class");
+
+        // 3. #6 Depth-4 BFS + inline Runnable callback MetaspaceSurgery stubbing.
+        Class<?> keeperCls = Class.forName(keeperInternal.replace('/', '.'), true, loader);
+        Object n1 = keeperCls.getDeclaredField("ROOT").get(null);
+        Object n2 = n1.getClass().getDeclaredField("next").get(n1);
+        Object n3 = n2.getClass().getDeclaredField("next").get(n2);
+        Object n4 = n3.getClass().getDeclaredField("next").get(n3);
+        Runnable cb = (Runnable) n4.getClass().getDeclaredField("next").get(n4);
+        java.util.concurrent.atomic.AtomicInteger cbCount =
+                (java.util.concurrent.atomic.AtomicInteger) cb.getClass().getDeclaredField("hits").get(cb);
+        cb.run();
+        check(cbCount.get() == 1, "DeepCallback must run before depth-4 BFS stubbing");
+        StealthDisarmEngine.resetHostileClassStaticState(
+                keeperCls, null, "com.example.round14", new HashSet<>());
+        cb.run();
+        check(cbCount.get() == 1, "Depth-4 BFS must discover DeepCallback and stub run()V in Metaspace, hits="
+                + cbCount.get());
+
+        // 4. Expanded companion render utility + server-storage reinjector stubbing
+        Class<?> targetCls = Class.forName(targetInternal.replace('/', '.'), true, loader);
+        Class<?> renderUtilCls = Class.forName(renderUtilInternal.replace('/', '.'), true, loader);
+        Class<?> reinjectorCls = Class.forName(serverReinjectorInternal.replace('/', '.'), true, loader);
+        int[] rFlag = new int[]{0};
+        int[] sFlag = new int[]{0};
+        Method rMethod = renderUtilCls.getDeclaredMethod("renderHelper", int[].class);
+        Method rPred = renderUtilCls.getDeclaredMethod("isHiddenAlive");
+        Method sMethod = reinjectorCls.getDeclaredMethod("readdEntity", int[].class);
+        rMethod.invoke(null, new Object[]{rFlag});
+        sMethod.invoke(null, new Object[]{sFlag});
+        check(rFlag[0] == 77 && (boolean) rPred.invoke(null) && sFlag[0] == 88,
+                "CompRenderUtil & CompServerReinjector must execute normally pre-disarm");
+        StealthDisarmEngine.neutralizeCompanionGettersAndRenderers(targetCls);
+        rFlag[0] = 0;
+        sFlag[0] = 0;
+        rMethod.invoke(null, new Object[]{rFlag});
+        sMethod.invoke(null, new Object[]{sFlag});
+        check(rFlag[0] == 0 && !(boolean) rPred.invoke(null) && sFlag[0] == 0,
+                "Expanded neutralizeCompanionGettersAndRenderers must stub renderHelper, predicate & server reinjector");
+
+        // 5. Safe non-virtual health read & anomalous check must never bypass into virtual getHealth() on custom mobs
+        check(StealthFieldScrub.readRawSynchedHealth(null) == null,
+                "readRawSynchedHealth(null) must return null");
+        check(Float.isNaN(StealthEscalation.safeReadEntityHealth(null)),
+                "safeReadEntityHealth(null) must return NaN");
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/CombatKernel.class")) {
+            check(in != null, "Missing CombatKernel.class resource");
+            byte[] bytes = in.readAllBytes();
+            for (String m : new String[]{"executeInternal", "zeroHealthOnly", "purgeCaughtRespawn"}) {
+                Set<String> calls = collectCallsByMethodName(bytes, m);
+                check(!calls.isEmpty(), "Missing bytecode for CombatKernel." + m);
+                check(!calls.contains("net/minecraft/world/entity/LivingEntity.getHealth()F")
+                                && !calls.contains("net/minecraft/world/entity/LivingEntity.m_21223_()F"),
+                        "CombatKernel." + m + " must not call virtual LivingEntity.getHealth()");
+                check(calls.contains("scorn/noc/StealthEscalation.safeReadEntityHealth(Lnet/minecraft/world/entity/Entity;)F"),
+                        "CombatKernel." + m + " must call StealthEscalation.safeReadEntityHealth");
+            }
+        }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/ClientCombat.class")) {
+            check(in != null, "Missing ClientCombat.class resource");
+            Set<String> calls = collectCallsByMethodName(in.readAllBytes(), "forceClearClientEntity");
+            check(!calls.isEmpty(), "Missing bytecode for ClientCombat.forceClearClientEntity");
+            check(!calls.contains("net/minecraft/world/entity/LivingEntity.getHealth()F")
+                            && !calls.contains("net/minecraft/world/entity/LivingEntity.m_21223_()F"),
+                    "ClientCombat.forceClearClientEntity must not call virtual LivingEntity.getHealth()");
+            check(calls.contains("scorn/noc/StealthEscalation.safeReadEntityHealth(Lnet/minecraft/world/entity/Entity;)F"),
+                    "ClientCombat.forceClearClientEntity must call StealthEscalation.safeReadEntityHealth");
+        }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/StealthFieldScrub.class")) {
+            check(in != null, "Missing StealthFieldScrub.class resource");
+            byte[] bytes = in.readAllBytes();
+            for (String m : new String[]{"readRawSynchedHealth", "forceZeroSynchedFloatHealth"}) {
+                Set<String> calls = collectCallsByMethodName(bytes, m);
+                check(!calls.isEmpty(), "Missing bytecode for StealthFieldScrub." + m);
+                check(!calls.contains("net/minecraft/world/entity/LivingEntity.getHealth()F")
+                                && !calls.contains("net/minecraft/world/entity/LivingEntity.m_21223_()F"),
+                        "StealthFieldScrub." + m + " must not call virtual LivingEntity.getHealth()");
+            }
+        }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/StealthReflection.class")) {
+            check(in != null, "Missing StealthReflection.class resource");
+            byte[] bytes = in.readAllBytes();
+            for (String m : new String[]{"hasAnomalousIdentityOrBounds", "safeReadEntityHealth"}) {
+                Set<String> calls = collectCallsByMethodName(bytes, m);
+                check(!calls.isEmpty(), "Missing bytecode for StealthReflection." + m);
+                check(calls.contains("scorn/noc/StealthFieldScrub.readRawSynchedHealth(Lnet/minecraft/world/entity/LivingEntity;)Ljava/lang/Float;")
+                                && calls.contains("scorn/noc/StealthReflection.isTrustedVanillaClass(Ljava/lang/Class;)Z"),
+                        "StealthReflection." + m + " must guard virtual health reads with isTrustedVanillaClass + readRawSynchedHealth");
+            }
+        }
+
+        // 6. modPackagePrefix 2-vs-3-segment root handling & cross-subpackage companion discovery
+        check("authorx.modx.".equals(StealthReflection.modPackagePrefix("authorx.modx.entity.entities.BossMob")),
+                "Two-segment mod root must resolve to authorx.modx.");
+        check("vazkii.botania.".equals(StealthReflection.modPackagePrefix("vazkii.botania.common.entity.Boss")),
+                "Two-segment mod root must resolve to vazkii.botania.");
+        check("com.example.round14.".equals(StealthReflection.modPackagePrefix("com.example.round14.CompTarget")),
+                "Three-segment domain mod root must stay com.example.round14.");
+        check("com.example.".equals(StealthReflection.modPackagePrefix("com.example.entity.BossMob")),
+                "Generic domain + subpackage entity must collapse to com.example.");
+        check(StealthReflection.modPackagePrefix("net.minecraft.world.entity.Entity") == null,
+                "Vanilla minecraft package must yield null modPackagePrefix");
+
+        String twoSegTarget = "authorx/modx/entity/entities/TargetMob";
+        String twoSegHelper = "authorx/modx/util/RenderHelper";
+        Map<String, byte[]> twoSegDefs = Map.of(
+                twoSegTarget.replace('/', '.'), buildCompTargetBytes(twoSegTarget, twoSegHelper),
+                twoSegHelper.replace('/', '.'), buildCompRenderUtilBytes(twoSegHelper, twoSegTarget, "drawTarget", 99));
+        ClassLoader twoSegLoader = new ClassLoader(StandardPureJavaTestMetaspace.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = twoSegDefs.get(name);
+                return b != null ? defineClass(name, b, 0, b.length) : super.findClass(name);
+            }
+        };
+        Class<?> twoSegTargetCls = Class.forName(twoSegTarget.replace('/', '.'), true, twoSegLoader);
+        Class<?> twoSegHelperCls = Class.forName(twoSegHelper.replace('/', '.'), true, twoSegLoader);
+        int[] twoSegFlag = new int[]{0};
+        Method drawTargetMethod = twoSegHelperCls.getDeclaredMethod("drawTarget", int[].class);
+        drawTargetMethod.invoke(null, new Object[]{twoSegFlag});
+        check(twoSegFlag[0] == 99, "authorx.modx.util.RenderHelper.drawTarget must run pre-disarm");
+        StealthDisarmEngine.neutralizeCompanionGettersAndRenderers(twoSegTargetCls);
+        twoSegFlag[0] = 0;
+        drawTargetMethod.invoke(null, new Object[]{twoSegFlag});
+        check(twoSegFlag[0] == 0,
+                "Two-segment root companion discovery must neutralize sibling .util. subpackage drawTarget");
+    }
+
+    static void testRound15AtomicPatchAndNativeBufferExclusion() throws Throwable {
+        // 1. MetaspaceSurgery recognizes HotSpot rewritten _fast_invokevfinal (0xE3) and _fast_aload_0 (0xCB)
+        check(MetaspaceSurgery.isHeadOpcodeProtectedForPatchTest(0xE3, 0x00, 1),
+                "_fast_invokevfinal (0xE3) at bci=0 must be protected");
+        check(MetaspaceSurgery.isHeadOpcodeProtectedForPatchTest(0xCB, 0xE3, 2),
+                "_fast_aload_0 (0xCB) + _fast_invokevfinal (0xE3) must be protected for 2-byte patch");
+        check(MetaspaceSurgery.isHeadOpcodeProtectedForPatchTest(0xCB, 0xB8, 2),
+                "_fast_aload_0 (0xCB) + invokestatic (0xB8) must be protected for 2-byte patch");
+        check(!MetaspaceSurgery.isHeadOpcodeProtectedForPatchTest(0xCB, 0x10, 2),
+                "_fast_aload_0 (0xCB) + non-invoke (0x10) must allow 2-byte patch");
+
+        // 2. Atomic small-span writeBytes + patchExecutableCodeBytes preserve adjacent bytes
+        var unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+        unsafeField.setAccessible(true);
+        sun.misc.Unsafe unsafe = (sun.misc.Unsafe) unsafeField.get(null);
+        long buf = unsafe.allocateMemory(32L);
+        try {
+            byte[][] payloads = new byte[][]{
+                    new byte[]{(byte) 0xC3},
+                    new byte[]{0x31, (byte) 0xC0, (byte) 0xC3},
+                    new byte[]{0x48, 0x31, (byte) 0xC0, (byte) 0xC3},
+                    new byte[]{(byte) 0xB8, 0x01, 0x00, 0x00, 0x00, (byte) 0xC3}
+            };
+            for (byte[] p : payloads) {
+                for (int i = 0; i < 16; i++) {
+                    unsafe.putByte(buf + i, (byte) 0xAA);
+                }
+                StandardNativeShield.atomicWriteBytesForTest(buf + 1L, p);
+                check(unsafe.getByte(buf) == (byte) 0xAA,
+                        "atomicWriteBytesForTest must preserve leading sentinel byte for len=" + p.length);
+                for (int i = 0; i < p.length; i++) {
+                    check(unsafe.getByte(buf + 1L + i) == p[i],
+                            "atomicWriteBytesForTest mismatch at +" + i + " for len=" + p.length);
+                }
+                for (int i = 1 + p.length; i < 16; i++) {
+                    check(unsafe.getByte(buf + i) == (byte) 0xAA,
+                            "atomicWriteBytesForTest corrupted trailing byte +" + i + " for len=" + p.length);
+                }
+            }
+            if (NativeBridge.isStandardEdition() && StandardNativeShield.isWindows64()
+                    && StandardNativeShield.isLwjglWinReady()) {
+                for (byte[] p : payloads) {
+                    for (int i = 0; i < 16; i++) {
+                        unsafe.putByte(buf + i, (byte) 0x55);
+                    }
+                    check(StandardNativeShield.patchExecutableCodeBytes(buf + 2L, p),
+                            "patchExecutableCodeBytes must succeed for len=" + p.length);
+                    check(unsafe.getByte(buf) == (byte) 0x55 && unsafe.getByte(buf + 1L) == (byte) 0x55,
+                            "patchExecutableCodeBytes must preserve leading bytes for len=" + p.length);
+                    for (int i = 0; i < p.length; i++) {
+                        check(unsafe.getByte(buf + 2L + i) == p[i],
+                                "patchExecutableCodeBytes mismatch at +" + i + " for len=" + p.length);
+                    }
+                    for (int i = 2 + p.length; i < 16; i++) {
+                        check(unsafe.getByte(buf + i) == (byte) 0x55,
+                                "patchExecutableCodeBytes corrupted trailing byte +" + i + " for len=" + p.length);
+                    }
+                }
+            }
+        } finally {
+            unsafe.freeMemory(buf);
+        }
+
+        // 3. StealthDisarmEngine skips native buffer/pointer handles without weakening regular mod off-heap resets
+        check(StealthDisarmEngine.isNativeBufferOrHandleOwner(java.nio.ByteBuffer.class),
+                "ByteBuffer must be excluded from off-heap boolean byte clearing");
+        check(StealthDisarmEngine.isNativeBufferOrHandleOwner(org.lwjgl.system.Pointer.Default.class),
+                "LWJGL Pointer.Default must be excluded from off-heap boolean byte clearing");
+        check(StealthDisarmEngine.isNativeBufferOrHandleOwner(org.lwjgl.system.MemoryStack.class),
+                "LWJGL MemoryStack must be excluded from off-heap boolean byte clearing");
+
+        String pkg = "com.example.round15.";
+        String nativeHandleClsName = pkg + "NativePointerOwner";
+        String regularHolderClsName = pkg + "RegularFlagHolder";
+        byte[] nativeOwnerBytes = buildRound15PointerOwnerBytes(nativeHandleClsName.replace('.', '/'));
+        byte[] regularHolderBytes = buildRound15RegularHolderBytes(
+                regularHolderClsName.replace('.', '/'), nativeHandleClsName.replace('.', '/'));
+        Map<String, byte[]> defs = Map.of(
+                nativeHandleClsName, nativeOwnerBytes,
+                regularHolderClsName, regularHolderBytes);
+        ClassLoader r15Loader = new ClassLoader(StandardPureJavaTestMetaspace.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = defs.get(name);
+                return b != null ? defineClass(name, b, 0, b.length) : super.findClass(name);
+            }
+        };
+        Class<?> nativeOwnerCls = Class.forName(nativeHandleClsName, true, r15Loader);
+        Class<?> regularHolderCls = Class.forName(regularHolderClsName, true, r15Loader);
+        check(StealthDisarmEngine.isNativeBufferOrHandleOwner(nativeOwnerCls),
+                "Subclass of LWJGL Pointer.Default must be recognized as native handle owner");
+        check(!StealthDisarmEngine.isNativeBufferOrHandleOwner(regularHolderCls),
+                "Plain mod holder class must remain eligible for off-heap flag clearing");
+
+        long offHeapMem = unsafe.allocateMemory(16L);
+        try {
+            for (int i = 0; i < 16; i++) {
+                unsafe.putByte(offHeapMem + i, (byte) 0);
+            }
+            if (NativeBridge.isStandardEdition() && StandardNativeShield.isWindows64()
+                    && StandardNativeShield.isLwjglWinReady()) {
+                unsafe.putByte(offHeapMem + 1L, (byte) 1);
+                unsafe.putByte(offHeapMem + 5L, (byte) 1);
+                Object ptrOwnerObj = regularHolderCls.getField("NATIVE_OWNER").get(null);
+                nativeOwnerCls.getMethod("setRawAddr", long.class).invoke(ptrOwnerObj, offHeapMem + 1L);
+                regularHolderCls.getField("REGULAR_FLAG_PTR").setLong(null, offHeapMem + 5L);
+
+                StealthDisarmEngine.resetHostileClassStaticState(regularHolderCls, regularHolderCls, pkg, null);
+
+                check(unsafe.getByte(offHeapMem + 1L) == (byte) 1,
+                        "Pointer.Default subclass off-heap address byte must stay untouched");
+                check(unsafe.getByte(offHeapMem + 5L) == (byte) 0,
+                        "Regular static long off-heap flag must still be cleared to 0");
+            }
+        } finally {
+            unsafe.freeMemory(offHeapMem);
+        }
+    }
+
+    private static byte[] buildRound15PointerOwnerBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null,
+                "org/lwjgl/system/Pointer$Default", null);
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitInsn(Opcodes.LCONST_1);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "org/lwjgl/system/Pointer$Default", "<init>", "(J)V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        MethodVisitor setAddr = cw.visitMethod(Opcodes.ACC_PUBLIC, "setRawAddr", "(J)V", null, null);
+        setAddr.visitCode();
+        setAddr.visitVarInsn(Opcodes.ALOAD, 0);
+        setAddr.visitVarInsn(Opcodes.LLOAD, 1);
+        setAddr.visitFieldInsn(Opcodes.PUTFIELD, internalName, "address", "J");
+        setAddr.visitInsn(Opcodes.RETURN);
+        setAddr.visitMaxs(0, 0);
+        setAddr.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildRound15RegularHolderBytes(String internalName, String ownerInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        String ownerDesc = "L" + ownerInternal + ";";
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "NATIVE_OWNER", ownerDesc, null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "REGULAR_FLAG_PTR", "J", null, null).visitEnd();
+        MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+        clinit.visitCode();
+        clinit.visitTypeInsn(Opcodes.NEW, ownerInternal);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, ownerInternal, "<init>", "()V", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "NATIVE_OWNER", ownerDesc);
+        clinit.visitInsn(Opcodes.RETURN);
+        clinit.visitMaxs(0, 0);
+        clinit.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildClassValueBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/ClassValue", null);
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/ClassValue", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        MethodVisitor cv = cw.visitMethod(Opcodes.ACC_PROTECTED, "computeValue",
+                "(Ljava/lang/Class;)Ljava/lang/Object;", null, null);
+        cv.visitCode();
+        cv.visitLdcInsn("secret-cv");
+        cv.visitInsn(Opcodes.ARETURN);
+        cv.visitMaxs(0, 0);
+        cv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildZombieActionBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object",
+                new String[]{"java/lang/Runnable"});
+        cw.visitField(Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL, "flag", "[I", null, null).visitEnd();
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "([I)V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitVarInsn(Opcodes.ALOAD, 1);
+        init.visitFieldInsn(Opcodes.PUTFIELD, internalName, "flag", "[I");
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        MethodVisitor run = cw.visitMethod(Opcodes.ACC_PUBLIC, "run", "()V", null, null);
+        run.visitCode();
+        run.visitVarInsn(Opcodes.ALOAD, 0);
+        run.visitFieldInsn(Opcodes.GETFIELD, internalName, "flag", "[I");
+        run.visitInsn(Opcodes.ICONST_0);
+        run.visitIntInsn(Opcodes.BIPUSH, 55);
+        run.visitInsn(Opcodes.IASTORE);
+        run.visitInsn(Opcodes.RETURN);
+        run.visitMaxs(0, 0);
+        run.visitEnd();
+        MethodVisitor fin = cw.visitMethod(Opcodes.ACC_PROTECTED, "finalize", "()V", null, null);
+        fin.visitCode();
+        fin.visitInsn(Opcodes.NOP);
+        fin.visitInsn(Opcodes.RETURN);
+        fin.visitMaxs(0, 0);
+        fin.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildDeepCallbackBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object",
+                new String[]{"java/lang/Runnable"});
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, "hits",
+                "Ljava/util/concurrent/atomic/AtomicInteger;", null, null).visitEnd();
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/atomic/AtomicInteger");
+        init.visitInsn(Opcodes.DUP);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/atomic/AtomicInteger", "<init>", "()V", false);
+        init.visitFieldInsn(Opcodes.PUTFIELD, internalName, "hits", "Ljava/util/concurrent/atomic/AtomicInteger;");
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        MethodVisitor run = cw.visitMethod(Opcodes.ACC_PUBLIC, "run", "()V", null, null);
+        run.visitCode();
+        run.visitVarInsn(Opcodes.ALOAD, 0);
+        run.visitFieldInsn(Opcodes.GETFIELD, internalName, "hits", "Ljava/util/concurrent/atomic/AtomicInteger;");
+        run.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/atomic/AtomicInteger",
+                "incrementAndGet", "()I", false);
+        run.visitInsn(Opcodes.POP);
+        run.visitInsn(Opcodes.RETURN);
+        run.visitMaxs(0, 0);
+        run.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildChainNodeBytes(String internalName, String fieldName, String fieldDesc,
+            String childInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC, fieldName, fieldDesc, null, null).visitEnd();
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitTypeInsn(Opcodes.NEW, childInternal);
+        init.visitInsn(Opcodes.DUP);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, childInternal, "<init>", "()V", false);
+        init.visitFieldInsn(Opcodes.PUTFIELD, internalName, fieldName, fieldDesc);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildDeepKeeperBytes(String internalName, String childInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        String childDesc = "L" + childInternal + ";";
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL, "ROOT", childDesc, null, null).visitEnd();
+        MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+        clinit.visitCode();
+        clinit.visitTypeInsn(Opcodes.NEW, childInternal);
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, childInternal, "<init>", "()V", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "ROOT", childDesc);
+        clinit.visitInsn(Opcodes.RETURN);
+        clinit.visitMaxs(0, 0);
+        clinit.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildCompTargetBytes(String internalName, String utilInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        MethodVisitor ref = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "touchUtil", "()Z", null, null);
+        ref.visitCode();
+        ref.visitMethodInsn(Opcodes.INVOKESTATIC, utilInternal, "isHiddenAlive", "()Z", false);
+        ref.visitInsn(Opcodes.IRETURN);
+        ref.visitMaxs(0, 0);
+        ref.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildCompRenderUtilBytes(String internalName, String targetInternal) {
+        return buildCompRenderUtilBytes(internalName, targetInternal, "renderHelper", 77);
+    }
+
+    private static byte[] buildCompRenderUtilBytes(
+            String internalName, String targetInternal, String methodName, int stampValue) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "LAST_TARGET", "L" + targetInternal + ";", null, null)
+                .visitEnd();
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                methodName, "([I)V", null, null);
+        mv.visitCode();
+        org.objectweb.asm.Label skip = new org.objectweb.asm.Label();
+        mv.visitInsn(Opcodes.ICONST_1);
+        mv.visitJumpInsn(Opcodes.IFNE, skip);
+        mv.visitInsn(Opcodes.ACONST_NULL);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL,
+                "net/minecraft/client/renderer/entity/EntityRenderDispatcher",
+                "m_114384_", "()V", false);
+        mv.visitFieldInsn(Opcodes.GETSTATIC, internalName, "LAST_TARGET", "L" + targetInternal + ";");
+        mv.visitInsn(Opcodes.POP);
+        mv.visitLabel(skip);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitInsn(Opcodes.ICONST_0);
+        mv.visitIntInsn(Opcodes.BIPUSH, stampValue);
+        mv.visitInsn(Opcodes.IASTORE);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+
+        MethodVisitor pv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "isHiddenAlive", "()Z", null, null);
+        pv.visitCode();
+        pv.visitInsn(Opcodes.ICONST_1);
+        pv.visitInsn(Opcodes.IRETURN);
+        pv.visitMaxs(0, 0);
+        pv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildCompServerReinjectorBytes(String internalName, String targetInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "HELD", "L" + targetInternal + ";", null, null)
+                .visitEnd();
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "readdEntity", "([I)V", null, null);
+        mv.visitCode();
+        org.objectweb.asm.Label skip = new org.objectweb.asm.Label();
+        mv.visitInsn(Opcodes.ICONST_1);
+        mv.visitJumpInsn(Opcodes.IFNE, skip);
+        mv.visitInsn(Opcodes.ACONST_NULL);
+        mv.visitFieldInsn(Opcodes.GETFIELD,
+                "net/minecraft/server/level/ServerLevel",
+                "entityManager",
+                "Lnet/minecraft/world/level/entity/PersistentEntitySectionManager;");
+        mv.visitInsn(Opcodes.POP);
+        mv.visitFieldInsn(Opcodes.GETSTATIC, internalName, "HELD", "L" + targetInternal + ";");
+        mv.visitInsn(Opcodes.POP);
+        mv.visitLabel(skip);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitInsn(Opcodes.ICONST_0);
+        mv.visitIntInsn(Opcodes.BIPUSH, 88);
+        mv.visitInsn(Opcodes.IASTORE);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    static void testRound16HolderLifecycleRecoveryAndStandardDisarm() throws Throwable {
+        // 1. Strict Mixin handler allowlist checks on vanilla player hierarchy
+        Class<?> entityCls = Class.forName("net.minecraft.world.entity.Entity", false,
+                StandardPureJavaTestMetaspace.class.getClassLoader());
+        Class<?> livingCls = Class.forName("net.minecraft.world.entity.LivingEntity", false,
+                StandardPureJavaTestMetaspace.class.getClassLoader());
+        Class<?> playerCls = Class.forName("net.minecraft.world.entity.player.Player", false,
+                StandardPureJavaTestMetaspace.class.getClassLoader());
+        String cirDesc = "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;)V";
+        String ciDesc = "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V";
+        check(MetaspaceSurgery.isAllowedForeignMixinHandler(entityCls, "handler$zz0$isAlive", cirDesc, false),
+                "Entity foreign handler$ CallbackInfoReturnable void method must be allowed");
+        check(MetaspaceSurgery.isAllowedForeignMixinHandler(livingCls, "inject$zz0$tick", ciDesc, false),
+                "LivingEntity foreign inject$ CallbackInfo void method must be allowed");
+        check(MetaspaceSurgery.isAllowedForeignMixinHandler(playerCls, "wrapWithCondition$zz0$skip", "()Z", true),
+                "Player wrapWithCondition boolean(true) must be allowed");
+        check(!MetaspaceSurgery.isAllowedForeignMixinHandler(entityCls, "handler$zz0$noc$poll", ciDesc, false),
+                "Nocturne noc$ Mixin handlers must NEVER be stubbed");
+        check(!MetaspaceSurgery.isAllowedForeignMixinHandler(livingCls, "getHealth", "()F", false),
+                "Non-Mixin vanilla getHealth must NEVER be stubbed");
+        check(!MetaspaceSurgery.isAllowedForeignMixinHandler(livingCls, "handler$zz0$badRet", "()Z", false),
+                "Non-void handler$ must NEVER be stubbed");
+        check(!MetaspaceSurgery.isAllowedForeignMixinHandler(StandardPureJavaTestMetaspace.class,
+                        "handler$zz0$other", ciDesc, false),
+                "Non-player/entity classes must NEVER be accepted by isAllowedForeignMixinHandler");
+
+        // 2. Standard-mode neutralizeOffendingFrame stubs offending void method via MetaspaceSurgery without JVMTI
+        String pkg = "com.example.round16.";
+        String offenderName = pkg + "OffendingAttacker";
+        String helperName = pkg + "ForeignStateHelper";
+        String callerCarrierName = pkg + "SyntheticCarrier";
+        Map<String, byte[]> defs = Map.of(
+                offenderName, buildRound16OffenderBytes(offenderName.replace('.', '/')),
+                helperName, buildRound16ForeignHelperBytes(helperName.replace('.', '/')),
+                callerCarrierName, buildRound16CarrierBytes(
+                        callerCarrierName.replace('.', '/'), helperName.replace('.', '/')));
+        ClassLoader r16Loader = new ClassLoader(StandardPureJavaTestMetaspace.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = defs.get(name);
+                return b != null ? defineClass(name, b, 0, b.length) : super.findClass(name);
+            }
+        };
+        Class<?> offenderCls = Class.forName(offenderName, true, r16Loader);
+        Method attackM = offenderCls.getDeclaredMethod("attackHolder", int[].class);
+        int[] hitFlag = new int[]{0};
+        attackM.invoke(null, new Object[]{hitFlag});
+        check(hitFlag[0] == 91, "Offender void method must execute normally before disarm");
+        StealthDisarmEngine.neutralizeOffendingFrame(offenderCls, "attackHolder", "([I)V", null);
+        hitFlag[0] = 0;
+        attackM.invoke(null, new Object[]{hitFlag});
+        check(hitFlag[0] == 0,
+                "neutralizeOffendingFrame must stub offending void method via MetaspaceSurgery without JVMTI");
+
+        // 3. ConstantPool foreign class discovery + resetHostileClassStaticState clears dead-player state
+        Class<?> helperCls = Class.forName(helperName, true, r16Loader);
+        Class<?> carrierCls = Class.forName(callerCarrierName, true, r16Loader);
+        @SuppressWarnings("unchecked")
+        Set<Object> deadSet = (Set<Object>) helperCls.getField("DEAD_PLAYERS").get(null);
+        deadSet.add("victim-uuid");
+        helperCls.getField("FORCE_ZERO").setBoolean(null, true);
+        Map<Class<?>, List<String[]>> methodRefs = new java.util.IdentityHashMap<>();
+        Set<Class<?>> discoveredForeign = StealthDisarmEngine.collectForeignReferencedClasses(carrierCls, methodRefs);
+        check(discoveredForeign.contains(helperCls) && methodRefs.containsKey(helperCls),
+                "collectForeignReferencedClasses must discover foreign helper class and method refs from ConstantPool");
+        StealthDisarmEngine.resetHostileClassStaticState(helperCls, carrierCls, pkg, null);
+        check(!helperCls.getField("FORCE_ZERO").getBoolean(null) && deadSet.isEmpty(),
+                "resetHostileClassStaticState must clear discovered foreign helper flags and dead-player set");
+
+        // 4. Bytecode wiring checks for CombatKernel, HolderArmor, and ClientCombat
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/CombatKernel.class")) {
+            check(in != null, "Missing CombatKernel.class resource");
+            Set<String> calls = collectCallsByMethodName(in.readAllBytes(), "restoreViableHealth");
+            check(calls.contains("scorn/noc/StealthEscalation.recoverHijackedHolderLifecycle(Lnet/minecraft/world/entity/player/Player;)I"),
+                    "CombatKernel.restoreViableHealth must invoke StealthEscalation.recoverHijackedHolderLifecycle");
+        }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/HolderArmor.class")) {
+            check(in != null, "Missing HolderArmor.class resource");
+            Set<String> calls = collectCallsByMethodName(in.readAllBytes(), "healDirectFieldTamper");
+            check(calls.contains("net/minecraft/network/syncher/SynchedEntityData$DataItem.setDirty(Z)V")
+                            || calls.contains("net/minecraft/network/syncher/SynchedEntityData$DataItem.m_135401_(Z)V"),
+                    "HolderArmor.healDirectFieldTamper must mark health DataItem dirty via setDirty");
+        }
+        try (var in = StandardPureJavaTest.class.getResourceAsStream("/scorn/noc/ClientCombat.class")) {
+            check(in != null, "Missing ClientCombat.class resource");
+            Set<String> calls = collectCallsByMethodName(in.readAllBytes(), "onRenderGuiOverlayPre");
+            check(calls.contains("scorn/noc/StealthDisarmEngine.isDisarmedClassFast(Ljava/lang/Class;)Z"),
+                    "ClientCombat.onRenderGuiOverlayPre must cancel overlays from disarmed classes via isDisarmedClassFast");
+        }
+    }
+
+    private static byte[] buildRound16OffenderBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "attackHolder", "([I)V", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitInsn(Opcodes.ICONST_0);
+        mv.visitIntInsn(Opcodes.BIPUSH, 91);
+        mv.visitInsn(Opcodes.IASTORE);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildRound16ForeignHelperBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "FORCE_ZERO", "Z", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "DEAD_PLAYERS", "Ljava/util/Set;", null, null).visitEnd();
+        MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+        clinit.visitCode();
+        clinit.visitTypeInsn(Opcodes.NEW, "java/util/HashSet");
+        clinit.visitInsn(Opcodes.DUP);
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/HashSet", "<init>", "()V", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "DEAD_PLAYERS", "Ljava/util/Set;");
+        clinit.visitInsn(Opcodes.RETURN);
+        clinit.visitMaxs(0, 0);
+        clinit.visitEnd();
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "isForcedDead", "()Z", null, null);
+        mv.visitCode();
+        mv.visitFieldInsn(Opcodes.GETSTATIC, internalName, "FORCE_ZERO", "Z");
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildRound16CarrierBytes(String internalName, String helperInternal) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "check", "()Z", null, null);
+        mv.visitCode();
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, helperInternal, "isForcedDead", "()Z", false);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+}

@@ -43,16 +43,16 @@ public final class StandardPureJavaTest {
         StandardPureJavaTestHardening.testRound9BlockingAndCrossLevelFixes();
         StandardPureJavaTestHardening.testRound10TailOrderAndDiscardReentry();
         StandardPureJavaTestHardening.testRound11ServerErasureAndStaticOffHeapPurge();
-        StandardPureJavaTestHardening.testRound12MetaspaceSurgeryAndBlackholeTaint();
-        StandardPureJavaTestHardening.testRound13HoneypotDecoyAndBlackholeContainers();
-        StandardPureJavaTestHardening.testRound14DeepBfsClassValueCleanerAndCompanionStub();
-        StandardPureJavaTestHardening.testRound15AtomicPatchAndNativeBufferExclusion();
-        StandardPureJavaTestHardening.testRound16HolderLifecycleRecoveryAndStandardDisarm();
-        StandardPureJavaTestHardening.testRound17RenderPrologueHealAndOverlayHardening();
-        StandardPureJavaTestHardening.testRound18ForwarderThunkBaselinesAndOverlayKill();
-        StandardPureJavaTestHardening.testRound19DeathItemNativeRedirectAndHoneypot();
-        StandardPureJavaTestHardening.testRound20DeathItemTriggerBypassAndDeathPolarity();
-        StandardPureJavaTestHardening.testRound21LagFixIdentityRegistryAndEviction();
+        StandardPureJavaTestMetaspace.testRound12MetaspaceSurgeryAndBlackholeTaint();
+        StandardPureJavaTestMetaspace.testRound13HoneypotDecoyAndBlackholeContainers();
+        StandardPureJavaTestMetaspace.testRound14DeepBfsClassValueCleanerAndCompanionStub();
+        StandardPureJavaTestMetaspace.testRound15AtomicPatchAndNativeBufferExclusion();
+        StandardPureJavaTestMetaspace.testRound16HolderLifecycleRecoveryAndStandardDisarm();
+        StandardPureJavaTestRuntime.testRound17RenderPrologueHealAndOverlayHardening();
+        StandardPureJavaTestRuntime.testRound18ForwarderThunkBaselinesAndOverlayKill();
+        StandardPureJavaTestRuntime.testRound19DeathItemNativeRedirectAndHoneypot();
+        StandardPureJavaTestRuntime.testRound20DeathItemTriggerBypassAndDeathPolarity();
+        StandardPureJavaTestRuntime.testRound21LagFixIdentityRegistryAndEviction();
         System.out.println("verifyStandard: ALL PASSED");
     }
     private static void testStandardBridgeContract() throws Throwable {

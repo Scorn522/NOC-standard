@@ -4,14 +4,8 @@ import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.IntBuffer;
-import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardWatchEventKinds;
-import java.nio.file.WatchEvent;
-import java.nio.file.WatchKey;
-import java.nio.file.WatchService;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -62,7 +56,7 @@ final class StandardNativeShield {
     private static final int PROLOGUE_LEN = 16;
     private static final int MAX_PINNED_OBJECTS = 128;
 
-    private static final Unsafe UNSAFE = resolveUnsafe();
+    static final Unsafe UNSAFE = resolveUnsafe();
     private static final Object INIT_LOCK = new Object();
     private static volatile boolean initialized;
     private static final Object PROTECT_LOCK = new Object();
@@ -71,15 +65,12 @@ final class StandardNativeShield {
     private static final List<PrologueBaseline> PROLOGUE_BASELINES = new CopyOnWriteArrayList<>();
     private static final List<IatSlotBaseline> IAT_SLOT_BASELINES = new CopyOnWriteArrayList<>();
     private static final List<NtStubBaseline> NT_STUB_BASELINES = new CopyOnWriteArrayList<>();
-    private static final List<CachedPatchSpan> CACHED_JVM_SPANS = new CopyOnWriteArrayList<>();
-    private static final Set<Long> CACHED_JVM_SPAN_ADDRS = ConcurrentHashMap.newKeySet();
     private static final Set<String> SNAPSHOTTED_EXPORTS = ConcurrentHashMap.newKeySet();
     private static final Set<String> SNAPSHOTTED_IAT_SLOTS = ConcurrentHashMap.newKeySet();
 
     private static final AtomicInteger PROLOGUES_HEALED = new AtomicInteger();
     private static final AtomicInteger IAT_SLOTS_HEALED = new AtomicInteger();
     private static final AtomicInteger NTDLL_HEALED = new AtomicInteger();
-    private static final AtomicInteger TEXT_SPANS_HEALED = new AtomicInteger();
     private static final AtomicInteger KLASS_RESTORES = new AtomicInteger();
     private static final AtomicInteger GL_REPAIRS = new AtomicInteger();
     private static final AtomicInteger OVERLAY_HIDES = new AtomicInteger();
@@ -138,44 +129,6 @@ final class StandardNativeShield {
     private static volatile long lastRenderPrologueHealNanos;
     private static volatile long baselineMcHwnd;
     private static volatile long baselineMcWndProc;
-    private static volatile long fnCreateFileW;
-    private static volatile long fnSetHandleInformation;
-    private static volatile long fnCreateFileMappingW;
-    private static volatile long fnMapViewOfFile;
-    private static volatile long fnUnmapViewOfFile;
-    private static volatile long fnCloseHandle;
-    private static volatile ArchiveLockState activeArchiveLock;
-    private static volatile Thread archiveWatchThread;
-
-    static final class ArchiveLockState {
-        final Path jarPath;
-        final Path parentDir;
-        long jarHandle;
-        long mappingHandle;
-        long viewAddr;
-        long dirHandle;
-
-        ArchiveLockState(Path jarPath, Path parentDir, long jarHandle, long mappingHandle, long viewAddr, long dirHandle) {
-            this.jarPath = jarPath;
-            this.parentDir = parentDir;
-            this.jarHandle = jarHandle;
-            this.mappingHandle = mappingHandle;
-            this.viewAddr = viewAddr;
-            this.dirHandle = dirHandle;
-        }
-
-        boolean isJarLocked() {
-            return jarHandle != 0L && jarHandle != -1L;
-        }
-
-        boolean isDirLocked() {
-            return dirHandle != 0L && dirHandle != -1L;
-        }
-
-        boolean isMapped() {
-            return viewAddr != 0L;
-        }
-    }
 
     private static final class PinnedKlass {
         final WeakReference<Object> ref;
@@ -254,16 +207,6 @@ final class StandardNativeShield {
         byte[] diskBytes() { return diskBytes; }
     }
 
-    private static final class CachedPatchSpan {
-        final long addr;
-        final byte[] expected;
-
-        CachedPatchSpan(long addr, byte[] expected) {
-            this.addr = addr;
-            this.expected = expected;
-        }
-    }
-
     static final class PeExportInfo {
         private final long imageSize;
         private final Map<String, Integer> exportRvas;
@@ -322,7 +265,7 @@ final class StandardNativeShield {
                     buildDirectSyscallSlab();
                     snapshotModuleBaselines();
                     auditNativeSurfaceLocked(Boolean.parseBoolean(System.getProperty("noc.standardHealInlineHooks", "true")));
-                    armSelfArchiveProtection();
+                    StandardArchiveGuard.armSelfArchiveProtection();
                 }
             } catch (Throwable failure) {
                 NocturneMod.LOGGER.debug("StandardNativeShield initialized in degraded mode", failure);
@@ -354,12 +297,7 @@ final class StandardNativeShield {
         fnFlushInstructionCache = WinBase.GetProcAddress(k32, "FlushInstructionCache");
         fnGetEnvStringsW = WinBase.GetProcAddress(k32, "GetEnvironmentStringsW");
         fnFreeEnvStringsW = WinBase.GetProcAddress(k32, "FreeEnvironmentStringsW");
-        fnCreateFileW = WinBase.GetProcAddress(k32, "CreateFileW");
-        fnSetHandleInformation = WinBase.GetProcAddress(k32, "SetHandleInformation");
-        fnCreateFileMappingW = WinBase.GetProcAddress(k32, "CreateFileMappingW");
-        fnMapViewOfFile = WinBase.GetProcAddress(k32, "MapViewOfFile");
-        fnUnmapViewOfFile = WinBase.GetProcAddress(k32, "UnmapViewOfFile");
-        fnCloseHandle = WinBase.GetProcAddress(k32, "CloseHandle");
+        StandardArchiveGuard.initWin32FileApi(k32);
         if (fnVirtualQuery == 0L || fnVirtualProtect == 0L || fnVirtualAlloc == 0L || fnFlushInstructionCache == 0L) {
             return;
         }
@@ -441,7 +379,7 @@ final class StandardNativeShield {
         return new PeExportInfo(sizeOfImage, exports, raw);
     }
 
-    private static int rvaToFileOffset(byte[] raw, int rva) {
+    static int rvaToFileOffset(byte[] raw, int rva) {
         if (raw == null || rva < 0 || raw.length < 0x100) return -1;
         ByteBuffer buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
         int eLfanew = buf.getInt(0x3C);
@@ -470,7 +408,7 @@ final class StandardNativeShield {
         return -1;
     }
 
-    private static String readAsciiZ(byte[] raw, int offset, int maxLen) {
+    static String readAsciiZ(byte[] raw, int offset, int maxLen) {
         int end = offset;
         int limit = Math.min(raw.length, offset + maxLen);
         while (end < limit && raw[end] != 0) end++;
@@ -1014,7 +952,7 @@ final class StandardNativeShield {
         }
     }
 
-    private static boolean writeProtectedBytes(long targetAddr, byte[] data) {
+    static boolean writeProtectedBytes(long targetAddr, byte[] data) {
         return writeProtectedBytes(targetAddr, data, false);
     }
 
@@ -1031,7 +969,7 @@ final class StandardNativeShield {
         return st >= 0;
     }
 
-    private static boolean writeProtectedBytes(long targetAddr, byte[] data, boolean keepWritable) {
+    static boolean writeProtectedBytes(long targetAddr, byte[] data, boolean keepWritable) {
         if (targetAddr == 0L || data == null || data.length == 0 || UNSAFE == null) return false;
         if (isExecutableWritableRange(targetAddr, data.length)) {
             writeBytes(targetAddr, data);
@@ -1183,7 +1121,7 @@ final class StandardNativeShield {
         return queryMemoryRange(addr, size, true, true);
     }
 
-    private static boolean isReadableRange(long addr, long size, boolean requireWrite) {
+    static boolean isReadableRange(long addr, long size, boolean requireWrite) {
         return queryMemoryRange(addr, size, requireWrite, false);
     }
 
@@ -1246,14 +1184,14 @@ final class StandardNativeShield {
         }
     }
 
-    private static int leInt(byte[] b, int off) {
+    static int leInt(byte[] b, int off) {
         return (b[off] & 0xFF)
                 | ((b[off + 1] & 0xFF) << 8)
                 | ((b[off + 2] & 0xFF) << 16)
                 | ((b[off + 3] & 0xFF) << 24);
     }
 
-    private static long leLong(byte[] b, int off) {
+    static long leLong(byte[] b, int off) {
         return (leInt(b, off) & 0xFFFFFFFFL) | ((leInt(b, off + 4) & 0xFFFFFFFFL) << 32);
     }
 
@@ -1841,382 +1779,19 @@ final class StandardNativeShield {
     }
 
     static int cachedJvmSpanCount() {
-        return CACHED_JVM_SPANS.size();
-    }
-
-    private static void recordCachedJvmSpan(long addr, byte[] expected) {
-        if (addr == 0L || expected == null || expected.length == 0 || expected.length > 64) {
-            return;
-        }
-        if (CACHED_JVM_SPANS.size() >= 256 || !CACHED_JVM_SPAN_ADDRS.add(Long.valueOf(addr))) {
-            return;
-        }
-        CACHED_JVM_SPANS.add(new CachedPatchSpan(addr, expected.clone()));
+        return StandardPeTextHealer.cachedJvmSpanCount();
     }
 
     static int snapHealCachedJvmSpans() {
-        if (!lwjglWinReady || UNSAFE == null || CACHED_JVM_SPANS.isEmpty()) {
-            return 0;
-        }
-        int healed = 0;
-        for (CachedPatchSpan span : CACHED_JVM_SPANS) {
-            if (!isReadableRange(span.addr, span.expected.length, false)) {
-                continue;
-            }
-            boolean differs = false;
-            for (int i = 0; i < span.expected.length; i++) {
-                if (UNSAFE.getByte(span.addr + i) != span.expected[i]) {
-                    differs = true;
-                    break;
-                }
-            }
-            if (differs && writeProtectedBytes(span.addr, span.expected, true)) {
-                healed++;
-                TEXT_SPANS_HEALED.incrementAndGet();
-                CombatHooks.mark("standard.jvm_snap_healed");
-            }
-        }
-        return healed;
+        return StandardPeTextHealer.snapHealCachedJvmSpans();
     }
 
     static int auditJvmAndInstrumentTextMismatches() {
-        return healJvmAndInstrumentTextSections(false);
+        return StandardPeTextHealer.auditJvmAndInstrumentTextMismatches();
     }
 
     static int healJvmAndInstrumentTextSections(boolean allowHeal) {
-        initialize();
-        if (!lwjglWinReady || UNSAFE == null) {
-            return 0;
-        }
-        String javaHome = System.getProperty("java.home", "");
-        if (javaHome.isEmpty()) {
-            return 0;
-        }
-        int total = 0;
-        total += auditOrHealModuleText("jvm.dll", Path.of(javaHome, "bin", "server", "jvm.dll"), allowHeal);
-        total += auditOrHealModuleText("instrument.dll", Path.of(javaHome, "bin", "instrument.dll"), allowHeal);
-        return total;
-    }
-
-    private static int auditOrHealModuleText(String modName, Path diskPath, boolean allowHeal) {
-        if (!lwjglWinReady || UNSAFE == null || diskPath == null || !Files.isRegularFile(diskPath)) {
-            return 0;
-        }
-        long modBase = WinBase.GetModuleHandle(modName);
-        if (modBase == 0L || !isReadableRange(modBase, 0x200L, false)) {
-            return 0;
-        }
-        if ((UNSAFE.getShort(modBase) & 0xFFFF) != 0x5A4D) {
-            return 0;
-        }
-        int liveLfanew = UNSAFE.getInt(modBase + 0x3CL);
-        if (liveLfanew <= 0 || liveLfanew > 0x400 || !isReadableRange(modBase + liveLfanew, 0x110L, false)) {
-            return 0;
-        }
-        if (UNSAFE.getInt(modBase + liveLfanew) != 0x00004550
-                || (UNSAFE.getShort(modBase + liveLfanew + 24L) & 0xFFFF) != 0x020B) {
-            return 0;
-        }
-        int liveTimestamp = UNSAFE.getInt(modBase + liveLfanew + 8L);
-        int liveImageSize = UNSAFE.getInt(modBase + liveLfanew + 24L + 56L);
-
-        byte[] disk;
-        try {
-            disk = Files.readAllBytes(diskPath);
-        } catch (Throwable ignored) {
-            return 0;
-        }
-        if (disk.length < 0x200) {
-            return 0;
-        }
-        ByteBuffer diskBuf = ByteBuffer.wrap(disk).order(ByteOrder.LITTLE_ENDIAN);
-        if ((diskBuf.getShort(0) & 0xFFFF) != 0x5A4D) {
-            return 0;
-        }
-        int peOff = diskBuf.getInt(0x3C);
-        if (peOff <= 0 || peOff + 0x110 > disk.length) {
-            return 0;
-        }
-        if (diskBuf.getInt(peOff) != 0x00004550 || (diskBuf.getShort(peOff + 4) & 0xFFFF) != 0x8664
-                || (diskBuf.getShort(peOff + 24) & 0xFFFF) != 0x020B) {
-            return 0;
-        }
-        int diskTimestamp = diskBuf.getInt(peOff + 8);
-        int diskImageSize = diskBuf.getInt(peOff + 24 + 56);
-        if (liveTimestamp != diskTimestamp || liveImageSize != diskImageSize) {
-            return 0;
-        }
-
-        int numSections = diskBuf.getShort(peOff + 6) & 0xFFFF;
-        int optSize = diskBuf.getShort(peOff + 20) & 0xFFFF;
-        int secTable = peOff + 24 + optSize;
-        if (numSections <= 0 || secTable + numSections * 40 > disk.length) {
-            return 0;
-        }
-        int textRva = 0;
-        int textLen = 0;
-        int textRawPtr = 0;
-        int rdataRva = 0;
-        int rdataLen = 0;
-        int rdataRawPtr = 0;
-        for (int i = 0; i < numSections; i++) {
-            int o = secTable + i * 40;
-            String secName = readAsciiZ(disk, o, 8);
-            int virtualSize = diskBuf.getInt(o + 8);
-            int virtualAddr = diskBuf.getInt(o + 12);
-            int rawSize = diskBuf.getInt(o + 16);
-            int rawPtr = diskBuf.getInt(o + 20);
-            int ch = diskBuf.getInt(o + 36);
-            if (".text".equals(secName) && (ch & 0x20000000) != 0 && (ch & 0x80000000) == 0) {
-                textRva = virtualAddr;
-                textRawPtr = rawPtr;
-                textLen = Math.min(virtualSize, rawSize);
-            } else if (".rdata".equals(secName) && (ch & 0x40000000) != 0 && (ch & 0x80000000) == 0) {
-                rdataRva = virtualAddr;
-                rdataRawPtr = rawPtr;
-                rdataLen = Math.min(virtualSize, rawSize);
-            }
-        }
-        if (textRva <= 0 || textLen <= 0 || textRawPtr < 0
-                || (long) textRawPtr + textLen > disk.length
-                || textLen > 64 * 1024 * 1024) {
-            return 0;
-        }
-
-        byte[] expected = Arrays.copyOfRange(disk, textRawPtr, textRawPtr + textLen);
-        long preferredBase = diskBuf.getLong(peOff + 24 + 24);
-        long delta = modBase - preferredBase;
-        int numRvaAndSizes = diskBuf.getInt(peOff + 24 + 108);
-        int relocOff = -1;
-        int relocEnd = 0;
-        if (delta != 0L && numRvaAndSizes > 5 && peOff + 24 + 160 <= disk.length) {
-            int relocRva = diskBuf.getInt(peOff + 24 + 152);
-            int relocSize = diskBuf.getInt(peOff + 24 + 156);
-            if (relocRva > 0 && relocSize >= 8) {
-                relocOff = rvaToFileOffset(disk, relocRva);
-                if (relocOff >= 0) {
-                    relocEnd = Math.min(disk.length, relocOff + relocSize);
-                    applyPeRelocationsToText(disk, diskBuf, relocOff, relocEnd, delta, expected, textRva, textLen);
-                }
-            }
-        }
-        int iatRva = 0;
-        int iatSize = 0;
-        if (numRvaAndSizes > 12 && peOff + 24 + 216 <= disk.length) {
-            iatRva = diskBuf.getInt(peOff + 24 + 208);
-            iatSize = diskBuf.getInt(peOff + 24 + 212);
-        }
-
-        List<long[]> spans = new ArrayList<>();
-        int totalDiffBytes = 0;
-        boolean aborted = false;
-        long spanStart = -1L;
-        long spanEnd = -1L;
-
-        for (int pageOff = 0; pageOff < textLen; pageOff += 4096) {
-            int chunk = Math.min(4096, textLen - pageOff);
-            long pageAddr = modBase + Integer.toUnsignedLong(textRva) + pageOff;
-            if (!isReadableRange(pageAddr, chunk, false)) {
-                continue;
-            }
-            int i = 0;
-            while (i + 8 <= chunk) {
-                long liveWord = UNSAFE.getLong(pageAddr + i);
-                long expWord = leLong(expected, pageOff + i);
-                if (liveWord != expWord) {
-                    for (int b = 0; b < 8; b++) {
-                        int off = pageOff + i + b;
-                        byte liveByte = UNSAFE.getByte(pageAddr + i + b);
-                        if (liveByte != expected[off]) {
-                            totalDiffBytes++;
-                            long uOff = Integer.toUnsignedLong(off);
-                            if (spanStart < 0L) {
-                                spanStart = uOff;
-                                spanEnd = uOff + 1L;
-                            } else if (uOff - spanEnd <= 8L) {
-                                spanEnd = uOff + 1L;
-                            } else {
-                                spans.add(new long[]{spanStart, spanEnd});
-                                spanStart = uOff;
-                                spanEnd = uOff + 1L;
-                                if (spans.size() > 64) {
-                                    aborted = true;
-                                    break;
-                                }
-                            }
-                            if (totalDiffBytes > 4096) {
-                                aborted = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (aborted) break;
-                }
-                i += 8;
-            }
-            if (aborted) break;
-            while (i < chunk) {
-                int off = pageOff + i;
-                byte liveByte = UNSAFE.getByte(pageAddr + i);
-                if (liveByte != expected[off]) {
-                    totalDiffBytes++;
-                    long uOff = Integer.toUnsignedLong(off);
-                    if (spanStart < 0L) {
-                        spanStart = uOff;
-                        spanEnd = uOff + 1L;
-                    } else if (uOff - spanEnd <= 8L) {
-                        spanEnd = uOff + 1L;
-                    } else {
-                        spans.add(new long[]{spanStart, spanEnd});
-                        spanStart = uOff;
-                        spanEnd = uOff + 1L;
-                        if (spans.size() > 64) {
-                            aborted = true;
-                            break;
-                        }
-                    }
-                    if (totalDiffBytes > 4096) {
-                        aborted = true;
-                        break;
-                    }
-                }
-                i++;
-            }
-            if (aborted) break;
-        }
-        if (spanStart >= 0L) {
-            spans.add(new long[]{spanStart, spanEnd});
-        }
-        if (aborted || spans.size() > 64 || totalDiffBytes > 4096) {
-            return allowHeal ? 0 : Math.max(1, spans.size());
-        }
-        int rdataHeals = auditOrHealModuleRdataCodePtrs(
-                modBase, disk, diskBuf, delta, relocOff, relocEnd,
-                textRva, textLen, rdataRva, rdataRawPtr, rdataLen, iatRva, iatSize, allowHeal);
-        if (!allowHeal) {
-            return spans.size() + rdataHeals;
-        }
-        int healed = 0;
-        for (long[] span : spans) {
-            int start = (int) span[0];
-            int end = (int) span[1];
-            int len = end - start;
-            if (len <= 0 || len > 64) {
-                continue;
-            }
-            byte[] patch = Arrays.copyOfRange(expected, start, end);
-            long targetAddr = modBase + Integer.toUnsignedLong(textRva) + start;
-            recordCachedJvmSpan(targetAddr, patch);
-            if (writeProtectedBytes(targetAddr, patch, true)) {
-                healed++;
-                TEXT_SPANS_HEALED.incrementAndGet();
-                CombatHooks.mark("standard.jvm_text_healed");
-            }
-        }
-        return healed + rdataHeals;
-    }
-
-    private static int auditOrHealModuleRdataCodePtrs(
-            long modBase, byte[] disk, ByteBuffer diskBuf, long delta, int relocOff, int relocEnd,
-            int textRva, int textLen, int rdataRva, int rdataRawPtr, int rdataLen,
-            int iatRva, int iatSize, boolean allowHeal) {
-        if (rdataRva <= 0 || rdataLen <= 0 || rdataRawPtr < 0
-                || (long) rdataRawPtr + rdataLen > disk.length || rdataLen > 32 * 1024 * 1024) {
-            return 0;
-        }
-        byte[] expectedRdata = Arrays.copyOfRange(disk, rdataRawPtr, rdataRawPtr + rdataLen);
-        if (delta != 0L && relocOff >= 0 && relocEnd > relocOff) {
-            applyPeRelocationsToText(disk, diskBuf, relocOff, relocEnd, delta, expectedRdata, rdataRva, rdataLen);
-        }
-        long textStart = modBase + Integer.toUnsignedLong(textRva);
-        long textEnd = textStart + Integer.toUnsignedLong(textLen);
-        long rdataBaseRva = Integer.toUnsignedLong(rdataRva);
-        long iatStartRva = Integer.toUnsignedLong(iatRva);
-        long iatEndRva = iatStartRva + Integer.toUnsignedLong(iatSize);
-        List<long[]> mismatches = new ArrayList<>();
-        long lastPage = -1L;
-        boolean lastPageOk = false;
-        for (int off = 0; off + 8 <= rdataLen; off += 8) {
-            long slotRva = rdataBaseRva + off;
-            if (iatSize > 0 && slotRva + 8L > iatStartRva && slotRva < iatEndRva) {
-                continue;
-            }
-            long expectedPtr = leLong(expectedRdata, off);
-            if (Long.compareUnsigned(expectedPtr, textStart) >= 0
-                    && Long.compareUnsigned(expectedPtr, textEnd) < 0) {
-                long liveAddr = modBase + slotRva;
-                long page = liveAddr & ~0xFFFL;
-                if (page != lastPage) {
-                    lastPage = page;
-                    lastPageOk = isReadableRange(page, 4096L, false);
-                }
-                boolean slotReadable = lastPageOk && ((liveAddr + 8L) <= (page + 4096L) || isReadableRange(liveAddr, 8L, false));
-                if (slotReadable && UNSAFE.getLong(liveAddr) != expectedPtr) {
-                    mismatches.add(new long[]{liveAddr, expectedPtr});
-                    if (mismatches.size() > 64) {
-                        return allowHeal ? 0 : mismatches.size();
-                    }
-                }
-            }
-        }
-        if (!allowHeal) {
-            return mismatches.size();
-        }
-        int healed = 0;
-        for (long[] m : mismatches) {
-            long val = m[1];
-            byte[] patch = new byte[8];
-            for (int b = 0; b < 8; b++) {
-                patch[b] = (byte) ((val >>> (b * 8)) & 0xFFL);
-            }
-            recordCachedJvmSpan(m[0], patch);
-            if (writeProtectedBytes(m[0], patch)) {
-                healed++;
-                TEXT_SPANS_HEALED.incrementAndGet();
-                CombatHooks.mark("standard.jvm_rdata_healed");
-            }
-        }
-        return healed;
-    }
-
-    private static void applyPeRelocationsToText(
-            byte[] disk, ByteBuffer diskBuf, int relocOff, int relocEnd,
-            long delta, byte[] expected, int textRva, int textLen) {
-        int off = relocOff;
-        while (off + 8 <= relocEnd && off + 8 <= disk.length) {
-            int pageRva = diskBuf.getInt(off);
-            int blockSize = diskBuf.getInt(off + 4);
-            if (blockSize < 8 || off + blockSize > relocEnd || off + blockSize > disk.length) {
-                break;
-            }
-            int entryCount = (blockSize - 8) / 2;
-            for (int i = 0; i < entryCount; i++) {
-                int entry = diskBuf.getShort(off + 8 + i * 2) & 0xFFFF;
-                int type = entry >>> 12;
-                if (type == 0) {
-                    continue;
-                }
-                long rva = Integer.toUnsignedLong(pageRva) + (entry & 0x0FFF);
-                long relOff = rva - Integer.toUnsignedLong(textRva);
-                if (relOff < 0L) {
-                    continue;
-                }
-                if (type == 10 && relOff + 8L <= textLen) {
-                    int idx = (int) relOff;
-                    long patched = leLong(expected, idx) + delta;
-                    for (int b = 0; b < 8; b++) {
-                        expected[idx + b] = (byte) ((patched >>> (b * 8)) & 0xFFL);
-                    }
-                } else if (type == 3 && relOff + 4L <= textLen) {
-                    int idx = (int) relOff;
-                    int patched = leInt(expected, idx) + (int) delta;
-                    for (int b = 0; b < 4; b++) {
-                        expected[idx + b] = (byte) ((patched >>> (b * 8)) & 0xFF);
-                    }
-                }
-            }
-            off += blockSize;
-        }
+        return StandardPeTextHealer.healJvmAndInstrumentTextSections(allowHeal);
     }
 
     static long resolveJvmExport(String exportName) {
@@ -2257,7 +1832,7 @@ final class StandardNativeShield {
     }
 
     static int textSpansHealed() {
-        return TEXT_SPANS_HEALED.get();
+        return StandardPeTextHealer.textSpansHealed();
     }
 
     static boolean hasSnapshottedExport(String key) {
@@ -2268,262 +1843,28 @@ final class StandardNativeShield {
         return SNAPSHOTTED_IAT_SLOTS.contains(key);
     }
 
-    static ArchiveLockState lockSelfArchiveForTest(Path jarPath) {
-        if (!initialized) {
-            initialize();
-        }
-        return acquireArchiveLock(jarPath, true);
+    static StandardArchiveGuard.ArchiveLockState lockSelfArchiveForTest(Path jarPath) {
+        return StandardArchiveGuard.lockSelfArchiveForTest(jarPath);
     }
 
-    static void unlockSelfArchiveForTest(ArchiveLockState state) {
-        if (state == null) {
-            return;
-        }
-        if (state.viewAddr != 0L && fnUnmapViewOfFile != 0L) {
-            JNI.invokePI(state.viewAddr, fnUnmapViewOfFile);
-            state.viewAddr = 0L;
-        }
-        closeProtectedHandle(state.mappingHandle);
-        state.mappingHandle = 0L;
-        closeProtectedHandle(state.jarHandle);
-        state.jarHandle = 0L;
-        closeProtectedHandle(state.dirHandle);
-        state.dirHandle = 0L;
-    }
-
-    private static void closeProtectedHandle(long handle) {
-        if (handle == 0L || handle == -1L) {
-            return;
-        }
-        if (fnSetHandleInformation != 0L) {
-            JNI.invokePI(handle, 2, 0, fnSetHandleInformation);
-        }
-        if (fnCloseHandle != 0L) {
-            JNI.invokePI(handle, fnCloseHandle);
-        }
-    }
-
-    private static void protectHandleFromClose(long handle) {
-        if (handle != 0L && handle != -1L && fnSetHandleInformation != 0L) {
-            JNI.invokePI(handle, 2 /* HANDLE_FLAG_PROTECT_FROM_CLOSE */, 2, fnSetHandleInformation);
-        }
-    }
-
-    private static long openProtectedWin32Handle(Path target, int desiredAccess, int shareMode, int flagsAndAttrs) {
-        if (!lwjglWinReady || fnCreateFileW == 0L || target == null) {
-            return 0L;
-        }
-        ByteBuffer pathBuf = MemoryUtil.memUTF16(target.toAbsolutePath().normalize().toString(), true);
-        try {
-            long h = JNI.invokePPPPPPP(
-                    MemoryUtil.memAddress(pathBuf),
-                    Integer.toUnsignedLong(desiredAccess),
-                    Integer.toUnsignedLong(shareMode),
-                    0L,
-                    3 /* OPEN_EXISTING */,
-                    Integer.toUnsignedLong(flagsAndAttrs),
-                    0L,
-                    fnCreateFileW);
-            return h == -1L ? 0L : h;
-        } finally {
-            MemoryUtil.memFree(pathBuf);
-        }
-    }
-
-    private static ArchiveLockState acquireArchiveLock(Path jarPath, boolean lockParentDir) {
-        if (!lwjglWinReady || jarPath == null || !Files.isRegularFile(jarPath)) {
-            return null;
-        }
-        long hJar = openProtectedWin32Handle(jarPath, 0x80000000 /* GENERIC_READ */, 0x00000001 /* FILE_SHARE_READ */,
-                0x80 /* FILE_ATTRIBUTE_NORMAL */);
-        protectHandleFromClose(hJar);
-        long hMap = 0L;
-        long view = 0L;
-        if (hJar != 0L && fnCreateFileMappingW != 0L && fnMapViewOfFile != 0L) {
-            hMap = JNI.invokePPPP(hJar, 0L, PAGE_READONLY, 0, 0, 0L, fnCreateFileMappingW);
-            if (hMap != 0L && hMap != -1L) {
-                protectHandleFromClose(hMap);
-                view = JNI.invokePPP(hMap, 0x0004 /* FILE_MAP_READ */, 0, 0, 0L, fnMapViewOfFile);
-            } else {
-                hMap = 0L;
-            }
-        }
-        Path parent = jarPath.toAbsolutePath().normalize().getParent();
-        long hDir = 0L;
-        if (lockParentDir && parent != null && Files.isDirectory(parent)) {
-            hDir = openProtectedWin32Handle(
-                    parent,
-                    0x00000001 /* FILE_LIST_DIRECTORY */,
-                    0x00000001 | 0x00000002 /* FILE_SHARE_READ | FILE_SHARE_WRITE (NO DELETE) */,
-                    0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS */);
-            protectHandleFromClose(hDir);
-        }
-        return new ArchiveLockState(jarPath, parent, hJar, hMap, view, hDir);
-    }
-
-    private static byte[] sha256(byte[] data) {
-        try {
-            return MessageDigest.getInstance("SHA-256").digest(data);
-        } catch (Throwable ignored) {
-            return null;
-        }
+    static void unlockSelfArchiveForTest(StandardArchiveGuard.ArchiveLockState state) {
+        StandardArchiveGuard.unlockSelfArchiveForTest(state);
     }
 
     static boolean verifyOrRestoreArchiveOnce(Path jarPath, byte[] backupBytes, byte[] expectedSha256, long[] mtimeCache) {
-        return verifyOrRestoreArchiveOnce(jarPath, backupBytes, expectedSha256, mtimeCache, false);
+        return StandardArchiveGuard.verifyOrRestoreArchiveOnce(jarPath, backupBytes, expectedSha256, mtimeCache);
     }
 
     static boolean verifyOrRestoreArchiveOnce(
             Path jarPath, byte[] backupBytes, byte[] expectedSha256, long[] mtimeCache, boolean relock) {
-        if (jarPath == null || backupBytes == null || backupBytes.length == 0 || expectedSha256 == null) {
-            return false;
-        }
-        try {
-            if (Files.isRegularFile(jarPath) && Files.size(jarPath) == backupBytes.length) {
-                long mtime = Files.getLastModifiedTime(jarPath).toMillis();
-                if (mtimeCache != null && mtimeCache.length > 0 && mtime == mtimeCache[0]) {
-                    return false;
-                }
-                byte[] disk = Files.readAllBytes(jarPath);
-                byte[] diskHash = sha256(disk);
-                if (diskHash != null && Arrays.equals(diskHash, expectedSha256)) {
-                    if (mtimeCache != null && mtimeCache.length > 0) {
-                        mtimeCache[0] = mtime;
-                    }
-                    return false;
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        try {
-            Path parent = jarPath.toAbsolutePath().normalize().getParent();
-            if (parent != null && !Files.exists(parent)) {
-                Files.createDirectories(parent);
-            }
-            Files.write(jarPath, backupBytes);
-            if (mtimeCache != null && mtimeCache.length > 0) {
-                mtimeCache[0] = Files.getLastModifiedTime(jarPath).toMillis();
-            }
-            if (relock && (activeArchiveLock == null || !activeArchiveLock.isJarLocked())) {
-                ArchiveLockState relocked = acquireArchiveLock(jarPath, true);
-                if (relocked != null) {
-                    activeArchiveLock = relocked;
-                }
-            }
-            CombatHooks.mark("standard.self_jar_restored");
-            return true;
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    private static void armSelfArchiveProtection() {
-        Object raw = System.getProperties().remove("scorn.noc.standard.lockJarPath");
-        if (!(raw instanceof String sp) || sp.isBlank()) {
-            return;
-        }
-        Path selfJar;
-        try {
-            selfJar = Path.of(sp).toAbsolutePath().normalize();
-        } catch (Throwable ignored) {
-            return;
-        }
-        if (!selfJar.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".jar")
-                || !Files.isRegularFile(selfJar)) {
-            return;
-        }
-        byte[] backup = null;
-        byte[] digest = null;
-        long initialMtime = 0L;
-        try {
-            long sz = Files.size(selfJar);
-            if (sz > 0L && sz <= 16L * 1024L * 1024L) {
-                backup = Files.readAllBytes(selfJar);
-                digest = sha256(backup);
-                initialMtime = Files.getLastModifiedTime(selfJar).toMillis();
-            }
-        } catch (Throwable ignored) {
-        }
-        ArchiveLockState lock = acquireArchiveLock(selfJar, true);
-        if (lock != null) {
-            activeArchiveLock = lock;
-            if (lock.isJarLocked()) {
-                CombatHooks.mark("standard.self_jar_locked");
-            }
-            if (lock.isDirLocked()) {
-                CombatHooks.mark("standard.mods_dir_locked");
-            }
-        }
-        if (backup == null || digest == null || archiveWatchThread != null) {
-            return;
-        }
-        final byte[] backupBytes = backup;
-        final byte[] expectedDigest = digest;
-        final long[] mtimeCache = new long[]{initialMtime};
-        Thread guard = new Thread(() -> runArchiveWatchLoop(selfJar, backupBytes, expectedDigest, mtimeCache),
-                "Noc-Archive-Guard");
-        guard.setDaemon(true);
-        guard.start();
-        archiveWatchThread = guard;
-    }
-
-    private static void runArchiveWatchLoop(Path selfJar, byte[] backupBytes, byte[] expectedDigest, long[] mtimeCache) {
-        Path parent = selfJar.getParent();
-        String jarName = selfJar.getFileName().toString();
-        WatchService watcher = null;
-        try {
-            if (parent != null && Files.isDirectory(parent)) {
-                watcher = FileSystems.getDefault().newWatchService();
-                parent.register(watcher,
-                        StandardWatchEventKinds.ENTRY_DELETE,
-                        StandardWatchEventKinds.ENTRY_MODIFY,
-                        StandardWatchEventKinds.OVERFLOW);
-            }
-        } catch (Throwable ignored) {
-        }
-        while (!Thread.currentThread().isInterrupted()) {
-            try {
-                if (watcher != null) {
-                    WatchKey key = watcher.poll(2000L, java.util.concurrent.TimeUnit.MILLISECONDS);
-                    if (key != null) {
-                        boolean relevant = false;
-                        for (WatchEvent<?> ev : key.pollEvents()) {
-                            Object ctx = ev.context();
-                            if (ev.kind() == StandardWatchEventKinds.OVERFLOW
-                                    || (ctx instanceof Path p && jarName.equalsIgnoreCase(p.getFileName().toString()))) {
-                                relevant = true;
-                                break;
-                            }
-                        }
-                        key.reset();
-                        if (relevant) {
-                            verifyOrRestoreArchiveOnce(selfJar, backupBytes, expectedDigest, mtimeCache, true);
-                        }
-                    } else {
-                        verifyOrRestoreArchiveOnce(selfJar, backupBytes, expectedDigest, mtimeCache, true);
-                    }
-                } else {
-                    Thread.sleep(2000L);
-                    verifyOrRestoreArchiveOnce(selfJar, backupBytes, expectedDigest, mtimeCache, true);
-                }
-            } catch (InterruptedException ie) {
-                break;
-            } catch (Throwable ignored) {
-            }
-        }
-        if (watcher != null) {
-            try {
-                watcher.close();
-            } catch (Throwable ignored) {
-            }
-        }
+        return StandardArchiveGuard.verifyOrRestoreArchiveOnce(jarPath, backupBytes, expectedSha256, mtimeCache, relock);
     }
 
     static String summary() {
         return String.format(Locale.ROOT,
                 "winApi=%s syscall=%s ntHeals=%d proHeals=%d iatHeals=%d textHeals=%d klassRestores=%d glRepairs=%d overlayHides=%d wndProcRestores=%d envMask=0x%x/0x%x",
                 lwjglWinReady, directSyscallReady, NTDLL_HEALED.get(), PROLOGUES_HEALED.get(),
-                IAT_SLOTS_HEALED.get(), TEXT_SPANS_HEALED.get(), KLASS_RESTORES.get(), GL_REPAIRS.get(),
+                IAT_SLOTS_HEALED.get(), StandardPeTextHealer.textSpansHealed(), KLASS_RESTORES.get(), GL_REPAIRS.get(),
                 OVERLAY_HIDES.get(), WNDPROC_RESTORES.get(), directEnvVarMask, directEnvSuspectMask);
     }
 }

@@ -240,6 +240,23 @@ final class StandardPureJavaTestSupport {
         return calls;
     }
 
+    static Set<String> collectCallsByMethodName(byte[] classBytes, String methodName) {
+        Set<String> calls = new HashSet<>();
+        new ClassReader(classBytes).accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                if (!methodName.equals(name)) return null;
+                return new MethodVisitor(Opcodes.ASM9) {
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean itf) {
+                        calls.add(owner + "." + mName + mDesc);
+                    }
+                };
+            }
+        }, 0);
+        return calls;
+    }
+
     static void pushDefault(MethodVisitor mv, Type type) {
         switch (type.getSort()) {
             case Type.BOOLEAN, Type.BYTE, Type.SHORT, Type.CHAR, Type.INT -> mv.visitInsn(Opcodes.ICONST_0);
