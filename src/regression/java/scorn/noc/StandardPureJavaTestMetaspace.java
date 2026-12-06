@@ -1394,6 +1394,41 @@ final class StandardPureJavaTestMetaspace {
                 "registerRuntimeNocturneClass must mark CombatKernel genuine");
         check(StealthReflection.isGenuineNocturneClass(StandardHotSpotProber.class),
                 "StandardHotSpotProber must be registered as genuine Nocturne class");
+
+        // 8. Verify MinecraftForge.EVENT_BUS anchor, write block, and instance self-repair
+        var stockBus = net.minecraftforge.common.MinecraftForge.EVENT_BUS;
+        check(stockBus != null, "MinecraftForge.EVENT_BUS must be initialized in regression env");
+        EventRegistrationAudit.anchorForgeEventBus();
+        java.lang.reflect.Field busField = net.minecraftforge.common.MinecraftForge.class.getDeclaredField("EVENT_BUS");
+        sun.misc.Unsafe uBus = StandardNativeShield.sharedUnsafe();
+        Object busBase = uBus.staticFieldBase(busField);
+        long busOff = uBus.staticFieldOffset(busField);
+        check(EventRegistrationAudit.isForgeEventBusSlot(busBase, busOff),
+                "EventRegistrationAudit must recognize static slot of MinecraftForge.EVENT_BUS");
+        boolean reflectBlocked = false;
+        try {
+            CombatHooks.guardedFieldSet(busField, null, stockBus);
+        } catch (IllegalAccessException expected) {
+            reflectBlocked = true;
+        }
+        check(reflectBlocked, "guardedFieldSet must block writes to MinecraftForge.EVENT_BUS");
+        var fakeBus = (net.minecraftforge.eventbus.api.IEventBus) java.lang.reflect.Proxy.newProxyInstance(
+                StandardPureJavaTestMetaspace.class.getClassLoader(),
+                new Class<?>[]{net.minecraftforge.eventbus.api.IEventBus.class},
+                (proxy, m, a) -> m.getReturnType() == boolean.class ? Boolean.FALSE : null);
+        try {
+            uBus.putObject(busBase, busOff, fakeBus);
+            check(net.minecraftforge.common.MinecraftForge.EVENT_BUS == fakeBus,
+                    "Simulated EventBus hijack did not apply");
+            check(EventRegistrationAudit.verifyAndRepairForgeEventBus(),
+                    "verifyAndRepairForgeEventBus must report repair when EVENT_BUS is hijacked");
+            check(net.minecraftforge.common.MinecraftForge.EVENT_BUS == stockBus,
+                    "verifyAndRepairForgeEventBus must restore stock MinecraftForge.EVENT_BUS");
+            check(CombatHooks.observed("events.bus_instance_repaired"),
+                    "missing mark events.bus_instance_repaired");
+        } finally {
+            uBus.putObject(busBase, busOff, stockBus);
+        }
     }
 
     private static boolean hasClassLiteralLdc(byte[] classBytes, String methodName, String typeDescriptor) {

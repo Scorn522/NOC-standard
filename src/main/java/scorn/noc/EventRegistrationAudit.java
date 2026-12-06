@@ -27,6 +27,66 @@ public final class EventRegistrationAudit {
 
     private static volatile java.lang.reflect.Field busShutdownField;
     private static volatile boolean busShutdownResolved;
+    private static volatile net.minecraftforge.eventbus.api.IEventBus anchoredForgeBus;
+    private static volatile Object forgeBusFieldBase;
+    private static volatile long forgeBusFieldOffset = -1L;
+
+    static {
+        anchorForgeEventBus();
+    }
+
+    static void anchorForgeEventBus() {
+        try {
+            if (forgeBusFieldOffset <= 0L && StealthReflection.ensureUnsafe()
+                    && StealthReflection.mhStaticFieldBase != null
+                    && StealthReflection.mhStaticFieldOffset != null) {
+                java.lang.reflect.Field f = MinecraftForge.class.getDeclaredField("EVENT_BUS");
+                forgeBusFieldBase = StealthReflection.mhStaticFieldBase.invoke(
+                        StealthReflection.unsafeInstance, f);
+                forgeBusFieldOffset = (long) StealthReflection.mhStaticFieldOffset.invoke(
+                        StealthReflection.unsafeInstance, f);
+            }
+        } catch (Throwable ignored) {
+        }
+        if (anchoredForgeBus == null) {
+            try {
+                var bus = MinecraftForge.EVENT_BUS;
+                if (bus != null && "net.minecraftforge.eventbus.EventBus".equals(bus.getClass().getName())) {
+                    anchoredForgeBus = bus;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    static boolean isForgeEventBusSlot(Object target, long offset) {
+        return forgeBusFieldOffset > 0L && offset == forgeBusFieldOffset && target == forgeBusFieldBase;
+    }
+
+    static boolean verifyAndRepairForgeEventBus() {
+        anchorForgeEventBus();
+        var anchored = anchoredForgeBus;
+        var live = MinecraftForge.EVENT_BUS;
+        if (anchored == null || live == anchored) {
+            resetBusShutdownIfNeeded(live);
+            return false;
+        }
+        boolean repaired = false;
+        if (forgeBusFieldBase != null && forgeBusFieldOffset > 0L
+                && StealthReflection.ensureUnsafe() && StealthReflection.mhPutObject != null) {
+            try {
+                StealthReflection.mhPutObject.invoke(
+                        StealthReflection.unsafeInstance, forgeBusFieldBase, forgeBusFieldOffset, anchored);
+                repaired = MinecraftForge.EVENT_BUS == anchored;
+            } catch (Throwable ignored) {
+            }
+        }
+        resetBusShutdownIfNeeded(MinecraftForge.EVENT_BUS);
+        if (repaired) {
+            CombatHooks.mark("events.bus_instance_repaired");
+        }
+        return repaired;
+    }
 
     static void resetBusShutdownIfNeeded(Object bus) {
         if (bus == null) return;
@@ -62,7 +122,7 @@ public final class EventRegistrationAudit {
         if (server == current && now >= lastTick && now - lastTick < 20) return;
         server = current;
         lastTick = now;
-        resetBusShutdownIfNeeded(MinecraftForge.EVENT_BUS);
+        verifyAndRepairForgeEventBus();
         activePulseMask = 0;
         Pulse pulse = new Pulse();
         MinecraftForge.EVENT_BUS.post(pulse);

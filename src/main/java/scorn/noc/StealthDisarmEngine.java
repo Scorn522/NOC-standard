@@ -365,6 +365,7 @@ final class StealthDisarmEngine {
 
     static void disarmEventBusAndMutePrefix(String culpritClassName) {
         if (culpritClassName == null || StealthReflection.isSystemOrEnginePackage(culpritClassName)) return;
+        EventRegistrationAudit.verifyAndRepairForgeEventBus();
         if (!DISARMED_CULPRIT_CLASSES.addIfUnderLimit(culpritClassName, 512)) {
             return;
         }
@@ -405,6 +406,7 @@ final class StealthDisarmEngine {
 
     static void unregisterEventBusListenersForPrefix(String pkgPrefix) {
         if (pkgPrefix == null || StealthReflection.isSystemOrEnginePackage(pkgPrefix)) return;
+        EventRegistrationAudit.verifyAndRepairForgeEventBus();
         try {
             var bus = net.minecraftforge.common.MinecraftForge.EVENT_BUS;
             ConcurrentHashMap<?, ?> listeners = StealthReflection.resolveEventBusListeners();

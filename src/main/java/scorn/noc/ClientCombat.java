@@ -109,6 +109,17 @@ public final class ClientCombat {
                 () -> new ConfigScreenHandler.ConfigScreenFactory((mc, parent) -> NocturneConfigScreenHost.create(parent)));
     }
 
+    private static void ensureClientEventBusRegistered() {
+        try {
+            var listeners = StealthReflection.resolveEventBusListeners();
+            if (listeners != null && !listeners.containsKey(ClientCombat.class)) {
+                net.minecraftforge.common.MinecraftForge.EVENT_BUS.register(ClientCombat.class);
+                CombatHooks.mark("events.client_registration_repaired");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     static void onRangeSync(BladeNetwork.RangeSync message) {
         NocConfig.applyRuntimeOnly(message.range(), message.coneReach(), message.zeroHealth(), message.erase());
     }
@@ -327,6 +338,8 @@ public final class ClientCombat {
         if (processInput) {
             while (CONFIG_KEY.consumeClick()) {
                 if (mc.screen == null) {
+                    EventRegistrationAudit.verifyAndRepairForgeEventBus();
+                    ensureClientEventBusRegistered();
                     mc.setScreen(NocturneConfigScreenHost.create(null));
                     attackDown = useDown = interactionPressed = sweepPressed = clearDropsPressed = false;
                     deathItemPressed = deathItemUseDown = false;
@@ -366,6 +379,8 @@ public final class ClientCombat {
             ClientIsolation.ensureNettyGuard(mc.getConnection());
             ClientIsolation.pruneActiveBossOverlay(mc);
             LevelWriteGuards.verifyAndRepairClientLevel(mc.level);
+            EventRegistrationAudit.verifyAndRepairForgeEventBus();
+            ensureClientEventBusRegistered();
             if (!mc.hasSingleplayerServer()) {
                 StealthEscalation.periodicDefenseAudit(mc.level.getGameTime());
                 long ownInterval = (StealthEscalation.isStartupEnvironmentElevated()

@@ -1041,6 +1041,11 @@ public final class CombatHooks {
             reportGuardTriggerIfCombat("unsafe.meta", isSelfTargetObject(target));
             return true;
         }
+        if (EventRegistrationAudit.isForgeEventBusSlot(target, offset)) {
+            mark("holder.forge_bus_write_blocked");
+            reportGuardTriggerIfCombat("unsafe.forge_bus", true);
+            return true;
+        }
         if (HolderArmor.hasAnyTracked() && HolderArmor.isProtectedWriteTarget(target)) {
             mark("holder.unsafe_write_blocked");
             reportGuardTriggerIfCombat("unsafe.write", true);
@@ -1458,6 +1463,10 @@ public final class CombatHooks {
     }
 
     private static boolean isProtectedStaticLookupTarget(Class<?> recv, String fieldName) {
+        if (recv != null && "net.minecraftforge.common.MinecraftForge".equals(recv.getName())
+                && "EVENT_BUS".equals(fieldName)) {
+            return true;
+        }
         return isProtectedInternalLookupClass(recv) || shouldBlockVarHandleField(recv, fieldName);
     }
 
@@ -1834,6 +1843,8 @@ public final class CombatHooks {
                             || "gameMode".equals(name) || "f_91072_".equals(name);
             case "net.minecraft.client.gui.screens.Screen" ->
                     "minecraft".equals(name) || "f_96541_".equals(name);
+            case "net.minecraftforge.common.MinecraftForge" ->
+                    "EVENT_BUS".equals(name);
             default -> false;
         };
     }
