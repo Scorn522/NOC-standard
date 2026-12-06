@@ -232,6 +232,9 @@ final class NocTransformer implements Opcodes {
                 changed |= downgradedAllSuper;
             }
         }
+        if (name != null && (name.startsWith("net/minecraft/") || name.startsWith("com/mojang/"))) {
+            changed |= NocTransformerGuards.guardForeignMergedMixins(node);
+        }
         if (rewriting && name != null
                 && (name.startsWith("net/minecraft/") || name.startsWith("com/mojang/"))) {
             Object rawDisarmed = System.getProperties().get("scorn.noc.disarmedInternalPrefixes");

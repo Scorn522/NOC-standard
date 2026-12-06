@@ -11,6 +11,7 @@ import org.objectweb.asm.Handle;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
+import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
@@ -34,6 +35,8 @@ import org.slf4j.LoggerFactory;
 final class NocTransformerGuards implements Opcodes {
     private static final Logger LOGGER = LoggerFactory.getLogger(NocTransformerGuards.class);
     private static final String HOOKS = NocTransformerSupport.HOOKS;
+    private static final String MIXIN_MERGED_DESC = "Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;";
+    private static final String CALLBACK_INFO_DESC = "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;";
 
     static final Map<String, Set<String>> CORE_RESTORE_METHODS = Map.ofEntries(
             Map.entry("net/minecraft/client/Minecraft", Set.of(
@@ -98,13 +101,16 @@ final class NocTransformerGuards implements Opcodes {
                     || m.name.contains("noc$")) {
                 continue;
             }
-            boolean isVoidHandler = (m.name.startsWith("handler$") || m.name.startsWith("mixin$"))
-                    && m.desc.endsWith(")V");
+            boolean hasMixinMerged = hasMixinMergedAnnotation(m);
+            boolean isVoidHandler = m.desc.endsWith(")V")
+                    && (m.name.startsWith("handler$") || m.name.startsWith("mixin$")
+                            || (hasMixinMerged && m.desc.contains(CALLBACK_INFO_DESC)));
             boolean isWrapCond = m.name.startsWith("wrapWithCondition$") && m.desc.endsWith(")Z");
             if (!isVoidHandler && !isWrapCond) {
                 continue;
             }
-            if (!referencesDisarmedPrefix(m, disarmedInternalPrefixes)) {
+            if (!matchesMixinMergedAnnotation(m, disarmedInternalPrefixes)
+                    && !referencesDisarmedPrefix(m, disarmedInternalPrefixes)) {
                 continue;
             }
             m.instructions.clear();
@@ -123,6 +129,149 @@ final class NocTransformerGuards implements Opcodes {
             modified = true;
         }
         return modified;
+    }
+
+    static boolean guardForeignMergedMixins(ClassNode node) {
+        if (node == null || node.name == null || node.methods == null || node.methods.isEmpty()) {
+            return false;
+        }
+        if (!node.name.startsWith("net/minecraft/") && !node.name.startsWith("com/mojang/")) {
+            return false;
+        }
+        boolean modified = false;
+        for (MethodNode m : node.methods) {
+            if (m == null || m.name == null || m.desc == null || m.instructions == null) {
+                continue;
+            }
+            if ("<init>".equals(m.name) || "<clinit>".equals(m.name)
+                    || (m.access & (ACC_ABSTRACT | ACC_NATIVE)) != 0
+                    || m.name.contains("noc$")) {
+                continue;
+            }
+            boolean hasMixinMerged = hasMixinMergedAnnotation(m);
+            boolean isVoidHandler = m.desc.endsWith(")V")
+                    && (m.name.startsWith("handler$") || m.name.startsWith("mixin$")
+                            || (hasMixinMerged && m.desc.contains(CALLBACK_INFO_DESC)));
+            boolean isWrapCond = m.name.startsWith("wrapWithCondition$") && m.desc.endsWith(")Z");
+            if (!isVoidHandler && !isWrapCond) {
+                continue;
+            }
+            String mixinSource = extractForeignMixinSource(m);
+            if (mixinSource == null) {
+                continue;
+            }
+            if (NocTransformerSupport.startsWithCall(m, HOOKS, "isMixinSourceDisarmed", "(Ljava/lang/String;)Z")) {
+                continue;
+            }
+            if (isVoidHandler) {
+                modified |= NocTransformerSupport.guardOn(
+                        m, HOOKS, null, "isMixinSourceDisarmed", "(Ljava/lang/String;)Z",
+                        RETURN, new LdcInsnNode(mixinSource));
+            } else {
+                InsnList code = new InsnList();
+                LabelNode resume = new LabelNode();
+                NocTransformerSupport.append(code,
+                        new LdcInsnNode(mixinSource),
+                        NocTransformerSupport.invoke(HOOKS, "isMixinSourceDisarmed", "(Ljava/lang/String;)Z"),
+                        new JumpInsnNode(IFEQ, resume),
+                        new InsnNode(ICONST_1),
+                        new InsnNode(IRETURN),
+                        resume);
+                NocTransformerSupport.insertGuard(m, code);
+                modified = true;
+            }
+        }
+        return modified;
+    }
+
+    private static boolean hasMixinMergedAnnotation(MethodNode m) {
+        return findMixinMergedAnnotation(m) != null;
+    }
+
+    private static AnnotationNode findMixinMergedAnnotation(MethodNode m) {
+        if (m == null) return null;
+        if (m.visibleAnnotations != null) {
+            for (AnnotationNode ann : m.visibleAnnotations) {
+                if (ann != null && MIXIN_MERGED_DESC.equals(ann.desc)) return ann;
+            }
+        }
+        if (m.invisibleAnnotations != null) {
+            for (AnnotationNode ann : m.invisibleAnnotations) {
+                if (ann != null && MIXIN_MERGED_DESC.equals(ann.desc)) return ann;
+            }
+        }
+        return null;
+    }
+
+    private static String extractMixinMergedClassName(MethodNode m) {
+        AnnotationNode ann = findMixinMergedAnnotation(m);
+        if (ann == null || ann.values == null) return null;
+        for (int i = 0; i + 1 < ann.values.size(); i += 2) {
+            if ("mixin".equals(ann.values.get(i)) && ann.values.get(i + 1) instanceof String s && !s.isEmpty()) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    private static boolean matchesMixinMergedAnnotation(MethodNode m, Set<String> prefixes) {
+        String mixinClass = extractMixinMergedClassName(m);
+        if (mixinClass == null) return false;
+        return matchesInternalPrefix(mixinClass.replace('.', '/'), prefixes);
+    }
+
+    private static boolean isForeignInternalName(String internalName) {
+        return internalName != null && !internalName.isEmpty()
+                && !internalName.startsWith("[")
+                && !isProtectedRewriteOwner(internalName);
+    }
+
+    private static String extractForeignMixinSource(MethodNode m) {
+        String mixinClass = extractMixinMergedClassName(m);
+        if (mixinClass != null) {
+            String internal = mixinClass.replace('.', '/');
+            return isForeignInternalName(internal) ? mixinClass : null;
+        }
+        for (AbstractInsnNode insn : m.instructions) {
+            String candidate = firstForeignInsnOwner(insn);
+            if (candidate != null) {
+                return candidate.replace('/', '.');
+            }
+        }
+        return null;
+    }
+
+    private static String firstForeignInsnOwner(AbstractInsnNode insn) {
+        if (insn instanceof MethodInsnNode mi && isForeignInternalName(mi.owner)) {
+            return mi.owner;
+        }
+        if (insn instanceof FieldInsnNode fi && isForeignInternalName(fi.owner)) {
+            return fi.owner;
+        }
+        if (insn instanceof TypeInsnNode ti && isForeignInternalName(ti.desc)) {
+            return ti.desc;
+        }
+        if (insn instanceof LdcInsnNode ldc && ldc.cst instanceof Type t && t.getSort() == Type.OBJECT
+                && isForeignInternalName(t.getInternalName())) {
+            return t.getInternalName();
+        }
+        if (insn instanceof InvokeDynamicInsnNode indy) {
+            if (indy.bsm != null && isForeignInternalName(indy.bsm.getOwner())) {
+                return indy.bsm.getOwner();
+            }
+            if (indy.bsmArgs != null) {
+                for (Object arg : indy.bsmArgs) {
+                    if (arg instanceof Handle h && isForeignInternalName(h.getOwner())) {
+                        return h.getOwner();
+                    }
+                    if (arg instanceof Type t && t.getSort() == Type.OBJECT
+                            && isForeignInternalName(t.getInternalName())) {
+                        return t.getInternalName();
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     private static boolean referencesDisarmedPrefix(MethodNode m, Set<String> prefixes) {

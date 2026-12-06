@@ -349,6 +349,97 @@ final class StandardPureJavaTestWeaving {
         Class<?> helperDefined = defineBytes("com.example.hostile.StaticHpHelper", hotHelper);
         check((float) helperDefined.getMethod("readHp", Object.class).invoke(null, "not-entity") == 999.0F,
                 "hot-woven StaticHpHelper must preserve normal return for non-Entity args");
+
+        // Verify foreign @MixinMerged handler + wrapWithCondition short-circuit when source package is disarmed
+        ClassWriter mixinTargetCw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        mixinTargetCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/world/entity/Entity",
+                null, "java/lang/Object", null);
+        mixinTargetCw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "CANCELLED", "Z", null, null).visitEnd();
+        MethodVisitor mh = mixinTargetCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "handler$zba000$freeze$cancelMove", "(Ljava/lang/Object;)V", null, null);
+        var mhAnn = mh.visitAnnotation("Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;", false);
+        mhAnn.visit("mixin", "com.example.mixinfreeze.EntityFreezeMixin");
+        mhAnn.visitEnd();
+        mh.visitCode();
+        mh.visitInsn(Opcodes.ICONST_1);
+        mh.visitFieldInsn(Opcodes.PUTSTATIC, "net/minecraft/world/entity/Entity", "CANCELLED", "Z");
+        mh.visitInsn(Opcodes.RETURN);
+        mh.visitMaxs(0, 0);
+        mh.visitEnd();
+
+        MethodVisitor mw = mixinTargetCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "wrapWithCondition$zba000$freeze$allowMove", "()Z", null, null);
+        var mwAnn = mw.visitAnnotation("Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;", false);
+        mwAnn.visit("mixin", "com.example.mixinfreeze.EntityFreezeMixin");
+        mwAnn.visitEnd();
+        mw.visitCode();
+        mw.visitInsn(Opcodes.ICONST_0);
+        mw.visitInsn(Opcodes.IRETURN);
+        mw.visitMaxs(0, 0);
+        mw.visitEnd();
+
+        MethodVisitor mi = mixinTargetCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "customFreezeInject", "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V", null, null);
+        var miAnn = mi.visitAnnotation("Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;", false);
+        miAnn.visit("mixin", "com.example.mixinfreeze.EntityFreezeMixin");
+        miAnn.visitEnd();
+        mi.visitCode();
+        mi.visitInsn(Opcodes.RETURN);
+        mi.visitMaxs(0, 0);
+        mi.visitEnd();
+        mixinTargetCw.visitEnd();
+
+        byte[] rawMixinTarget = mixinTargetCw.toByteArray();
+        ClassReader mCr = new ClassReader(rawMixinTarget);
+        org.objectweb.asm.tree.ClassNode mCn = new org.objectweb.asm.tree.ClassNode();
+        mCr.accept(mCn, 0);
+        Class<?> guardsCls = Class.forName("scorn.noc.launch.NocTransformerGuards");
+        Method guardMixinMethod = guardsCls.getDeclaredMethod("guardForeignMergedMixins", org.objectweb.asm.tree.ClassNode.class);
+        guardMixinMethod.setAccessible(true);
+        boolean mixinGuarded = (boolean) guardMixinMethod.invoke(null, mCn);
+        check(mixinGuarded, "guardForeignMergedMixins must modify synthetic foreign @MixinMerged methods");
+        boolean mixinGuardedTwice = (boolean) guardMixinMethod.invoke(null, mCn);
+        check(!mixinGuardedTwice, "guardForeignMergedMixins must be idempotent");
+        ClassWriter mCw = new ClassWriter(mCr, ClassWriter.COMPUTE_MAXS);
+        mCn.accept(mCw);
+        byte[] guardedMixinBytes = mCw.toByteArray();
+        check(collectCalls(guardedMixinBytes, "customFreezeInject",
+                        "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V")
+                        .contains("scorn/noc/CombatHooks.isMixinSourceDisarmed(Ljava/lang/String;)Z"),
+                "guardForeignMergedMixins must guard @MixinMerged CallbackInfo handlers regardless of method prefix");
+
+        ClassLoader isolatedMixinLoader = new ClassLoader(StandardPureJavaTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if ("net.minecraft.world.entity.Entity".equals(name)) {
+                    Class<?> existing = findLoadedClass(name);
+                    if (existing != null) return existing;
+                    Class<?> defined = defineClass(name, guardedMixinBytes, 0, guardedMixinBytes.length);
+                    if (resolve) resolveClass(defined);
+                    return defined;
+                }
+                return super.loadClass(name, resolve);
+            }
+        };
+        Class<?> mixinEntityCls = isolatedMixinLoader.loadClass("net.minecraft.world.entity.Entity");
+        Method cancelMoveFn = mixinEntityCls.getMethod("handler$zba000$freeze$cancelMove", Object.class);
+        Method allowMoveFn = mixinEntityCls.getMethod("wrapWithCondition$zba000$freeze$allowMove");
+        var cancelledField = mixinEntityCls.getField("CANCELLED");
+
+        cancelledField.setBoolean(null, false);
+        cancelMoveFn.invoke(null, (Object) null);
+        check(cancelledField.getBoolean(null), "Foreign mixin handler must run normally before disarm");
+        check(!((boolean) allowMoveFn.invoke(null)), "Foreign wrapWithCondition must preserve original false before disarm");
+
+        StealthEscalation.disarmEventBusAndMutePrefix("com.example.mixinfreeze.OtherClass");
+        cancelledField.setBoolean(null, false);
+        cancelMoveFn.invoke(null, (Object) null);
+        check(!cancelledField.getBoolean(null),
+                "Disarmed foreign mixin handler must short-circuit before running body");
+        check(CombatHooks.observed("stealth.disarmed_mixin_skipped"),
+                "Missing mark stealth.disarmed_mixin_skipped after skipping disarmed mixin handler");
+        check((boolean) allowMoveFn.invoke(null),
+                "Disarmed foreign wrapWithCondition must return true so vanilla execution continues");
     }
 
 
