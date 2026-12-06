@@ -976,11 +976,12 @@ final class HolderArmor {
             return false;
         }
         return CALLER_WALKER.walk(frames -> {
-            boolean fromPlayerList = false;
-            for (StackWalker.StackFrame frame : frames.toList()) {
-                String cls = frame.getClassName();
-                if (cls.startsWith("net.minecraft.server.players.PlayerList")) {
-                    fromPlayerList = true;
+            var it = frames.iterator();
+            while (it.hasNext()) {
+                String cls = it.next().getClassName();
+                if (cls.startsWith("net.minecraft.server.players.PlayerList")
+                        || cls.startsWith("net.minecraft.client.server.IntegratedPlayerList")) {
+                    return true;
                 }
                 if (!(cls.startsWith("java.") || cls.startsWith("jdk.") || cls.startsWith("sun.")
                         || cls.startsWith("net.minecraft.") || cls.startsWith("net.minecraftforge.")
@@ -989,7 +990,7 @@ final class HolderArmor {
                     return false;
                 }
             }
-            return fromPlayerList;
+            return false;
         });
     }
 

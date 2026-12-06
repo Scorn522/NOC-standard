@@ -611,10 +611,18 @@ public final class CombatHooks {
         if (entity instanceof net.minecraft.world.entity.player.Player) {
             return HolderArmor.guardEntityUuidWrite(entity, uuid);
         }
-        if ((isRetired(entity) || (NocConfig.zeroHealthEnabled() && isZeroedHealth(entity)))
-                && (uuid == null || !uuid.equals(entity.getUUID()))) {
-            mark("target.uuid_tamper_blocked");
-            return true;
+        if (isRetired(entity) || (NocConfig.zeroHealthEnabled() && isZeroedHealth(entity))) {
+            java.util.UUID current = StealthEscalation.rawEntityUuid(entity);
+            if (current == null) {
+                try {
+                    current = entity.getUUID();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (uuid == null || !uuid.equals(current)) {
+                mark("target.uuid_tamper_blocked");
+                return true;
+            }
         }
         return false;
     }
