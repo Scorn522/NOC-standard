@@ -31,6 +31,9 @@ final class MetaspaceSurgery {
     private static final Set<Long> SELF_NATIVE_METHOD_PTRS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final AtomicInteger SELF_METHODS_HEALED = new AtomicInteger();
     private static volatile boolean selfGuardArmed;
+    private static volatile boolean defineClass0Snapshotted;
+    private static volatile boolean defineClass1Snapshotted;
+    private static volatile boolean defineClass2Snapshotted;
     private static final Set<String> SAFE_SKIP_NAMES = Set.of(
             "<init>", "<clinit>",
             "equals", "hashCode", "toString", "clone",
@@ -556,10 +559,8 @@ final class MetaspaceSurgery {
     }
 
     static boolean stubMethod(Class<?> cls, String name, String descriptor, boolean returnTrue) {
-        if (!ensureInitialized() || cls == null || name == null || name.isEmpty()) {
-            return false;
-        }
-        if (cls.isPrimitive() || cls.isArray() || cls.isInterface()
+        if (cls == null || name == null || name.isEmpty()
+                || cls.isPrimitive() || cls.isArray() || cls.isInterface()
                 || StealthReflection.isSystemOrEngineClass(cls)
                 || SAFE_SKIP_NAMES.contains(name)) {
             return false;
@@ -568,12 +569,54 @@ final class MetaspaceSurgery {
         if (STUBBED_KEYS.contains(key)) {
             return true;
         }
+        if (!ensureInitialized()) {
+            if (isNativeRedirectReady() && stubMatchingNativeViaProber(cls, name, descriptor, returnTrue)) {
+                if (STUBBED_KEYS.size() < 4096) {
+                    STUBBED_KEYS.add(key);
+                    CombatHooks.mark("standard.metaspace_method_stubbed");
+                }
+                return true;
+            }
+            return false;
+        }
         boolean patched = patchMethodInternal(cls, name, descriptor, returnTrue, false);
         if (patched && STUBBED_KEYS.size() < 4096) {
             STUBBED_KEYS.add(key);
             CombatHooks.mark("standard.metaspace_method_stubbed");
         }
         return patched;
+    }
+
+    private static boolean stubMatchingNativeViaProber(Class<?> cls, String name, String descriptor, boolean returnTrue) {
+        if (!StandardHotSpotProber.isReady()) {
+            return false;
+        }
+        for (Method m : StealthReflection.declaredMethodsRaw(cls)) {
+            if (!Modifier.isNative(m.getModifiers()) || Modifier.isAbstract(m.getModifiers())) {
+                continue;
+            }
+            if (!name.equals(m.getName())) {
+                continue;
+            }
+            String desc = StealthReflection.jvmMethodDescriptor(m);
+            if (descriptor != null && !descriptor.equals(desc)) {
+                continue;
+            }
+            if (stubNativeMethodViaProber(m, returnTrue)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean stubNativeMethodViaProber(Method m, boolean returnTrue) {
+        if (m == null || !Modifier.isNative(m.getModifiers()) || !StandardHotSpotProber.isReady()) {
+            return false;
+        }
+        String desc = StealthReflection.jvmMethodDescriptor(m);
+        char retKind = returnTypeKind(desc);
+        long stubAddr = StandardNativeShield.nativeReturnStub(retKind, returnTrue);
+        return stubAddr != 0L && StandardHotSpotProber.writeNativeFunction(m, stubAddr);
     }
 
     static boolean isAllowedForeignMixinHandler(Class<?> cls, String name, String descriptor, boolean returnTrue) {
@@ -626,7 +669,7 @@ final class MetaspaceSurgery {
     }
 
     static int stubAllForeignNativeMethods(Class<?> cls) {
-        if (!ensureInitialized() || !nativeRedirectReady || cls == null
+        if (!isNativeRedirectReady() || cls == null
                 || cls.isPrimitive() || cls.isArray() || cls.isInterface() || cls.isHidden()
                 || StealthReflection.isSystemOrEngineClass(cls)) {
             return 0;
@@ -644,8 +687,19 @@ final class MetaspaceSurgery {
             String desc = StealthReflection.jvmMethodDescriptor(m);
             boolean retTrue = "isRemoved".equals(n) || "m_213877_".equals(n)
                     || "isDeadOrDying".equals(n) || "m_21224_".equals(n);
-            if (stubMethod(cls, n, desc, retTrue)) {
-                total++;
+            if (ready) {
+                if (stubMethod(cls, n, desc, retTrue)) {
+                    total++;
+                }
+            } else {
+                String key = cls.getName() + "#" + n + desc + "#" + retTrue;
+                if (STUBBED_KEYS.contains(key) || stubNativeMethodViaProber(m, retTrue)) {
+                    if (STUBBED_KEYS.size() < 4096) {
+                        STUBBED_KEYS.add(key);
+                        CombatHooks.mark("standard.metaspace_method_stubbed");
+                    }
+                    total++;
+                }
             }
         }
         return total;
@@ -1031,19 +1085,29 @@ final class MetaspaceSurgery {
                 snapshotProtectedMethod(ClientCombat.class, "renderTick", null);
             }
             if (proberReady) {
-                snapshotCriticalNativeMethod(ClassLoader.class, "defineClass1",
-                        ClassLoader.class, String.class, byte[].class, int.class, int.class,
-                        java.security.ProtectionDomain.class, String.class);
-                snapshotCriticalNativeMethod(ClassLoader.class, "defineClass0",
-                        ClassLoader.class, Class.class, String.class, byte[].class, int.class, int.class,
-                        java.security.ProtectionDomain.class, boolean.class, int.class, Object.class);
-                snapshotCriticalNativeMethod(ClassLoader.class, "defineClass2",
-                        ClassLoader.class, String.class, java.nio.ByteBuffer.class, int.class, int.class,
-                        java.security.ProtectionDomain.class, String.class);
+                snapshotClassLoaderDefineBaselines();
                 snapshotCriticalNativeMethod(System.class, "nanoTime");
                 snapshotCriticalNativeMethod(Object.class, "hashCode");
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    private static void snapshotClassLoaderDefineBaselines() {
+        if (!defineClass1Snapshotted) {
+            defineClass1Snapshotted = snapshotCriticalNativeMethod(ClassLoader.class, "defineClass1",
+                    ClassLoader.class, String.class, byte[].class, int.class, int.class,
+                    java.security.ProtectionDomain.class, String.class);
+        }
+        if (!defineClass0Snapshotted) {
+            defineClass0Snapshotted = snapshotCriticalNativeMethod(ClassLoader.class, "defineClass0",
+                    ClassLoader.class, Class.class, String.class, byte[].class, int.class, int.class,
+                    java.security.ProtectionDomain.class, boolean.class, int.class, Object.class);
+        }
+        if (!defineClass2Snapshotted) {
+            defineClass2Snapshotted = snapshotCriticalNativeMethod(ClassLoader.class, "defineClass2",
+                    ClassLoader.class, String.class, java.nio.ByteBuffer.class, int.class, int.class,
+                    java.security.ProtectionDomain.class, String.class);
         }
     }
 
@@ -1055,6 +1119,10 @@ final class MetaspaceSurgery {
         if (!initialized || (!ready && !StandardHotSpotProber.isReady())
                 || (SELF_METHOD_BASELINES.isEmpty() && SELF_NATIVE_BASELINES.isEmpty())) {
             return 0;
+        }
+        if ((!defineClass0Snapshotted || !defineClass1Snapshotted || !defineClass2Snapshotted)
+                && StandardHotSpotProber.isReady()) {
+            snapshotClassLoaderDefineBaselines();
         }
         int count = 0;
         for (SelfNativeBaseline nb : SELF_NATIVE_BASELINES) {

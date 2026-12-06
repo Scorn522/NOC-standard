@@ -1827,6 +1827,7 @@ final class StandardNativeShield {
             if (fnGetVms == 0L) {
                 return null;
             }
+            snapHealCachedJvmSpans();
             long mem = 0L;
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 ByteBuffer vmBuf = stack.malloc(8);
@@ -1875,8 +1876,8 @@ final class StandardNativeShield {
                     return null;
                 }
 
-                mem = UNSAFE.allocateMemory(128L);
-                UNSAFE.setMemory(null, mem, 128L, (byte) 0);
+                mem = UNSAFE.allocateMemory(256L);
+                UNSAFE.setMemory(null, mem, 256L, (byte) 0);
                 UNSAFE.putLong(mem + 0L, javaVmPtr);
                 UNSAFE.putLong(mem + 8L, jvmtiEnv);
                 UNSAFE.putLong(mem + 16L, mem);

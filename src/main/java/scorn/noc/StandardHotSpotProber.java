@@ -285,7 +285,7 @@ final class StandardHotSpotProber {
                     }
                     int c1 = UNSAFE.getInt(arr1);
                     int c2 = UNSAFE.getInt(arr2);
-                    if (c1 == 1 && c2 >= 1 && c2 <= 4) {
+                    if (c1 >= 1 && c1 <= 3 && c2 >= 1 && c2 <= 4) {
                         classKlassOffset = kOff;
                         instanceKlassMethodsOffset = candMethodsOff;
                         return true;

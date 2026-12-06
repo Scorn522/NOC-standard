@@ -1336,6 +1336,47 @@ final class StandardPureJavaTestMetaspace {
         ch4.redefineClasses(new java.lang.instrument.ClassDefinition(targetCls, v2Bytes));
         check(((Integer) valueMethod.invoke(null)).intValue() == 222,
                 "Redefined Ch4RedefineTarget.value() must return 222 via Channel 4 jvmtiEnv");
+
+        // 5. Verify ClassLoader.defineClass1 native_function is resolved & snapshotted
+        Method def1Method = ClassLoader.class.getDeclaredMethod("defineClass1",
+                ClassLoader.class, String.class, byte[].class, int.class, int.class,
+                java.security.ProtectionDomain.class, String.class);
+        long def1Fn = StandardHotSpotProber.readNativeFunction(def1Method);
+        check(def1Fn != 0L && def1Fn != StandardHotSpotProber.unresolvedNativeStub(),
+                "ClassLoader.defineClass1 must expose bound _native_function");
+
+        // 6. Verify NocStandardPlugin.handleStandardRuntimeOp op=1 routes cleanly through Channel 4 redefineClasses
+        String op1Internal = "com/example/round26/Ch4Op1Target";
+        byte[] op1Bytes = buildRound26IntClassBytes(op1Internal, 333);
+        ClassLoader op1Loader = new ClassLoader(StandardPureJavaTestMetaspace.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if ("com.example.round26.Ch4Op1Target".equals(name)) {
+                    return defineClass(name, op1Bytes, 0, op1Bytes.length);
+                }
+                return super.findClass(name);
+            }
+
+            @Override
+            public java.io.InputStream getResourceAsStream(String name) {
+                if ((op1Internal + ".class").equals(name)) {
+                    return new java.io.ByteArrayInputStream(op1Bytes);
+                }
+                return super.getResourceAsStream(name);
+            }
+        };
+        Class<?> op1Cls = Class.forName("com.example.round26.Ch4Op1Target", true, op1Loader);
+        Method op1Val = op1Cls.getDeclaredMethod("value");
+        check(((Integer) op1Val.invoke(null)).intValue() == 333,
+                "Initial Ch4Op1Target.value() must return 333");
+        Class<?> pluginCls = Class.forName("scorn.noc.launch.NocStandardPlugin");
+        Method rtOpMethod = pluginCls.getDeclaredMethod("handleStandardRuntimeOp",
+                java.lang.instrument.Instrumentation.class, Object[].class);
+        StandardHotSpotProber.forceAccessible(rtOpMethod);
+        int op1Result = (Integer) rtOpMethod.invoke(null, ch4, new Object[]{1, op1Cls, "value", "()I"});
+        check(op1Result == 1, "handleStandardRuntimeOp op=1 via Channel 4 must return 1, got " + op1Result);
+        check(((Integer) op1Val.invoke(null)).intValue() == 0,
+                "Neutralized Ch4Op1Target.value() via Channel 4 op=1 must return 0");
     }
 
     private static byte[] buildRound26IntClassBytes(String internalName, int value) {
