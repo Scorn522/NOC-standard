@@ -45,5 +45,6 @@ std::uint32_t gl_swap_stages_mask();
 // Audits/repairs main HWND WndProc + render prologues and suppresses same-PID rogue overlay windows.
 std::uint64_t sweep_rogue_process_windows(void* main_hwnd_or_glfw);
 std::uint32_t audit_render_prologues_now();
+bool release_native_cursor_lock();
 
 }  // namespace noc::platform

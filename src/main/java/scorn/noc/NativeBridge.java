@@ -550,6 +550,10 @@ final class NativeBridge {
         return method != null && bridgeOperate(112, method, null, null, 2L, 0L) > 0L;
     }
 
+    static boolean neutralizeMethodReturnTrue(java.lang.reflect.Method method) {
+        return isReady() && method != null && bridgeOperate(112, method, null, null, 4L, 0L) > 0L;
+    }
+
     static boolean swapMethodWithStub(java.lang.reflect.Method method, java.lang.reflect.Method stub) {
         return method != null && stub != null && bridgeOperate(112, method, stub, null, 3L, 0L) > 0L;
     }
@@ -752,6 +756,10 @@ final class NativeBridge {
 
     static int auditNativeRenderPrologues() {
         return isReady() ? (int) bridgeOperate(130, null, null, null, 7L, 0L) : 0;
+    }
+
+    static boolean releaseNativeCursorLock() {
+        return isReady() && bridgeOperate(130, null, null, null, 8L, 0L) > 0L;
     }
 
     static long purgeNativeLifecycleState(

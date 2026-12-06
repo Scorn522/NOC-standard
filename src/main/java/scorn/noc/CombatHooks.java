@@ -21,7 +21,9 @@ public final class CombatHooks {
     private static final java.util.Map<net.minecraft.network.syncher.SynchedEntityData.DataItem<?>, Boolean> LOCKED_HEALTH_ITEMS =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
     private static volatile boolean hasLockedHealthState;
-    private static final StackWalker WALKER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+    private static final StackWalker WALKER = StackWalker.getInstance(
+            java.util.EnumSet.of(StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_HIDDEN_FRAMES));
+    private static final ThreadLocal<int[]> EXECUTION_REMOVAL_CALLS = ThreadLocal.withInitial(() -> new int[1]);
     private static final java.util.function.Function<byte[], byte[]> STANDARD_SANITIZER = claimStandardSanitizer();
     private static volatile Entity executingTarget;
 
@@ -226,11 +228,15 @@ public final class CombatHooks {
 
     static Entity beginExecution(Entity target) {
         Entity previous = executingTarget;
+        EXECUTION_REMOVAL_CALLS.get()[0] = 0;
         executingTarget = target;
         return previous;
     }
 
     static void endExecution(Entity previous) {
+        if (previous == null) {
+            EXECUTION_REMOVAL_CALLS.get()[0] = 0;
+        }
         executingTarget = previous;
     }
 
@@ -352,6 +358,13 @@ public final class CombatHooks {
     }
 
     public static boolean guardRemoval(Entity entity, Entity.RemovalReason reason) {
+        if (entity != null && entity == executingTarget) {
+            int[] counter = EXECUTION_REMOVAL_CALLS.get();
+            if (++counter[0] > 1) {
+                mark("attack.discard_reentry_blocked");
+                return true;
+            }
+        }
         return CombatKernel.guardRemoval(entity, reason);
     }
 
@@ -472,7 +485,7 @@ public final class CombatHooks {
         }
         if (entity.level() instanceof net.minecraft.server.level.ServerLevel level) {
             return level.getServer().isSameThread() && level.getServer().overworld() != null
-                    && ExecutedTargets.get(level).contains(entity.getUUID());
+                    && ExecutedTargets.contains(level, entity.getUUID());
         }
         return ExecutedTargets.isCommitted(entity.getUUID());
     }
@@ -1164,6 +1177,80 @@ public final class CombatHooks {
         return resolveUnsafeVirtual(u, "allocateInstance",
                 java.lang.invoke.MethodType.methodType(Object.class, Class.class))
                 .invokeExact(u, targetClass);
+    }
+
+    public static void guardedNettyPutObject(Object target, long offset, Object value) {
+        if (blockUnsafeWrite(target, offset)) {
+            mark("stealth.netty_unsafe_blocked");
+            return;
+        }
+        io.netty.util.internal.PlatformDependent.putObject(target, offset, value);
+    }
+
+    public static void guardedNettyPutByte(Object target, long offset, byte value) {
+        if (blockUnsafeWrite(target, offset)) {
+            mark("stealth.netty_unsafe_blocked");
+            return;
+        }
+        io.netty.util.internal.PlatformDependent.putByte(target, offset, value);
+    }
+
+    public static void guardedNettyCopyMemoryObj(Object src, long srcOff, Object dst, long dstOff, long len)
+            throws Throwable {
+        if (blockUnsafeWrite(dst, dstOff)) {
+            mark("stealth.netty_unsafe_blocked");
+            return;
+        }
+        if (StealthReflection.ensureUnsafe() && StealthReflection.unsafeInstance != null) {
+            resolveUnsafeVirtual(StealthReflection.unsafeInstance, "copyMemory",
+                    java.lang.invoke.MethodType.methodType(void.class,
+                            Object.class, long.class, Object.class, long.class, long.class))
+                    .invokeExact(StealthReflection.unsafeInstance, src, srcOff, dst, dstOff, len);
+        }
+    }
+
+    public static void guardedNettySetMemoryObj(Object dst, long dstOff, long len, byte val)
+            throws Throwable {
+        if (blockUnsafeWrite(dst, dstOff)) {
+            mark("stealth.netty_unsafe_blocked");
+            return;
+        }
+        if (StealthReflection.ensureUnsafe() && StealthReflection.unsafeInstance != null) {
+            resolveUnsafeVirtual(StealthReflection.unsafeInstance, "setMemory",
+                    java.lang.invoke.MethodType.methodType(void.class,
+                            Object.class, long.class, long.class, byte.class))
+                    .invokeExact(StealthReflection.unsafeInstance, dst, dstOff, len, val);
+        }
+    }
+
+    public static void guardNettyRawMemoryWrite() {
+        if (StealthEscalation.isCallerDisarmed()) {
+            mark("stealth.netty_memory_blocked");
+            reportGuardTriggerIfCombat("netty.memory", false);
+            throw new SecurityException("Blocked disarmed Netty memory write");
+        }
+    }
+
+    public static Object guardedGsonUnsafeAllocate(Object allocator, Class<?> targetClass) throws Throwable {
+        if (StealthEscalation.isCallerDisarmed()
+                || isProtectedInternalLookupClass(targetClass)
+                || isProtectedLookupClass(targetClass)) {
+            mark("stealth.gson_allocate_blocked");
+            reportGuardTriggerIfCombat("gson.allocateInstance",
+                    targetClass != null && targetClass.getName().startsWith("scorn.noc."));
+            throw new InstantiationException("Nocturne Gson UnsafeAllocator denied");
+        }
+        if (!(allocator instanceof com.google.gson.internal.UnsafeAllocator unsafeAlloc)) {
+            throw new InstantiationException("Invalid Gson UnsafeAllocator receiver");
+        }
+        return unsafeAlloc.newInstance(targetClass);
+    }
+
+    public static void guardProtectedAccessibleObject(java.lang.reflect.AccessibleObject ao) {
+        if (ao != null && isBlockedAccessibleTarget(ao, "gson.makeAccessible")) {
+            mark("stealth.gson_reflect_blocked");
+            throw new SecurityException("Nocturne Gson reflection access denied");
+        }
     }
 
     private static boolean isProtectedLookupClass(Class<?> recv) {
@@ -2727,5 +2814,33 @@ public final class CombatHooks {
             player.startUsingItem(hand);
         }
         return net.minecraft.world.InteractionResultHolder.consume(stack);
+    }
+
+    public static boolean isDeathItemStack(ItemStack stack) {
+        return stack != null && !stack.isEmpty() && NocturneMod.DEATH_ITEM.isPresent()
+                && stack.getItem() == NocturneMod.DEATH_ITEM.get();
+    }
+
+    public static net.minecraft.world.InteractionResultHolder<ItemStack> handleDeathItemUse(
+            ItemStack stack,
+            net.minecraft.world.level.Level level,
+            net.minecraft.world.entity.player.Player player,
+            net.minecraft.world.InteractionHand hand) {
+        if (player == null) {
+            return net.minecraft.world.InteractionResultHolder.pass(stack);
+        }
+        if (hand != null) {
+            player.swing(hand);
+        }
+        if (!CombatKernel.holdingAny(player)) {
+            if (level != null && !level.isClientSide && player instanceof net.minecraft.server.level.ServerPlayer sp) {
+                DeathExecutionEngine.triggerServer(sp);
+            } else if (level != null && level.isClientSide) {
+                net.minecraftforge.fml.DistExecutor.unsafeRunWhenOn(
+                        net.minecraftforge.api.distmarker.Dist.CLIENT,
+                        () -> () -> DeathExecutionClient.triggerLocal(player));
+            }
+        }
+        return net.minecraft.world.InteractionResultHolder.sidedSuccess(stack, level != null && level.isClientSide);
     }
 }

@@ -27,7 +27,7 @@ public final class RevivalLinks {
             return executed;
         }
         CombatHooks.retire(replacement);
-        ExecutedTargets.get(newLevel).record(replacement.getUUID());
+        ExecutedTargets.record(newLevel, replacement.getUUID());
         CombatHooks.mark("revival.before_spawn");
         return true;
     }
@@ -35,6 +35,7 @@ public final class RevivalLinks {
     @SubscribeEvent
     public static void registrationPulse(EventRegistrationAudit.Pulse pulse) {
         pulse.revival();
+        EventRegistrationAudit.markRevival();
     }
 
     @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)

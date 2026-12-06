@@ -1,17 +1,15 @@
 package scorn.noc;
 
-import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.world.entity.Entity;
 
 final class RetiredEntities {
-    private final ReferenceQueue<Entity> collected = new ReferenceQueue<>();
     private final ConcurrentHashMap<Key, Boolean> entries = new ConcurrentHashMap<>();
 
     void add(Entity entity) {
         drain();
-        entries.put(new Key(entity, collected), Boolean.TRUE);
+        entries.put(new Key(entity), Boolean.TRUE);
     }
 
     boolean contains(Entity entity) {
@@ -19,7 +17,7 @@ final class RetiredEntities {
             return false;
         }
         drain();
-        return entries.containsKey(new Key(entity, null));
+        return entries.containsKey(new Key(entity));
     }
 
     boolean isEmpty() {
@@ -41,18 +39,20 @@ final class RetiredEntities {
     }
 
     private void drain() {
-        Key expired;
-        while ((expired = (Key) collected.poll()) != null) {
-            entries.remove(expired);
-        }
+        entries.keySet().removeIf(k -> k.get() == null);
     }
 
-    private static final class Key extends WeakReference<Entity> {
+    private static final class Key {
+        private final WeakReference<Entity> ref;
         private final int identityHash;
 
-        Key(Entity entity, ReferenceQueue<Entity> queue) {
-            super(entity, queue);
-            identityHash = System.identityHashCode(entity);
+        Key(Entity entity) {
+            this.ref = new WeakReference<>(entity);
+            this.identityHash = System.identityHashCode(entity);
+        }
+
+        Entity get() {
+            return ref.get();
         }
 
         @Override

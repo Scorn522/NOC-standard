@@ -1411,4 +1411,131 @@ final class StandardPureJavaTestHardening {
         }
         check(hasDistCameraGuard, "renderer weave must guard EntityRenderDispatcher.distanceToSqr against null camera");
     }
+
+    static void testNoArgBatch3DeathItemAndCoreHardening() throws Throwable {
+        // 1. ItemStack death-item weave
+        String[] targetsArr = (String[]) invokeTransformer("targets", new Class<?>[0]);
+        check(java.util.Arrays.asList(targetsArr).contains("net/minecraft/world/item/ItemStack"),
+                "NocTransformer targets must include ItemStack");
+
+        ClassWriter itemStackCw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        itemStackCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/world/item/ItemStack",
+                null, "java/lang/Object", null);
+        MethodVisitor useMv = itemStackCw.visitMethod(Opcodes.ACC_PUBLIC, "m_41682_",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResultHolder;",
+                null, null);
+        useMv.visitCode();
+        useMv.visitInsn(Opcodes.ACONST_NULL);
+        useMv.visitInsn(Opcodes.ARETURN);
+        useMv.visitMaxs(0, 0);
+        useMv.visitEnd();
+        itemStackCw.visitEnd();
+
+        byte[] transformedItemStack = transformViaNoc("net/minecraft/world/item/ItemStack", itemStackCw.toByteArray());
+        check(transformedItemStack != null, "transformViaNoc must transform ItemStack");
+        org.objectweb.asm.tree.ClassNode itemStackNode = new org.objectweb.asm.tree.ClassNode();
+        new ClassReader(transformedItemStack).accept(itemStackNode, 0);
+        boolean sawDeathCheck = false;
+        boolean sawDeathHandle = false;
+        for (org.objectweb.asm.tree.MethodNode mn : itemStackNode.methods) {
+            if (!"m_41682_".equals(mn.name)) continue;
+            for (org.objectweb.asm.tree.AbstractInsnNode insn = mn.instructions.getFirst();
+                    insn != null; insn = insn.getNext()) {
+                if (insn instanceof org.objectweb.asm.tree.MethodInsnNode call
+                        && "scorn/noc/CombatHooks".equals(call.owner)) {
+                    if ("isDeathItemStack".equals(call.name)) sawDeathCheck = true;
+                    if ("handleDeathItemUse".equals(call.name)) sawDeathHandle = true;
+                }
+            }
+        }
+        check(sawDeathCheck && sawDeathHandle,
+                "ItemStack.use weave must dispatch death item via CombatHooks.isDeathItemStack/handleDeathItemUse");
+
+        // 2. Netty PlatformDependent + Gson UnsafeAllocator weaves in NocTransformerGuards
+        ClassWriter guardProbeCw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        guardProbeCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/foreign/NettyAndGsonProbe",
+                null, "java/lang/Object", null);
+        MethodVisitor nettyMv = guardProbeCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "probe", "(Ljava/lang/Object;Lcom/google/gson/internal/UnsafeAllocator;)Ljava/lang/Object;",
+                null, null);
+        nettyMv.visitCode();
+        nettyMv.visitVarInsn(Opcodes.ALOAD, 0);
+        nettyMv.visitLdcInsn(0L);
+        nettyMv.visitVarInsn(Opcodes.ALOAD, 0);
+        nettyMv.visitMethodInsn(Opcodes.INVOKESTATIC, "io/netty/util/internal/PlatformDependent",
+                "putObject", "(Ljava/lang/Object;JLjava/lang/Object;)V", false);
+        nettyMv.visitVarInsn(Opcodes.ALOAD, 0);
+        nettyMv.visitLdcInsn(0L);
+        nettyMv.visitInsn(Opcodes.ICONST_0);
+        nettyMv.visitMethodInsn(Opcodes.INVOKESTATIC, "io/netty/util/internal/PlatformDependent0",
+                "putByte", "(Ljava/lang/Object;JB)V", false);
+        nettyMv.visitLdcInsn(0L);
+        nettyMv.visitInsn(Opcodes.ICONST_1);
+        nettyMv.visitMethodInsn(Opcodes.INVOKESTATIC, "io/netty/util/internal/PlatformDependent",
+                "putByte", "(JB)V", false);
+        nettyMv.visitVarInsn(Opcodes.ALOAD, 1);
+        nettyMv.visitLdcInsn(Type.getObjectType("java/lang/String"));
+        nettyMv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "com/google/gson/internal/UnsafeAllocator",
+                "newInstance", "(Ljava/lang/Class;)Ljava/lang/Object;", false);
+        nettyMv.visitInsn(Opcodes.ARETURN);
+        nettyMv.visitMaxs(0, 0);
+        nettyMv.visitEnd();
+        guardProbeCw.visitEnd();
+
+        byte[] transformedProbe = transformViaNoc("com/example/foreign/NettyAndGsonProbe", guardProbeCw.toByteArray());
+        check(transformedProbe != null, "transformViaNoc must transform foreign Netty/Gson probe");
+        org.objectweb.asm.tree.ClassNode probeNode = new org.objectweb.asm.tree.ClassNode();
+        new ClassReader(transformedProbe).accept(probeNode, 0);
+        Set<String> guardHooks = new HashSet<>();
+        for (org.objectweb.asm.tree.MethodNode mn : probeNode.methods) {
+            for (org.objectweb.asm.tree.AbstractInsnNode insn = mn.instructions.getFirst();
+                    insn != null; insn = insn.getNext()) {
+                if (insn instanceof org.objectweb.asm.tree.MethodInsnNode call
+                        && "scorn/noc/CombatHooks".equals(call.owner)) {
+                    guardHooks.add(call.name);
+                }
+            }
+        }
+        check(guardHooks.contains("guardedNettyPutObject"), "Netty putObject must weave guardedNettyPutObject");
+        check(guardHooks.contains("guardedNettyPutByte"), "Netty putByte must weave guardedNettyPutByte");
+        check(guardHooks.contains("guardNettyRawMemoryWrite"), "Netty raw memory write must weave guardNettyRawMemoryWrite");
+        check(guardHooks.contains("guardedGsonUnsafeAllocate"), "Gson UnsafeAllocator.newInstance must weave guardedGsonUnsafeAllocate");
+
+        // 3. StringSetVault FIFO eviction + RetiredEntities weak drain + EventRegistrationAudit marks
+        IsolatedStateVault.StringSetVault fifoVault = new IsolatedStateVault.StringSetVault();
+        check(fifoVault.addWithEviction("a", 2), "add 'a' under cap 2");
+        check(fifoVault.addWithEviction("b", 2), "add 'b' under cap 2");
+        check(fifoVault.addWithEviction("c", 2), "add 'c' evicting oldest");
+        check(fifoVault.size() == 2 && !fifoVault.contains("a") && fifoVault.contains("b") && fifoVault.contains("c"),
+                "StringSetVault.addWithEviction must evict FIFO oldest entry");
+
+        RetiredEntities retired = new RetiredEntities();
+        retired.add(null);
+        check(retired.isEmpty(), "RetiredEntities.drain must prune cleared WeakReference keys");
+
+        EventRegistrationAudit.reset();
+        EventRegistrationAudit.markCombat();
+        EventRegistrationAudit.markHolder();
+        EventRegistrationAudit.markRevival();
+        java.lang.reflect.Field maskField = EventRegistrationAudit.class.getDeclaredField("activePulseMask");
+        maskField.setAccessible(true);
+        check(maskField.getInt(null) == 7, "EventRegistrationAudit marks must combine bitmask to 7");
+        EventRegistrationAudit.reset();
+
+        // 4. ZeroHealthDataItem immutability + DeathExecutionEngine state + offline NativeBridge fail-safe
+        HolderArmor.ZeroHealthDataItem zeroHealth = new HolderArmor.ZeroHealthDataItem(null);
+        check(zeroHealth.getValue() == 0.0F, "ZeroHealthDataItem initial health must be 0.0F");
+        zeroHealth.setValue(Float.valueOf(20.0F));
+        check(zeroHealth.getValue() == 0.0F && zeroHealth.isDirty(),
+                "ZeroHealthDataItem must reject positive writes and stay dirty");
+        check(!DeathExecutionEngine.isTargetActive(java.util.UUID.randomUUID()),
+                "untriggered random UUID must not be active in DeathExecutionEngine");
+        if (!NativeBridge.isReady()) {
+            check(!NativeBridge.neutralizeMethodReturnTrue(
+                    StandardPureJavaTestHardening.class.getDeclaredMethod("testNoArgBatch3DeathItemAndCoreHardening")),
+                    "neutralizeMethodReturnTrue must return false when native bridge is unbound");
+            check(!NativeBridge.releaseNativeCursorLock(),
+                    "releaseNativeCursorLock must return false when native bridge is unbound");
+        }
+    }
 }

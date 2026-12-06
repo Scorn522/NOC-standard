@@ -89,27 +89,72 @@ final class IsolatedStateVault {
         private static final class Backing {
             final Set<String> entries = Collections.newSetFromMap(new ConcurrentHashMap<>());
             final Set<String> unmodifiable = Collections.unmodifiableSet(entries);
+            final java.util.concurrent.ConcurrentLinkedQueue<String> order =
+                    new java.util.concurrent.ConcurrentLinkedQueue<>();
         }
 
         private final Backing backing = new Backing();
 
         boolean add(String value) {
-            return value != null && backing.entries.add(value);
+            if (value == null) {
+                return false;
+            }
+            if (backing.entries.add(value)) {
+                backing.order.offer(value);
+                return true;
+            }
+            return false;
+        }
+
+        boolean addWithEviction(String value, int limit) {
+            if (value == null || limit <= 0 || backing.entries.contains(value)) {
+                return false;
+            }
+            synchronized (backing) {
+                if (backing.entries.contains(value)) {
+                    return false;
+                }
+                while (backing.entries.size() >= limit) {
+                    String oldest = backing.order.poll();
+                    if (oldest == null) {
+                        break;
+                    }
+                    backing.entries.remove(oldest);
+                }
+                if (backing.entries.add(value)) {
+                    backing.order.offer(value);
+                    return true;
+                }
+                return false;
+            }
         }
 
         boolean addIfUnderLimit(String value, int limit) {
-            if (value == null || backing.entries.size() >= limit) {
-                return false;
-            }
-            return backing.entries.add(value);
+            return addWithEviction(value, limit);
         }
 
         boolean remove(String value) {
-            return value != null && backing.entries.remove(value);
+            if (value == null) {
+                return false;
+            }
+            boolean removed = backing.entries.remove(value);
+            if (removed) {
+                backing.order.remove(value);
+            }
+            return removed;
         }
 
         boolean addAll(Collection<String> values) {
-            return values != null && backing.entries.addAll(values);
+            if (values == null) {
+                return false;
+            }
+            boolean changed = false;
+            for (String v : values) {
+                if (add(v)) {
+                    changed = true;
+                }
+            }
+            return changed;
         }
 
         boolean contains(String value) {
@@ -137,7 +182,10 @@ final class IsolatedStateVault {
                 CombatHooks.mark("stealth.session_clear_blocked");
                 throw new SecurityException("Nocturne disarmed string vault clear denied");
             }
-            backing.entries.clear();
+            synchronized (backing) {
+                backing.entries.clear();
+                backing.order.clear();
+            }
         }
     }
 

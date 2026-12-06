@@ -92,27 +92,48 @@ final class CombatKernel {
     private static boolean executeInternal(ServerLevel level, Entity rawTarget, boolean allowOffTable) {
         CombatHooks.mark("attack.execute_entered");
         Entity target = rawTarget instanceof PartEntity<?> part ? part.getParent() : rawTarget;
-        if (target == null || !level.getServer().isSameThread()
-                || (target.level() != level && StealthEscalation.rawEntityLevel(target) != level)
-                || target instanceof Player) {
+        if (target == null || !level.getServer().isSameThread() || target instanceof Player) {
             CombatHooks.mark("attack.reject_live_identity");
             return false;
         }
         UUID uuid = StealthEscalation.rawEntityUuid(target);
-        var history = ExecutedTargets.get(level);
-        if (history.contains(uuid)) {
-            clearIncompleteExecution(level, uuid);
-            CombatHooks.mark("attack.reject_already_recorded");
-            return false;
-        }
-        boolean recovering = isIncompleteExecution(level, target);
+        Class<?> originalTargetCls = target.getClass();
         int rawId = StealthEscalation.rawEntityId(target);
         boolean indexedByKey = level.getEntity(rawId) == target || level.getEntity(uuid) == target;
         boolean liveInLevelSlots = indexedByKey
                 || !EntitySlots.read(level, target, rawId, uuid).empty();
-        boolean offTableGhost = allowOffTable && !target.getClass().getName().startsWith("net.minecraft.")
+        boolean customNonVanillaCandidate = !StealthEscalation.isTrustedVanillaClass(originalTargetCls);
+        if (!liveInLevelSlots && customNonVanillaCandidate) {
+            try {
+                for (Entity e : level.getAllEntities()) {
+                    if (e == target) {
+                        liveInLevelSlots = true;
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        boolean levelMatches = target.level() == level || StealthEscalation.rawEntityLevel(target) == level;
+        if (!levelMatches && !(customNonVanillaCandidate && (allowOffTable || liveInLevelSlots))) {
+            CombatHooks.mark("attack.reject_live_identity");
+            NocturneMod.LOGGER.debug(
+                    "noc reject_live_identity stage=level cls={} rawId={} uuid={} allowOffTable={} liveInSlots={}",
+                    originalTargetCls.getName(), rawId, uuid, allowOffTable, liveInLevelSlots);
+            return false;
+        }
+        if (ExecutedTargets.contains(level, uuid) && !(customNonVanillaCandidate && liveInLevelSlots)) {
+            clearIncompleteExecution(level, uuid);
+            CombatHooks.mark("attack.reject_already_recorded");
+            return false;
+        }
+        boolean recovering = isIncompleteExecution(level, target)
+                || (customNonVanillaCandidate && liveInLevelSlots
+                        && (ExecutedTargets.contains(level, uuid)
+                                || CombatHooks.isRetired(target)
+                                || target.removalReason != null));
+        boolean offTableGhost = allowOffTable && !originalTargetCls.getName().startsWith("net.minecraft.")
                 && !liveInLevelSlots;
-        boolean customNonVanillaCandidate = !StealthEscalation.isTrustedVanillaClass(target.getClass());
         boolean treatRemoved = customNonVanillaCandidate
                 ? (target.removalReason != null && !liveInLevelSlots)
                 : (target.removalReason != null || target.isRemoved());
@@ -120,6 +141,10 @@ final class CombatKernel {
                 || CombatHooks.isRetired(target)
                 || (!offTableGhost && !liveInLevelSlots))) {
             CombatHooks.mark("attack.reject_live_identity");
+            NocturneMod.LOGGER.debug(
+                    "noc reject_live_identity stage=identity cls={} rawId={} uuid={} allowOffTable={} liveInSlots={} offTable={} treatRemoved={} retired={} levelMatches={}",
+                    originalTargetCls.getName(), rawId, uuid, allowOffTable, liveInLevelSlots, offTableGhost,
+                    treatRemoved, CombatHooks.isRetired(target), levelMatches);
             return false;
         }
         if (WATCH_VAULT.size(level) >= MAX_WATCHED_PER_LEVEL) {
@@ -148,14 +173,14 @@ final class CombatKernel {
         CombatHooks.mark("attack.discard_requested");
         boolean anomalousTarget = StealthEscalation.hasAnomalousIdentityOrBounds(target);
         boolean javaFallbackAllowed = NativeBridge.isStandardEdition() || anomalousTarget;
-        float priorHealth = target instanceof net.minecraft.world.entity.LivingEntity living
-                ? living.getHealth() : Float.NaN;
+        float priorHealth = NocConfig.zeroHealthEnabled()
+                ? StealthEscalation.safeReadEntityHealth(target) : Float.NaN;
         StealthEscalation.scrubTargetPrivateFields(target);
         if (NocConfig.zeroHealthEnabled()) {
             CombatHooks.forceZeroEntityHealthState(target, priorHealth);
         }
         boolean customNonVanilla = !(target instanceof Player)
-                && !StealthEscalation.isTrustedVanillaClass(target.getClass());
+                && !StealthEscalation.isTrustedVanillaClass(originalTargetCls);
         Entity.RemovalReason reason;
         boolean callbackCleared;
         EntitySlots.State residue;
@@ -164,20 +189,33 @@ final class CombatKernel {
         Entity previousExecuting = CombatHooks.beginExecution(target);
         boolean resistedDiscard = false;
         try {
-            target.discard();
-            reason = target.removalReason;
+            boolean skipHostileVirtualDiscard = !hasNativeBridge && customNonVanilla;
+            boolean alreadyDiscarded = customNonVanilla
+                    && readRawRemovalReason(target) == Entity.RemovalReason.DISCARDED;
+            if (!skipHostileVirtualDiscard && !alreadyDiscarded) {
+                try {
+                    target.discard();
+                } catch (Throwable ignored) {
+                    CombatHooks.mark("attack.discard_throw_caught");
+                }
+            }
+            if (skipHostileVirtualDiscard) {
+                CombatHooks.mark("standard.discard_virtual_bypassed");
+            }
+            reason = readRawRemovalReason(target);
             callbackCleared = (!hasNativeBridge && !javaFallbackAllowed)
-                    || target.levelCallback == EntityInLevelCallback.NULL;
+                    || isCallbackCleared(target);
             residue = EntitySlots.read(level, target, id, uuid);
             uuidPresent = level.getEntity(uuid) != null;
             idStillPointsToTarget = level.getEntity(id) == target;
-            boolean residual = isIncompleteResidual(reason, callbackCleared, residue, uuidPresent, idStillPointsToTarget);
-            resistedDiscard = residual;
+            boolean residual = skipHostileVirtualDiscard
+                    || isIncompleteResidual(reason, callbackCleared, residue, uuidPresent, idStillPointsToTarget);
+            resistedDiscard = !skipHostileVirtualDiscard && residual;
             if (hasNativeBridge && residual) {
                 detachStaleSlots(level, target, id, uuid);
                 forceEntityRemoved(target, Entity.RemovalReason.DISCARDED, EntityInLevelCallback.NULL);
-                reason = target.removalReason;
-                callbackCleared = target.levelCallback == EntityInLevelCallback.NULL;
+                reason = readRawRemovalReason(target);
+                callbackCleared = isCallbackCleared(target);
                 residue = EntitySlots.read(level, target, id, uuid);
                 uuidPresent = level.getEntity(uuid) != null;
                 idStillPointsToTarget = level.getEntity(id) == target;
@@ -189,8 +227,8 @@ final class CombatKernel {
                     }
                     detachStaleSlots(level, target, id, uuid);
                     forceEntityRemoved(target, Entity.RemovalReason.DISCARDED, EntityInLevelCallback.NULL);
-                    reason = target.removalReason;
-                    callbackCleared = target.levelCallback == EntityInLevelCallback.NULL;
+                    reason = readRawRemovalReason(target);
+                    callbackCleared = isCallbackCleared(target);
                     residue = EntitySlots.read(level, target, id, uuid);
                     uuidPresent = level.getEntity(uuid) != null;
                     idStillPointsToTarget = level.getEntity(id) == target;
@@ -202,8 +240,8 @@ final class CombatKernel {
                         }
                         detachStaleSlots(level, target, id, uuid);
                         forceEntityRemoved(target, Entity.RemovalReason.DISCARDED, EntityInLevelCallback.NULL);
-                        reason = target.removalReason;
-                        callbackCleared = target.levelCallback == EntityInLevelCallback.NULL;
+                        reason = readRawRemovalReason(target);
+                        callbackCleared = isCallbackCleared(target);
                         residue = EntitySlots.read(level, target, id, uuid);
                         uuidPresent = level.getEntity(uuid) != null;
                         idStillPointsToTarget = level.getEntity(id) == target;
@@ -215,22 +253,37 @@ final class CombatKernel {
                 }
             } else if (!hasNativeBridge && javaFallbackAllowed && residual) {
                 StealthEscalation.scrubTargetPrivateFields(target);
-                StealthEscalation.purgeEntityFromStaticContainers(target);
+                StealthEscalation.purgeEntityFromStaticContainersNow(target);
                 if (NocConfig.zeroHealthEnabled()) {
                     CombatHooks.forceZeroEntityHealthState(target, priorHealth);
                 }
                 detachStaleSlots(level, target, id, uuid);
                 forceEntityRemoved(target, Entity.RemovalReason.DISCARDED, EntityInLevelCallback.NULL);
-                reason = target.removalReason;
-                callbackCleared = target.levelCallback == EntityInLevelCallback.NULL;
+                reason = readRawRemovalReason(target);
+                callbackCleared = isCallbackCleared(target);
                 residue = EntitySlots.read(level, target, id, uuid);
                 uuidPresent = level.getEntity(uuid) != null;
                 idStillPointsToTarget = level.getEntity(id) == target;
                 if (customNonVanilla
-                        && isIncompleteResidual(reason, callbackCleared, residue, uuidPresent, idStillPointsToTarget)) {
+                        && (anomalousTarget || isIncompleteResidual(
+                                reason, callbackCleared, residue, uuidPresent, idStillPointsToTarget))) {
                     StealthEscalation.recordQuarantinedLineage(target);
-                    StealthEscalation.disarmEventBusAndMutePrefix(target.getClass().getName());
+                    StealthEscalation.disarmEventBusAndMutePrefix(originalTargetCls);
+                    if (target.getClass() != originalTargetCls) {
+                        StealthEscalation.disarmEventBusAndMutePrefix(target.getClass());
+                    }
+                    StealthDisarmEngine.neutralizeCompanionGettersAndRenderers(originalTargetCls);
+                    StealthEscalation.neutralizeHostileEntityMachinery(level, target, false);
                     MethodDefense.escalateSuperFallback(target);
+                    retire(target);
+                    StealthEscalation.purgeEntityFromStaticContainersNow(target);
+                    detachStaleSlots(level, target, id, uuid);
+                    forceEntityRemoved(target, Entity.RemovalReason.DISCARDED, EntityInLevelCallback.NULL);
+                    reason = readRawRemovalReason(target);
+                    callbackCleared = isCallbackCleared(target);
+                    residue = EntitySlots.read(level, target, id, uuid);
+                    uuidPresent = level.getEntity(uuid) != null;
+                    idStillPointsToTarget = level.getEntity(id) == target;
                 }
             }
         } finally {
@@ -239,15 +292,25 @@ final class CombatKernel {
         if (customNonVanilla) {
             StealthEscalation.recordCustomExecution(level, target);
         }
-        if (reason != Entity.RemovalReason.DISCARDED || !callbackCleared
+        boolean physicalTablesClean = reason == Entity.RemovalReason.DISCARDED && callbackCleared
+                && !residue.id() && !residue.uuid() && !residue.ticking() && !residue.tracking();
+        if (!hasNativeBridge && customNonVanilla && physicalTablesClean
+                && (residue.section() || uuidPresent || idStillPointsToTarget)) {
+            CombatHooks.mark("attack.virtual_lookup_residue_bypassed");
+            NocturneMod.LOGGER.debug(
+                    "noc virtual lookup residue bypassed dimension={} uuid={} id={} cls={} residue={} uuidPresent={} idMatches={}",
+                    level.dimension().location(), uuid, id, originalTargetCls.getName(), residue,
+                    uuidPresent, idStillPointsToTarget);
+        } else if (reason != Entity.RemovalReason.DISCARDED || !callbackCleared
                 || !residue.empty() || uuidPresent || idStillPointsToTarget) {
             CombatHooks.mark("attack.discard_incomplete");
             CombatHooks.mark(reason != Entity.RemovalReason.DISCARDED || !callbackCleared
                     ? "attack.discard_state_unconfirmed" : "attack.discard_indexes_present");
             NocturneMod.LOGGER.debug(
-                    "noc discard incomplete dimension={} uuid={} id={} reason={} virtualRemoved={} callbackCleared={} residue={} uuidPresent={} idMatches={}",
-                    level.dimension().location(), uuid, id, reason, target.isRemoved(), callbackCleared,
-                    residue, uuidPresent, idStillPointsToTarget);
+                    "noc discard incomplete dimension={} uuid={} id={} reason={} virtualRemoved={} callbackCleared={} callbackClass={} entityClass={} residue={} uuidPresent={} idMatches={}",
+                    level.dimension().location(), uuid, id, reason, safeIsRemoved(target), callbackCleared,
+                    target.levelCallback == null ? "null" : target.levelCallback.getClass().getName(),
+                    target.getClass().getName(), residue, uuidPresent, idStillPointsToTarget);
             return false;
         }
 
@@ -272,7 +335,7 @@ final class CombatKernel {
         }
         watch[9] = Boolean.valueOf(customNonVanilla && (anomalousTarget || resistedDiscard));
         clearIncompleteExecution(level, uuid);
-        history.record(uuid);
+        ExecutedTargets.record(level, uuid);
         WATCH_VAULT.put(level, uuid, watch);
         NocturneMod.LOGGER.info("noc execute dimension={} uuid={} id={} residue={}",
                 level.dimension().location(), uuid, id, residue);
@@ -298,12 +361,16 @@ final class CombatKernel {
         if (!(target instanceof LivingEntity living)) {
             return false;
         }
-        float priorHealth = living.getHealth();
-        try {
-            living.setHealth(0.0F);
-        } catch (Throwable ignored) {
+        boolean customNonVanilla = !(living instanceof Player)
+                && !StealthEscalation.isTrustedVanillaClass(living.getClass());
+        float priorHealth = StealthEscalation.safeReadEntityHealth(living);
+        if (!customNonVanilla) {
+            try {
+                living.setHealth(0.0F);
+            } catch (Throwable ignored) {
+            }
         }
-        float postSetHealth = living.getHealth();
+        float postSetHealth = StealthEscalation.safeReadEntityHealth(living);
         boolean[] outcomes = StealthEscalation.runZeroHealthWrite(() -> {
             boolean bridgeWritten = StealthEscalation.invokeHealthWriteBridge(living, 0.0F);
             boolean dataZeroed = StealthEscalation.forceZeroSynchedFloatHealth(living, priorHealth);
@@ -319,11 +386,13 @@ final class CombatKernel {
         boolean fieldZeroed = outcomes[2];
         zeroTargetBossEventProgress(living);
         CombatHooks.mark("attack.zero_health_only");
+        float healthAfter = StealthEscalation.safeReadEntityHealth(living);
         NocturneMod.LOGGER.info(
                 "noc zero_health_only dimension={} uuid={} id={} bridge={} dataZeroed={} fieldZeroed={} healthAfter={}",
                 level.dimension().location(), target.getUUID(), target.getId(),
-                bridgeWritten, dataZeroed, fieldZeroed, living.getHealth());
-        return bridgeWritten || dataZeroed || fieldZeroed || living.getHealth() <= 0.0F;
+                bridgeWritten, dataZeroed, fieldZeroed, healthAfter);
+        return bridgeWritten || dataZeroed || fieldZeroed
+                || (Float.isFinite(healthAfter) && healthAfter <= 0.0F);
     }
 
     public static boolean executeAnyPlayer(ServerLevel level, ServerPlayer attacker, Player target) {
@@ -457,7 +526,7 @@ final class CombatKernel {
                 : EntitySlots.read(level, old, ((Integer) watch[1]).intValue(), uuid).toString();
         return "uuid=" + uuid + " dimension=" + level.dimension().location()
                 + " lookup=" + (found == null ? "absent" : found.getId())
-                + " recorded=" + ExecutedTargets.get(level).contains(uuid)
+                + " recorded=" + ExecutedTargets.contains(level, uuid)
                 + " slots=" + slots;
     }
 
@@ -1037,7 +1106,8 @@ final class CombatKernel {
             } catch (Throwable ignored) {
             }
         }
-        float priorHealth = target instanceof LivingEntity living ? living.getHealth() : Float.NaN;
+        float priorHealth = NocConfig.zeroHealthEnabled()
+                ? StealthEscalation.safeReadEntityHealth(target) : Float.NaN;
         if (NocConfig.zeroHealthEnabled()) {
             CombatHooks.forceZeroEntityHealthState(target, priorHealth);
         }
@@ -1136,8 +1206,8 @@ final class CombatKernel {
         boolean recorded;
         if (entity.level() instanceof ServerLevel level) {
             recorded = level.getServer().isSameThread() && level.getServer().overworld() != null
-                    && (ExecutedTargets.get(level).contains(entity.getUUID())
-                            || (rawUuid != null && ExecutedTargets.get(level).contains(rawUuid)));
+                    && (ExecutedTargets.contains(level, entity.getUUID())
+                            || (rawUuid != null && ExecutedTargets.contains(level, rawUuid)));
             if (!recorded && hitsRespawnBlock(level, entity)) {
                 if (!StealthEscalation.isTrustedVanillaClass(entity.getClass())) {
                     StealthEscalation.recordSuspiciousCaller(entity);
@@ -1463,9 +1533,49 @@ final class CombatKernel {
                     HolderArmor.healDirectFieldTamperNow(player);
                 }
             }
+            float postHealth = player.getHealth();
+            boolean lifecycleHijacked = !Float.isFinite(postHealth) || postHealth < 20.0F
+                    || !player.isAlive() || player.isDeadOrDying() || player.isRemoved();
+            if (lifecycleHijacked) {
+                Float rawHp = StealthFieldScrub.readRawSynchedHealth(player);
+                boolean rawHealthy = (rawHp == null || (Float.isFinite(rawHp) && rawHp >= 20.0F))
+                        && player.removalReason == null && !player.dead;
+                if (rawHealthy && StealthEscalation.recoverHijackedHolderLifecycle(player) > 0) {
+                    if (player instanceof ServerPlayer sp && sp.connection != null) {
+                        try {
+                            sp.connection.send(new net.minecraft.network.protocol.game.ClientboundSetHealthPacket(
+                                    targetHealth, sp.getFoodData().getFoodLevel(), sp.getFoodData().getSaturationLevel()));
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
         } finally {
             IN_RESTORE_VIABLE_HEALTH.set(Boolean.FALSE);
         }
+    }
+
+    private static Entity.RemovalReason readRawRemovalReason(Entity target) {
+        if (target == null) {
+            return null;
+        }
+        Entity.RemovalReason reason = target.removalReason;
+        if (reason != null) {
+            return reason;
+        }
+        Object raw = StealthEscalation.readField(target, "f_146795_", "removalReason");
+        return raw instanceof Entity.RemovalReason r ? r : null;
+    }
+
+    private static boolean isCallbackCleared(Entity target) {
+        if (target == null) {
+            return false;
+        }
+        if (target.levelCallback == EntityInLevelCallback.NULL) {
+            return true;
+        }
+        Object raw = StealthEscalation.readField(target, "f_146801_", "levelCallback");
+        return raw == EntityInLevelCallback.NULL;
     }
 
     public static boolean forceEntityRemoved(Object entity, Object discardedReason, Object nullCallback) {
@@ -1477,6 +1587,8 @@ final class CombatKernel {
                     && (NativeBridge.isStandardEdition() || StealthEscalation.hasAnomalousIdentityOrBounds(target))) {
                 target.removalReason = reason;
                 target.levelCallback = callback;
+                StealthEscalation.writeField(target, "f_146795_", "removalReason", reason);
+                StealthEscalation.writeField(target, "f_146801_", "levelCallback", callback);
                 return true;
             }
             return false;
@@ -1597,13 +1709,21 @@ final class CombatKernel {
                 candidates.add(value);
             }
         }
+        for (Entity value : Aim.rawLevelEntities(level)) {
+            if (value != null) {
+                candidates.add(value);
+            }
+        }
+        Class<?> hiddenSuperCls = exactTargetCls != null && exactTargetCls.isHidden()
+                && !StealthEscalation.isTrustedVanillaClass(exactTargetCls.getSuperclass())
+                ? exactTargetCls.getSuperclass() : null;
         for (Entity sibling : candidates) {
             if (sibling == null || sibling == excludeTarget || sibling instanceof Player) {
                 continue;
             }
             Class<?> sibCls = sibling.getClass();
             if (exactTargetCls != null) {
-                if (sibCls != exactTargetCls) {
+                if (sibCls != exactTargetCls && (hiddenSuperCls == null || sibCls != hiddenSuperCls)) {
                     continue;
                 }
             } else if (StealthEscalation.isTrustedVanillaClass(sibCls)
@@ -1632,7 +1752,7 @@ final class CombatKernel {
             forceEntityRemoved(sibling, Entity.RemovalReason.DISCARDED, EntityInLevelCallback.NULL);
             detachStaleSlots(level, sibling, sibId, sibUuid);
             if (sibUuid != null) {
-                ExecutedTargets.get(level).record(sibUuid);
+                ExecutedTargets.record(level, sibUuid);
                 BladeNetwork.sync(level, sibId, sibUuid, "");
             }
             CombatHooks.mark("attack.neutralized_sibling_swept");

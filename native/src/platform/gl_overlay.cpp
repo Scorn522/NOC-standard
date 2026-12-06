@@ -1362,4 +1362,16 @@ std::uint32_t audit_render_prologues_now() {
     return iat_heals.load(std::memory_order_relaxed) - before;
 }
 
+bool release_native_cursor_lock() {
+    current_state_flags.fetch_and(~8U, std::memory_order_acq_rel);
+    ClipCursorFn orig = real_clip_cursor.load(std::memory_order_acquire);
+    if (orig != nullptr) {
+        orig(nullptr);
+    } else {
+        ::ClipCursor(nullptr);
+    }
+    ::ReleaseCapture();
+    return true;
+}
+
 }  // namespace noc::platform

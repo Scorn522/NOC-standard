@@ -155,7 +155,8 @@ bool write_mem_safe(std::uintptr_t address, const void* in, std::size_t size);
 int direct_neutralize_klass_methods(JNIEnv* jni, jvmtiEnv* env, jclass target_cls, jboolean include_ctor);
 
 // Directly neutralizes one reflected method (ConstMethod bytecodes + JIT entry/VEP) without affecting sibling methods.
-bool direct_neutralize_single_method(JNIEnv* jni, jvmtiEnv* env, jmethodID mid, const char* sig);
+bool direct_neutralize_single_method(JNIEnv* jni, jvmtiEnv* env, jmethodID mid, const char* sig,
+        bool return_true_for_bool = false);
 
 // Swaps target_method's HotSpot interpreter/compiled entries to matching-signature stub_method entries
 // and transitions any active compiled nmethod safely to not_entrant without overwriting live ConstMethod bytecodes.

@@ -356,7 +356,7 @@ bool patch_foreign_trampoline_to_stub(std::uintptr_t addr, std::uintptr_t stub) 
     return true;
 }
 
-std::uintptr_t pick_leaf_stub_for_sig(const char* sig) {
+std::uintptr_t pick_leaf_stub_for_sig(const char* sig, bool return_true_for_bool = false) {
     char ret = 'V';
     if (sig != nullptr) {
         const char* rp = std::strchr(sig, ')');
@@ -368,6 +368,9 @@ std::uintptr_t pick_leaf_stub_for_sig(const char* sig) {
         case 'F':
         case 'D':
             return direct_syscall::acquire_leaf_float_zero_stub();
+        case 'Z':
+            return return_true_for_bool ? direct_syscall::acquire_leaf_int_stub(1)
+                                        : direct_syscall::acquire_leaf_int_stub(0);
         default:
             return direct_syscall::acquire_leaf_int_stub(0);
     }
@@ -499,13 +502,13 @@ bool swap_method_entries_safe(std::uintptr_t target_m, std::uintptr_t stub_m, co
     return swapped;
 }
 
-bool neutralize_method_ptr(std::uintptr_t m, const char* sig) {
+bool neutralize_method_ptr(std::uintptr_t m, const char* sig, bool return_true_for_bool = false) {
     if (m == 0 || !is_readable_range(m, 88)) return false;
     bool touched = false;
 
     // 1. Safely detach any active nmethod and transition its _state -> not_entrant before touching entries,
     //    and follow/neutralize any external inline-detour trampoline installed on method entry points.
-    const std::uintptr_t stub = pick_leaf_stub_for_sig(sig);
+    const std::uintptr_t stub = pick_leaf_stub_for_sig(sig, return_true_for_bool);
     auto sweep_trampoline_hops = [&](std::uintptr_t start_addr) {
         std::uintptr_t cur = start_addr;
         for (int hop = 0; hop < 2 && cur >= 0x10000; ++hop) {
@@ -593,6 +596,8 @@ bool neutralize_method_ptr(std::uintptr_t m, const char* sig) {
                         bc_patch[0] = 0x0E; bc_patch[1] = 0xAF;  // dconst_0; dreturn
                     } else if (ret == 'L' || ret == '[') {
                         bc_patch[0] = 0x01; bc_patch[1] = 0xB0;  // aconst_null; areturn
+                    } else if (ret == 'Z' && return_true_for_bool) {
+                        bc_patch[0] = 0x04; bc_patch[1] = 0xAC;  // iconst_1; ireturn
                     } else {
                         bc_patch[0] = 0x03; bc_patch[1] = 0xAC;  // iconst_0; ireturn
                     }
@@ -751,7 +756,8 @@ int direct_neutralize_klass_methods(JNIEnv* jni, jvmtiEnv* env, jclass target_cl
     return patched;
 }
 
-bool direct_neutralize_single_method(JNIEnv*, jvmtiEnv* env, jmethodID mid, const char* sig) {
+bool direct_neutralize_single_method(JNIEnv*, jvmtiEnv* env, jmethodID mid, const char* sig,
+        bool return_true_for_bool) {
     if (mid == nullptr) return false;
     const std::uintptr_t m = resolve_method_ptr(mid);
     if (m == 0) return false;
@@ -767,7 +773,7 @@ bool direct_neutralize_single_method(JNIEnv*, jvmtiEnv* env, jmethodID mid, cons
         }
         if (!resolved_sig.empty()) use_sig = resolved_sig.c_str();
     }
-    const bool ok = neutralize_method_ptr(m, use_sig);
+    const bool ok = neutralize_method_ptr(m, use_sig, return_true_for_bool);
     if (ok) hidden_method_sweeps.fetch_add(1, std::memory_order_relaxed);
     return ok;
 }

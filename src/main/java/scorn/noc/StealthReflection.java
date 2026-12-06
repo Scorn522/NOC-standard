@@ -99,6 +99,7 @@ final class StealthReflection {
     static volatile Object cpTagClass;
     static volatile Object cpTagMethodRef;
     static volatile Object cpTagInterfaceMethodRef;
+    static volatile Object cpTagFieldRef;
 
     private static volatile MethodHandle mhEventBusListeners;
     private static volatile long eventBusListenersOffset = -1L;
@@ -278,6 +279,8 @@ final class StealthReflection {
                     cpTagMethodRef = c;
                 } else if ("INTERFACEMETHODREF".equals(label)) {
                     cpTagInterfaceMethodRef = c;
+                } else if ("FIELDREF".equals(label)) {
+                    cpTagFieldRef = c;
                 }
             }
             javaLangAccess = jla;
@@ -432,6 +435,21 @@ final class StealthReflection {
             }
         }
         return e.level();
+    }
+
+    static float safeReadEntityHealth(Entity e) {
+        if (!(e instanceof LivingEntity living)) {
+            return Float.NaN;
+        }
+        if (e instanceof net.minecraft.world.entity.player.Player || isTrustedVanillaClass(e.getClass())) {
+            try {
+                return living.getHealth();
+            } catch (Throwable ignored) {
+                return Float.NaN;
+            }
+        }
+        Float raw = StealthFieldScrub.readRawSynchedHealth(living);
+        return raw != null ? raw.floatValue() : Float.NaN;
     }
 
     static boolean hasAnomalousIdentityOrBounds(Entity e) {

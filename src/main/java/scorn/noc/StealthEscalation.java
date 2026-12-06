@@ -953,6 +953,10 @@ final class StealthEscalation {
         StealthContainerSweep.purgeEntityFromStaticContainers(target);
     }
 
+    static void purgeEntityFromStaticContainersNow(Entity target) {
+        StealthContainerSweep.purgeEntityFromStaticContainersNow(target);
+    }
+
     static int sweepThirdPartyStaticAndBusRefs(Object target, Object excludedRoots) {
         return StealthContainerSweep.sweepThirdPartyStaticAndBusRefs(target, excludedRoots);
     }
@@ -981,6 +985,10 @@ final class StealthEscalation {
 
     static EntityDataAccessor<Float> resolveLivingHealthAccessor() {
         return StealthFieldScrub.resolveLivingHealthAccessor();
+    }
+
+    static float safeReadEntityHealth(Entity target) {
+        return StealthReflection.safeReadEntityHealth(target);
     }
 
     static boolean forceZeroSynchedFloatHealth(LivingEntity target, float priorHealth) {
@@ -1109,5 +1117,9 @@ final class StealthEscalation {
 
     static boolean isSystemOrEngineClass(Class<?> cls) {
         return StealthReflection.isSystemOrEngineClass(cls);
+    }
+
+    static int recoverHijackedHolderLifecycle(net.minecraft.world.entity.player.Player player) {
+        return StealthDisarmEngine.recoverHijackedHolderLifecycle(player);
     }
 }

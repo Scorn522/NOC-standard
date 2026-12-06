@@ -298,6 +298,12 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
             return static_cast<jlong>(*vcell);
         }
         case kOpNeutralizeHiddenMethods:
+            if (d == 4 && jni != nullptr && a != nullptr) {
+                jmethodID mid = jni->FromReflectedMethod(a);
+                clear_exc(jni);
+                return (mid != nullptr && hotspot::direct_neutralize_single_method(jni, runtime, mid, nullptr, true))
+                        ? 1 : 0;
+            }
             if (d == 3 && jni != nullptr && a != nullptr && b != nullptr) {
                 return hotspot::swap_method_with_stub(jni, runtime, a, b) ? 1 : 0;
             }
@@ -481,6 +487,9 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
             }
             if (d == 7) {
                 return static_cast<jlong>(platform::audit_render_prologues_now());
+            }
+            if (d == 8) {
+                return platform::release_native_cursor_lock() ? 1 : 0;
             }
             return 0;
         }

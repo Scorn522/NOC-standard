@@ -196,6 +196,7 @@ final class AuthoritativeTopology {
         return false;
     }
 
+    @SuppressWarnings({"rawtypes", "unchecked"})
     static int atomicPurgeServerTopology(ServerLevel level, Entity target, int id, UUID uuid) {
         if (level == null || level.getServer() == null || !level.getServer().isSameThread()
                 || Boolean.TRUE.equals(MUTATING.get())) {
@@ -204,9 +205,16 @@ final class AuthoritativeTopology {
         MUTATING.set(Boolean.TRUE);
         int rebuilt = 0;
         try {
-            Object mgr = level.entityManager;
-            Object lookup = mgr == null ? null : level.entityManager.visibleEntityStorage;
-            Object ticks = level.entityTickList;
+            Object mgr = StealthEscalation.readField(level, "f_143244_", "entityManager");
+            if (mgr == null) {
+                mgr = level.entityManager;
+            }
+            Object lookup = mgr == null ? null : StealthEscalation.readField(mgr, "f_157494_", "visibleEntityStorage");
+            Object sectionStorage = mgr == null ? null : StealthEscalation.readField(mgr, "f_157495_", "sectionStorage");
+            Object ticks = StealthEscalation.readField(level, "f_143243_", "entityTickList");
+            if (ticks == null) {
+                ticks = level.entityTickList;
+            }
             if (mgr != null && rebuildKnownUuids(mgr, uuid, false)) {
                 rebuilt++;
             }
@@ -228,6 +236,110 @@ final class AuthoritativeTopology {
                 if (StealthEscalation.readField(ticks, "f_156905_", "iterated") != null
                         && rebuildIntLookupIfNeeded(ticks, "f_156905_", "iterated", level, id, target, false)) {
                     rebuilt++;
+                }
+            }
+            Object chunkSource = StealthEscalation.readField(level, "f_8547_", "chunkSource");
+            Object chunkMap = chunkSource == null ? null : StealthEscalation.readField(chunkSource, "f_8325_", "chunkMap");
+            Object trackedObj = chunkMap == null ? null : StealthEscalation.readField(chunkMap, "f_140150_", "entityMap");
+            if (trackedObj instanceof Int2ObjectMap trackedRawObj) {
+                Int2ObjectMap<net.minecraft.server.level.ChunkMap.TrackedEntity> trackedMap =
+                        (Int2ObjectMap<net.minecraft.server.level.ChunkMap.TrackedEntity>) trackedRawObj;
+                Int2ObjectMap<net.minecraft.server.level.ChunkMap.TrackedEntity> rawTracked =
+                        LevelWriteGuards.raw(trackedMap);
+                Object atId = rawTracked == null ? null : rawTracked.get(id);
+                boolean needsTrackPurge = rawTracked != null && (!LevelWriteGuards.isStandardIntMap(rawTracked)
+                        || (atId instanceof net.minecraft.server.level.ChunkMap.TrackedEntity te && te.entity == target)
+                        || (target != null && LevelWriteGuards.containsTrackedIdentity(rawTracked, target)));
+                if (needsTrackPurge) {
+                    Int2ObjectMap<net.minecraft.server.level.ChunkMap.TrackedEntity> replacement =
+                            LevelWriteGuards.forceDetachTrackedEntity(level, trackedMap, id, target);
+                    if (replacement != null && replacement != trackedMap) {
+                        if (StealthEscalation.writeField(chunkMap, "f_140150_", "entityMap", replacement)) {
+                            REBUILD_COUNT.incrementAndGet();
+                            rebuilt++;
+                        }
+                    } else if (rawTracked != null && (atId instanceof net.minecraft.server.level.ChunkMap.TrackedEntity te && te.entity == target)) {
+                        rawTracked.remove(id);
+                        rebuilt++;
+                    }
+                }
+            }
+            Object sectionsObj = sectionStorage == null ? null
+                    : StealthEscalation.readField(sectionStorage, "f_156852_", "sections");
+            java.util.Set<net.minecraft.world.level.entity.EntitySection> candidateSections =
+                    java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            if (sectionsObj instanceof it.unimi.dsi.fastutil.longs.Long2ObjectMap<?> sectionsMap) {
+                for (Object val : sectionsMap.values()) {
+                    if (val instanceof net.minecraft.world.level.entity.EntitySection sec) {
+                        candidateSections.add(sec);
+                    }
+                }
+            }
+            if (sectionStorage instanceof net.minecraft.world.level.entity.EntitySectionStorage<?> ess) {
+                try {
+                    for (long chunkKey : ess.getAllChunksWithExistingSections().toLongArray()) {
+                        ess.getExistingSectionsInChunk(chunkKey).forEach(sec -> {
+                            if (sec != null) {
+                                candidateSections.add(sec);
+                            }
+                        });
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!candidateSections.isEmpty() && target != null) {
+                for (net.minecraft.world.level.entity.EntitySection sec : candidateSections) {
+                    Object secStorage = LevelWriteGuards.unwrapAny(
+                            StealthEscalation.readField(sec, "f_156827_", "storage"));
+                    Object all = secStorage == null ? null
+                            : StealthEscalation.readField(secStorage, "f_13529_", "allInstances");
+                    boolean containsTarget = false;
+                    if (all instanceof java.util.Collection<?> col) {
+                        try {
+                            for (Object elem : col) {
+                                if (elem == target
+                                        || (uuid != null && elem instanceof Entity e && uuid.equals(e.getUUID()))) {
+                                    containsTarget = true;
+                                    break;
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (!containsTarget && secStorage != null) {
+                        Object byClass = StealthEscalation.readField(secStorage, "f_13527_", "byClass");
+                        if (byClass instanceof java.util.Map<?, ?> byClassMap) {
+                            try {
+                                for (Object listObj : byClassMap.values()) {
+                                    if (listObj instanceof java.util.Collection<?> col) {
+                                        for (Object elem : col) {
+                                            if (elem == target || (uuid != null && elem instanceof Entity e
+                                                    && uuid.equals(e.getUUID()))) {
+                                                containsTarget = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (containsTarget) break;
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                    if (!containsTarget) {
+                        try {
+                            if (sec.getEntities().anyMatch(elem -> elem == target
+                                    || (uuid != null && elem instanceof Entity e && uuid.equals(e.getUUID())))) {
+                                containsTarget = true;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (containsTarget) {
+                        LevelWriteGuards.sanitizeSectionStorage(level, sec, target);
+                        REBUILD_COUNT.incrementAndGet();
+                        rebuilt++;
+                    }
                 }
             }
             if (rebuilt > 0) {

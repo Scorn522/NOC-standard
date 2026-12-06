@@ -103,9 +103,17 @@ final class StealthContainerSweep {
     }
 
     static void purgeEntityFromStaticContainers(Entity target) {
+        purgeEntityFromStaticContainers(target, false);
+    }
+
+    static void purgeEntityFromStaticContainersNow(Entity target) {
+        purgeEntityFromStaticContainers(target, true);
+    }
+
+    private static void purgeEntityFromStaticContainers(Entity target, boolean bypassCooldown) {
         if (target == null || !StealthReflection.ensureUnsafe()) return;
         Class<?> cls = target.getClass();
-        if (!StealthDisarmEngine.tryAcquireSubSweepWindow(
+        if (!bypassCooldown && !StealthDisarmEngine.tryAcquireSubSweepWindow(
                 StealthDisarmEngine.LAST_STATIC_PURGE_NANOS, cls,
                 StealthDisarmEngine.PER_CLASS_SUB_SWEEP_COOLDOWN_NANOS)) {
             return;

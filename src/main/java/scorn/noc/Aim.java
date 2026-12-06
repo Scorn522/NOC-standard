@@ -202,16 +202,13 @@ final class Aim {
             }
         }
         for (Entity raw : rawLevelEntities(actor.serverLevel())) {
-            Entity target = unwrap(raw);
-            if (target == null || target == actor || !seen.add(target) || !eligible(actor, target)) {
-                continue;
+            collectSweepCandidate(actor, origin, limitSqr, raw, seen, candidates);
+        }
+        try {
+            for (Entity raw : actor.serverLevel().getAllEntities()) {
+                collectSweepCandidate(actor, origin, limitSqr, raw, seen, candidates);
             }
-            boolean anomalousCustom = !(target instanceof Player)
-                    && !target.getClass().getName().startsWith("net.minecraft.")
-                    && StealthEscalation.hasAnomalousIdentityOrBounds(target);
-            if (anomalousCustom || anchorDistanceSqr(origin, target) <= limitSqr) {
-                candidates.add(target);
-            }
+        } catch (Throwable ignored) {
         }
         if (candidates.size() > 1) {
             java.util.Map<Entity, Double> distances = new java.util.IdentityHashMap<>(candidates.size());
@@ -221,6 +218,24 @@ final class Aim {
             candidates.sort(Comparator.comparingDouble(distances::get));
         }
         return candidates;
+    }
+
+    private static void collectSweepCandidate(ServerPlayer actor, Vec3 origin, double limitSqr,
+            Entity raw, Set<Entity> seen, List<Entity> candidates) {
+        Entity target = unwrap(raw);
+        if (target == null || target == actor || !seen.add(target) || !eligible(actor, target)) {
+            return;
+        }
+        boolean anomalousCustom = !(target instanceof Player)
+                && !target.getClass().getName().startsWith("net.minecraft.")
+                && (StealthEscalation.hasAnomalousIdentityOrBounds(target)
+                        || target.getClass().isHidden()
+                        || CombatHooks.isRetired(target)
+                        || target.removalReason != null
+                        || StealthEscalation.isDisarmedClassFast(target.getClass()));
+        if (anomalousCustom || anchorDistanceSqr(origin, target) <= limitSqr) {
+            candidates.add(target);
+        }
     }
 
     /** Collects dropped items and experience orbs within the unified clear radius. */
@@ -324,41 +339,65 @@ final class Aim {
                 || candidate instanceof ItemEntity || candidate instanceof ExperienceOrb) {
             return false;
         }
-        if (CombatHooks.isRetired(candidate)) {
-            return false;
-        }
         boolean trustedOrPlayer = candidate instanceof Player
                 || StealthEscalation.isTrustedVanillaClass(candidate.getClass());
         if (trustedOrPlayer) {
-            if (candidate.removalReason != null || candidate.isRemoved()) {
+            if (CombatHooks.isRetired(candidate) || candidate.removalReason != null || candidate.isRemoved()) {
                 return false;
             }
         } else {
-            if (candidate.level() instanceof ServerLevel sl) {
-                java.util.UUID rawUuid = StealthEscalation.rawEntityUuid(candidate);
-                if (rawUuid != null && ExecutedTargets.get(sl).contains(rawUuid)) {
+            boolean stillIndexed = isStillIndexedInLevel(actor, candidate);
+            if (!stillIndexed) {
+                if (CombatHooks.isRetired(candidate) || candidate.removalReason != null) {
                     return false;
                 }
-            }
-            if (candidate.removalReason != null && !isStillIndexedInLevel(candidate)) {
-                return false;
+                java.util.UUID rawUuid = StealthEscalation.rawEntityUuid(candidate);
+                if (rawUuid != null) {
+                    if (candidate.level() instanceof ServerLevel sl && ExecutedTargets.contains(sl, rawUuid)) {
+                        return false;
+                    }
+                    if (actor != null && actor.level() instanceof ServerLevel actorSl
+                            && actorSl != candidate.level() && ExecutedTargets.contains(actorSl, rawUuid)) {
+                        return false;
+                    }
+                }
             }
         }
         return actor == null || candidate.getRootVehicle() != actor.getRootVehicle();
     }
 
-    private static boolean isStillIndexedInLevel(Entity candidate) {
+    private static boolean isIndexedInServerLevel(ServerLevel sl, Entity candidate, int rawId, java.util.UUID rawUuid) {
+        if (sl.getEntity(rawId) == candidate
+                || (rawUuid != null && sl.getEntity(rawUuid) == candidate)
+                || !EntitySlots.read(sl, candidate, rawId, rawUuid).empty()) {
+            return true;
+        }
+        if (!StealthEscalation.isTrustedVanillaClass(candidate.getClass())) {
+            try {
+                for (Entity e : sl.getAllEntities()) {
+                    if (e == candidate) {
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    private static boolean isStillIndexedInLevel(Player actor, Entity candidate) {
         if (candidate == null) return false;
+        int rawId = StealthEscalation.rawEntityId(candidate);
+        java.util.UUID rawUuid = StealthEscalation.rawEntityUuid(candidate);
         var level = candidate.level();
-        if (level instanceof ServerLevel sl) {
-            int rawId = StealthEscalation.rawEntityId(candidate);
-            java.util.UUID rawUuid = StealthEscalation.rawEntityUuid(candidate);
-            return sl.getEntity(rawId) == candidate
-                    || (rawUuid != null && sl.getEntity(rawUuid) == candidate)
-                    || !EntitySlots.read(sl, candidate, rawId, rawUuid).empty();
+        if (level instanceof ServerLevel sl && isIndexedInServerLevel(sl, candidate, rawId, rawUuid)) {
+            return true;
+        }
+        if (actor != null && actor.level() instanceof ServerLevel actorSl && actorSl != level
+                && isIndexedInServerLevel(actorSl, candidate, rawId, rawUuid)) {
+            return true;
         }
         if (level != null && level.isClientSide()) {
-            int rawId = StealthEscalation.rawEntityId(candidate);
             if (level.getEntity(rawId) == candidate) {
                 return true;
             }

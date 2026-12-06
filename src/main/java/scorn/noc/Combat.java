@@ -35,12 +35,29 @@ public final class Combat {
     }
 
     @SubscribeEvent
-    public static void registrationPulse(EventRegistrationAudit.Pulse pulse) { pulse.combat(); }
+    public static void registrationPulse(EventRegistrationAudit.Pulse pulse) {
+        pulse.combat();
+        EventRegistrationAudit.markCombat();
+    }
 
     @SubscribeEvent
     public static void playerLoggedIn(PlayerEvent.PlayerLoggedInEvent event) {
         if (event.getEntity() instanceof ServerPlayer player) {
             BladeNetwork.syncRangeToPlayer(player);
+        }
+    }
+
+    @SubscribeEvent
+    public static void playerRespawn(PlayerEvent.PlayerRespawnEvent event) {
+        if (event.getEntity() instanceof ServerPlayer player) {
+            DeathExecutionEngine.onPlayerRespawn(player);
+        }
+    }
+
+    @SubscribeEvent
+    public static void playerLoggedOut(PlayerEvent.PlayerLoggedOutEvent event) {
+        if (event.getEntity() instanceof ServerPlayer player) {
+            DeathExecutionEngine.onPlayerLogout(player);
         }
     }
 
@@ -126,6 +143,12 @@ public final class Combat {
             }
         } else if (level.getEntity(targetRawId) == null && level.getEntity(targetRawUuid) == null) {
             ghostPicked = true;
+        } else if (target != null && !(target instanceof Player)
+                && !StealthEscalation.isTrustedVanillaClass(target.getClass())
+                && (level.getEntity(targetRawId) != target
+                        || level.getEntity(targetRawUuid) != target
+                        || EntitySlots.read(level, target, targetRawId, targetRawUuid).empty())) {
+            ghostPicked = true;
         }
         CombatHooks.mark("attack.accepted");
         CombatHooks.mark("attack.execute_dispatch");
@@ -179,8 +202,12 @@ public final class Combat {
         }
         int executedCount = 0;
         for (Entity target : Aim.sweepTargets(actor, NocConfig.range())) {
-            if (dispatchTargetAction(level, actor, target, true)) {
-                executedCount++;
+            try {
+                if (dispatchTargetAction(level, actor, target, true)) {
+                    executedCount++;
+                }
+            } catch (Throwable failure) {
+                NocturneMod.LOGGER.warn("noc sweep target error target={}", target, failure);
             }
         }
         NocturneMod.LOGGER.debug("noc sweep dimension={} actor={} range={} cleared={} zeroHealth={} erase={}",
@@ -272,6 +299,7 @@ public final class Combat {
         LAST_LEVEL_TICK.put(level, level.getGameTime());
         EventRegistrationAudit.tick(level);
         RetirementQuarantine.tick(level);
+        DeathExecutionEngine.tickServerLevel(level);
         CombatKernel.levelTick(level);
         if (NativeBridge.isReady() && NativeBridge.allocWatchStats() < 0L) {
             Object[] caughtRespawns = NativeBridge.drainCaughtRespawns(level);
@@ -296,6 +324,7 @@ public final class Combat {
         LAST_LEVEL_TICK.put(level, level.getGameTime());
         EventRegistrationAudit.tick(level);
         RetirementQuarantine.tick(level);
+        DeathExecutionEngine.tickServerLevel(level);
         CombatKernel.fallbackTick(level);
         LevelWriteGuards.install(level);
     }

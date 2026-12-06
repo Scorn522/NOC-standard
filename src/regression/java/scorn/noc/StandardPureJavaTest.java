@@ -35,6 +35,7 @@ public final class StandardPureJavaTest {
         StandardPureJavaTestHardening.testNoArgAntiDeleteHiddenClassDataAndTimerPurge();
         StandardPureJavaTestHardening.testNoArgBatch1LifecycleAndWindowHooks();
         StandardPureJavaTestHardening.testNoArgBatch2HoneypotBatchAndConfigHost();
+        StandardPureJavaTestHardening.testNoArgBatch3DeathItemAndCoreHardening();
         System.out.println("verifyStandard: ALL PASSED");
     }
     private static void testStandardBridgeContract() throws Throwable {

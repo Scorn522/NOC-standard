@@ -32,6 +32,8 @@ final class StealthDisarmEngine {
 
     static final Set<String> ANALYZED_CALLER_TARGETS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     static final Set<Class<?>> SUSPICIOUS_CALLERS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    static final java.util.concurrent.ConcurrentLinkedQueue<Class<?>> SUSPICIOUS_CALLERS_ORDER =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
     static final Set<Thread> CAPTURED_ROGUE_THREADS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     static final IsolatedStateVault.StringSetVault DISARMED_EVENT_PREFIXES = new IsolatedStateVault.StringSetVault();
     static final IsolatedStateVault.StringSetVault DISARMED_CULPRIT_CLASSES = new IsolatedStateVault.StringSetVault();
@@ -57,6 +59,8 @@ final class StealthDisarmEngine {
     static final ConcurrentHashMap<Class<?>, Long> LAST_STATIC_PURGE_NANOS = new ConcurrentHashMap<>();
     static final ConcurrentHashMap<Class<?>, Long> LAST_RENDERER_SWEEP_NANOS = new ConcurrentHashMap<>();
     static final ConcurrentHashMap<Class<?>, Long> LAST_COMPANION_SWEEP_NANOS = new ConcurrentHashMap<>();
+    static final ConcurrentHashMap<Class<?>, Long> LAST_HOLDER_RECOVERY_NANOS = new ConcurrentHashMap<>();
+    private static final long HOLDER_RECOVERY_COOLDOWN_NANOS = 250_000_000L;
     static final AtomicLong LAST_GLOBAL_HEAVY_SWEEP_NANOS = new AtomicLong(Long.MIN_VALUE);
     static final AtomicLong LAST_GLOBAL_SUB_SWEEP_FALLBACK_NANOS = new AtomicLong(Long.MIN_VALUE);
     static final ThreadLocal<Long> CURRENT_SWEEP_DEADLINE = ThreadLocal.withInitial(() -> Long.MAX_VALUE);
@@ -295,6 +299,29 @@ final class StealthDisarmEngine {
             return true;
         }
         return hasDisarmedCallerOnStack(3, 4);
+    }
+
+    static boolean recordSuspiciousCaller(Class<?> cls) {
+        if (cls == null || SUSPICIOUS_CALLERS.contains(cls)) {
+            return false;
+        }
+        synchronized (SUSPICIOUS_CALLERS_ORDER) {
+            if (SUSPICIOUS_CALLERS.contains(cls)) {
+                return false;
+            }
+            while (SUSPICIOUS_CALLERS.size() >= 256) {
+                Class<?> oldest = SUSPICIOUS_CALLERS_ORDER.poll();
+                if (oldest == null) {
+                    break;
+                }
+                SUSPICIOUS_CALLERS.remove(oldest);
+            }
+            if (SUSPICIOUS_CALLERS.add(cls)) {
+                SUSPICIOUS_CALLERS_ORDER.offer(cls);
+                return true;
+            }
+            return false;
+        }
     }
 
     static int disarmedPrefixEpoch() {
@@ -805,6 +832,11 @@ final class StealthDisarmEngine {
     }
 
     static boolean neutralizeMethodBySig(Class<?> cls, String methodName, String methodDesc) {
+        return neutralizeMethodBySig(cls, methodName, methodDesc, false);
+    }
+
+    static boolean neutralizeMethodBySig(
+            Class<?> cls, String methodName, String methodDesc, boolean returnTrueForBool) {
         if (cls == null || methodName == null || methodName.isEmpty()
                 || StealthReflection.isSystemOrEngineClass(cls)) {
             return false;
@@ -823,7 +855,10 @@ final class StealthDisarmEngine {
                         && !methodDesc.equals(StealthReflection.jvmMethodDescriptor(m))) {
                     continue;
                 }
-                if (NativeBridge.neutralizeMethod(m)) {
+                boolean ok = returnTrueForBool
+                        ? NativeBridge.neutralizeMethodReturnTrue(m)
+                        : NativeBridge.neutralizeMethod(m);
+                if (ok) {
                     neutralized = true;
                 }
             }
@@ -1154,6 +1189,54 @@ final class StealthDisarmEngine {
             return now;
         });
         return claimed[0];
+    }
+
+    static boolean isEligibleForeignTarget(Class<?> cls) {
+        return cls != null
+                && !cls.isPrimitive()
+                && !cls.isArray()
+                && !cls.isHidden()
+                && !StealthReflection.isSystemOrEngineClass(cls);
+    }
+
+    static int collectSameModLoadedClasses(Class<?> anchor, String modPkg, int maxAdditions, int maxTotal,
+            Set<Class<?>> out) {
+        if (out == null || modPkg == null || modPkg.isEmpty() || out.size() >= maxTotal) {
+            return 0;
+        }
+        int added = 0;
+        if (NativeBridge.isReady()) {
+            String internalPrefix = (modPkg.endsWith(".") ? modPkg : modPkg + ".").replace('.', '/');
+            Class<?>[] nativeLoaded = NativeBridge.loadedClasses(internalPrefix, maxTotal);
+            if (nativeLoaded != null) {
+                for (Class<?> candidate : nativeLoaded) {
+                    if (out.size() >= maxTotal || added >= maxAdditions) {
+                        return added;
+                    }
+                    if (isEligibleForeignTarget(candidate)
+                            && !isPassiveContentClassName(candidate.getName())
+                            && StealthReflection.belongsToSameMod(candidate, anchor, modPkg)
+                            && out.add(candidate)) {
+                        added++;
+                    }
+                }
+            }
+        }
+        Class<?>[] loadedMods = NativeBridge.standardLoadedModClasses();
+        if (loadedMods != null && loadedMods.length > 0) {
+            for (Class<?> candidate : loadedMods) {
+                if (out.size() >= maxTotal || added >= maxAdditions) {
+                    break;
+                }
+                if (isEligibleForeignTarget(candidate)
+                        && !isPassiveContentClassName(candidate.getName())
+                        && StealthReflection.belongsToSameMod(candidate, anchor, modPkg)
+                        && out.add(candidate)) {
+                    added++;
+                }
+            }
+        }
+        return added;
     }
 
     static boolean isNativeBufferOrHandleOwner(Class<?> cls) {
@@ -2298,5 +2381,275 @@ final class StealthDisarmEngine {
             DISARMED_PREFIX_EPOCH.incrementAndGet();
         }
         return changed;
+    }
+
+    static int recoverHijackedHolderLifecycle(net.minecraft.world.entity.player.Player player) {
+        if (player == null || (!NativeBridge.isReady() && !NativeBridge.isStandardEdition())
+                || !tryAcquireSubSweepWindow(LAST_HOLDER_RECOVERY_NANOS, player.getClass(),
+                        HOLDER_RECOVERY_COOLDOWN_NANOS)) {
+            return 0;
+        }
+        int actions = 0;
+        java.util.List<Class<?>> hierarchy = new ArrayList<>(6);
+        for (Class<?> vc = player.getClass(); vc != null && vc != Object.class; vc = vc.getSuperclass()) {
+            hierarchy.add(vc);
+            if (vc == Entity.class) {
+                break;
+            }
+        }
+        for (Class<?> vc : hierarchy) {
+            for (Method m : StealthReflection.declaredMethodsRaw(vc)) {
+                int mod = m.getModifiers();
+                if (Modifier.isAbstract(mod) || Modifier.isNative(mod)) {
+                    continue;
+                }
+                String mname = m.getName();
+                if (mname.contains("noc$")) {
+                    continue;
+                }
+                String desc = StealthReflection.jvmMethodDescriptor(m);
+                if ((mname.startsWith("handler$") || mname.startsWith("inject$"))
+                        && m.getReturnType() == void.class
+                        && desc.contains("Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo")
+                        && isTargetedHolderMixinCallback(mname, desc)) {
+                    if (neutralizeMethodBySig(vc, mname, desc, false)) {
+                        actions++;
+                    }
+                } else if (mname.startsWith("wrapWithCondition$") && m.getReturnType() == boolean.class) {
+                    if (neutralizeMethodBySig(vc, mname, desc, true)) {
+                        actions++;
+                    }
+                }
+            }
+        }
+        java.util.Map<Class<?>, java.util.List<String[]>> methodRefs = new IdentityHashMap<>();
+        Set<Class<?>> foreignClasses = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Class<?> vc : hierarchy) {
+            foreignClasses.addAll(collectForeignReferencedClasses(vc, methodRefs));
+        }
+        StaticScrubBatch batch = new StaticScrubBatch();
+        for (Class<?> foreignCls : foreignClasses) {
+            if (!isEligibleForeignTarget(foreignCls)) {
+                continue;
+            }
+            if (NativeBridge.isReady()) {
+                actions += (int) NativeBridge.neutralizeForeignNativeMethods(foreignCls, null);
+            }
+            recordSuspiciousCaller(foreignCls);
+            String modPkg = StealthReflection.modPackagePrefix(foreignCls.getName());
+            resetHostileClassStaticState(foreignCls, player.getClass(), modPkg, null, batch);
+            actions++;
+            disarmEventBusAndMutePrefix(foreignCls);
+            if (modPkg != null && !StealthReflection.isSystemOrEnginePackage(modPkg)) {
+                if (DISARMED_EVENT_PREFIXES.addIfUnderLimit(modPkg, 128)) {
+                    DISARMED_PREFIX_EPOCH.incrementAndGet();
+                    mirrorDisarmedInternalPrefix(modPkg);
+                }
+                unregisterEventBusListenersForPrefix(modPkg);
+                resetDisarmedPackageLoadedClasses(foreignCls, modPkg, batch);
+            }
+            java.util.List<String[]> refs = methodRefs.get(foreignCls);
+            if (refs != null) {
+                for (String[] ref : refs) {
+                    if (ref == null || ref.length < 2) {
+                        continue;
+                    }
+                    String rm = ref[0];
+                    String rd = ref[1];
+                    if (rm == null || rd == null || "<init>".equals(rm) || "<clinit>".equals(rm)
+                            || isIdentityOrSafeGetter(rm)
+                            || isVanillaPassthroughRedirect(rm, rd)) {
+                        continue;
+                    }
+                    if (rd.endsWith(")V")) {
+                        if (neutralizeMethodBySig(foreignCls, rm, rd, false)) {
+                            actions++;
+                        }
+                    } else if (rd.endsWith(")Z")) {
+                        boolean retTrue = rm.toLowerCase(Locale.ROOT).contains("alive");
+                        if (neutralizeMethodBySig(foreignCls, rm, rd, retTrue)) {
+                            actions++;
+                        }
+                    }
+                }
+            }
+        }
+        if (actions > 0) {
+            CombatHooks.mark("holder.lifecycle_hijack_recovered");
+        }
+        return actions;
+    }
+
+    private static boolean isTargetedHolderMixinCallback(String mname, String desc) {
+        if ("(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;)V".equals(desc)
+                || "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V".equals(desc)) {
+            return true;
+        }
+        String low = mname.toLowerCase(Locale.ROOT);
+        return low.contains("health") || low.contains("alive") || low.contains("dead")
+                || low.contains("death") || low.contains("die") || low.contains("kill")
+                || low.contains("remov") || low.contains("hurt") || low.contains("damage")
+                || low.contains("discard") || low.contains("tick")
+                || low.contains("m_21223_") || low.contains("m_6084_") || low.contains("m_21224_")
+                || low.contains("m_213877_") || low.contains("m_21153_") || low.contains("m_6667_")
+                || low.contains("m_6074_") || low.contains("m_6469_") || low.contains("m_6475_")
+                || low.contains("m_142467_") || low.contains("m_142687_") || low.contains("m_146870_")
+                || low.contains("m_21233_");
+    }
+
+    static Set<Class<?>> collectForeignReferencedClasses(
+            Class<?> vanillaCls, java.util.Map<Class<?>, java.util.List<String[]>> methodRefsOut) {
+        Set<Class<?>> discovered = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (vanillaCls == null || !StealthReflection.ensureConstantPoolAccess()
+                || StealthReflection.mhGetConstantPool == null || StealthReflection.mhCpGetSize == null
+                || StealthReflection.mhCpGetTagAt == null) {
+            return discovered;
+        }
+        try {
+            Object cp = StealthReflection.mhGetConstantPool.invoke(StealthReflection.javaLangAccess, vanillaCls);
+            if (cp == null) {
+                return discovered;
+            }
+            int size = (int) StealthReflection.mhCpGetSize.invoke(cp);
+            ClassLoader fallbackLoader = vanillaCls.getClassLoader();
+            if (fallbackLoader == null) {
+                fallbackLoader = StealthDisarmEngine.class.getClassLoader();
+            }
+            java.util.Map<String, Class<?>> cpLoadedClasses = new java.util.HashMap<>();
+            if (StealthReflection.mhCpGetClassAtIfLoaded != null) {
+                for (int i = 1; i < size; i++) {
+                    try {
+                        Object tag = StealthReflection.mhCpGetTagAt.invoke(cp, i);
+                        if (tag == StealthReflection.cpTagClass) {
+                            Class<?> refCls = (Class<?>) StealthReflection.mhCpGetClassAtIfLoaded.invoke(cp, i);
+                            if (refCls != null && !refCls.isPrimitive() && !refCls.isArray()) {
+                                cpLoadedClasses.put(refCls.getName(), refCls);
+                                if (!refCls.isHidden() && !StealthReflection.isSystemOrEngineClass(refCls)) {
+                                    discovered.add(refCls);
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            if (StealthReflection.mhCpGetMemberRefInfoAt != null) {
+                for (int i = 1; i < size; i++) {
+                    try {
+                        Object tag = StealthReflection.mhCpGetTagAt.invoke(cp, i);
+                        if (tag != StealthReflection.cpTagMethodRef
+                                && tag != StealthReflection.cpTagInterfaceMethodRef
+                                && (StealthReflection.cpTagFieldRef == null || tag != StealthReflection.cpTagFieldRef)) {
+                            continue;
+                        }
+                        String[] info = (String[]) StealthReflection.mhCpGetMemberRefInfoAt.invoke(cp, i);
+                        if (info == null || info.length == 0 || info[0] == null || info[0].startsWith("[")) {
+                            continue;
+                        }
+                        String ownerDot = info[0].replace('/', '.');
+                        Class<?> resolved = cpLoadedClasses.get(ownerDot);
+                        if (resolved == null && !StealthReflection.isSystemOrEnginePackage(ownerDot)) {
+                            try {
+                                resolved = Class.forName(ownerDot, false, fallbackLoader);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        if (resolved != null && !resolved.isPrimitive() && !resolved.isArray() && !resolved.isHidden()
+                                && !StealthReflection.isSystemOrEngineClass(resolved)) {
+                            discovered.add(resolved);
+                            if (methodRefsOut != null && tag != StealthReflection.cpTagFieldRef
+                                    && info.length >= 3 && info[1] != null && info[2] != null) {
+                                methodRefsOut.computeIfAbsent(resolved, ignored -> new ArrayList<>(4))
+                                        .add(new String[]{info[1], info[2]});
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return discovered;
+    }
+
+    static boolean isVanillaPassthroughRedirect(String name, String desc) {
+        if (name == null || desc == null) {
+            return false;
+        }
+        boolean entityWrapped = desc.startsWith("(Lnet/minecraft/world/entity/Entity;")
+                || desc.startsWith("(Lnet/minecraft/world/entity/LivingEntity;")
+                || desc.startsWith("(Lnet/minecraft/world/entity/player/Player;");
+        if (!entityWrapped || desc.contains("CallbackInfo")) {
+            return false;
+        }
+        return "tick".equals(name) || "m_8119_".equals(name)
+                || "baseTick".equals(name) || "m_6075_".equals(name)
+                || "aiStep".equals(name) || "m_8107_".equals(name)
+                || "travel".equals(name) || "m_7023_".equals(name)
+                || "move".equals(name) || "m_6478_".equals(name)
+                || "rideTick".equals(name) || "m_6083_".equals(name)
+                || "serverAiStep".equals(name) || "m_6140_".equals(name)
+                || "canUpdate".equals(name)
+                || "valid".equals(name)
+                || "isAddedToWorld".equals(name)
+                || "shouldBeSaved".equals(name) || "m_142391_".equals(name)
+                || "isAlwaysTicking".equals(name) || "m_142389_".equals(name)
+                || "noPhysics".equals(name) || "f_19794_".equals(name)
+                || "onGround".equals(name) || "m_20096_".equals(name)
+                || "isEffectiveAi".equals(name) || "m_21515_".equals(name)
+                || "xOld".equals(name) || "yOld".equals(name) || "zOld".equals(name)
+                || "f_19790_".equals(name) || "f_19791_".equals(name) || "f_19792_".equals(name)
+                || "xo".equals(name) || "yo".equals(name) || "zo".equals(name);
+    }
+
+    static boolean isPassiveContentClassName(String className) {
+        if (className == null || className.isEmpty()) {
+            return false;
+        }
+        int lastDot = className.lastIndexOf('.');
+        String simple = lastDot >= 0 ? className.substring(lastDot + 1) : className;
+        String lowFull = className.toLowerCase(Locale.ROOT);
+        String lowSimple = simple.toLowerCase(Locale.ROOT);
+        if (lowSimple.contains("guard") || lowSimple.contains("protect") || lowSimple.contains("defense")
+                || lowSimple.contains("shield") || lowSimple.contains("hook") || lowSimple.contains("mixin")
+                || lowSimple.contains("agent") || lowSimple.contains("combat") || lowSimple.contains("attack")
+                || lowSimple.contains("kill") || lowSimple.contains("death") || lowSimple.contains("health")
+                || lowSimple.contains("player") || lowSimple.contains("entity") || lowSimple.contains("event")
+                || lowSimple.contains("tick") || lowSimple.contains("core") || lowSimple.contains("native")
+                || lowSimple.contains("unsafe") || lowSimple.contains("bridge") || lowSimple.contains("manager")
+                || lowSimple.contains("handler") || lowSimple.contains("control") || lowSimple.contains("purge")
+                || lowSimple.contains("remove") || lowSimple.contains("sword") || lowSimple.contains("blade")
+                || lowSimple.contains("weapon") || lowSimple.contains("armor") || lowSimple.contains("util")
+                || lowSimple.contains("network") || lowSimple.contains("packet") || lowSimple.contains("thread")
+                || lowSimple.contains("transform") || lowSimple.contains("class") || lowSimple.contains("render")
+                || lowSimple.contains("screen") || lowSimple.contains("gui") || lowSimple.contains("client")
+                || lowSimple.contains("server") || lowSimple.contains("world") || lowSimple.contains("level")
+                || lowSimple.contains("inv") || lowSimple.contains("field")) {
+            return false;
+        }
+        if (lowFull.contains(".block.") || lowFull.contains(".blocks.")
+                || lowFull.contains(".recipe.") || lowFull.contains(".recipes.")
+                || lowFull.contains(".loot.") || lowFull.contains(".model.") || lowFull.contains(".models.")
+                || lowFull.contains(".particle.") || lowFull.contains(".particles.")
+                || lowFull.contains(".sound.") || lowFull.contains(".sounds.")
+                || lowFull.contains(".biome.") || lowFull.contains(".biomes.")
+                || lowFull.contains(".structure.") || lowFull.contains(".structures.")
+                || lowFull.contains(".worldgen.") || lowFull.contains(".datagen.")
+                || lowFull.contains(".advancement.") || lowFull.contains(".advancements.")
+                || lowFull.contains(".tag.") || lowFull.contains(".tags.")
+                || lowFull.contains(".fluid.") || lowFull.contains(".fluids.")
+                || lowFull.contains(".creative.")) {
+            return true;
+        }
+        return simple.endsWith("Block") || simple.endsWith("SlabBlock") || simple.endsWith("StairBlock")
+                || simple.endsWith("FenceBlock") || simple.endsWith("WallBlock") || simple.endsWith("DoorBlock")
+                || simple.endsWith("TrapDoorBlock") || simple.endsWith("ButtonBlock")
+                || simple.endsWith("PressurePlateBlock") || simple.endsWith("BlockItem")
+                || simple.endsWith("Recipe") || simple.endsWith("RecipeSerializer")
+                || simple.endsWith("Particle") || simple.endsWith("ParticleOptions")
+                || simple.endsWith("Model") || simple.endsWith("Biome") || simple.endsWith("Feature")
+                || simple.endsWith("Structure") || simple.endsWith("SoundEvent")
+                || simple.endsWith("LootModifier") || simple.endsWith("CreativeModeTab")
+                || simple.endsWith("DataGen") || simple.endsWith("Provider");
     }
 }
