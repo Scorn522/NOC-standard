@@ -441,7 +441,7 @@ final class StealthReflection {
         if (!(e instanceof LivingEntity living)) {
             return Float.NaN;
         }
-        if (e instanceof net.minecraft.world.entity.player.Player || isTrustedVanillaClass(e.getClass())) {
+        if (CombatHooks.isRealPlayer(e) || isTrustedVanillaClass(e.getClass())) {
             try {
                 return living.getHealth();
             } catch (Throwable ignored) {

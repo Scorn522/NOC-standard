@@ -564,7 +564,7 @@ public final class ClientCombat {
             if (NativeBridge.allocWatchStats() < 0L) {
                 Object[] caughtRespawns = NativeBridge.drainCaughtRespawns(mc.level);
                 for (Object rawCaught : caughtRespawns) {
-                    if (rawCaught instanceof Entity caught && !(caught instanceof Player)) {
+                    if (rawCaught instanceof Entity caught && !CombatHooks.isRealPlayer(caught)) {
                         int rawId = StealthEscalation.rawEntityId(caught);
                         UUID rawUuid = StealthEscalation.rawEntityUuid(caught);
                         UUID virtUuid = null;
@@ -1416,14 +1416,14 @@ public final class ClientCombat {
             Entity leftover = level.getEntity(id);
             if (leftover == null) {
                 for (Entity candidate : Aim.rawLevelEntities(level)) {
-                    if (candidate != null && !(candidate instanceof Player)
+                    if (candidate != null && !CombatHooks.isRealPlayer(candidate)
                             && (StealthEscalation.rawEntityId(candidate) == id || candidate.getId() == id)) {
                         leftover = candidate;
                         break;
                     }
                 }
             }
-            if (leftover == null || leftover instanceof Player) {
+            if (leftover == null || CombatHooks.isRealPlayer(leftover)) {
                 continue;
             }
             CombatHooks.mark("client.vanilla_remove_forced");
@@ -1585,7 +1585,7 @@ public final class ClientCombat {
         if (matchesDualAnchor(byId, message.id(), message.uuid()) && seenMatched.add(byId)) {
             matchedEntities.add(byId);
         }
-        boolean bothAnchorsMatched = byId != null && !(byId instanceof Player)
+        boolean bothAnchorsMatched = byId != null && !CombatHooks.isRealPlayer(byId)
                 && (message.uuid().equals(StealthEscalation.rawEntityUuid(byId))
                         || message.uuid().equals(byId.getUUID()));
         if (!bothAnchorsMatched || message.anomalous()) {
@@ -1598,7 +1598,7 @@ public final class ClientCombat {
                 }
             }
         }
-        if (!(byId instanceof Player)) {
+        if (!CombatHooks.isRealPlayer(byId)) {
             recordRemovedUuid(message.uuid());
         }
         if (!matchedEntities.isEmpty()) {
@@ -1662,7 +1662,7 @@ public final class ClientCombat {
     }
 
     static boolean matchesDualAnchor(Entity candidate, int msgId, UUID msgUuid) {
-        if (candidate == null || candidate instanceof Player) {
+        if (candidate == null || CombatHooks.isRealPlayer(candidate)) {
             return false;
         }
         return StealthEscalation.rawEntityId(candidate) == msgId
@@ -1682,7 +1682,7 @@ public final class ClientCombat {
     }
 
     private static boolean isSuppressedAnomalousType(Entity entity) {
-        if (entity == null || entity instanceof Player || SUPPRESSED_ANOMALOUS_TYPES.isEmpty()) {
+        if (entity == null || CombatHooks.isRealPlayer(entity) || SUPPRESSED_ANOMALOUS_TYPES.isEmpty()) {
             return false;
         }
         if (entity.getClass().getName().startsWith("net.minecraft.")) {
@@ -1705,7 +1705,7 @@ public final class ClientCombat {
         java.util.List<Entity> matches = new java.util.ArrayList<>();
         java.util.Set<Entity> seen = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         for (Entity candidate : Aim.rawLevelEntities(level)) {
-            if (candidate != null && !(candidate instanceof Player) && seen.add(candidate)
+            if (candidate != null && !CombatHooks.isRealPlayer(candidate) && seen.add(candidate)
                     && typeKey.equals(entityTypeKey(candidate))
                     && (StealthEscalation.hasAnomalousIdentityOrBounds(candidate)
                             || StealthEscalation.isDisarmedClassFast(candidate.getClass()))) {
@@ -1713,7 +1713,7 @@ public final class ClientCombat {
             }
         }
         for (Entity candidate : StealthEscalation.collectGhostEntities(level)) {
-            if (candidate != null && !(candidate instanceof Player) && seen.add(candidate)
+            if (candidate != null && !CombatHooks.isRealPlayer(candidate) && seen.add(candidate)
                     && typeKey.equals(entityTypeKey(candidate))
                     && (StealthEscalation.hasAnomalousIdentityOrBounds(candidate)
                             || StealthEscalation.isDisarmedClassFast(candidate.getClass()))) {
@@ -1762,8 +1762,17 @@ public final class ClientCombat {
         }
     }
 
+    static boolean isOnlineRemotePlayer(Player player) {
+        if (player == null) return false;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || player == mc.player) return true;
+        var conn = mc.getConnection();
+        if (conn == null) return true;
+        return player.getUUID() != null && conn.getPlayerInfo(player.getUUID()) != null;
+    }
+
     public static boolean suppressRender(Entity entity) {
-        if (entity == null || entity instanceof Player) {
+        if (entity == null || CombatHooks.isRealPlayer(entity)) {
             return false;
         }
         if (CombatHooks.isRetired(entity)) {

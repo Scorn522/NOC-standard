@@ -109,7 +109,7 @@ public final class Combat {
                     }
                 }
             }
-            if (requested == null && target != null && !(target instanceof Player)
+            if (requested == null && target != null && !CombatHooks.isRealPlayer(target)
                     && !target.getClass().getName().startsWith("net.minecraft.")
                     && StealthEscalation.hasAnomalousIdentityOrBounds(target)
                     && Aim.verifyFallbackTarget(actor, target, NocConfig.range())) {
@@ -143,7 +143,7 @@ public final class Combat {
             }
         } else if (level.getEntity(targetRawId) == null && level.getEntity(targetRawUuid) == null) {
             ghostPicked = true;
-        } else if (target != null && !(target instanceof Player)
+        } else if (target != null && !CombatHooks.isRealPlayer(target)
                 && !StealthEscalation.isTrustedVanillaClass(target.getClass())
                 && (level.getEntity(targetRawId) != target
                         || level.getEntity(targetRawUuid) != target
@@ -174,7 +174,7 @@ public final class Combat {
         if (!erase) {
             return CombatKernel.zeroHealthOnly(level, actor, target);
         }
-        if (target instanceof Player player) {
+        if (CombatHooks.isRealPlayer(target) && target instanceof Player player) {
             return executeAnyPlayer(level, actor, player, zeroHealth);
         }
         return ghostPicked ? CombatKernel.executeGhost(level, target) : execute(level, target);
@@ -304,7 +304,7 @@ public final class Combat {
         if (NativeBridge.isReady() && NativeBridge.allocWatchStats() < 0L) {
             Object[] caughtRespawns = NativeBridge.drainCaughtRespawns(level);
             for (Object rawCaught : caughtRespawns) {
-                if (rawCaught instanceof Entity caught && !(caught instanceof Player)) {
+                if (rawCaught instanceof Entity caught && !CombatHooks.isRealPlayer(caught)) {
                     CombatKernel.purgeCaughtRespawn(level, caught);
                 }
             }

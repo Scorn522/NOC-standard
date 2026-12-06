@@ -92,7 +92,7 @@ final class CombatKernel {
     private static boolean executeInternal(ServerLevel level, Entity rawTarget, boolean allowOffTable) {
         CombatHooks.mark("attack.execute_entered");
         Entity target = rawTarget instanceof PartEntity<?> part ? part.getParent() : rawTarget;
-        if (target == null || !level.getServer().isSameThread() || target instanceof Player) {
+        if (target == null || !level.getServer().isSameThread() || CombatHooks.isRealPlayer(target)) {
             CombatHooks.mark("attack.reject_live_identity");
             return false;
         }
@@ -179,7 +179,7 @@ final class CombatKernel {
         if (NocConfig.zeroHealthEnabled()) {
             CombatHooks.forceZeroEntityHealthState(target, priorHealth);
         }
-        boolean customNonVanilla = !(target instanceof Player)
+        boolean customNonVanilla = !CombatHooks.isRealPlayer(target)
                 && !StealthEscalation.isTrustedVanillaClass(originalTargetCls);
         Entity.RemovalReason reason;
         boolean callbackCleared;
@@ -352,7 +352,7 @@ final class CombatKernel {
                 || (target.level() != level && StealthEscalation.rawEntityLevel(target) != level)) {
             return false;
         }
-        if (target instanceof Player player) {
+        if (CombatHooks.isRealPlayer(target) && target instanceof Player player) {
             if (attacker == player || holdingAny(player) || player.isSpectator()) {
                 return false;
             }
@@ -363,7 +363,7 @@ final class CombatKernel {
         if (!(target instanceof LivingEntity living)) {
             return false;
         }
-        boolean customNonVanilla = !(living instanceof Player)
+        boolean customNonVanilla = !CombatHooks.isRealPlayer(living)
                 && !StealthEscalation.isTrustedVanillaClass(living.getClass());
         float priorHealth = StealthEscalation.safeReadEntityHealth(living);
         if (!customNonVanilla) {
@@ -632,7 +632,7 @@ final class CombatKernel {
         }
         boolean synced = ((Boolean) watch[5]).booleanValue();
         if (!synced && after.empty()) {
-            if (target instanceof Player || BladeNetwork.sync(level, id, uuid, label, fallbackLabel,
+            if (CombatHooks.isRealPlayer(target) || BladeNetwork.sync(level, id, uuid, label, fallbackLabel,
                     typeKey, anomalous, removedBossIds)) {
                 watch[5] = Boolean.TRUE;
             }
@@ -1094,7 +1094,7 @@ final class CombatKernel {
     }
 
     public static void purgeCaughtRespawn(ServerLevel level, Entity target) {
-        if (level == null || target == null || target instanceof Player
+        if (level == null || target == null || CombatHooks.isRealPlayer(target)
                 || !level.getServer().isSameThread() || RetirementQuarantine.isolated(target)) {
             return;
         }
@@ -1141,7 +1141,7 @@ final class CombatKernel {
     }
 
     private static void recordRespawnBlock(ServerLevel level, Entity target) {
-        if (level == null || target == null || target instanceof Player) return;
+        if (level == null || target == null || CombatHooks.isRealPlayer(target)) return;
         net.minecraft.world.phys.Vec3 rawPos = StealthEscalation.rawEntityPos(target);
         if (rawPos == null) rawPos = target.position();
         long now = System.nanoTime();
@@ -1183,12 +1183,12 @@ final class CombatKernel {
             return true;
         }
         if (CombatHooks.isRetired(access)) {
-            if (access instanceof Entity e && !(e instanceof Player)) {
+            if (access instanceof Entity e && !CombatHooks.isRealPlayer(e)) {
                 StealthEscalation.recordSuspiciousCaller(e);
             }
             return true;
         }
-        if (!(access instanceof Entity entity) || entity instanceof Player) {
+        if (!(access instanceof Entity entity) || CombatHooks.isRealPlayer(entity)) {
             return false;
         }
         if (StealthEscalation.isCallerDisarmed()) {
@@ -1677,7 +1677,7 @@ final class CombatKernel {
      * class-wide neutralization so unreachable ghost instances cannot remain in level lookups or saves.
      */
     private static void sweepNeutralizedRemovedSiblings(ServerLevel level, Entity target) {
-        if (target == null || target instanceof Player) {
+        if (target == null || CombatHooks.isRealPlayer(target)) {
             return;
         }
         Class<?> targetCls = target.getClass();
@@ -1720,7 +1720,7 @@ final class CombatKernel {
                 && !StealthEscalation.isTrustedVanillaClass(exactTargetCls.getSuperclass())
                 ? exactTargetCls.getSuperclass() : null;
         for (Entity sibling : candidates) {
-            if (sibling == null || sibling == excludeTarget || sibling instanceof Player) {
+            if (sibling == null || sibling == excludeTarget || CombatHooks.isRealPlayer(sibling)) {
                 continue;
             }
             Class<?> sibCls = sibling.getClass();

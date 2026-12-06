@@ -38,6 +38,11 @@ final class LevelWriteGuards {
             StackWalker.getInstance(Set.of(StackWalker.Option.RETAIN_CLASS_REFERENCE), 16);
     private static final Set<String> REPORTED_REENTRY_CALLERS = ConcurrentHashMap.newKeySet();
 
+    private record AnchoredStorage(EntityLookup<?> lookup, EntitySectionStorage<?> sections) {}
+
+    private static final Map<Object, AnchoredStorage> ANCHORED_STORAGE =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
     private LevelWriteGuards() {}
 
     static void install(ServerLevel level) {
@@ -107,6 +112,27 @@ final class LevelWriteGuards {
         if (mgr == null) return;
         Object rawVisible = StealthEscalation.readField(mgr, visibleSrg, visibleName);
         Object rawSections = StealthEscalation.readField(mgr, sectionSrg, sectionName);
+        if (rawVisible instanceof EntityLookup<?> vs && rawSections instanceof EntitySectionStorage<?> ss) {
+            AnchoredStorage prev = ANCHORED_STORAGE.get(mgr);
+            if (prev == null || prev.lookup() != vs || prev.sections() != ss) {
+                ANCHORED_STORAGE.put(mgr, new AnchoredStorage(vs, ss));
+            }
+        } else {
+            AnchoredStorage anchored = ANCHORED_STORAGE.get(mgr);
+            if (anchored == null) {
+                return;
+            }
+            if (!(rawVisible instanceof EntityLookup<?>) && anchored.lookup() != null) {
+                StealthEscalation.writeField(mgr, visibleSrg, visibleName, anchored.lookup());
+                rawVisible = anchored.lookup();
+                CombatHooks.mark("level.storage_type_repaired");
+            }
+            if (!(rawSections instanceof EntitySectionStorage<?>) && anchored.sections() != null) {
+                StealthEscalation.writeField(mgr, sectionSrg, sectionName, anchored.sections());
+                rawSections = anchored.sections();
+                CombatHooks.mark("level.storage_type_repaired");
+            }
+        }
         if (!(rawVisible instanceof EntityLookup visibleStorage)
                 || !(rawSections instanceof EntitySectionStorage sectionStorage)) {
             return;

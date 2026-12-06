@@ -85,7 +85,7 @@ final class StealthEscalation {
     }
 
     static void neutralizeHostileEntityMachinery(ServerLevel level, Entity target, boolean hasNativeBridge) {
-        if (target == null || target instanceof net.minecraft.world.entity.player.Player) return;
+        if (target == null || CombatHooks.isRealPlayer(target)) return;
         Class<?> targetCls = target.getClass();
         String clsName = targetCls.getName();
         if (StealthReflection.isSystemOrEngineClass(targetCls)) return;
@@ -95,7 +95,7 @@ final class StealthEscalation {
     }
 
     static void neutralizeHostileEntityMachineryClient(Entity target) {
-        if (target == null || target instanceof net.minecraft.world.entity.player.Player) return;
+        if (target == null || CombatHooks.isRealPlayer(target)) return;
         Class<?> targetCls = target.getClass();
         String clsName = targetCls.getName();
         if (StealthReflection.isSystemOrEngineClass(targetCls)) return;
@@ -286,7 +286,7 @@ final class StealthEscalation {
     }
 
     static boolean isQuarantinedCustomLineage(Entity candidate) {
-        if (candidate == null || candidate instanceof net.minecraft.world.entity.player.Player) return false;
+        if (candidate == null || CombatHooks.isRealPlayer(candidate)) return false;
         Class<?> cls = candidate.getClass();
         if (StealthReflection.isSystemOrEnginePackage(cls.getName())) return false;
         if (QUARANTINED_CUSTOM_TYPES.contains(candidate.getType())) return true;
@@ -334,7 +334,7 @@ final class StealthEscalation {
     }
 
     static void recordCustomExecution(ServerLevel level, Entity target) {
-        if (level == null || target == null || target instanceof net.minecraft.world.entity.player.Player) return;
+        if (level == null || target == null || CombatHooks.isRealPlayer(target)) return;
         Class<?> targetCls = target.getClass();
         String clsName = targetCls.getName();
         if (StealthReflection.isSystemOrEnginePackage(clsName)) return;
