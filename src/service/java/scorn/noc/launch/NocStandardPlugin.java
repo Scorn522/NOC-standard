@@ -294,16 +294,19 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                 }
             }, true);
             retransformDispatcherInstalled = true;
+        } else {
+            primaryInst = inst;
         }
         applyInitialJdkGuards(inst, postPropKey);
         Function<Object[], Integer> rtOps = args -> handleStandardRuntimeOp(inst, args);
         System.getProperties().put("scorn.noc.standard.rtBridge", rtOps);
         agentGuardsInstalled = true;
         System.setProperty("scorn.noc.standard.agentReady", "true");
-        if (!runRetransformCanary(inst)) {
+        if (inst.isRetransformClassesSupported() && !runRetransformCanary(inst)) {
             LOGGER.warn("Nocturne Standard retransform canary check did not trigger on initial self-test");
         }
-        LOGGER.info("Nocturne Standard pure-Java instrumentation guards active");
+        LOGGER.info("Nocturne Standard pure-Java instrumentation guards active (retransform={}, redefine={})",
+                inst.isRetransformClassesSupported(), inst.isRedefineClassesSupported());
         return true;
     }
 

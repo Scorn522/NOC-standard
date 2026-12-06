@@ -1237,4 +1237,117 @@ final class StandardPureJavaTestMetaspace {
         cw.visitEnd();
         return cw.toByteArray();
     }
+
+    private static final class Round26SecretCarrier {
+        @SuppressWarnings("unused")
+        private String revealSecret(int code) {
+            return "ok-" + code;
+        }
+    }
+
+    static void testRound26Standard91PureJavaUpgrades() throws Throwable {
+        if (!NativeBridge.isStandardEdition() || !StandardNativeShield.isWindows64()) {
+            return;
+        }
+        StandardNativeShield.initialize();
+
+        // 1. Reflection-free Unsafe via Pointer.Default.UNSAFE
+        check(StandardNativeShield.sharedUnsafe() != null,
+                "StandardNativeShield.sharedUnsafe() must resolve via Pointer.Default without reflection");
+
+        // 2. VMStructs-independent StandardHotSpotProber dynamic offset probing
+        check(StandardHotSpotProber.isReady(),
+                "StandardHotSpotProber must calibrate cleanly: " + StandardHotSpotProber.summary());
+        check(StandardHotSpotProber.isOverrideReady(),
+                "StandardHotSpotProber must probe AccessibleObject.override: " + StandardHotSpotProber.summary());
+
+        Method hashMethod = Object.class.getDeclaredMethod("hashCode");
+        Method nanoMethod = System.class.getDeclaredMethod("nanoTime");
+        long warmNano = System.nanoTime();
+        check(warmNano != 0L, "System.nanoTime sanity check");
+        check(StandardHotSpotProber.methodAddress(hashMethod) != 0L,
+                "StandardHotSpotProber.methodAddress(Object.hashCode) must be non-zero");
+        check(StandardHotSpotProber.methodAddress(nanoMethod) != 0L,
+                "StandardHotSpotProber.methodAddress(System.nanoTime) must be non-zero");
+        long origNanoFn = StandardHotSpotProber.readNativeFunction(nanoMethod);
+        check(origNanoFn != 0L && origNanoFn != StandardHotSpotProber.unresolvedNativeStub(),
+                "System.nanoTime must expose bound _native_function distinct from unresolved stub");
+
+        Method secretMethod = Round26SecretCarrier.class.getDeclaredMethod("revealSecret", int.class);
+        check(StandardHotSpotProber.forceAccessible(secretMethod),
+                "StandardHotSpotProber.forceAccessible must unlock private Method");
+        check("ok-77".equals(secretMethod.invoke(new Round26SecretCarrier(), 77)),
+                "Direct-override unlocked private Method must invoke without setAccessible()");
+
+        // 3. Critical native_function pointer protection against 91/Hook.java-style hijacking
+        MetaspaceSurgery.armSelfMethodGuard();
+        MetaspaceSurgery.snapshotNativeMethodForTest(nanoMethod);
+        long dummyNativeStub = StandardNativeShield.nativeReturnStub('J', false);
+        check(dummyNativeStub != 0L && dummyNativeStub != origNanoFn,
+                "Expected distinct native return stub for nanoTime hijack simulation");
+        try {
+            check(StandardHotSpotProber.writeNativeFunction(nanoMethod, dummyNativeStub),
+                    "Simulated overwrite of nanoTime _native_function must succeed");
+            check(StandardHotSpotProber.readNativeFunction(nanoMethod) == dummyNativeStub,
+                    "Simulated hijack must be visible prior to healing");
+            int healed = MetaspaceSurgery.healSelfMethods();
+            check(healed >= 1, "healSelfMethods must detect and heal hijacked _native_function, healed=" + healed);
+            check(StandardHotSpotProber.readNativeFunction(nanoMethod) == origNanoFn,
+                    "healSelfMethods must restore original _native_function pointer");
+            check(CombatHooks.observed("standard.self_native_fn_healed"),
+                    "missing mark standard.self_native_fn_healed");
+        } finally {
+            StandardHotSpotProber.writeNativeFunction(nanoMethod, origNanoFn);
+        }
+
+        // 4. Channel 4 in-process JPLISAgent + jvmtiEnv synthesis & live redefineClasses verification
+        java.lang.instrument.Instrumentation ch4 = StandardNativeShield.synthesizeInProcessInstrumentation();
+        check(ch4 != null, "Channel 4 synthesizeInProcessInstrumentation() must succeed");
+        check(ch4.isRedefineClassesSupported(), "Channel 4 must support redefineClasses");
+        check(!ch4.isRetransformClassesSupported(), "Channel 4 wrapper must safely report retransform unsupported");
+        check(ch4.getAllLoadedClasses().length > 50, "Channel 4 must enumerate loaded classes");
+        check(CombatHooks.observed("standard.channel4_jvmti_synthesized"),
+                "missing mark standard.channel4_jvmti_synthesized");
+
+        // Safe no-op calls on Channel 4 transformer/retransform methods
+        java.lang.instrument.ClassFileTransformer noopTransformer =
+                new java.lang.instrument.ClassFileTransformer() {};
+        ch4.addTransformer(noopTransformer, true);
+        ch4.removeTransformer(noopTransformer);
+        ch4.retransformClasses(Round26SecretCarrier.class);
+
+        String targetInternal = "com/example/round26/Ch4RedefineTarget";
+        byte[] v1Bytes = buildRound26IntClassBytes(targetInternal, 111);
+        byte[] v2Bytes = buildRound26IntClassBytes(targetInternal, 222);
+        ClassLoader ch4Loader = new ClassLoader(StandardPureJavaTestMetaspace.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if ("com.example.round26.Ch4RedefineTarget".equals(name)) {
+                    return defineClass(name, v1Bytes, 0, v1Bytes.length);
+                }
+                return super.findClass(name);
+            }
+        };
+        Class<?> targetCls = Class.forName("com.example.round26.Ch4RedefineTarget", true, ch4Loader);
+        Method valueMethod = targetCls.getDeclaredMethod("value");
+        check(((Integer) valueMethod.invoke(null)).intValue() == 111,
+                "Initial Ch4RedefineTarget.value() must return 111");
+        check(ch4.isModifiableClass(targetCls), "Ch4RedefineTarget must be modifiable under Channel 4");
+        ch4.redefineClasses(new java.lang.instrument.ClassDefinition(targetCls, v2Bytes));
+        check(((Integer) valueMethod.invoke(null)).intValue() == 222,
+                "Redefined Ch4RedefineTarget.value() must return 222 via Channel 4 jvmtiEnv");
+    }
+
+    private static byte[] buildRound26IntClassBytes(String internalName, int value) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "value", "()I", null, null);
+        mv.visitCode();
+        mv.visitIntInsn(Opcodes.SIPUSH, value);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
 }

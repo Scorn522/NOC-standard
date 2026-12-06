@@ -92,40 +92,41 @@ public final class NocStandardBootstrap {
         if (attachAttempted || isCmdlineDisableAttach()) {
             return;
         }
-        Path selfJar = resolveSelfJarPath();
-        if (selfJar == null) {
-            attachAttempted = true;
-            return;
-        }
-        System.getProperties().put("scorn.noc.standard.lockJarPath", selfJar.toString());
         attachAttempted = true;
+        Path selfJar = resolveSelfJarPath();
+        if (selfJar != null) {
+            System.getProperties().put("scorn.noc.standard.lockJarPath", selfJar.toString());
+        }
         byte[] gameBytes;
         try {
             gameBytes = NocModLocator.gamePayloadBytes();
         } catch (IOException failure) {
             LOGGER.warn("Nocturne Standard unable to load game payload for self-attach", failure);
-            return;
+            gameBytes = null;
         }
-        String pid = Long.toString(ProcessHandle.current().pid());
-        Object attachedInst = tryAttachChannel1(selfJar, pid);
-        if (attachedInst == null) {
-            attachedInst = tryAttachChannel2(selfJar, pid);
-        }
-        if (attachedInst != null) {
-            if (activator instanceof Function<?, ?> fn) {
-                ((Function<Object, Object>) fn).apply(new Object[]{attachedInst, gameBytes});
+        if (selfJar != null) {
+            String pid = Long.toString(ProcessHandle.current().pid());
+            Object attachedInst = tryAttachChannel1(selfJar, pid);
+            if (attachedInst == null) {
+                attachedInst = tryAttachChannel2(selfJar, pid);
             }
-            return;
+            if (attachedInst != null) {
+                if (activator instanceof Function<?, ?> fn) {
+                    ((Function<Object, Object>) fn).apply(new Object[]{attachedInst, gameBytes});
+                }
+                return;
+            }
+            // Channel 3 fallback handoff: consumed in-process via LWJGL WinBase + JNI once LWJGL loads.
+            System.getProperties().put("scorn.noc.standard.selfJarPath", selfJar.toString());
         }
-        // Channel 3 fallback handoff: consumed in-process via LWJGL WinBase + JNI once LWJGL loads.
-        System.getProperties().put("scorn.noc.standard.selfJarPath", selfJar.toString());
+        final byte[] capturedGameBytes = gameBytes;
         Consumer<Object> lateBridge = inst -> {
             if (inst != null && activator instanceof Function<?, ?> fn) {
-                ((Function<Object, Object>) fn).apply(new Object[]{inst, gameBytes});
+                ((Function<Object, Object>) fn).apply(new Object[]{inst, capturedGameBytes});
             }
         };
         System.getProperties().put("scorn.noc.standard.lateAttachFn", lateBridge);
-        LOGGER.warn("Nocturne Standard early self-attach deferred to in-process Channel 3 fallback");
+        LOGGER.warn("Nocturne Standard early self-attach deferred to in-process Channel 3/4 fallback");
     }
 
     private static Object tryAttachChannel1(Path selfJar, String pid) {
@@ -190,11 +191,22 @@ public final class NocStandardBootstrap {
         }
     }
 
-    private static MethodHandles.Lookup resolveImplLookup() {
+    private static Unsafe resolveUnsafe() {
         try {
             Field unsafeField = Unsafe.class.getDeclaredField("theUnsafe");
             unsafeField.setAccessible(true);
-            Unsafe unsafe = (Unsafe) unsafeField.get(null);
+            return (Unsafe) unsafeField.get(null);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static MethodHandles.Lookup resolveImplLookup() {
+        try {
+            Unsafe unsafe = resolveUnsafe();
+            if (unsafe == null) {
+                return null;
+            }
             Field implField = MethodHandles.Lookup.class.getDeclaredField("IMPL_LOOKUP");
             Object base = unsafe.staticFieldBase(implField);
             long off = unsafe.staticFieldOffset(implField);
@@ -206,9 +218,10 @@ public final class NocStandardBootstrap {
     }
 
     private static void enableSelfAttach() throws ReflectiveOperationException {
-        Field unsafeField = Unsafe.class.getDeclaredField("theUnsafe");
-        unsafeField.setAccessible(true);
-        Unsafe unsafe = (Unsafe) unsafeField.get(null);
+        Unsafe unsafe = resolveUnsafe();
+        if (unsafe == null) {
+            throw new IllegalStateException("Unsafe unavailable");
+        }
         Class<?> hvmClass = Class.forName("sun.tools.attach.HotSpotVirtualMachine");
         Field allowField = hvmClass.getDeclaredField("ALLOW_ATTACH_SELF");
         unsafe.putBoolean(unsafe.staticFieldBase(allowField), unsafe.staticFieldOffset(allowField), true);

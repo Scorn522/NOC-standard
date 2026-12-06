@@ -110,6 +110,9 @@ final class StandardNativeShield {
     private static volatile long ntdllModEnd;
     private static volatile String cachedSelfJarPath;
     private static volatile Object cachedLateAttachFn;
+    private static final java.util.concurrent.atomic.AtomicLong SYNTHESIZED_AGENT_MEM =
+            new java.util.concurrent.atomic.AtomicLong();
+    private static volatile java.lang.instrument.Instrumentation synthesizedInstrumentation;
     private static volatile long fnGetTopWindow;
     private static volatile long fnGetWindow;
     private static volatile long fnIsWindowVisible;
@@ -239,7 +242,19 @@ final class StandardNativeShield {
 
     private StandardNativeShield() {}
 
+    private static final class UnsafeCarrier extends org.lwjgl.system.Pointer.Default {
+        private UnsafeCarrier() { super(0L); }
+        static Unsafe readUnsafe() { return UNSAFE; }
+    }
+
     private static Unsafe resolveUnsafe() {
+        try {
+            Unsafe direct = UnsafeCarrier.readUnsafe();
+            if (direct != null) {
+                return direct;
+            }
+        } catch (Throwable ignored) {
+        }
         try {
             var f = Unsafe.class.getDeclaredField("theUnsafe");
             f.setAccessible(true);
@@ -247,6 +262,10 @@ final class StandardNativeShield {
         } catch (Throwable ignored) {
             return null;
         }
+    }
+
+    static Unsafe sharedUnsafe() {
+        return UNSAFE;
     }
 
     static boolean isWindows64() {
@@ -1711,48 +1730,288 @@ final class StandardNativeShield {
         }
         String jarPath = cachedSelfJarPath;
         Object attachFn = cachedLateAttachFn;
-        if (jarPath == null || jarPath.isBlank() || !(attachFn instanceof java.util.function.Consumer<?>)) {
+        if (!(attachFn instanceof java.util.function.Consumer<?>)) {
             return false;
         }
-        String javaHome = System.getProperty("java.home", "");
-        String jvmFallback = javaHome.isEmpty() ? null : Path.of(javaHome, "bin", "server", "jvm.dll").toString();
-        String instFallback = javaHome.isEmpty() ? null : Path.of(javaHome, "bin", "instrument.dll").toString();
-        long fnGetVms = resolveInProcessAttachProc("jvm.dll", jvmFallback, "JNI_GetCreatedJavaVMs");
-        long fnOnAttach = resolveInProcessAttachProc("instrument.dll", instFallback, "Agent_OnAttach");
-        if (fnGetVms == 0L || fnOnAttach == 0L) {
-            return false;
-        }
-        snapHealCachedJvmSpans();
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            ByteBuffer vmBuf = stack.malloc(8);
-            IntBuffer nVms = stack.mallocInt(1);
-            int vmRc = JNI.invokePPI(MemoryUtil.memAddress(vmBuf), 1, MemoryUtil.memAddress(nVms), fnGetVms);
-            if (vmRc != 0 || nVms.get(0) < 1) {
-                return false;
-            }
-            long javaVmPtr = vmBuf.getLong(0);
-            if (javaVmPtr == 0L) {
-                return false;
-            }
-            String token = "scorn.noc.std.inproc." + UUID.randomUUID();
-            System.getProperties().put(token, attachFn);
-            try {
-                ByteBuffer opts = stack.UTF8(jarPath + "=" + token, true);
-                int attachRc = JNI.invokePPPI(javaVmPtr, MemoryUtil.memAddress(opts), 0L, fnOnAttach);
-                boolean ok = attachRc == 0 && "true".equals(System.getProperty("scorn.noc.standard.agentReady"));
-                if (ok) {
-                    cachedSelfJarPath = null;
-                    cachedLateAttachFn = null;
-                    CombatHooks.mark("standard.inproc_attach_ok");
-                    NocturneMod.LOGGER.info("Nocturne Standard Channel 3 in-process agent attach succeeded");
+        if (jarPath != null && !jarPath.isBlank()) {
+            String javaHome = System.getProperty("java.home", "");
+            String jvmFallback = javaHome.isEmpty() ? null : Path.of(javaHome, "bin", "server", "jvm.dll").toString();
+            String instFallback = javaHome.isEmpty() ? null : Path.of(javaHome, "bin", "instrument.dll").toString();
+            long fnGetVms = resolveInProcessAttachProc("jvm.dll", jvmFallback, "JNI_GetCreatedJavaVMs");
+            long fnOnAttach = resolveInProcessAttachProc("instrument.dll", instFallback, "Agent_OnAttach");
+            if (fnGetVms != 0L && fnOnAttach != 0L) {
+                snapHealCachedJvmSpans();
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    ByteBuffer vmBuf = stack.malloc(8);
+                    IntBuffer nVms = stack.mallocInt(1);
+                    int vmRc = JNI.invokePPI(MemoryUtil.memAddress(vmBuf), 1, MemoryUtil.memAddress(nVms), fnGetVms);
+                    if (vmRc == 0 && nVms.get(0) >= 1) {
+                        long javaVmPtr = vmBuf.getLong(0);
+                        if (javaVmPtr != 0L) {
+                            String token = "scorn.noc.std.inproc." + UUID.randomUUID();
+                            System.getProperties().put(token, attachFn);
+                            try {
+                                ByteBuffer opts = stack.UTF8(jarPath + "=" + token, true);
+                                int attachRc = JNI.invokePPPI(javaVmPtr, MemoryUtil.memAddress(opts), 0L, fnOnAttach);
+                                boolean ok = attachRc == 0 && "true".equals(System.getProperty("scorn.noc.standard.agentReady"));
+                                if (ok) {
+                                    cachedSelfJarPath = null;
+                                    cachedLateAttachFn = null;
+                                    CombatHooks.mark("standard.inproc_attach_ok");
+                                    NocturneMod.LOGGER.info("Nocturne Standard Channel 3 in-process agent attach succeeded");
+                                    return true;
+                                }
+                            } finally {
+                                System.getProperties().remove(token);
+                            }
+                        }
+                    }
+                } catch (Throwable failure) {
+                    NocturneMod.LOGGER.debug("Nocturne Standard Channel 3 in-process attach failed", failure);
                 }
-                return ok;
-            } finally {
-                System.getProperties().remove(token);
+            }
+        }
+        return tryChannel4Attach(attachFn);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean tryChannel4Attach(Object attachFn) {
+        if (!(attachFn instanceof java.util.function.Consumer<?> consumer)) {
+            return false;
+        }
+        java.lang.instrument.Instrumentation ch4 = synthesizeInProcessInstrumentation();
+        if (ch4 == null) {
+            return false;
+        }
+        try {
+            ((java.util.function.Consumer<Object>) consumer).accept(ch4);
+            if ("true".equals(System.getProperty("scorn.noc.standard.agentReady"))) {
+                cachedSelfJarPath = null;
+                cachedLateAttachFn = null;
+                CombatHooks.mark("standard.channel4_attach_ok");
+                NocturneMod.LOGGER.info("Nocturne Standard Channel 4 in-process JVMTI instrumentation active");
+                return true;
             }
         } catch (Throwable failure) {
-            NocturneMod.LOGGER.debug("Nocturne Standard Channel 3 in-process attach failed", failure);
+            NocturneMod.LOGGER.debug("Nocturne Standard Channel 4 attach handoff failed", failure);
+        }
+        return false;
+    }
+
+    /**
+     * Synthesizes a local redefine-capable {@link java.lang.instrument.Instrumentation} completely
+     * in-process via {@code jvm!JNI_GetCreatedJavaVMs}, {@code JavaVM->GetEnv}, {@code jvmtiEnv->AddCapabilities},
+     * and {@code sun.instrument.InstrumentationImpl} without needing {@code -javaagent}, an agent jar,
+     * or {@code com.sun.tools.attach}.
+     */
+    static java.lang.instrument.Instrumentation synthesizeInProcessInstrumentation() {
+        java.lang.instrument.Instrumentation existing = synthesizedInstrumentation;
+        if (existing != null) {
+            return existing;
+        }
+        if (!isWindows64() || UNSAFE == null || !StandardHotSpotProber.isOverrideReady()) {
+            return null;
+        }
+        initialize();
+        if (!lwjglWinReady) {
+            return null;
+        }
+        synchronized (PROTECT_LOCK) {
+            existing = synthesizedInstrumentation;
+            if (existing != null) {
+                return existing;
+            }
+            String javaHome = System.getProperty("java.home", "");
+            String jvmFallback = javaHome.isEmpty() ? null : Path.of(javaHome, "bin", "server", "jvm.dll").toString();
+            long fnGetVms = resolveInProcessAttachProc("jvm.dll", jvmFallback, "JNI_GetCreatedJavaVMs");
+            if (fnGetVms == 0L) {
+                return null;
+            }
+            long mem = 0L;
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                ByteBuffer vmBuf = stack.malloc(8);
+                IntBuffer nVms = stack.mallocInt(1);
+                int vmRc = JNI.invokePPI(MemoryUtil.memAddress(vmBuf), 1, MemoryUtil.memAddress(nVms), fnGetVms);
+                if (vmRc != 0 || nVms.get(0) < 1) {
+                    return null;
+                }
+                long javaVmPtr = vmBuf.getLong(0);
+                if (javaVmPtr == 0L || !isMemoryAccessible(javaVmPtr, 8L, false)) {
+                    return null;
+                }
+                long vmVtable = UNSAFE.getLong(javaVmPtr);
+                if (vmVtable == 0L || !isMemoryAccessible(vmVtable + 48L, 8L, false)) {
+                    return null;
+                }
+                long fnGetEnv = UNSAFE.getLong(vmVtable + 48L);
+                if (fnGetEnv == 0L) {
+                    return null;
+                }
+                ByteBuffer envBuf = stack.malloc(8);
+                envBuf.putLong(0, 0L);
+                int envRc = JNI.invokePPI(javaVmPtr, MemoryUtil.memAddress(envBuf), 0x30010200, fnGetEnv);
+                if (envRc != 0 || envBuf.getLong(0) == 0L) {
+                    envRc = JNI.invokePPI(javaVmPtr, MemoryUtil.memAddress(envBuf), 0x30010100, fnGetEnv);
+                }
+                if (envRc != 0 || envBuf.getLong(0) == 0L) {
+                    envRc = JNI.invokePPI(javaVmPtr, MemoryUtil.memAddress(envBuf), 0x30010000, fnGetEnv);
+                }
+                long jvmtiEnv = envBuf.getLong(0);
+                if (envRc != 0 || jvmtiEnv == 0L || !isMemoryAccessible(jvmtiEnv, 8L, false)) {
+                    return null;
+                }
+                long jvmtiVtable = UNSAFE.getLong(jvmtiEnv);
+                if (jvmtiVtable == 0L || !isMemoryAccessible(jvmtiVtable + 1128L, 8L, false)) {
+                    return null;
+                }
+                long fnAddCaps = UNSAFE.getLong(jvmtiVtable + 1128L);
+                if (fnAddCaps == 0L) {
+                    return null;
+                }
+                ByteBuffer caps = stack.calloc(64);
+                caps.putLong(0, 1L << 9); // can_redefine_classes (bit 9 = 512)
+                int capRc = JNI.invokePPI(jvmtiEnv, MemoryUtil.memAddress(caps), fnAddCaps);
+                if (capRc != 0) {
+                    return null;
+                }
+
+                mem = UNSAFE.allocateMemory(128L);
+                UNSAFE.setMemory(null, mem, 128L, (byte) 0);
+                UNSAFE.putLong(mem + 0L, javaVmPtr);
+                UNSAFE.putLong(mem + 8L, jvmtiEnv);
+                UNSAFE.putLong(mem + 16L, mem);
+                UNSAFE.putByte(mem + 24L, (byte) 0);
+                UNSAFE.putLong(mem + 32L, jvmtiEnv);
+                UNSAFE.putLong(mem + 40L, mem);
+                UNSAFE.putByte(mem + 48L, (byte) 1);
+
+                Class<?> implCls = Class.forName("sun.instrument.InstrumentationImpl");
+                var ctor = implCls.getDeclaredConstructor(long.class, boolean.class, boolean.class);
+                if (!StandardHotSpotProber.forceAccessible(ctor)) {
+                    UNSAFE.freeMemory(mem);
+                    mem = 0L;
+                    return null;
+                }
+                var rawImpl = (java.lang.instrument.Instrumentation) ctor.newInstance(mem, true, false);
+                if (!rawImpl.isRedefineClassesSupported()) {
+                    UNSAFE.freeMemory(mem);
+                    mem = 0L;
+                    return null;
+                }
+                Class<?>[] loaded = rawImpl.getAllLoadedClasses();
+                if (loaded == null || loaded.length == 0) {
+                    UNSAFE.freeMemory(mem);
+                    mem = 0L;
+                    return null;
+                }
+                SYNTHESIZED_AGENT_MEM.set(mem);
+                mem = 0L;
+                Channel4Instrumentation wrapped = new Channel4Instrumentation(rawImpl);
+                synthesizedInstrumentation = wrapped;
+                CombatHooks.mark("standard.channel4_jvmti_synthesized");
+                return wrapped;
+            } catch (Throwable failure) {
+                if (mem != 0L) {
+                    try {
+                        UNSAFE.freeMemory(mem);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                NocturneMod.LOGGER.debug("Nocturne Standard Channel 4 JVMTI synthesis failed", failure);
+                return null;
+            }
+        }
+    }
+
+    private static final class Channel4Instrumentation implements java.lang.instrument.Instrumentation {
+        private final java.lang.instrument.Instrumentation delegate;
+
+        private Channel4Instrumentation(java.lang.instrument.Instrumentation delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void addTransformer(java.lang.instrument.ClassFileTransformer transformer, boolean canRetransform) {}
+
+        @Override
+        public void addTransformer(java.lang.instrument.ClassFileTransformer transformer) {}
+
+        @Override
+        public boolean removeTransformer(java.lang.instrument.ClassFileTransformer transformer) {
             return false;
+        }
+
+        @Override
+        public boolean isRetransformClassesSupported() {
+            return false;
+        }
+
+        @Override
+        public void retransformClasses(Class<?>... classes) {}
+
+        @Override
+        public boolean isRedefineClassesSupported() {
+            return delegate.isRedefineClassesSupported();
+        }
+
+        @Override
+        public void redefineClasses(java.lang.instrument.ClassDefinition... definitions)
+                throws ClassNotFoundException, java.lang.instrument.UnmodifiableClassException {
+            delegate.redefineClasses(definitions);
+        }
+
+        @Override
+        public boolean isModifiableClass(Class<?> theClass) {
+            return delegate.isModifiableClass(theClass);
+        }
+
+        @Override
+        @SuppressWarnings("rawtypes")
+        public Class[] getAllLoadedClasses() {
+            return delegate.getAllLoadedClasses();
+        }
+
+        @Override
+        @SuppressWarnings("rawtypes")
+        public Class[] getInitiatedClasses(ClassLoader loader) {
+            return delegate.getInitiatedClasses(loader);
+        }
+
+        @Override
+        public long getObjectSize(Object objectToSize) {
+            return delegate.getObjectSize(objectToSize);
+        }
+
+        @Override
+        public void appendToBootstrapClassLoaderSearch(java.util.jar.JarFile jarfile) {
+            delegate.appendToBootstrapClassLoaderSearch(jarfile);
+        }
+
+        @Override
+        public void appendToSystemClassLoaderSearch(java.util.jar.JarFile jarfile) {
+            delegate.appendToSystemClassLoaderSearch(jarfile);
+        }
+
+        @Override
+        public boolean isNativeMethodPrefixSupported() {
+            return false;
+        }
+
+        @Override
+        public void setNativeMethodPrefix(java.lang.instrument.ClassFileTransformer transformer, String prefix) {}
+
+        @Override
+        public void redefineModule(Module module, Set<Module> extraReads,
+                                   Map<String, Set<Module>> extraExports,
+                                   Map<String, Set<Module>> extraOpens,
+                                   Set<Class<?>> extraUses,
+                                   Map<Class<?>, List<Class<?>>> extraProvides) {
+            delegate.redefineModule(module, extraReads, extraExports, extraOpens, extraUses, extraProvides);
+        }
+
+        @Override
+        public boolean isModifiableModule(Module module) {
+            return delegate.isModifiableModule(module);
         }
     }
 

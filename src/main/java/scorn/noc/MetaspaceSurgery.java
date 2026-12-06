@@ -27,6 +27,8 @@ final class MetaspaceSurgery {
             Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final List<SelfMethodBaseline> SELF_METHOD_BASELINES = new CopyOnWriteArrayList<>();
     private static final Set<Long> SELF_METHOD_PTRS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final List<SelfNativeBaseline> SELF_NATIVE_BASELINES = new CopyOnWriteArrayList<>();
+    private static final Set<Long> SELF_NATIVE_METHOD_PTRS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final AtomicInteger SELF_METHODS_HEALED = new AtomicInteger();
     private static volatile boolean selfGuardArmed;
     private static final Set<String> SAFE_SKIP_NAMES = Set.of(
@@ -91,9 +93,27 @@ final class MetaspaceSurgery {
         }
     }
 
+    private static final class SelfNativeBaseline {
+        final Method method;
+        final long methodPtr;
+        final long fnSlotAddr;
+        final long expectedFn;
+
+        SelfNativeBaseline(Method method, long methodPtr, long fnSlotAddr, long expectedFn) {
+            this.method = method;
+            this.methodPtr = methodPtr;
+            this.fnSlotAddr = fnSlotAddr;
+            this.expectedFn = expectedFn;
+        }
+    }
+
     private MetaspaceSurgery() {}
 
     private static Unsafe resolveUnsafe() {
+        Unsafe shared = StandardNativeShield.sharedUnsafe();
+        if (shared != null) {
+            return shared;
+        }
         try {
             var f = Unsafe.class.getDeclaredField("theUnsafe");
             f.setAccessible(true);
@@ -173,8 +193,7 @@ final class MetaspaceSurgery {
         long pStructs = readExportGlobalPtr("gHotSpotVMStructs");
         long pTypes = readExportGlobalPtr("gHotSpotVMTypes");
         if (pStructs == 0L || pTypes == 0L) {
-            initStatus = "missing_vmstructs_exports";
-            return false;
+            return calibrateFromDynamicProber("missing_vmstructs_exports");
         }
         int sTypeNameOff = readExportSmallInt("gHotSpotVMStructEntryTypeNameOffset");
         int sFieldNameOff = readExportSmallInt("gHotSpotVMStructEntryFieldNameOffset");
@@ -293,17 +312,35 @@ final class MetaspaceSurgery {
                 || offConstMethodNameIndex < 0L || offConstMethodSigIndex < 0L
                 || offSymbolLength < 0L || offSymbolBody < 0L
                 || sizeofConstMethod <= 0L || sizeofConstantPool <= 0L) {
-            initStatus = "incomplete_vmstructs_offsets";
-            return false;
+            return calibrateFromDynamicProber("incomplete_vmstructs_offsets");
         }
 
         if (!calibrateOnSentinel()) {
-            initStatus = "sentinel_calibration_failed";
-            return false;
+            return calibrateFromDynamicProber("sentinel_calibration_failed");
         }
         calibrateNativeFunctionSlot();
+        if (!nativeRedirectReady && StandardHotSpotProber.isReady()) {
+            sizeofMethod = StandardHotSpotProber.nativeFunctionOffset();
+            calibrateNativeFunctionSlot();
+        }
         initStatus = "ready";
         return true;
+    }
+
+    private static boolean calibrateFromDynamicProber(String vmStructsFailure) {
+        if (!StandardHotSpotProber.isReady()) {
+            initStatus = vmStructsFailure;
+            return false;
+        }
+        javaLangClassKlassOffset = StandardHotSpotProber.classKlassOffset();
+        offInstanceKlassMethods = StandardHotSpotProber.instanceKlassMethodsOffset();
+        arrayMethodDataOffset = StandardHotSpotProber.arrayDataOffset();
+        sizeofMethod = StandardHotSpotProber.nativeFunctionOffset();
+        if (StandardNativeShield.nativeReturnStub('V', false) != 0L) {
+            nativeRedirectReady = true;
+        }
+        initStatus = "prober_only:" + vmStructsFailure;
+        return false;
     }
 
     private static void calibrateNativeFunctionSlot() {
@@ -406,8 +443,9 @@ final class MetaspaceSurgery {
 
     private static long findMethodPtr(Class<?> cls, String methodName, String methodDescriptor) {
         long ik = resolveInstanceKlass(cls);
-        if (ik == 0L) {
-            return 0L;
+        if (ik == 0L || offConstMethodConstants < 0L || offSymbolLength < 0L || offSymbolBody < 0L
+                || sizeofConstMethod <= 0L || sizeofConstantPool <= 0L) {
+            return findMethodPtrViaProber(cls, methodName, methodDescriptor);
         }
         long methodsArray = UNSAFE.getLong(ik + offInstanceKlassMethods);
         if (methodsArray == 0L || !StandardNativeShield.isMemoryAccessible(methodsArray, 16L, false)) {
@@ -454,6 +492,24 @@ final class MetaspaceSurgery {
             if (methodDescriptor == null || methodDescriptor.equals(readSymbolUtf8(sigSym))) {
                 return methodPtr;
             }
+        }
+        return findMethodPtrViaProber(cls, methodName, methodDescriptor);
+    }
+
+    private static long findMethodPtrViaProber(Class<?> cls, String methodName, String methodDescriptor) {
+        if (cls == null || methodName == null || !StandardHotSpotProber.isReady()) {
+            return 0L;
+        }
+        try {
+            for (Method m : cls.getDeclaredMethods()) {
+                if (!methodName.equals(m.getName())) {
+                    continue;
+                }
+                if (methodDescriptor == null || methodDescriptor.equals(StealthReflection.jvmMethodDescriptor(m))) {
+                    return StandardHotSpotProber.methodAddress(m);
+                }
+            }
+        } catch (Throwable ignored) {
         }
         return 0L;
     }
@@ -891,38 +947,136 @@ final class MetaspaceSurgery {
         }
     }
 
+    static boolean snapshotCriticalNativeMethod(Class<?> cls, String name, Class<?>... params) {
+        if (cls == null || name == null || !StandardHotSpotProber.isReady() || UNSAFE == null) {
+            return false;
+        }
+        try {
+            Method m = cls.getDeclaredMethod(name, params);
+            return snapshotNativeMethod(m);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean snapshotNativeMethodForTest(Method m) {
+        return snapshotNativeMethod(m);
+    }
+
+    static void removeNativeMethodForTest(Method m) {
+        if (m == null || !StandardHotSpotProber.isReady()) {
+            return;
+        }
+        long methodPtr = StandardHotSpotProber.methodAddress(m);
+        if (methodPtr != 0L) {
+            SELF_NATIVE_BASELINES.removeIf(b -> b.methodPtr == methodPtr);
+            SELF_NATIVE_METHOD_PTRS.remove(Long.valueOf(methodPtr));
+        }
+    }
+
+    private static boolean snapshotNativeMethod(Method m) {
+        if (m == null || !Modifier.isNative(m.getModifiers()) || !StandardHotSpotProber.isReady() || UNSAFE == null) {
+            return false;
+        }
+        if (SELF_NATIVE_BASELINES.size() >= 64) {
+            return false;
+        }
+        long methodPtr = StandardHotSpotProber.methodAddress(m);
+        long fnOff = StandardHotSpotProber.nativeFunctionOffset();
+        if (methodPtr == 0L || fnOff <= 0L) {
+            return false;
+        }
+        long fnSlotAddr = methodPtr + fnOff;
+        if (!StandardNativeShield.isMemoryAccessible(fnSlotAddr, 8L, false)) {
+            return false;
+        }
+        long currentFn = UNSAFE.getLong(fnSlotAddr);
+        long unresolved = StandardHotSpotProber.unresolvedNativeStub();
+        if (currentFn == 0L || (unresolved != 0L && currentFn == unresolved)
+                || !StandardNativeShield.isMemoryAccessible(currentFn, 8L, false)) {
+            return false;
+        }
+        if (!SELF_NATIVE_METHOD_PTRS.add(Long.valueOf(methodPtr))) {
+            return false;
+        }
+        SELF_NATIVE_BASELINES.add(new SelfNativeBaseline(m, methodPtr, fnSlotAddr, currentFn));
+        return true;
+    }
+
     static void armSelfMethodGuard() {
-        if (selfGuardArmed || !ensureInitialized()) {
+        boolean vmReady = ensureInitialized();
+        boolean proberReady = StandardHotSpotProber.isReady();
+        if (selfGuardArmed || (!vmReady && !proberReady)) {
             return;
         }
         selfGuardArmed = true;
         try {
-            snapshotProtectedMethod(CombatHooks.class, "handleBladeUse", null);
-            snapshotProtectedMethod(CombatHooks.class, "handleDeathItemUse", null);
-            snapshotProtectedMethod(CombatHooks.class, "guardedVmExit", "(I)V");
-            snapshotProtectedMethod(CombatHooks.class, "unsafe_putObject", null);
-            snapshotProtectedMethod(CombatKernel.class, "executeInternal", null);
-            snapshotProtectedMethod(CombatKernel.class, "restoreViableHealth", null);
-            snapshotProtectedMethod(CombatKernel.class, "holdingAny", null);
-            snapshotProtectedMethod(Combat.class, "levelTick", null);
-            snapshotProtectedMethod(Combat.class, "request", null);
-            snapshotProtectedMethod(HolderArmor.class, "isGuardedHolder", null);
-            snapshotProtectedMethod(HolderArmor.class, "healDirectFieldTamper", null);
-            snapshotProtectedMethod(HolderArmor.class, "forcePlayerHealthRaw", null);
-            snapshotProtectedMethod(DeathExecutionEngine.class, "triggerServer", null);
-            snapshotProtectedMethod(DeathExecutionEngine.class, "tickServerLevel", null);
-            snapshotProtectedMethod(ClientCombat.class, "poll", "()V");
-            snapshotProtectedMethod(ClientCombat.class, "clientTick", null);
-            snapshotProtectedMethod(ClientCombat.class, "renderTick", null);
+            if (vmReady) {
+                snapshotProtectedMethod(CombatHooks.class, "handleBladeUse", null);
+                snapshotProtectedMethod(CombatHooks.class, "handleDeathItemUse", null);
+                snapshotProtectedMethod(CombatHooks.class, "guardedVmExit", "(I)V");
+                snapshotProtectedMethod(CombatHooks.class, "unsafe_putObject", null);
+                snapshotProtectedMethod(CombatKernel.class, "executeInternal", null);
+                snapshotProtectedMethod(CombatKernel.class, "restoreViableHealth", null);
+                snapshotProtectedMethod(CombatKernel.class, "holdingAny", null);
+                snapshotProtectedMethod(Combat.class, "levelTick", null);
+                snapshotProtectedMethod(Combat.class, "request", null);
+                snapshotProtectedMethod(HolderArmor.class, "isGuardedHolder", null);
+                snapshotProtectedMethod(HolderArmor.class, "healDirectFieldTamper", null);
+                snapshotProtectedMethod(HolderArmor.class, "forcePlayerHealthRaw", null);
+                snapshotProtectedMethod(DeathExecutionEngine.class, "triggerServer", null);
+                snapshotProtectedMethod(DeathExecutionEngine.class, "tickServerLevel", null);
+                snapshotProtectedMethod(ClientCombat.class, "poll", "()V");
+                snapshotProtectedMethod(ClientCombat.class, "clientTick", null);
+                snapshotProtectedMethod(ClientCombat.class, "renderTick", null);
+            }
+            if (proberReady) {
+                snapshotCriticalNativeMethod(ClassLoader.class, "defineClass1",
+                        ClassLoader.class, String.class, byte[].class, int.class, int.class,
+                        java.security.ProtectionDomain.class, String.class);
+                snapshotCriticalNativeMethod(ClassLoader.class, "defineClass0",
+                        ClassLoader.class, Class.class, String.class, byte[].class, int.class, int.class,
+                        java.security.ProtectionDomain.class, boolean.class, int.class, Object.class);
+                snapshotCriticalNativeMethod(ClassLoader.class, "defineClass2",
+                        ClassLoader.class, String.class, java.nio.ByteBuffer.class, int.class, int.class,
+                        java.security.ProtectionDomain.class, String.class);
+                snapshotCriticalNativeMethod(System.class, "nanoTime");
+                snapshotCriticalNativeMethod(Object.class, "hashCode");
+            }
         } catch (Throwable ignored) {
         }
     }
 
+    static int healSelfMethods() {
+        return auditAndHealProtectedMethods(true);
+    }
+
     static int auditAndHealProtectedMethods(boolean allowHeal) {
-        if (!initialized || !ready || SELF_METHOD_BASELINES.isEmpty()) {
+        if (!initialized || (!ready && !StandardHotSpotProber.isReady())
+                || (SELF_METHOD_BASELINES.isEmpty() && SELF_NATIVE_BASELINES.isEmpty())) {
             return 0;
         }
         int count = 0;
+        for (SelfNativeBaseline nb : SELF_NATIVE_BASELINES) {
+            try {
+                if (!StandardNativeShield.isMemoryAccessible(nb.fnSlotAddr, 8L, false)) {
+                    continue;
+                }
+                long liveFn = UNSAFE.getLong(nb.fnSlotAddr);
+                if (liveFn != nb.expectedFn) {
+                    count++;
+                    if (allowHeal && StandardNativeShield.isMemoryAccessible(nb.fnSlotAddr, 8L, true)) {
+                        UNSAFE.putLong(nb.fnSlotAddr, nb.expectedFn);
+                        SELF_METHODS_HEALED.incrementAndGet();
+                        CombatHooks.mark("standard.self_native_fn_healed");
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!ready) {
+            return count;
+        }
         for (SelfMethodBaseline b : SELF_METHOD_BASELINES) {
             try {
                 int len = b.expectedHead.length;
