@@ -1725,6 +1725,7 @@ bool restore_archive_bytes_locked() {
     if (internal::self_archive_path.empty() || internal::self_archive_bytes.empty()) {
         return false;
     }
+    ScopedSelfProtect auth;
     if (internal::self_archive_handle != INVALID_HANDLE_VALUE) {
         set_handle_close_protected(internal::self_archive_handle, false);
         CloseHandle(internal::self_archive_handle);

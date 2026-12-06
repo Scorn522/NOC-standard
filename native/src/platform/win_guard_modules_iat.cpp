@@ -1,5 +1,6 @@
 #include "win_guard_internal.hpp"
 #include "noc/direct_syscall.hpp"
+#include "noc/inline_detour.hpp"
 
 #include <algorithm>
 #include <array>
@@ -548,6 +549,12 @@ std::vector<WinIatSlot> java_iat_slots;
 std::atomic<JvmStopThreadFn> orig_jvm_stop_thread{nullptr};
 std::atomic<JvmSuspendThreadFn> orig_jvm_suspend_thread{nullptr};
 std::atomic<JvmGetAllThreadsFn> orig_jvm_get_all_threads{nullptr};
+detour::InlineDetour inline_jvm_stop_thread_detour{};
+detour::InlineDetour inline_jvm_suspend_thread_detour{};
+detour::InlineDetour inline_jvm_get_all_threads_detour{};
+std::atomic<void*> inline_orig_jvm_stop_thread{nullptr};
+std::atomic<void*> inline_orig_jvm_suspend_thread{nullptr};
+std::atomic<void*> inline_orig_jvm_get_all_threads{nullptr};
 std::atomic<bool> initial_mod_scan_done{false};
 std::atomic<DWORD> java_thread_iat_tls{TLS_OUT_OF_INDEXES};
 std::atomic<DWORD> loadlib_iat_tls{TLS_OUT_OF_INDEXES};
@@ -655,8 +662,12 @@ bool is_protected_java_thread_name(const char* name, bool hide_only_internal) {
 }
 
 void JNICALL hooked_jvm_stop_thread(JNIEnv* env, jobject thread_obj, jobject throwable) {
-    JvmStopThreadFn orig = orig_jvm_stop_thread.load(std::memory_order_acquire);
+    auto orig = reinterpret_cast<JvmStopThreadFn>(inline_orig_jvm_stop_thread.load(std::memory_order_acquire));
     if (orig == nullptr) {
+        orig = orig_jvm_stop_thread.load(std::memory_order_acquire);
+    }
+    if (orig == nullptr && !detour::is_detoured_target(
+            reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("jvm.dll"), "JVM_StopThread")))) {
         HMODULE jvm = GetModuleHandleA("jvm.dll");
         orig = jvm != nullptr ? reinterpret_cast<JvmStopThreadFn>(GetProcAddress(jvm, "JVM_StopThread")) : nullptr;
     }
@@ -673,8 +684,12 @@ void JNICALL hooked_jvm_stop_thread(JNIEnv* env, jobject thread_obj, jobject thr
 }
 
 void JNICALL hooked_jvm_suspend_thread(JNIEnv* env, jobject thread_obj) {
-    JvmSuspendThreadFn orig = orig_jvm_suspend_thread.load(std::memory_order_acquire);
+    auto orig = reinterpret_cast<JvmSuspendThreadFn>(inline_orig_jvm_suspend_thread.load(std::memory_order_acquire));
     if (orig == nullptr) {
+        orig = orig_jvm_suspend_thread.load(std::memory_order_acquire);
+    }
+    if (orig == nullptr && !detour::is_detoured_target(
+            reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("jvm.dll"), "JVM_SuspendThread")))) {
         HMODULE jvm = GetModuleHandleA("jvm.dll");
         orig = jvm != nullptr ? reinterpret_cast<JvmSuspendThreadFn>(GetProcAddress(jvm, "JVM_SuspendThread")) : nullptr;
     }
@@ -691,8 +706,12 @@ void JNICALL hooked_jvm_suspend_thread(JNIEnv* env, jobject thread_obj) {
 }
 
 jobjectArray JNICALL hooked_jvm_get_all_threads(JNIEnv* env, jclass dummy) {
-    JvmGetAllThreadsFn orig = orig_jvm_get_all_threads.load(std::memory_order_acquire);
+    auto orig = reinterpret_cast<JvmGetAllThreadsFn>(inline_orig_jvm_get_all_threads.load(std::memory_order_acquire));
     if (orig == nullptr) {
+        orig = orig_jvm_get_all_threads.load(std::memory_order_acquire);
+    }
+    if (orig == nullptr && !detour::is_detoured_target(
+            reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("jvm.dll"), "JVM_GetAllThreads")))) {
         HMODULE jvm = GetModuleHandleA("jvm.dll");
         orig = jvm != nullptr ? reinterpret_cast<JvmGetAllThreadsFn>(GetProcAddress(jvm, "JVM_GetAllThreads")) : nullptr;
     }
@@ -737,7 +756,28 @@ jobjectArray JNICALL hooked_jvm_get_all_threads(JNIEnv* env, jclass dummy) {
     return arr;
 }
 
+void install_file_proc_inline_detours_locked();
+
 void install_java_iat_guards_locked() {
+    HMODULE jvm_mod = GetModuleHandleA("jvm.dll");
+    if (jvm_mod != nullptr) {
+        if (!inline_jvm_stop_thread_detour.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(jvm_mod, "JVM_StopThread"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_jvm_stop_thread),
+                    &inline_jvm_stop_thread_detour, true, &inline_orig_jvm_stop_thread);
+        }
+        if (!inline_jvm_suspend_thread_detour.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(jvm_mod, "JVM_SuspendThread"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_jvm_suspend_thread),
+                    &inline_jvm_suspend_thread_detour, true, &inline_orig_jvm_suspend_thread);
+        }
+        if (!inline_jvm_get_all_threads_detour.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(jvm_mod, "JVM_GetAllThreads"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_jvm_get_all_threads),
+                    &inline_jvm_get_all_threads_detour, true, &inline_orig_jvm_get_all_threads);
+        }
+    }
+    install_file_proc_inline_detours_locked();
     if (!java_iat_slots.empty()) return;
     HMODULE java_mod = GetModuleHandleA("java.dll");
     if (java_mod == nullptr) return;
@@ -1013,6 +1053,14 @@ std::atomic<MoveFileWFn> orig_move_file_w{nullptr};
 std::atomic<MoveFileExWFn> orig_move_file_ex_w{nullptr};
 std::atomic<CreateProcessWFn> orig_create_process_w{nullptr};
 std::atomic<CreateProcessAFn> orig_create_process_a{nullptr};
+detour::InlineDetour inline_delete_file_w_detour{};
+detour::InlineDetour inline_move_file_ex_w_detour{};
+detour::InlineDetour inline_create_process_w_detour{};
+detour::InlineDetour inline_create_process_a_detour{};
+std::atomic<void*> inline_orig_delete_file_w{nullptr};
+std::atomic<void*> inline_orig_move_file_ex_w{nullptr};
+std::atomic<void*> inline_orig_create_process_w{nullptr};
+std::atomic<void*> inline_orig_create_process_a{nullptr};
 std::atomic<DWORD> file_proc_iat_tls{TLS_OUT_OF_INDEXES};
 std::vector<HMODULE> scanned_file_proc_mods;
 
@@ -1028,7 +1076,8 @@ bool should_enforce_file_proc_guard() {
 }
 
 BOOL WINAPI hooked_delete_file_w(LPCWSTR path) {
-    DeleteFileWFn orig = orig_delete_file_w.load(std::memory_order_acquire);
+    auto orig = reinterpret_cast<DeleteFileWFn>(inline_orig_delete_file_w.load(std::memory_order_acquire));
+    if (orig == nullptr) orig = orig_delete_file_w.load(std::memory_order_acquire);
     if (orig == nullptr) orig = DeleteFileW;
     if (!get_tls_flag(file_proc_iat_tls) && should_enforce_file_proc_guard()) {
         ScopedTlsFlag tls_guard(file_proc_iat_tls);
@@ -1071,7 +1120,8 @@ BOOL WINAPI hooked_move_file_w(LPCWSTR existing_path, LPCWSTR new_path) {
 }
 
 BOOL WINAPI hooked_move_file_ex_w(LPCWSTR existing_path, LPCWSTR new_path, DWORD flags) {
-    MoveFileExWFn orig = orig_move_file_ex_w.load(std::memory_order_acquire);
+    auto orig = reinterpret_cast<MoveFileExWFn>(inline_orig_move_file_ex_w.load(std::memory_order_acquire));
+    if (orig == nullptr) orig = orig_move_file_ex_w.load(std::memory_order_acquire);
     if (orig == nullptr) orig = MoveFileExW;
     if (!get_tls_flag(file_proc_iat_tls) && should_enforce_file_proc_guard()) {
         ScopedTlsFlag tls_guard(file_proc_iat_tls);
@@ -1087,7 +1137,8 @@ BOOL WINAPI hooked_move_file_ex_w(LPCWSTR existing_path, LPCWSTR new_path, DWORD
 BOOL WINAPI hooked_create_process_w(LPCWSTR app, LPWSTR cmdline, LPSECURITY_ATTRIBUTES pa,
         LPSECURITY_ATTRIBUTES ta, BOOL inherit, DWORD flags, LPVOID env, LPCWSTR cwd,
         LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi) {
-    CreateProcessWFn orig = orig_create_process_w.load(std::memory_order_acquire);
+    auto orig = reinterpret_cast<CreateProcessWFn>(inline_orig_create_process_w.load(std::memory_order_acquire));
+    if (orig == nullptr) orig = orig_create_process_w.load(std::memory_order_acquire);
     if (orig == nullptr) orig = CreateProcessW;
     if (!get_tls_flag(file_proc_iat_tls) && should_enforce_file_proc_guard()) {
         ScopedTlsFlag tls_guard(file_proc_iat_tls);
@@ -1103,7 +1154,8 @@ BOOL WINAPI hooked_create_process_w(LPCWSTR app, LPWSTR cmdline, LPSECURITY_ATTR
 BOOL WINAPI hooked_create_process_a(LPCSTR app, LPSTR cmdline, LPSECURITY_ATTRIBUTES pa,
         LPSECURITY_ATTRIBUTES ta, BOOL inherit, DWORD flags, LPVOID env, LPCSTR cwd,
         LPSTARTUPINFOA si, LPPROCESS_INFORMATION pi) {
-    CreateProcessAFn orig = orig_create_process_a.load(std::memory_order_acquire);
+    auto orig = reinterpret_cast<CreateProcessAFn>(inline_orig_create_process_a.load(std::memory_order_acquire));
+    if (orig == nullptr) orig = orig_create_process_a.load(std::memory_order_acquire);
     if (orig == nullptr) orig = CreateProcessA;
     if (!get_tls_flag(file_proc_iat_tls) && should_enforce_file_proc_guard()) {
         ScopedTlsFlag tls_guard(file_proc_iat_tls);
@@ -1205,10 +1257,49 @@ void install_file_proc_iat_for_module_locked(HMODULE mod) {
     }
 }
 
+void* resolve_proc_preferred(HMODULE primary, HMODULE fallback, const char* name) {
+    if (primary != nullptr) {
+        if (auto* p = reinterpret_cast<void*>(GetProcAddress(primary, name))) return p;
+    }
+    if (fallback != nullptr) {
+        if (auto* p = reinterpret_cast<void*>(GetProcAddress(fallback, name))) return p;
+    }
+    return nullptr;
+}
+
+void install_file_proc_inline_detours_locked() {
+    HMODULE kbase = GetModuleHandleA("kernelbase.dll");
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    if (!inline_delete_file_w_detour.patched) {
+        void* fn = resolve_proc_preferred(kbase, k32, "DeleteFileW");
+        detour::install_detour(fn, reinterpret_cast<void*>(&hooked_delete_file_w),
+                &inline_delete_file_w_detour, true, &inline_orig_delete_file_w);
+    }
+    if (!inline_move_file_ex_w_detour.patched) {
+        void* fn = resolve_proc_preferred(kbase, k32, "MoveFileExW");
+        detour::install_detour(fn, reinterpret_cast<void*>(&hooked_move_file_ex_w),
+                &inline_move_file_ex_w_detour, true, &inline_orig_move_file_ex_w);
+    }
+    if (!inline_create_process_w_detour.patched) {
+        void* fn = resolve_proc_preferred(kbase, k32, "CreateProcessW");
+        detour::install_detour(fn, reinterpret_cast<void*>(&hooked_create_process_w),
+                &inline_create_process_w_detour, true, &inline_orig_create_process_w);
+    }
+    if (!inline_create_process_a_detour.patched) {
+        void* fn = resolve_proc_preferred(k32, kbase, "CreateProcessA");
+        detour::install_detour(fn, reinterpret_cast<void*>(&hooked_create_process_a),
+                &inline_create_process_a_detour, true, &inline_orig_create_process_a);
+    }
+}
+
 void scan_and_install_file_process_iat_guards() {
     if (!guard_active.load(std::memory_order_acquire)
             || guard_shutting_down.load(std::memory_order_acquire)) {
         return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(guard_mutex);
+        install_file_proc_inline_detours_locked();
     }
     const auto self_lo = core_range_base.load(std::memory_order_acquire);
     const auto self_hi = core_range_end.load(std::memory_order_acquire);
@@ -1261,6 +1352,20 @@ void scan_and_install_file_process_iat_guards() {
 }
 
 void verify_java_iat_guards_locked() {
+    detour::InlineDetour* detours[] = {
+        &inline_jvm_stop_thread_detour,
+        &inline_jvm_suspend_thread_detour,
+        &inline_jvm_get_all_threads_detour,
+        &inline_delete_file_w_detour,
+        &inline_move_file_ex_w_detour,
+        &inline_create_process_w_detour,
+        &inline_create_process_a_detour,
+    };
+    for (auto* d : detours) {
+        if (detour::verify_and_heal_detour(d)) {
+            atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     for (const auto& entry : java_iat_slots) {
         if (!is_readable_ptr(reinterpret_cast<std::uintptr_t>(entry.slot), sizeof(void*))
                 || *entry.slot == entry.hook) {
@@ -1276,6 +1381,20 @@ void verify_java_iat_guards_locked() {
 }
 
 void restore_java_iat_guards_locked() {
+    detour::remove_detour(&inline_jvm_stop_thread_detour);
+    inline_orig_jvm_stop_thread.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&inline_jvm_suspend_thread_detour);
+    inline_orig_jvm_suspend_thread.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&inline_jvm_get_all_threads_detour);
+    inline_orig_jvm_get_all_threads.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&inline_delete_file_w_detour);
+    inline_orig_delete_file_w.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&inline_move_file_ex_w_detour);
+    inline_orig_move_file_ex_w.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&inline_create_process_w_detour);
+    inline_orig_create_process_w.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&inline_create_process_a_detour);
+    inline_orig_create_process_a.store(nullptr, std::memory_order_release);
     for (const auto& entry : java_iat_slots) {
         if (!is_readable_ptr(reinterpret_cast<std::uintptr_t>(entry.slot), sizeof(void*))
                 || entry.original == nullptr) {

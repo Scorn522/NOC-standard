@@ -1,4 +1,5 @@
 #include "noc/gl_overlay.hpp"
+#include "noc/inline_detour.hpp"
 #include "noc/win_guard.hpp"
 
 #include <atomic>
@@ -52,6 +53,7 @@ std::atomic<std::uint32_t> swap_stages_mask{0};
 std::atomic<std::uint64_t> frames_drawn{0};
 std::atomic<bool> hooks_installed{false};
 std::atomic<SwapBuffersFn> real_swap_buffers{nullptr};
+std::atomic<SwapBuffersFn> real_wgl_swap_buffers{nullptr};
 using WglMakeCurrentFn = BOOL(WINAPI*)(HDC, HGLRC);
 using WglGetProcAddressFn = PROC(WINAPI*)(LPCSTR);
 using GlBindFramebufferFn = void(WINAPI*)(unsigned int, unsigned int);
@@ -66,6 +68,18 @@ std::atomic<GlBlitFramebufferFn> real_gl_blit_framebuffer_ext{nullptr};
 std::atomic<ShowCursorFn> real_show_cursor{nullptr};
 std::atomic<ClipCursorFn> real_clip_cursor{nullptr};
 std::atomic<SetCursorFn> real_set_cursor{nullptr};
+detour::InlineDetour detour_show_cursor{};
+detour::InlineDetour detour_clip_cursor{};
+detour::InlineDetour detour_set_cursor{};
+detour::InlineDetour detour_gdi_swap_buffers{};
+detour::InlineDetour detour_wgl_swap_buffers{};
+detour::InlineDetour detour_wgl_swap_layer_buffers{};
+std::atomic<void*> inline_orig_show_cursor{nullptr};
+std::atomic<void*> inline_orig_clip_cursor{nullptr};
+std::atomic<void*> inline_orig_set_cursor{nullptr};
+std::atomic<void*> inline_orig_gdi_swap_buffers{nullptr};
+std::atomic<void*> inline_orig_wgl_swap_buffers{nullptr};
+std::atomic<void*> inline_orig_wgl_swap_layer_buffers{nullptr};
 std::atomic<GlDrawArraysFn> real_gl_draw_arrays{nullptr};
 std::atomic<GlDrawElementsFn> real_gl_draw_elements{nullptr};
 std::atomic<GlDrawArraysInstancedFn> real_gl_draw_arrays_instanced{nullptr};
@@ -438,7 +452,7 @@ bool is_clean_swap_prologue(const unsigned char* code, std::uintptr_t mod_start,
 }
 
 void snapshot_prologue_addr_locked(void* fn, HMODULE mod_hint, int depth = 0) {
-    if (fn == nullptr || depth > 2) return;
+    if (fn == nullptr || depth > 2 || detour::is_detoured_target(fn)) return;
     for (const auto& existing : swap_baselines) {
         if (existing.addr == fn) return;
     }
@@ -506,6 +520,18 @@ void sample_icd_gl_prologues_locked() {
 }
 
 void repair_patched_slots_locked() {
+    detour::remove_detour(&detour_show_cursor);
+    inline_orig_show_cursor.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_clip_cursor);
+    inline_orig_clip_cursor.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_set_cursor);
+    inline_orig_set_cursor.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_gdi_swap_buffers);
+    inline_orig_gdi_swap_buffers.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_wgl_swap_buffers);
+    inline_orig_wgl_swap_buffers.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_wgl_swap_layer_buffers);
+    inline_orig_wgl_swap_layer_buffers.store(nullptr, std::memory_order_release);
     for (const auto& entry : patched_slots) {
         if (entry.slot != nullptr && is_readable_exec_span(entry.slot, sizeof(void*))
                 && *entry.slot != entry.hook) {
@@ -518,8 +544,22 @@ void repair_patched_slots_locked() {
             }
         }
     }
+    detour::InlineDetour* gl_detours[] = {
+        &detour_show_cursor,
+        &detour_clip_cursor,
+        &detour_set_cursor,
+        &detour_gdi_swap_buffers,
+        &detour_wgl_swap_buffers,
+        &detour_wgl_swap_layer_buffers,
+    };
+    for (auto* d : gl_detours) {
+        if (detour::verify_and_heal_detour(d)) {
+            iat_heals.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     for (const auto& base : swap_baselines) {
-        if (base.addr == nullptr || !is_readable_exec_span(base.addr, sizeof(base.bytes))) continue;
+        if (base.addr == nullptr || detour::is_detoured_target(base.addr)
+                || !is_readable_exec_span(base.addr, sizeof(base.bytes))) continue;
         const auto* live = reinterpret_cast<const unsigned char*>(base.addr);
         if (std::memcmp(live, base.bytes, sizeof(base.bytes)) != 0
                 && !is_clean_swap_prologue(live, base.mod_start, base.mod_end)) {
@@ -597,10 +637,12 @@ bool should_lock_cursor_now() {
 }
 
 int WINAPI hooked_show_cursor(BOOL bShow) {
-    ShowCursorFn orig = real_show_cursor.load(std::memory_order_acquire);
+    auto orig = reinterpret_cast<ShowCursorFn>(inline_orig_show_cursor.load(std::memory_order_acquire));
+    if (orig == nullptr) orig = real_show_cursor.load(std::memory_order_acquire);
     if (orig == nullptr) {
         HMODULE u32 = GetModuleHandleA("user32.dll");
-        orig = u32 != nullptr ? reinterpret_cast<ShowCursorFn>(GetProcAddress(u32, "ShowCursor")) : nullptr;
+        void* raw = u32 != nullptr ? reinterpret_cast<void*>(GetProcAddress(u32, "ShowCursor")) : nullptr;
+        if (raw != nullptr && !detour::is_detoured_target(raw)) orig = reinterpret_cast<ShowCursorFn>(raw);
     }
     if (bShow != FALSE && should_lock_cursor_now()) {
         return orig != nullptr ? orig(FALSE) : -1;
@@ -609,10 +651,12 @@ int WINAPI hooked_show_cursor(BOOL bShow) {
 }
 
 BOOL WINAPI hooked_clip_cursor(const RECT* lpRect) {
-    ClipCursorFn orig = real_clip_cursor.load(std::memory_order_acquire);
+    auto orig = reinterpret_cast<ClipCursorFn>(inline_orig_clip_cursor.load(std::memory_order_acquire));
+    if (orig == nullptr) orig = real_clip_cursor.load(std::memory_order_acquire);
     if (orig == nullptr) {
         HMODULE u32 = GetModuleHandleA("user32.dll");
-        orig = u32 != nullptr ? reinterpret_cast<ClipCursorFn>(GetProcAddress(u32, "ClipCursor")) : nullptr;
+        void* raw = u32 != nullptr ? reinterpret_cast<void*>(GetProcAddress(u32, "ClipCursor")) : nullptr;
+        if (raw != nullptr && !detour::is_detoured_target(raw)) orig = reinterpret_cast<ClipCursorFn>(raw);
     }
     if (orig == nullptr) return FALSE;
     if (lpRect == nullptr && should_lock_cursor_now()) {
@@ -628,10 +672,12 @@ BOOL WINAPI hooked_clip_cursor(const RECT* lpRect) {
 }
 
 HCURSOR WINAPI hooked_set_cursor(HCURSOR hCursor) {
-    SetCursorFn orig = real_set_cursor.load(std::memory_order_acquire);
+    auto orig = reinterpret_cast<SetCursorFn>(inline_orig_set_cursor.load(std::memory_order_acquire));
+    if (orig == nullptr) orig = real_set_cursor.load(std::memory_order_acquire);
     if (orig == nullptr) {
         HMODULE u32 = GetModuleHandleA("user32.dll");
-        orig = u32 != nullptr ? reinterpret_cast<SetCursorFn>(GetProcAddress(u32, "SetCursor")) : nullptr;
+        void* raw = u32 != nullptr ? reinterpret_cast<void*>(GetProcAddress(u32, "SetCursor")) : nullptr;
+        if (raw != nullptr && !detour::is_detoured_target(raw)) orig = reinterpret_cast<SetCursorFn>(raw);
     }
     if (hCursor != nullptr && should_lock_cursor_now()) {
         HWND hwnd = tracked_hwnd;
@@ -841,15 +887,32 @@ void on_outermost_swap_begin(HDC hdc) {
     }
 }
 
-BOOL WINAPI hooked_swap_buffers(HDC hdc) {
+BOOL WINAPI hooked_gdi_swap_buffers_inline(HDC hdc) {
     ScopedSwapDepth depth_guard;
     if (depth_guard.outermost()) {
         on_outermost_swap_begin(hdc);
     }
-    SwapBuffersFn orig = real_swap_buffers.load(std::memory_order_acquire);
+    auto orig = reinterpret_cast<SwapBuffersFn>(inline_orig_gdi_swap_buffers.load(std::memory_order_acquire));
+    if (orig == nullptr) orig = real_swap_buffers.load(std::memory_order_acquire);
     if (orig == nullptr) {
         HMODULE gdi = GetModuleHandleA("gdi32.dll");
-        orig = gdi != nullptr ? reinterpret_cast<SwapBuffersFn>(GetProcAddress(gdi, "SwapBuffers")) : nullptr;
+        void* raw = gdi != nullptr ? reinterpret_cast<void*>(GetProcAddress(gdi, "SwapBuffers")) : nullptr;
+        if (raw != nullptr && !detour::is_detoured_target(raw)) orig = reinterpret_cast<SwapBuffersFn>(raw);
+    }
+    return orig != nullptr ? orig(hdc) : FALSE;
+}
+
+BOOL WINAPI hooked_wgl_swap_buffers_inline(HDC hdc) {
+    ScopedSwapDepth depth_guard;
+    if (depth_guard.outermost()) {
+        on_outermost_swap_begin(hdc);
+    }
+    auto orig = reinterpret_cast<SwapBuffersFn>(inline_orig_wgl_swap_buffers.load(std::memory_order_acquire));
+    if (orig == nullptr) orig = real_wgl_swap_buffers.load(std::memory_order_acquire);
+    if (orig == nullptr) {
+        HMODULE gl = GetModuleHandleA("opengl32.dll");
+        void* raw = gl != nullptr ? reinterpret_cast<void*>(GetProcAddress(gl, "wglSwapBuffers")) : nullptr;
+        if (raw != nullptr && !detour::is_detoured_target(raw)) orig = reinterpret_cast<SwapBuffersFn>(raw);
     }
     return orig != nullptr ? orig(hdc) : FALSE;
 }
@@ -859,12 +922,15 @@ BOOL WINAPI hooked_wgl_swap_layer_buffers(HDC hdc, UINT planes) {
     if (depth_guard.outermost()) {
         on_outermost_swap_begin(hdc);
     }
-    WglSwapLayerBuffersFn orig = real_wgl_swap_layer_buffers.load(std::memory_order_acquire);
+    auto orig = reinterpret_cast<WglSwapLayerBuffersFn>(
+            inline_orig_wgl_swap_layer_buffers.load(std::memory_order_acquire));
+    if (orig == nullptr) orig = real_wgl_swap_layer_buffers.load(std::memory_order_acquire);
     if (orig == nullptr) {
         HMODULE gl = GetModuleHandleA("opengl32.dll");
-        orig = gl != nullptr
-                ? reinterpret_cast<WglSwapLayerBuffersFn>(GetProcAddress(gl, "wglSwapLayerBuffers"))
-                : nullptr;
+        void* raw = gl != nullptr ? reinterpret_cast<void*>(GetProcAddress(gl, "wglSwapLayerBuffers")) : nullptr;
+        if (raw != nullptr && !detour::is_detoured_target(raw)) {
+            orig = reinterpret_cast<WglSwapLayerBuffersFn>(raw);
+        }
     }
     return orig != nullptr ? orig(hdc, planes) : FALSE;
 }
@@ -916,9 +982,11 @@ void patch_module_iat(HMODULE mod) {
             const char* fn_name = reinterpret_cast<const char*>(by_name->Name);
             void* hook_ptr = nullptr;
             std::uint32_t stage_bit = 0;
-            if (is_gl_or_gdi && (std::strcmp(fn_name, "SwapBuffers") == 0
-                    || std::strcmp(fn_name, "wglSwapBuffers") == 0)) {
-                hook_ptr = reinterpret_cast<void*>(&hooked_swap_buffers);
+            if (is_gl_or_gdi && std::strcmp(fn_name, "SwapBuffers") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_gdi_swap_buffers_inline);
+                stage_bit = 0x01U;
+            } else if (is_gl_or_gdi && std::strcmp(fn_name, "wglSwapBuffers") == 0) {
+                hook_ptr = reinterpret_cast<void*>(&hooked_wgl_swap_buffers_inline);
                 stage_bit = 0x01U;
             } else if (is_glfw && std::strcmp(fn_name, "glfwSwapBuffers") == 0) {
                 hook_ptr = reinterpret_cast<void*>(&hooked_glfw_swap_buffers);
@@ -946,7 +1014,19 @@ void patch_module_iat(HMODULE mod) {
             }
             void** slot = reinterpret_cast<void**>(&iat_thunk->u1.Function);
             bool already = false;
-            for (const auto& entry : patched_slots) {
+            detour::remove_detour(&detour_show_cursor);
+    inline_orig_show_cursor.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_clip_cursor);
+    inline_orig_clip_cursor.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_set_cursor);
+    inline_orig_set_cursor.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_gdi_swap_buffers);
+    inline_orig_gdi_swap_buffers.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_wgl_swap_buffers);
+    inline_orig_wgl_swap_buffers.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_wgl_swap_layer_buffers);
+    inline_orig_wgl_swap_layer_buffers.store(nullptr, std::memory_order_release);
+    for (const auto& entry : patched_slots) {
                 if (entry.slot == slot) {
                     already = true;
                     break;
@@ -957,9 +1037,12 @@ void patch_module_iat(HMODULE mod) {
             DWORD old_prot = 0;
             if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
                 void* orig_fn = *slot;
-                if (std::strcmp(fn_name, "SwapBuffers") == 0 || std::strcmp(fn_name, "wglSwapBuffers") == 0) {
+                if (std::strcmp(fn_name, "SwapBuffers") == 0) {
                     SwapBuffersFn exp = nullptr;
                     real_swap_buffers.compare_exchange_strong(exp, reinterpret_cast<SwapBuffersFn>(orig_fn));
+                } else if (std::strcmp(fn_name, "wglSwapBuffers") == 0) {
+                    SwapBuffersFn exp = nullptr;
+                    real_wgl_swap_buffers.compare_exchange_strong(exp, reinterpret_cast<SwapBuffersFn>(orig_fn));
                 } else if (std::strcmp(fn_name, "glfwSwapBuffers") == 0) {
                     GlfwSwapBuffersFn exp = nullptr;
                     real_glfw_swap_buffers.compare_exchange_strong(exp, reinterpret_cast<GlfwSwapBuffersFn>(orig_fn));
@@ -1004,10 +1087,56 @@ void patch_module_iat(HMODULE mod) {
     }
 }
 
+void install_gl_cursor_inline_detours_locked() {
+    if (HMODULE u32 = GetModuleHandleA("user32.dll")) {
+        if (!detour_show_cursor.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(u32, "ShowCursor"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_show_cursor),
+                    &detour_show_cursor, true, &inline_orig_show_cursor);
+        }
+        if (!detour_clip_cursor.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(u32, "ClipCursor"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_clip_cursor),
+                    &detour_clip_cursor, true, &inline_orig_clip_cursor);
+        }
+        if (!detour_set_cursor.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(u32, "SetCursor"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_set_cursor),
+                    &detour_set_cursor, true, &inline_orig_set_cursor);
+        }
+    }
+    if (HMODULE gdi = GetModuleHandleA("gdi32.dll")) {
+        if (!detour_gdi_swap_buffers.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(gdi, "SwapBuffers"));
+            if (detour::install_detour(fn, reinterpret_cast<void*>(&hooked_gdi_swap_buffers_inline),
+                    &detour_gdi_swap_buffers, true, &inline_orig_gdi_swap_buffers)) {
+                swap_stages_mask.fetch_or(0x01U, std::memory_order_release);
+            }
+        }
+    }
+    if (HMODULE gl = GetModuleHandleA("opengl32.dll")) {
+        if (!detour_wgl_swap_buffers.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(gl, "wglSwapBuffers"));
+            if (detour::install_detour(fn, reinterpret_cast<void*>(&hooked_wgl_swap_buffers_inline),
+                    &detour_wgl_swap_buffers, true, &inline_orig_wgl_swap_buffers)) {
+                swap_stages_mask.fetch_or(0x01U, std::memory_order_release);
+            }
+        }
+        if (!detour_wgl_swap_layer_buffers.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(gl, "wglSwapLayerBuffers"));
+            if (detour::install_detour(fn, reinterpret_cast<void*>(&hooked_wgl_swap_layer_buffers),
+                    &detour_wgl_swap_layer_buffers, true, &inline_orig_wgl_swap_layer_buffers)) {
+                swap_stages_mask.fetch_or(0x04U, std::memory_order_release);
+            }
+        }
+    }
+}
+
 void install_if_loaded_locked() {
     if (!overlay_enabled.load(std::memory_order_acquire) || overlay_shutting_down.load(std::memory_order_acquire)) {
         return;
     }
+    install_gl_cursor_inline_detours_locked();
     static constexpr const char* kClientModules[] = {"glfw.dll", "glfw3.dll", "lwjgl.dll", "lwjgl_opengl.dll",
             "lwjgl_glfw.dll"};
     for (const char* name : kClientModules) {
@@ -1088,7 +1217,8 @@ void install_if_loaded_locked() {
     }
     if (detour_guard_tokens.empty()) {
         const struct { const char* name; void* fn; } kDetours[] = {
-            {"hooked_swap_buffers", reinterpret_cast<void*>(&hooked_swap_buffers)},
+            {"hooked_gdi_swap_buffers_inline", reinterpret_cast<void*>(&hooked_gdi_swap_buffers_inline)},
+            {"hooked_wgl_swap_buffers_inline", reinterpret_cast<void*>(&hooked_wgl_swap_buffers_inline)},
             {"hooked_wgl_swap_layer_buffers", reinterpret_cast<void*>(&hooked_wgl_swap_layer_buffers)},
             {"hooked_glfw_swap_buffers", reinterpret_cast<void*>(&hooked_glfw_swap_buffers)},
             {"hooked_wgl_get_proc_address", reinterpret_cast<void*>(&hooked_wgl_get_proc_address)},
@@ -1096,6 +1226,9 @@ void install_if_loaded_locked() {
             {"hooked_gl_draw_elements", reinterpret_cast<void*>(&hooked_gl_draw_elements)},
             {"hooked_gl_bind_framebuffer", reinterpret_cast<void*>(&hooked_gl_bind_framebuffer)},
             {"hooked_gl_blit_framebuffer", reinterpret_cast<void*>(&hooked_gl_blit_framebuffer)},
+            {"hooked_show_cursor", reinterpret_cast<void*>(&hooked_show_cursor)},
+            {"hooked_clip_cursor", reinterpret_cast<void*>(&hooked_clip_cursor)},
+            {"hooked_set_cursor", reinterpret_cast<void*>(&hooked_set_cursor)},
         };
         for (const auto& d : kDetours) {
             const std::uint64_t tok = register_guarded_region(d.name, d.fn, 16);
@@ -1160,6 +1293,18 @@ void shutdown_gl_overlay() {
         unregister_guarded_region(tok);
     }
     detour_guard_tokens.clear();
+    detour::remove_detour(&detour_show_cursor);
+    inline_orig_show_cursor.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_clip_cursor);
+    inline_orig_clip_cursor.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_set_cursor);
+    inline_orig_set_cursor.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_gdi_swap_buffers);
+    inline_orig_gdi_swap_buffers.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_wgl_swap_buffers);
+    inline_orig_wgl_swap_buffers.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_wgl_swap_layer_buffers);
+    inline_orig_wgl_swap_layer_buffers.store(nullptr, std::memory_order_release);
     for (const auto& entry : patched_slots) {
         unregister_guarded_region(entry.guard_token);
         if (entry.slot != nullptr && *entry.slot == entry.hook) {

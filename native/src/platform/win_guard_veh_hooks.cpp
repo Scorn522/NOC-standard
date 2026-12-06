@@ -1,5 +1,6 @@
 #include "win_guard_internal.hpp"
 #include "noc/direct_syscall.hpp"
+#include "noc/inline_detour.hpp"
 
 #include <array>
 #include <atomic>
@@ -97,20 +98,15 @@ bool deny_syscall_stub(CONTEXT* ctx) {
     return true;
 }
 
-struct TermPatchSlot {
-    void* target{nullptr};
-    unsigned char orig_bytes[16]{};
-    bool patched{false};
-};
-
-TermPatchSlot nt_term_proc_patch{};
-TermPatchSlot k32_exit_proc_patch{};
-TermPatchSlot nt_suspend_thread_patch{};
-TermPatchSlot nt_open_thread_patch{};
-TermPatchSlot nt_create_thread_ex_patch{};
-TermPatchSlot nt_queue_apc_patch{};
-TermPatchSlot nt_write_vm_patch{};
-TermPatchSlot nt_alloc_vm_patch{};
+detour::InlineDetour nt_term_proc_detour{};
+detour::InlineDetour k32_exit_proc_detour{};
+detour::InlineDetour nt_suspend_thread_detour{};
+detour::InlineDetour nt_open_thread_detour{};
+detour::InlineDetour nt_create_thread_ex_detour{};
+detour::InlineDetour nt_queue_apc_detour{};
+detour::InlineDetour nt_write_vm_detour{};
+detour::InlineDetour nt_alloc_vm_detour{};
+std::atomic<void*> inline_orig_exit_process{nullptr};
 std::array<std::uintptr_t, 5> cached_loadlib_routines{};
 
 void cache_loadlib_routines_locked() {
@@ -138,8 +134,6 @@ bool is_loadlib_routine(PVOID routine) {
     }
     return false;
 }
-
-void restore_12byte_jump(TermPatchSlot* slot);
 
 std::uintptr_t find_foreign_caller_ip() {
     CONTEXT cap_ctx{};
@@ -189,9 +183,10 @@ VOID WINAPI hooked_exit_process(UINT exit_code) {
         atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    restore_12byte_jump(&k32_exit_proc_patch);
-    if (k32_exit_proc_patch.target != nullptr) {
-        reinterpret_cast<VOID(WINAPI*)(UINT)>(k32_exit_proc_patch.target)(exit_code);
+    using ExitProcessFn = VOID(WINAPI*)(UINT);
+    auto* orig = reinterpret_cast<ExitProcessFn>(inline_orig_exit_process.load(std::memory_order_acquire));
+    if (orig != nullptr) {
+        orig(exit_code);
     }
     direct_syscall::nt_terminate_process(GetCurrentProcess(), static_cast<LONG>(exit_code));
 }
@@ -373,79 +368,7 @@ LONG NTAPI hooked_nt_allocate_virtual_memory(HANDLE process, PVOID* base_address
             process, base_address, zero_bits, region_size, allocation_type, protect);
 }
 
-void verify_12byte_detour_locked(TermPatchSlot* slot, void* detour) {
-    if (slot == nullptr || !slot->patched || slot->target == nullptr || detour == nullptr) return;
-    unsigned char expected[12]{};
-    expected[0] = 0x48;
-    expected[1] = 0xB8;
-    const auto dst = reinterpret_cast<std::uintptr_t>(detour);
-    std::memcpy(expected + 2, &dst, sizeof(dst));
-    expected[10] = 0xFF;
-    expected[11] = 0xE0;
-    if (!is_readable_ptr(reinterpret_cast<std::uintptr_t>(slot->target), sizeof(expected))
-            || std::memcmp(slot->target, expected, sizeof(expected)) == 0) {
-        return;
-    }
-    ScopedSelfProtect auth;
-    PVOID prot_base = slot->target;
-    SIZE_T prot_sz = sizeof(expected);
-    ULONG old_prot = 0;
-    if (direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz,
-            PAGE_EXECUTE_READWRITE, &old_prot) >= 0) {
-        std::memcpy(slot->target, expected, sizeof(expected));
-        FlushInstructionCache(GetCurrentProcess(), slot->target, sizeof(expected));
-        prot_base = slot->target;
-        prot_sz = sizeof(expected);
-        direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz, old_prot, &old_prot);
-        ++metrics.ntdll_tamper_count;
-    }
-}
-
-bool patch_12byte_jump(void* target, void* detour, TermPatchSlot* slot) {
-    if (target == nullptr || detour == nullptr || slot == nullptr || slot->patched) return false;
-    if (!is_readable_ptr(reinterpret_cast<std::uintptr_t>(target), 16)) return false;
-    std::memcpy(slot->orig_bytes, target, sizeof(slot->orig_bytes));
-    slot->target = target;
-    unsigned char stub[12]{};
-    stub[0] = 0x48;
-    stub[1] = 0xB8;
-    const auto dst = reinterpret_cast<std::uintptr_t>(detour);
-    std::memcpy(stub + 2, &dst, sizeof(dst));
-    stub[10] = 0xFF;
-    stub[11] = 0xE0;
-    ScopedSelfProtect auth;
-    PVOID prot_base = target;
-    SIZE_T prot_sz = sizeof(stub);
-    ULONG old_prot = 0;
-    if (direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz,
-            PAGE_EXECUTE_READWRITE, &old_prot) < 0) {
-        return false;
-    }
-    std::memcpy(target, stub, sizeof(stub));
-    FlushInstructionCache(GetCurrentProcess(), target, sizeof(stub));
-    prot_base = target;
-    prot_sz = sizeof(stub);
-    direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz, old_prot, &old_prot);
-    slot->patched = true;
-    return true;
-}
-
-void restore_12byte_jump(TermPatchSlot* slot) {
-    if (slot == nullptr || !slot->patched || slot->target == nullptr) return;
-    ScopedSelfProtect auth;
-    PVOID prot_base = slot->target;
-    SIZE_T prot_sz = sizeof(slot->orig_bytes);
-    ULONG old_prot = 0;
-    if (direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz,
-            PAGE_EXECUTE_READWRITE, &old_prot) >= 0) {
-        std::memcpy(slot->target, slot->orig_bytes, sizeof(slot->orig_bytes));
-        FlushInstructionCache(GetCurrentProcess(), slot->target, sizeof(slot->orig_bytes));
-        prot_base = slot->target;
-        prot_sz = sizeof(slot->orig_bytes);
-        direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz, old_prot, &old_prot);
-    }
-    slot->patched = false;
-}
+// Detour patching, relocation, verification, and removal are handled by noc::platform::detour.
 
 void suspend_repeat_rogue_strikers() {
     const DWORD self_tid = GetCurrentThreadId();
@@ -812,77 +735,90 @@ void cache_loadlib_routines_locked() {
 
 void install_detour_guards_locked(HMODULE ntdll, bool guard_term, bool guard_thread, bool guard_inj) {
     if (guard_term) {
-        if (ntdll != nullptr && !nt_term_proc_patch.patched) {
+        if (ntdll != nullptr && !nt_term_proc_detour.patched) {
             void* ntp = reinterpret_cast<void*>(GetProcAddress(ntdll, "NtTerminateProcess"));
-            patch_12byte_jump(ntp, reinterpret_cast<void*>(&hooked_nt_terminate_process), &nt_term_proc_patch);
+            detour::install_detour(ntp, reinterpret_cast<void*>(&hooked_nt_terminate_process),
+                    &nt_term_proc_detour, false, nullptr);
         }
         HMODULE k32 = GetModuleHandleA("kernel32.dll");
-        if (k32 != nullptr && !k32_exit_proc_patch.patched) {
+        if (k32 != nullptr && !k32_exit_proc_detour.patched) {
             void* ep = reinterpret_cast<void*>(GetProcAddress(k32, "ExitProcess"));
-            patch_12byte_jump(ep, reinterpret_cast<void*>(&hooked_exit_process), &k32_exit_proc_patch);
+            detour::install_detour(ep, reinterpret_cast<void*>(&hooked_exit_process),
+                    &k32_exit_proc_detour, true, &inline_orig_exit_process);
         }
     }
     if (guard_thread && ntdll != nullptr) {
-        if (!nt_suspend_thread_patch.patched) {
+        if (!nt_suspend_thread_detour.patched) {
             void* nst = reinterpret_cast<void*>(GetProcAddress(ntdll, "NtSuspendThread"));
-            patch_12byte_jump(nst, reinterpret_cast<void*>(&hooked_nt_suspend_thread), &nt_suspend_thread_patch);
+            detour::install_detour(nst, reinterpret_cast<void*>(&hooked_nt_suspend_thread),
+                    &nt_suspend_thread_detour, false, nullptr);
         }
-        if (!nt_open_thread_patch.patched) {
+        if (!nt_open_thread_detour.patched) {
             void* notp = reinterpret_cast<void*>(GetProcAddress(ntdll, "NtOpenThread"));
-            patch_12byte_jump(notp, reinterpret_cast<void*>(&hooked_nt_open_thread), &nt_open_thread_patch);
+            detour::install_detour(notp, reinterpret_cast<void*>(&hooked_nt_open_thread),
+                    &nt_open_thread_detour, false, nullptr);
         }
     }
     if (guard_inj && ntdll != nullptr) {
-        if (!nt_create_thread_ex_patch.patched
+        if (!nt_create_thread_ex_detour.patched
                 && direct_syscall::stub_address(direct_syscall::SyscallId::NtCreateThreadEx) != 0) {
             void* ncte = reinterpret_cast<void*>(GetProcAddress(ntdll, "NtCreateThreadEx"));
-            patch_12byte_jump(ncte, reinterpret_cast<void*>(&hooked_nt_create_thread_ex), &nt_create_thread_ex_patch);
+            detour::install_detour(ncte, reinterpret_cast<void*>(&hooked_nt_create_thread_ex),
+                    &nt_create_thread_ex_detour, false, nullptr);
         }
-        if (!nt_queue_apc_patch.patched
+        if (!nt_queue_apc_detour.patched
                 && direct_syscall::stub_address(direct_syscall::SyscallId::NtQueueApcThread) != 0) {
             void* nqat = reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQueueApcThread"));
-            patch_12byte_jump(nqat, reinterpret_cast<void*>(&hooked_nt_queue_apc_thread), &nt_queue_apc_patch);
+            detour::install_detour(nqat, reinterpret_cast<void*>(&hooked_nt_queue_apc_thread),
+                    &nt_queue_apc_detour, false, nullptr);
         }
-        if (!nt_write_vm_patch.patched
+        if (!nt_write_vm_detour.patched
                 && direct_syscall::stub_address(direct_syscall::SyscallId::NtWriteVirtualMemory) != 0) {
             void* nwvm = reinterpret_cast<void*>(GetProcAddress(ntdll, "NtWriteVirtualMemory"));
-            patch_12byte_jump(nwvm, reinterpret_cast<void*>(&hooked_nt_write_virtual_memory), &nt_write_vm_patch);
+            detour::install_detour(nwvm, reinterpret_cast<void*>(&hooked_nt_write_virtual_memory),
+                    &nt_write_vm_detour, false, nullptr);
         }
-        if (!nt_alloc_vm_patch.patched
+        if (!nt_alloc_vm_detour.patched
                 && direct_syscall::stub_address(direct_syscall::SyscallId::NtAllocateVirtualMemory) != 0) {
             void* navm = reinterpret_cast<void*>(GetProcAddress(ntdll, "NtAllocateVirtualMemory"));
-            patch_12byte_jump(navm, reinterpret_cast<void*>(&hooked_nt_allocate_virtual_memory), &nt_alloc_vm_patch);
+            detour::install_detour(navm, reinterpret_cast<void*>(&hooked_nt_allocate_virtual_memory),
+                    &nt_alloc_vm_detour, false, nullptr);
         }
     }
 }
 
 void restore_detour_guards_locked() {
-    restore_12byte_jump(&k32_exit_proc_patch);
-    restore_12byte_jump(&nt_term_proc_patch);
-    restore_12byte_jump(&nt_open_thread_patch);
-    restore_12byte_jump(&nt_suspend_thread_patch);
-    restore_12byte_jump(&nt_create_thread_ex_patch);
-    restore_12byte_jump(&nt_queue_apc_patch);
-    restore_12byte_jump(&nt_write_vm_patch);
-    restore_12byte_jump(&nt_alloc_vm_patch);
+    detour::remove_detour(&k32_exit_proc_detour);
+    inline_orig_exit_process.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&nt_term_proc_detour);
+    detour::remove_detour(&nt_open_thread_detour);
+    detour::remove_detour(&nt_suspend_thread_detour);
+    detour::remove_detour(&nt_create_thread_ex_detour);
+    detour::remove_detour(&nt_queue_apc_detour);
+    detour::remove_detour(&nt_write_vm_detour);
+    detour::remove_detour(&nt_alloc_vm_detour);
 }
 
 bool is_detoured_stub_addr(const void* addr) {
-    return (nt_suspend_thread_patch.patched && addr == nt_suspend_thread_patch.target)
-            || (nt_open_thread_patch.patched && addr == nt_open_thread_patch.target)
-            || (nt_create_thread_ex_patch.patched && addr == nt_create_thread_ex_patch.target)
-            || (nt_queue_apc_patch.patched && addr == nt_queue_apc_patch.target)
-            || (nt_write_vm_patch.patched && addr == nt_write_vm_patch.target)
-            || (nt_alloc_vm_patch.patched && addr == nt_alloc_vm_patch.target);
+    return detour::is_detoured_target(addr);
 }
 
 void verify_all_detours_locked() {
-    verify_12byte_detour_locked(&nt_suspend_thread_patch, reinterpret_cast<void*>(&hooked_nt_suspend_thread));
-    verify_12byte_detour_locked(&nt_open_thread_patch, reinterpret_cast<void*>(&hooked_nt_open_thread));
-    verify_12byte_detour_locked(&nt_create_thread_ex_patch, reinterpret_cast<void*>(&hooked_nt_create_thread_ex));
-    verify_12byte_detour_locked(&nt_queue_apc_patch, reinterpret_cast<void*>(&hooked_nt_queue_apc_thread));
-    verify_12byte_detour_locked(&nt_write_vm_patch, reinterpret_cast<void*>(&hooked_nt_write_virtual_memory));
-    verify_12byte_detour_locked(&nt_alloc_vm_patch, reinterpret_cast<void*>(&hooked_nt_allocate_virtual_memory));
+    detour::InlineDetour* slots[] = {
+        &nt_term_proc_detour,
+        &k32_exit_proc_detour,
+        &nt_suspend_thread_detour,
+        &nt_open_thread_detour,
+        &nt_create_thread_ex_detour,
+        &nt_queue_apc_detour,
+        &nt_write_vm_detour,
+        &nt_alloc_vm_detour,
+    };
+    for (auto* s : slots) {
+        if (detour::verify_and_heal_detour(s)) {
+            ++metrics.ntdll_tamper_count;
+        }
+    }
 }
 
 }  // namespace internal
