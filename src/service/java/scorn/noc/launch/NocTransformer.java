@@ -14,6 +14,8 @@ import org.slf4j.LoggerFactory;
 final class NocTransformer implements Opcodes {
     private static final Logger LOGGER = LoggerFactory.getLogger(NocTransformer.class);
     private static volatile boolean standardGuards;
+    private static final java.util.concurrent.ConcurrentHashMap<String, byte[]> CORE_FIRST_LOAD_SNAPSHOTS =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     static {
         LaunchPipelineReplay.publishHelpers();
@@ -79,6 +81,13 @@ final class NocTransformer implements Opcodes {
             throw new IllegalArgumentException("Unexpected class " + actualName);
         }
         name = actualName;
+        if (!rewriting && NocTransformerGuards.CORE_RESTORE_METHODS.containsKey(name)
+                && source != null && source.length >= 16) {
+            CORE_FIRST_LOAD_SNAPSHOTS.putIfAbsent(name, source.clone());
+        }
+        if (rewriting && firstLoad == null && NocTransformerGuards.CORE_RESTORE_METHODS.containsKey(name)) {
+            firstLoad = CORE_FIRST_LOAD_SNAPSHOTS.get(name);
+        }
         ClassNode node = new ClassNode();
         reader.accept(node, 0);
         if (!transformNode(node, name, rewriting, firstLoad)) {

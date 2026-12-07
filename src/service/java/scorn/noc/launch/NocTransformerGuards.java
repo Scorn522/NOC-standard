@@ -432,7 +432,7 @@ final class NocTransformerGuards implements Opcodes {
                 return;
             }
             firstLoad = LaunchPipelineReplay.replayPluginsOnly(
-                    node.name, Thread.currentThread().getContextClassLoader());
+                    node.name, Thread.currentThread().getContextClassLoader(), false);
         }
         if (firstLoad == null || firstLoad.length < 16) return;
         ClassNode baseline = new ClassNode();

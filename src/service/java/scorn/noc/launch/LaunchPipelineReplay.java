@@ -333,11 +333,16 @@ public final class LaunchPipelineReplay {
     }
 
     static byte[] replayPluginsOnly(String internalName, ClassLoader preferredLoader) {
+        return replayPluginsOnly(internalName, preferredLoader, true);
+    }
+
+    static byte[] replayPluginsOnly(String internalName, ClassLoader preferredLoader, boolean includeMixin) {
         if (internalName == null || internalName.isEmpty()) return null;
         String normName = internalName.replace('.', '/');
         byte[] cached = REPLAY_PLUGINS_CACHE.get(normName);
         if (cached != null) {
-            return cached.length == 0 ? null : cached;
+            if (cached.length > 0) return cached;
+            if (includeMixin) return null;
         }
         byte[] raw = readRawResourceBytes(normName, preferredLoader);
         if (raw == null || raw.length < 16) return null;
@@ -352,6 +357,7 @@ public final class LaunchPipelineReplay {
                 for (ILaunchPluginService.Phase phase : new ILaunchPluginService.Phase[]{
                         ILaunchPluginService.Phase.BEFORE, ILaunchPluginService.Phase.AFTER}) {
                     for (String pluginName : CORE_PLUGIN_ORDER) {
+                        if (!includeMixin && "mixin".equals(pluginName)) continue;
                         ILaunchPluginService plugin = corePlugins.get(pluginName);
                         if (plugin == null) continue;
                         try {
@@ -368,12 +374,12 @@ public final class LaunchPipelineReplay {
             ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
             node.accept(writer);
             byte[] result = writer.toByteArray();
-            if (REPLAY_PLUGINS_CACHE.size() < REPLAY_CACHE_MAX) {
+            if (includeMixin && REPLAY_PLUGINS_CACHE.size() < REPLAY_CACHE_MAX) {
                 REPLAY_PLUGINS_CACHE.putIfAbsent(normName, result);
             }
             return result;
         } catch (Throwable ignored) {
-            if (REPLAY_PLUGINS_CACHE.size() < REPLAY_CACHE_MAX) {
+            if (includeMixin && REPLAY_PLUGINS_CACHE.size() < REPLAY_CACHE_MAX) {
                 REPLAY_PLUGINS_CACHE.putIfAbsent(normName, EMPTY_REPLAY_SENTINEL);
             }
             return null;
