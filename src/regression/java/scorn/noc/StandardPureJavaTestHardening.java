@@ -1668,4 +1668,117 @@ final class StandardPureJavaTestHardening {
         }
         check(mirrorNotFound, "Class.forName must not discover hidden CombatKernel mirror");
     }
+
+    static void testRound29NoArgNativeKeyAndOverlayContract() throws Throwable {
+        // 1. Audit compiled service bytecode for zero plaintext L1 key literals
+        String[] auditedServiceClasses = {
+                "scorn.noc.launch.NocModLocator",
+                "scorn.noc.launch.EarlyBridge",
+                "cpw.mods.earlyext.EarlyWindowShell",
+                "cpw.mods.earlyext.HiddenStage1Loader"
+        };
+        for (String fqcn : auditedServiceClasses) {
+            String res = "/" + fqcn.replace('.', '/') + ".class";
+            try (var in = StandardPureJavaTestHardening.class.getResourceAsStream(res)) {
+                check(in != null, "Missing compiled service class resource: " + res);
+                byte[] classBytes = in.readAllBytes();
+                String latin1 = new String(classBytes, java.nio.charset.StandardCharsets.ISO_8859_1);
+                check(!latin1.contains("nocturne-l1-key"),
+                        fqcn + " bytecode must not contain plaintext key prefix");
+                check(!latin1.contains("a7c391e4b208f5d1"),
+                        fqcn + " bytecode must not contain plaintext key suffix");
+            }
+        }
+
+        // 2. Verify EarlyBridge declares native stage1 encrypted-core & payload-decrypt ports
+        Class<?> earlyBridgeCls = Class.forName("scorn.noc.launch.EarlyBridge");
+        Method bootEnc = earlyBridgeCls.getDeclaredMethod("bootEncryptedCore", byte[].class, boolean.class);
+        Method decPayload = earlyBridgeCls.getDeclaredMethod("decryptPayload", int.class, byte[].class);
+        check(java.lang.reflect.Modifier.isNative(bootEnc.getModifiers())
+                        && java.lang.reflect.Modifier.isStatic(bootEnc.getModifiers()),
+                "EarlyBridge.bootEncryptedCore must be static native");
+        check(java.lang.reflect.Modifier.isNative(decPayload.getModifiers())
+                        && java.lang.reflect.Modifier.isStatic(decPayload.getModifiers()),
+                "EarlyBridge.decryptPayload must be static native");
+
+        Method decNativeHelper = earlyBridgeCls.getDeclaredMethod("decryptNativePayload", int.class, byte[].class);
+        decNativeHelper.setAccessible(true);
+        boolean threwUnloaded = false;
+        try {
+            decNativeHelper.invoke(null, 2, new byte[]{0x4E, 0x4F, 0x43, 0x32});
+        } catch (java.lang.reflect.InvocationTargetException expected) {
+            threwUnloaded = expected.getCause() instanceof java.io.IOException;
+        }
+        check(threwUnloaded, "EarlyBridge.decryptNativePayload must fail cleanly when stage1 is not loaded");
+
+        // 3. Round-trip & 1-bit tamper check for non-string bootstrap key derivation
+        java.util.function.IntFunction<byte[]> deriveKey = tag -> {
+            try {
+                java.nio.ByteBuffer bb = java.nio.ByteBuffer.allocate(36);
+                bb.putLong(0x4E4F435455524E45L);
+                bb.putLong(0xA7C391E4B208F5D1L);
+                bb.putLong(0x9E3779B97F4A7C15L);
+                bb.putLong(0xD1B54A32D192ED03L);
+                bb.putInt(tag);
+                return java.security.MessageDigest.getInstance("SHA-256").digest(bb.array());
+            } catch (Exception ex) {
+                throw new RuntimeException(ex);
+            }
+        };
+        java.util.function.BiFunction<byte[], byte[], byte[]> sealNoc2 = (plain, key) -> {
+            try {
+                byte[] iv = new byte[12];
+                new java.security.SecureRandom().nextBytes(iv);
+                javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(javax.crypto.Cipher.ENCRYPT_MODE,
+                        new javax.crypto.spec.SecretKeySpec(key, "AES"),
+                        new javax.crypto.spec.GCMParameterSpec(128, iv));
+                byte[] enc = cipher.doFinal(plain);
+                byte[] blob = new byte[4 + iv.length + enc.length];
+                blob[0] = 'N';
+                blob[1] = 'O';
+                blob[2] = 'C';
+                blob[3] = '2';
+                System.arraycopy(iv, 0, blob, 4, iv.length);
+                System.arraycopy(enc, 0, blob, 16, enc.length);
+                return blob;
+            } catch (Exception ex) {
+                throw new RuntimeException(ex);
+            }
+        };
+
+        byte[] samplePlain = "noarg-bootstrap-canary-payload".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+        Class<?> locatorCls = Class.forName("scorn.noc.launch.NocModLocator");
+        Method decStage1Boot = locatorCls.getDeclaredMethod("decryptStage1Bootstrap", byte[].class);
+        decStage1Boot.setAccessible(true);
+        byte[] s1Blob = sealNoc2.apply(samplePlain, deriveKey.apply(0x53314252));
+        byte[] s1Out = (byte[]) decStage1Boot.invoke(null, (Object) s1Blob);
+        check(java.util.Arrays.equals(samplePlain, s1Out),
+                "NocModLocator.decryptStage1Bootstrap round-trip failed");
+        s1Blob[s1Blob.length - 1] ^= 0x01;
+        boolean s1Rejected = false;
+        try {
+            decStage1Boot.invoke(null, (Object) s1Blob);
+        } catch (java.lang.reflect.InvocationTargetException expected) {
+            s1Rejected = expected.getCause() != null;
+        }
+        check(s1Rejected, "NocModLocator.decryptStage1Bootstrap must reject tampered GCM tag");
+
+        Class<?> shellCls = Class.forName("cpw.mods.earlyext.EarlyWindowShell");
+        Method decShellBoot = shellCls.getDeclaredMethod("decryptShellPayload", byte[].class);
+        decShellBoot.setAccessible(true);
+        byte[] shellBlob = sealNoc2.apply(samplePlain, deriveKey.apply(0x4553484C));
+        byte[] shellOut = (byte[]) decShellBoot.invoke(null, (Object) shellBlob);
+        check(java.util.Arrays.equals(samplePlain, shellOut),
+                "EarlyWindowShell.decryptShellPayload round-trip failed");
+        shellBlob[16] ^= 0x01;
+        boolean shellRejected = false;
+        try {
+            decShellBoot.invoke(null, (Object) shellBlob);
+        } catch (java.lang.reflect.InvocationTargetException expected) {
+            shellRejected = expected.getCause() != null;
+        }
+        check(shellRejected, "EarlyWindowShell.decryptShellPayload must reject tampered ciphertext");
+    }
 }

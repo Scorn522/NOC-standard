@@ -22,6 +22,11 @@ using StretchBltFn = BOOL(WINAPI*)(HDC, int, int, int, int, HDC, int, int, int, 
 using AlphaBlendFn = BOOL(WINAPI*)(HDC, int, int, int, int, HDC, int, int, int, int, BLENDFUNCTION);
 using UpdateLayeredWindowFn = BOOL(WINAPI*)(HWND, HDC, POINT*, SIZE*, HDC, POINT*, COLORREF, BLENDFUNCTION*, DWORD);
 using UpdateLayeredWindowIndirectFn = BOOL(WINAPI*)(HWND, const void*);
+using DCompCreateDeviceFn = HRESULT(WINAPI*)(void*, const void*, void**);
+using CreateDxgiFactoryFn = HRESULT(WINAPI*)(const void*, void**);
+using CreateDxgiFactory2Fn = HRESULT(WINAPI*)(UINT, const void*, void**);
+using D3D11CreateDeviceFn = HRESULT(WINAPI*)(void*, UINT, HMODULE, UINT, const UINT*, UINT, UINT, void**, UINT*, void**);
+using D3D11CreateDeviceAndSwapChainFn = HRESULT(WINAPI*)(void*, UINT, HMODULE, UINT, const UINT*, UINT, UINT, const void*, void**, void**, UINT*, void**);
 using GlDrawArraysFn = void(WINAPI*)(unsigned int, int, int);
 using GlDrawElementsFn = void(WINAPI*)(unsigned int, int, unsigned int, const void*);
 using GlDrawArraysInstancedFn = void(WINAPI*)(unsigned int, int, int, int);
@@ -53,6 +58,7 @@ std::atomic<bool> overlay_shutting_down{false};
 std::atomic<std::uint32_t> iat_heals{0};
 std::atomic<std::uint32_t> wndproc_restores{0};
 std::atomic<std::uint32_t> rogue_windows_hidden{0};
+std::atomic<std::uint32_t> hw_overlays_blocked{0};
 std::atomic<std::uint32_t> current_state_flags{0};
 std::atomic<std::uint32_t> swap_stages_mask{0};
 std::atomic<std::uint64_t> frames_drawn{0};
@@ -85,6 +91,14 @@ detour::InlineDetour detour_alpha_blend{};
 detour::InlineDetour detour_gdi_alpha_blend{};
 detour::InlineDetour detour_update_layered_window{};
 detour::InlineDetour detour_update_layered_window_indirect{};
+detour::InlineDetour detour_dcomp_create_device{};
+detour::InlineDetour detour_dcomp_create_device2{};
+detour::InlineDetour detour_dcomp_create_device3{};
+detour::InlineDetour detour_dxgi_create_factory{};
+detour::InlineDetour detour_dxgi_create_factory1{};
+detour::InlineDetour detour_dxgi_create_factory2{};
+detour::InlineDetour detour_d3d11_create_device{};
+detour::InlineDetour detour_d3d11_create_device_and_swap_chain{};
 std::atomic<void*> inline_orig_show_cursor{nullptr};
 std::atomic<void*> inline_orig_clip_cursor{nullptr};
 std::atomic<void*> inline_orig_set_cursor{nullptr};
@@ -97,6 +111,14 @@ std::atomic<void*> inline_orig_alpha_blend{nullptr};
 std::atomic<void*> inline_orig_gdi_alpha_blend{nullptr};
 std::atomic<void*> inline_orig_update_layered_window{nullptr};
 std::atomic<void*> inline_orig_update_layered_window_indirect{nullptr};
+std::atomic<void*> inline_orig_dcomp_create_device{nullptr};
+std::atomic<void*> inline_orig_dcomp_create_device2{nullptr};
+std::atomic<void*> inline_orig_dcomp_create_device3{nullptr};
+std::atomic<void*> inline_orig_dxgi_create_factory{nullptr};
+std::atomic<void*> inline_orig_dxgi_create_factory1{nullptr};
+std::atomic<void*> inline_orig_dxgi_create_factory2{nullptr};
+std::atomic<void*> inline_orig_d3d11_create_device{nullptr};
+std::atomic<void*> inline_orig_d3d11_create_device_and_swap_chain{nullptr};
 std::atomic<GlDrawArraysFn> real_gl_draw_arrays{nullptr};
 std::atomic<GlDrawElementsFn> real_gl_draw_elements{nullptr};
 std::atomic<GlDrawArraysInstancedFn> real_gl_draw_arrays_instanced{nullptr};
@@ -562,6 +584,14 @@ void repair_patched_slots_locked() {
         &detour_gdi_alpha_blend,
         &detour_update_layered_window,
         &detour_update_layered_window_indirect,
+        &detour_dcomp_create_device,
+        &detour_dcomp_create_device2,
+        &detour_dcomp_create_device3,
+        &detour_dxgi_create_factory,
+        &detour_dxgi_create_factory1,
+        &detour_dxgi_create_factory2,
+        &detour_d3d11_create_device,
+        &detour_d3d11_create_device_and_swap_chain,
     };
     for (auto* d : gl_detours) {
         if (detour::verify_and_heal_detour(d)) {
@@ -879,6 +909,181 @@ BOOL WINAPI hooked_update_layered_window_indirect(HWND hWnd, const void* pULWInf
         }
     }
     return orig != nullptr ? orig(hWnd, pULWInfo) : FALSE;
+}
+
+bool is_trusted_graphics_caller(void* ret_addr) {
+    if (is_trusted_system_caller(ret_addr)) {
+        return true;
+    }
+    if (ret_addr == nullptr) return false;
+    HMODULE owner_mod = nullptr;
+    if (!GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(ret_addr), &owner_mod) || owner_mod == nullptr) {
+        return false;
+    }
+    char mod_name[MAX_PATH]{};
+    const DWORD nlen = GetModuleFileNameA(owner_mod, mod_name, MAX_PATH);
+    if (nlen == 0) return false;
+    for (DWORD i = 0; i < nlen; ++i) {
+        if (mod_name[i] >= 'A' && mod_name[i] <= 'Z') {
+            mod_name[i] = static_cast<char>(mod_name[i] + 32);
+        } else if (mod_name[i] == '/') {
+            mod_name[i] = '\\';
+        }
+    }
+    if (std::strstr(mod_name, "\\windows\\winsxs\\") != nullptr) {
+        return true;
+    }
+    const bool in_system_or_pf = std::strstr(mod_name, "\\windows\\") != nullptr
+            || std::strstr(mod_name, "\\program files\\") != nullptr
+            || std::strstr(mod_name, "\\program files (x86)\\") != nullptr;
+    if (!in_system_or_pf) {
+        return false;
+    }
+    static constexpr const char* kTrustedGpuTokens[] = {
+            "nvoglv", "nvwgf2um", "nvd3dum", "nvapi",
+            "ig9icd", "ig11icd", "ig12icd", "igc", "igd10", "igd11", "igd12",
+            "atio6axx", "amdxx", "aticfx", "atidxx", "atig6",
+            "vulkan-1.dll", "opengl32.dll", "d3d", "dxgi", "dcomp", "dwmapi",
+    };
+    for (const char* token : kTrustedGpuTokens) {
+        if (std::strstr(mod_name, token) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool should_filter_hw_composition_call(void* ret_addr) {
+    if (!overlay_enabled.load(std::memory_order_acquire)
+            || overlay_shutting_down.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if ((current_state_flags.load(std::memory_order_acquire) & 3U) == 0U) {
+        return false;
+    }
+    return !is_trusted_graphics_caller(ret_addr);
+}
+
+void* resolve_hw_orig(std::atomic<void*>& orig_atom, const char* dll_name, const char* proc_name) {
+    void* fn = orig_atom.load(std::memory_order_acquire);
+    if (fn != nullptr) return fn;
+    HMODULE mod = GetModuleHandleA(dll_name);
+    void* raw = mod != nullptr ? reinterpret_cast<void*>(GetProcAddress(mod, proc_name)) : nullptr;
+    if (raw != nullptr && !detour::is_detoured_target(raw)) {
+        return raw;
+    }
+    return nullptr;
+}
+
+HRESULT WINAPI hooked_dcomp_create_device(void* dxgiDevice, const void* iid, void** dcompositionDevice) {
+    if (should_filter_hw_composition_call(__builtin_return_address(0))) {
+        if (dcompositionDevice != nullptr) *dcompositionDevice = nullptr;
+        hw_overlays_blocked.fetch_add(1, std::memory_order_relaxed);
+        rogue_windows_hidden.fetch_add(1, std::memory_order_relaxed);
+        return static_cast<HRESULT>(0x80070005L);
+    }
+    auto orig = reinterpret_cast<DCompCreateDeviceFn>(
+            resolve_hw_orig(inline_orig_dcomp_create_device, "dcomp.dll", "DCompositionCreateDevice"));
+    return orig != nullptr ? orig(dxgiDevice, iid, dcompositionDevice) : static_cast<HRESULT>(0x80070005L);
+}
+
+HRESULT WINAPI hooked_dcomp_create_device2(void* renderingDevice, const void* iid, void** dcompositionDevice) {
+    if (should_filter_hw_composition_call(__builtin_return_address(0))) {
+        if (dcompositionDevice != nullptr) *dcompositionDevice = nullptr;
+        hw_overlays_blocked.fetch_add(1, std::memory_order_relaxed);
+        rogue_windows_hidden.fetch_add(1, std::memory_order_relaxed);
+        return static_cast<HRESULT>(0x80070005L);
+    }
+    auto orig = reinterpret_cast<DCompCreateDeviceFn>(
+            resolve_hw_orig(inline_orig_dcomp_create_device2, "dcomp.dll", "DCompositionCreateDevice2"));
+    return orig != nullptr ? orig(renderingDevice, iid, dcompositionDevice) : static_cast<HRESULT>(0x80070005L);
+}
+
+HRESULT WINAPI hooked_dcomp_create_device3(void* renderingDevice, const void* iid, void** dcompositionDevice) {
+    if (should_filter_hw_composition_call(__builtin_return_address(0))) {
+        if (dcompositionDevice != nullptr) *dcompositionDevice = nullptr;
+        hw_overlays_blocked.fetch_add(1, std::memory_order_relaxed);
+        rogue_windows_hidden.fetch_add(1, std::memory_order_relaxed);
+        return static_cast<HRESULT>(0x80070005L);
+    }
+    auto orig = reinterpret_cast<DCompCreateDeviceFn>(
+            resolve_hw_orig(inline_orig_dcomp_create_device3, "dcomp.dll", "DCompositionCreateDevice3"));
+    return orig != nullptr ? orig(renderingDevice, iid, dcompositionDevice) : static_cast<HRESULT>(0x80070005L);
+}
+
+HRESULT WINAPI hooked_dxgi_create_factory(const void* riid, void** ppFactory) {
+    if (should_filter_hw_composition_call(__builtin_return_address(0))) {
+        if (ppFactory != nullptr) *ppFactory = nullptr;
+        hw_overlays_blocked.fetch_add(1, std::memory_order_relaxed);
+        rogue_windows_hidden.fetch_add(1, std::memory_order_relaxed);
+        return static_cast<HRESULT>(0x80070005L);
+    }
+    auto orig = reinterpret_cast<CreateDxgiFactoryFn>(
+            resolve_hw_orig(inline_orig_dxgi_create_factory, "dxgi.dll", "CreateDXGIFactory"));
+    return orig != nullptr ? orig(riid, ppFactory) : static_cast<HRESULT>(0x80070005L);
+}
+
+HRESULT WINAPI hooked_dxgi_create_factory1(const void* riid, void** ppFactory) {
+    if (should_filter_hw_composition_call(__builtin_return_address(0))) {
+        if (ppFactory != nullptr) *ppFactory = nullptr;
+        hw_overlays_blocked.fetch_add(1, std::memory_order_relaxed);
+        rogue_windows_hidden.fetch_add(1, std::memory_order_relaxed);
+        return static_cast<HRESULT>(0x80070005L);
+    }
+    auto orig = reinterpret_cast<CreateDxgiFactoryFn>(
+            resolve_hw_orig(inline_orig_dxgi_create_factory1, "dxgi.dll", "CreateDXGIFactory1"));
+    return orig != nullptr ? orig(riid, ppFactory) : static_cast<HRESULT>(0x80070005L);
+}
+
+HRESULT WINAPI hooked_dxgi_create_factory2(UINT Flags, const void* riid, void** ppFactory) {
+    if (should_filter_hw_composition_call(__builtin_return_address(0))) {
+        if (ppFactory != nullptr) *ppFactory = nullptr;
+        hw_overlays_blocked.fetch_add(1, std::memory_order_relaxed);
+        rogue_windows_hidden.fetch_add(1, std::memory_order_relaxed);
+        return static_cast<HRESULT>(0x80070005L);
+    }
+    auto orig = reinterpret_cast<CreateDxgiFactory2Fn>(
+            resolve_hw_orig(inline_orig_dxgi_create_factory2, "dxgi.dll", "CreateDXGIFactory2"));
+    return orig != nullptr ? orig(Flags, riid, ppFactory) : static_cast<HRESULT>(0x80070005L);
+}
+
+HRESULT WINAPI hooked_d3d11_create_device(void* pAdapter, UINT DriverType, HMODULE Software, UINT Flags,
+        const UINT* pFeatureLevels, UINT FeatureLevels, UINT SDKVersion,
+        void** ppDevice, UINT* pFeatureLevel, void** ppImmediateContext) {
+    if (should_filter_hw_composition_call(__builtin_return_address(0))) {
+        if (ppDevice != nullptr) *ppDevice = nullptr;
+        if (ppImmediateContext != nullptr) *ppImmediateContext = nullptr;
+        hw_overlays_blocked.fetch_add(1, std::memory_order_relaxed);
+        rogue_windows_hidden.fetch_add(1, std::memory_order_relaxed);
+        return static_cast<HRESULT>(0x80070005L);
+    }
+    auto orig = reinterpret_cast<D3D11CreateDeviceFn>(
+            resolve_hw_orig(inline_orig_d3d11_create_device, "d3d11.dll", "D3D11CreateDevice"));
+    return orig != nullptr
+            ? orig(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion,
+                    ppDevice, pFeatureLevel, ppImmediateContext)
+            : static_cast<HRESULT>(0x80070005L);
+}
+
+HRESULT WINAPI hooked_d3d11_create_device_and_swap_chain(void* pAdapter, UINT DriverType, HMODULE Software, UINT Flags,
+        const UINT* pFeatureLevels, UINT FeatureLevels, UINT SDKVersion, const void* pSwapChainDesc,
+        void** ppSwapChain, void** ppDevice, UINT* pFeatureLevel, void** ppImmediateContext) {
+    if (should_filter_hw_composition_call(__builtin_return_address(0))) {
+        if (ppSwapChain != nullptr) *ppSwapChain = nullptr;
+        if (ppDevice != nullptr) *ppDevice = nullptr;
+        if (ppImmediateContext != nullptr) *ppImmediateContext = nullptr;
+        hw_overlays_blocked.fetch_add(1, std::memory_order_relaxed);
+        rogue_windows_hidden.fetch_add(1, std::memory_order_relaxed);
+        return static_cast<HRESULT>(0x80070005L);
+    }
+    auto orig = reinterpret_cast<D3D11CreateDeviceAndSwapChainFn>(resolve_hw_orig(
+            inline_orig_d3d11_create_device_and_swap_chain, "d3d11.dll", "D3D11CreateDeviceAndSwapChain"));
+    return orig != nullptr
+            ? orig(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion,
+                    pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext)
+            : static_cast<HRESULT>(0x80070005L);
 }
 
 BOOL WINAPI hooked_wgl_make_current(HDC hdc, HGLRC hglrc) {
@@ -1268,7 +1473,57 @@ void patch_module_iat(HMODULE mod) {
     }
 }
 
+void install_hw_overlay_inline_detours_locked() {
+    if (HMODULE dcomp = GetModuleHandleA("dcomp.dll")) {
+        if (!detour_dcomp_create_device.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(dcomp, "DCompositionCreateDevice"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_dcomp_create_device),
+                    &detour_dcomp_create_device, true, &inline_orig_dcomp_create_device);
+        }
+        if (!detour_dcomp_create_device2.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(dcomp, "DCompositionCreateDevice2"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_dcomp_create_device2),
+                    &detour_dcomp_create_device2, true, &inline_orig_dcomp_create_device2);
+        }
+        if (!detour_dcomp_create_device3.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(dcomp, "DCompositionCreateDevice3"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_dcomp_create_device3),
+                    &detour_dcomp_create_device3, true, &inline_orig_dcomp_create_device3);
+        }
+    }
+    if (HMODULE dxgi = GetModuleHandleA("dxgi.dll")) {
+        if (!detour_dxgi_create_factory.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_dxgi_create_factory),
+                    &detour_dxgi_create_factory, true, &inline_orig_dxgi_create_factory);
+        }
+        if (!detour_dxgi_create_factory1.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_dxgi_create_factory1),
+                    &detour_dxgi_create_factory1, true, &inline_orig_dxgi_create_factory1);
+        }
+        if (!detour_dxgi_create_factory2.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory2"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_dxgi_create_factory2),
+                    &detour_dxgi_create_factory2, true, &inline_orig_dxgi_create_factory2);
+        }
+    }
+    if (HMODULE d3d11 = GetModuleHandleA("d3d11.dll")) {
+        if (!detour_d3d11_create_device.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(d3d11, "D3D11CreateDevice"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_d3d11_create_device),
+                    &detour_d3d11_create_device, true, &inline_orig_d3d11_create_device);
+        }
+        if (!detour_d3d11_create_device_and_swap_chain.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(d3d11, "D3D11CreateDeviceAndSwapChain"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_d3d11_create_device_and_swap_chain),
+                    &detour_d3d11_create_device_and_swap_chain, true, &inline_orig_d3d11_create_device_and_swap_chain);
+        }
+    }
+}
+
 void install_gl_cursor_inline_detours_locked() {
+    install_hw_overlay_inline_detours_locked();
     if (HMODULE u32 = GetModuleHandleA("user32.dll")) {
         if (!detour_show_cursor.patched) {
             void* fn = reinterpret_cast<void*>(GetProcAddress(u32, "ShowCursor"));
@@ -1415,6 +1670,17 @@ void install_if_loaded_locked() {
     snapshot_swap_prologue_locked("user32.dll", "LockWindowUpdate");
     snapshot_swap_prologue_locked("gdi32.dll", "GdiAlphaBlend");
     snapshot_swap_prologue_locked("msimg32.dll", "AlphaBlend");
+    snapshot_swap_prologue_locked("dcomp.dll", "DCompositionCreateDevice");
+    snapshot_swap_prologue_locked("dcomp.dll", "DCompositionCreateDevice2");
+    snapshot_swap_prologue_locked("dcomp.dll", "DCompositionCreateDevice3");
+    snapshot_swap_prologue_locked("dxgi.dll", "CreateDXGIFactory");
+    snapshot_swap_prologue_locked("dxgi.dll", "CreateDXGIFactory1");
+    snapshot_swap_prologue_locked("dxgi.dll", "CreateDXGIFactory2");
+    snapshot_swap_prologue_locked("d3d11.dll", "D3D11CreateDevice");
+    snapshot_swap_prologue_locked("d3d11.dll", "D3D11CreateDeviceAndSwapChain");
+    snapshot_swap_prologue_locked("dwmapi.dll", "DwmExtendFrameIntoClientArea");
+    snapshot_swap_prologue_locked("dwmapi.dll", "DwmEnableBlurBehindWindow");
+    snapshot_swap_prologue_locked("dwmapi.dll", "DwmSetWindowAttribute");
     static constexpr const char* kGlfwDlls[] = {"glfw.dll", "glfw3.dll"};
     static constexpr const char* kGlfwProcs[] = {
             "glfwCreateWindow",
@@ -1452,6 +1718,14 @@ void install_if_loaded_locked() {
             {"hooked_gdi_alpha_blend", reinterpret_cast<void*>(&hooked_gdi_alpha_blend)},
             {"hooked_update_layered_window", reinterpret_cast<void*>(&hooked_update_layered_window)},
             {"hooked_update_layered_window_indirect", reinterpret_cast<void*>(&hooked_update_layered_window_indirect)},
+            {"hooked_dcomp_create_device", reinterpret_cast<void*>(&hooked_dcomp_create_device)},
+            {"hooked_dcomp_create_device2", reinterpret_cast<void*>(&hooked_dcomp_create_device2)},
+            {"hooked_dcomp_create_device3", reinterpret_cast<void*>(&hooked_dcomp_create_device3)},
+            {"hooked_dxgi_create_factory", reinterpret_cast<void*>(&hooked_dxgi_create_factory)},
+            {"hooked_dxgi_create_factory1", reinterpret_cast<void*>(&hooked_dxgi_create_factory1)},
+            {"hooked_dxgi_create_factory2", reinterpret_cast<void*>(&hooked_dxgi_create_factory2)},
+            {"hooked_d3d11_create_device", reinterpret_cast<void*>(&hooked_d3d11_create_device)},
+            {"hooked_d3d11_create_device_and_swap_chain", reinterpret_cast<void*>(&hooked_d3d11_create_device_and_swap_chain)},
         };
         for (const auto& d : kDetours) {
             const std::uint64_t tok = register_guarded_region(d.name, d.fn, 16);
@@ -1552,10 +1826,35 @@ void shutdown_gl_overlay() {
     inline_orig_update_layered_window.store(nullptr, std::memory_order_release);
     detour::remove_detour(&detour_update_layered_window_indirect);
     inline_orig_update_layered_window_indirect.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_dcomp_create_device);
+    inline_orig_dcomp_create_device.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_dcomp_create_device2);
+    inline_orig_dcomp_create_device2.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_dcomp_create_device3);
+    inline_orig_dcomp_create_device3.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_dxgi_create_factory);
+    inline_orig_dxgi_create_factory.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_dxgi_create_factory1);
+    inline_orig_dxgi_create_factory1.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_dxgi_create_factory2);
+    inline_orig_dxgi_create_factory2.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_d3d11_create_device);
+    inline_orig_d3d11_create_device.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_d3d11_create_device_and_swap_chain);
+    inline_orig_d3d11_create_device_and_swap_chain.store(nullptr, std::memory_order_release);
 }
 
 GlOverlayMetrics snapshot_gl_metrics() {
     std::lock_guard<std::mutex> lock(overlay_mutex);
+    const std::uint32_t hw_hooks =
+            (detour_dcomp_create_device.patched ? 1U : 0U)
+            + (detour_dcomp_create_device2.patched ? 1U : 0U)
+            + (detour_dcomp_create_device3.patched ? 1U : 0U)
+            + (detour_dxgi_create_factory.patched ? 1U : 0U)
+            + (detour_dxgi_create_factory1.patched ? 1U : 0U)
+            + (detour_dxgi_create_factory2.patched ? 1U : 0U)
+            + (detour_d3d11_create_device.patched ? 1U : 0U)
+            + (detour_d3d11_create_device_and_swap_chain.patched ? 1U : 0U);
     return {
         overlay_enabled.load(std::memory_order_acquire),
         !patched_slots.empty(),
@@ -1566,6 +1865,8 @@ GlOverlayMetrics snapshot_gl_metrics() {
         frames_drawn.load(std::memory_order_relaxed),
         wndproc_restores.load(std::memory_order_relaxed),
         rogue_windows_hidden.load(std::memory_order_relaxed),
+        hw_hooks,
+        hw_overlays_blocked.load(std::memory_order_relaxed),
     };
 }
 
@@ -1686,11 +1987,14 @@ BOOL CALLBACK enum_rogue_windows_proc(HWND hwnd, LPARAM lparam) {
     if (!GetWindowRect(hwnd, &rc) || (rc.right - rc.left) < 16 || (rc.bottom - rc.top) < 16) {
         return TRUE;
     }
+    constexpr LONG_PTR kWsExNoRedirectionBitmap = 0x00200000L;
     const LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if ((ex_style & WS_EX_LAYERED) == 0) {
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_LAYERED);
+    if ((ex_style & kWsExNoRedirectionBitmap) == 0) {
+        if ((ex_style & WS_EX_LAYERED) == 0) {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_LAYERED);
+        }
+        SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
     }
-    SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
     SetWindowPos(hwnd, HWND_BOTTOM, -32000, -32000, 0, 0,
             SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOOWNERZORDER
             | SWP_ASYNCWINDOWPOS | SWP_NOSENDCHANGING);

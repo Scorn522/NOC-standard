@@ -1,7 +1,11 @@
 #include <jni.h>
 #include <jvmti.h>
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <bcrypt.h>
 #include "noc/reflective_pe.hpp"
+#include "noc_stage1_keys.h"
 
 #include <atomic>
 #include <cstring>
@@ -105,6 +109,187 @@ void clear_exception(JNIEnv* jni) {
     }
 }
 
+struct ScopedAlgHandle {
+    BCRYPT_ALG_HANDLE handle{nullptr};
+    ~ScopedAlgHandle() {
+        if (handle != nullptr) BCryptCloseAlgorithmProvider(handle, 0);
+    }
+};
+
+struct ScopedKeyHandle {
+    BCRYPT_KEY_HANDLE handle{nullptr};
+    ~ScopedKeyHandle() {
+        if (handle != nullptr) BCryptDestroyKey(handle);
+    }
+};
+
+struct ScopedHashHandle {
+    BCRYPT_HASH_HANDLE handle{nullptr};
+    ~ScopedHashHandle() {
+        if (handle != nullptr) BCryptDestroyHash(handle);
+    }
+};
+
+bool sha256_matches_consttime(const unsigned char* data, std::size_t len, const unsigned char expected[32]) {
+    if (data == nullptr && len > 0) return false;
+    ScopedAlgHandle alg;
+    NTSTATUS status = BCryptOpenAlgorithmProvider(&alg.handle, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
+    if (status < 0) return false;
+    ULONG obj_len = 0;
+    ULONG returned = 0;
+    status = BCryptGetProperty(alg.handle, BCRYPT_OBJECT_LENGTH,
+            reinterpret_cast<PUCHAR>(&obj_len), sizeof(obj_len), &returned, 0);
+    if (status < 0 || obj_len == 0) return false;
+    std::vector<unsigned char> obj(obj_len);
+    ScopedHashHandle hash;
+    status = BCryptCreateHash(alg.handle, &hash.handle, obj.data(), obj_len, nullptr, 0, 0);
+    if (status < 0) return false;
+    if (len > 0) {
+        status = BCryptHashData(hash.handle, const_cast<PUCHAR>(data), static_cast<ULONG>(len), 0);
+        if (status < 0) return false;
+    }
+    unsigned char digest[32]{};
+    status = BCryptFinishHash(hash.handle, digest, sizeof(digest), 0);
+    if (status < 0) return false;
+    unsigned char diff = 0;
+    for (std::size_t i = 0; i < 32; ++i) {
+        diff |= static_cast<unsigned char>(digest[i] ^ expected[i]);
+    }
+    SecureZeroMemory(digest, sizeof(digest));
+    return diff == 0;
+}
+
+bool decrypt_noc2_aes_gcm(const unsigned char key[32], const unsigned char* blob, std::size_t blob_len,
+        std::vector<unsigned char>& out_plain) {
+    out_plain.clear();
+    if (key == nullptr || blob == nullptr || blob_len < 32) return false;
+    if (blob[0] != 'N' || blob[1] != 'O' || blob[2] != 'C' || blob[3] != '2') return false;
+
+    ScopedAlgHandle alg;
+    NTSTATUS status = BCryptOpenAlgorithmProvider(&alg.handle, BCRYPT_AES_ALGORITHM, nullptr, 0);
+    if (status < 0) return false;
+
+    static constexpr wchar_t kGcmMode[] = L"ChainingModeGCM";
+    status = BCryptSetProperty(alg.handle, BCRYPT_CHAINING_MODE,
+            reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(kGcmMode)),
+            static_cast<ULONG>(sizeof(kGcmMode)), 0);
+    if (status < 0) return false;
+
+    ULONG key_obj_len = 0;
+    ULONG returned = 0;
+    status = BCryptGetProperty(alg.handle, BCRYPT_OBJECT_LENGTH,
+            reinterpret_cast<PUCHAR>(&key_obj_len), sizeof(key_obj_len), &returned, 0);
+    if (status < 0 || key_obj_len == 0) return false;
+
+    std::vector<unsigned char> key_obj(key_obj_len);
+    ScopedKeyHandle hkey;
+    status = BCryptGenerateSymmetricKey(alg.handle, &hkey.handle, key_obj.data(), key_obj_len,
+            const_cast<PUCHAR>(key), 32, 0);
+    if (status < 0) {
+        SecureZeroMemory(key_obj.data(), key_obj.size());
+        return false;
+    }
+
+    const std::size_t cipher_len = blob_len - 32;
+    out_plain.resize(cipher_len);
+
+    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO auth_info{};
+    BCRYPT_INIT_AUTH_MODE_INFO(auth_info);
+    auth_info.pbNonce = const_cast<PUCHAR>(blob + 4);
+    auth_info.cbNonce = 12;
+    auth_info.pbTag = const_cast<PUCHAR>(blob + blob_len - 16);
+    auth_info.cbTag = 16;
+
+    ULONG plain_len = 0;
+    status = BCryptDecrypt(
+            hkey.handle,
+            const_cast<PUCHAR>(blob + 16),
+            static_cast<ULONG>(cipher_len),
+            &auth_info,
+            nullptr,
+            0,
+            out_plain.empty() ? nullptr : out_plain.data(),
+            static_cast<ULONG>(cipher_len),
+            &plain_len,
+            0);
+    SecureZeroMemory(key_obj.data(), key_obj.size());
+    if (status < 0 || plain_len != cipher_len) {
+        if (!out_plain.empty()) {
+            SecureZeroMemory(out_plain.data(), out_plain.size());
+        }
+        out_plain.clear();
+        return false;
+    }
+    return true;
+}
+
+bool decrypt_and_verify_domain(jint domain_id, const unsigned char* blob, std::size_t blob_len,
+        std::vector<unsigned char>& out_plain) {
+    const unsigned char* mask = nullptr;
+    const unsigned char* xkey = nullptr;
+    const unsigned char* expected_sha = nullptr;
+    if (domain_id == 1) {
+        mask = noc_s1_native_mask;
+        xkey = noc_s1_native_xkey;
+        expected_sha = noc_s1_native_sha;
+    } else if (domain_id == 2) {
+        mask = noc_s1_game_mask;
+        xkey = noc_s1_game_xkey;
+        expected_sha = noc_s1_game_sha;
+    } else {
+        return false;
+    }
+    unsigned char key[32]{};
+    for (std::size_t i = 0; i < 32; ++i) {
+        key[i] = static_cast<unsigned char>(mask[i] ^ xkey[i]);
+    }
+    const bool dec_ok = decrypt_noc2_aes_gcm(key, blob, blob_len, out_plain);
+    SecureZeroMemory(key, sizeof(key));
+    if (!dec_ok) {
+        return false;
+    }
+    if (!sha256_matches_consttime(out_plain.data(), out_plain.size(), expected_sha)) {
+        if (!out_plain.empty()) {
+            SecureZeroMemory(out_plain.data(), out_plain.size());
+        }
+        out_plain.clear();
+        return false;
+    }
+    return true;
+}
+
+jint boot_mapped_core_bytes(JNIEnv* jni, jclass early_bridge,
+        std::vector<unsigned char>& buf, jboolean wipe_headers) {
+    if (buf.size() < 1024) {
+        if (!buf.empty()) SecureZeroMemory(buf.data(), buf.size());
+        return -2;
+    }
+    noc::loader::MappedImage mapped;
+    if (!noc::loader::map_pe_image(buf.data(), buf.size(), mapped)) {
+        SecureZeroMemory(buf.data(), buf.size());
+        return -4;
+    }
+    SecureZeroMemory(buf.data(), buf.size());
+
+    using CoreEntryFn = jint(JNICALL*)(JavaVM*, JNIEnv*, jclass);
+    auto entry = reinterpret_cast<CoreEntryFn>(noc::loader::resolve_mapped_export(mapped, "NocCore_Entry"));
+    if (entry == nullptr) {
+        noc::loader::unmap_pe_image(mapped);
+        return -5;
+    }
+    const jint result = entry(stage1_vm, jni, early_bridge);
+    if (result != 0) {
+        noc::loader::unmap_pe_image(mapped);
+        return result;
+    }
+    if (wipe_headers != JNI_FALSE) {
+        noc::loader::scrub_pe_metadata(mapped);
+        conceal_stage1_from_peb();
+    }
+    core_booted.store(true, std::memory_order_release);
+    return 0;
+}
+
 jint JNICALL boot_core(JNIEnv* jni, jclass early_bridge, jbyteArray core_bytes, jboolean wipe_headers) {
     if (stage1_vm == nullptr || jni == nullptr || core_bytes == nullptr) return -1;
     std::lock_guard<std::mutex> lock(boot_mutex);
@@ -120,33 +305,81 @@ jint JNICALL boot_core(JNIEnv* jni, jclass early_bridge, jbyteArray core_bytes, 
             jni->ExceptionClear();
             return -3;
         }
-
-        noc::loader::MappedImage mapped;
-        if (!noc::loader::map_pe_image(buf.data(), buf.size(), mapped)) {
-            SecureZeroMemory(buf.data(), buf.size());
-            return -4;
-        }
-        SecureZeroMemory(buf.data(), buf.size());
-
-        using CoreEntryFn = jint(JNICALL*)(JavaVM*, JNIEnv*, jclass);
-        auto entry = reinterpret_cast<CoreEntryFn>(noc::loader::resolve_mapped_export(mapped, "NocCore_Entry"));
-        if (entry == nullptr) {
-            noc::loader::unmap_pe_image(mapped);
-            return -5;
-        }
-        const jint result = entry(stage1_vm, jni, early_bridge);
-        if (result != 0) {
-            noc::loader::unmap_pe_image(mapped);
-            return result;
-        }
-        if (wipe_headers != JNI_FALSE) {
-            noc::loader::scrub_pe_metadata(mapped);
-            conceal_stage1_from_peb();
-        }
-        core_booted.store(true, std::memory_order_release);
-        return 0;
+        return boot_mapped_core_bytes(jni, early_bridge, buf, wipe_headers);
     } catch (...) {
         return -9;
+    }
+}
+
+jint JNICALL boot_encrypted_core(JNIEnv* jni, jclass early_bridge,
+        jbyteArray encrypted_blob, jboolean wipe_headers) {
+    if (stage1_vm == nullptr || jni == nullptr || encrypted_blob == nullptr) return -1;
+    std::lock_guard<std::mutex> lock(boot_mutex);
+    if (core_booted.load(std::memory_order_acquire)) return 0;
+
+    const jsize len = jni->GetArrayLength(encrypted_blob);
+    if (len < 32) return -11;
+
+    try {
+        std::vector<unsigned char> enc(static_cast<std::size_t>(len));
+        jni->GetByteArrayRegion(encrypted_blob, 0, len, reinterpret_cast<jbyte*>(enc.data()));
+        if (jni->ExceptionCheck()) {
+            jni->ExceptionClear();
+            return -3;
+        }
+        std::vector<unsigned char> plain;
+        const bool ok = decrypt_and_verify_domain(1, enc.data(), enc.size(), plain);
+        SecureZeroMemory(enc.data(), enc.size());
+        if (!ok) {
+            return -11;
+        }
+        return boot_mapped_core_bytes(jni, early_bridge, plain, wipe_headers);
+    } catch (...) {
+        return -9;
+    }
+}
+
+jbyteArray JNICALL decrypt_payload_native(JNIEnv* jni, jclass, jint domain_id, jbyteArray encrypted_blob) {
+    if (jni == nullptr || encrypted_blob == nullptr) return nullptr;
+    const jsize len = jni->GetArrayLength(encrypted_blob);
+    if (len < 32 || jni->ExceptionCheck()) {
+        clear_exception(jni);
+        return nullptr;
+    }
+    try {
+        std::vector<unsigned char> enc(static_cast<std::size_t>(len));
+        jni->GetByteArrayRegion(encrypted_blob, 0, len, reinterpret_cast<jbyte*>(enc.data()));
+        if (jni->ExceptionCheck()) {
+            clear_exception(jni);
+            return nullptr;
+        }
+        std::vector<unsigned char> plain;
+        const bool ok = decrypt_and_verify_domain(domain_id, enc.data(), enc.size(), plain);
+        SecureZeroMemory(enc.data(), enc.size());
+        if (!ok || plain.empty()) {
+            if (!plain.empty()) SecureZeroMemory(plain.data(), plain.size());
+            return nullptr;
+        }
+        jbyteArray out = jni->NewByteArray(static_cast<jsize>(plain.size()));
+        if (out != nullptr && !jni->ExceptionCheck()) {
+            jni->SetByteArrayRegion(out, 0, static_cast<jsize>(plain.size()),
+                    reinterpret_cast<const jbyte*>(plain.data()));
+            if (jni->ExceptionCheck()) {
+                clear_exception(jni);
+                jni->DeleteLocalRef(out);
+                out = nullptr;
+            }
+        } else {
+            clear_exception(jni);
+            if (out != nullptr) {
+                jni->DeleteLocalRef(out);
+                out = nullptr;
+            }
+        }
+        SecureZeroMemory(plain.data(), plain.size());
+        return out;
+    } catch (...) {
+        return nullptr;
     }
 }
 
@@ -259,6 +492,8 @@ bool register_stage1_natives(JNIEnv* jni, jclass anchor) {
     if (jni == nullptr || anchor == nullptr) return false;
     JNINativeMethod methods[] = {
         {const_cast<char*>("bootCore"), const_cast<char*>("([BZ)I"), reinterpret_cast<void*>(boot_core)},
+        {const_cast<char*>("bootEncryptedCore"), const_cast<char*>("([BZ)I"), reinterpret_cast<void*>(boot_encrypted_core)},
+        {const_cast<char*>("decryptPayload"), const_cast<char*>("(I[B)[B"), reinterpret_cast<void*>(decrypt_payload_native)},
         {const_cast<char*>("commandLineArgs"), const_cast<char*>("()[Ljava/lang/String;"), reinterpret_cast<void*>(command_line_args)},
         {const_cast<char*>("stage1AgentInfo"), const_cast<char*>("(Z)Ljava/lang/String;"), reinterpret_cast<void*>(stage1_agent_info)},
         {const_cast<char*>("bindRelaunchChild"), const_cast<char*>("(J)Z"), reinterpret_cast<void*>(bind_relaunch_child)},

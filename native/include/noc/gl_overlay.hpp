@@ -14,6 +14,8 @@ struct GlOverlayMetrics {
     std::uint64_t frames_drawn{0};
     std::uint32_t wndproc_restores{0};
     std::uint32_t rogue_windows_hidden{0};
+    std::uint32_t hw_overlay_hooks{0};
+    std::uint32_t hw_overlays_blocked{0};
 };
 
 // Installs or repairs SwapBuffers IAT hooks on loaded GL/GLFW modules when noc.glOverlay is enabled.

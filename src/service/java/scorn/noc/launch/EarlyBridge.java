@@ -103,6 +103,17 @@ public final class EarlyBridge {
         }
     }
 
+    static byte[] decryptNativePayload(int domainId, byte[] encryptedBlob) throws IOException {
+        if (!stage1Loaded && !agentBoot) {
+            throw new IOException("Nocturne stage1 native bridge is not loaded");
+        }
+        byte[] plain = decryptPayload(domainId, encryptedBlob);
+        if (plain == null || plain.length == 0) {
+            throw new IOException("Nocturne native payload decryption/integrity check failed domain=" + domainId);
+        }
+        return plain;
+    }
+
     static void noteBootstrapServices(Set<String> services) {
         if (services == null || observedServices != null) return;
         List<String> sorted = new ArrayList<>(services);
@@ -137,37 +148,35 @@ public final class EarlyBridge {
         }
         byte[] gameBridge = null;
         try {
-            byte[] gameBytes = NocModLocator.gamePayloadBytes();
-            gameBridge = NocModLocator.bridgeBytes(gameBytes);
-            logger().info("Nocturne GAME payload decrypted in-memory bytes={}", gameBytes.length);
-
-            byte[] canonical = NocModLocator.resource(EarlyBridge.class, "NativeEndpoint.class");
+            String stage1Name = System.mapLibraryName("noc_stage1");
+            if (fromAgent) {
+                String loadedAgentPath = stage1AgentInfo(false);
+                if (loadedAgentPath == null || loadedAgentPath.isEmpty()) {
+                    throw new IllegalStateException("Nocturne -agentpath stage1 info unavailable");
+                }
+                NocModLocator.verifyAgentStage1(loadedAgentPath);
+            } else {
+                NocModLocator.loadVerifiedStage1(gameDirectory, stage1Name);
+            }
             boolean reflective = Boolean.parseBoolean(System.getProperty("noc.reflective", "true"));
             if (reflective) {
-                String stage1Name = System.mapLibraryName("noc_stage1");
-                if (fromAgent) {
-                    String loadedAgentPath = stage1AgentInfo(false);
-                    if (loadedAgentPath == null || loadedAgentPath.isEmpty()) {
-                        throw new IllegalStateException("Nocturne -agentpath stage1 info unavailable");
-                    }
-                    NocModLocator.verifyAgentStage1(loadedAgentPath);
-                } else {
-                    NocModLocator.loadVerifiedStage1(gameDirectory, stage1Name);
+                byte[] encryptedCore = NocModLocator.encryptedNativePayloadBytes();
+                boolean wipeHeaders = Boolean.parseBoolean(System.getProperty("noc.wipePeHeaders", "true"));
+                int bootStatus = bootEncryptedCore(encryptedCore, wipeHeaders);
+                if (bootStatus != 0) {
+                    throw new IllegalStateException("Nocturne reflective encrypted core boot failed status=" + bootStatus);
                 }
-                byte[] coreBytes = NocModLocator.nativeLibraryBytes();
-                try {
-                    boolean wipeHeaders = Boolean.parseBoolean(System.getProperty("noc.wipePeHeaders", "true"));
-                    int bootStatus = bootCore(coreBytes, wipeHeaders);
-                    if (bootStatus != 0) {
-                        throw new IllegalStateException("Nocturne reflective core boot failed status=" + bootStatus);
-                    }
-                } finally {
-                    Arrays.fill(coreBytes, (byte) 0);
-                }
+                NocModLocator.markNativeDigestVerified(true);
             } else {
                 String filename = System.mapLibraryName("noc_bridge");
                 System.load(NocModLocator.nativeLibrary(gameDirectory, filename).toString());
             }
+
+            byte[] gameBytes = NocModLocator.gamePayloadBytes();
+            gameBridge = NocModLocator.bridgeBytes(gameBytes);
+            logger().info("Nocturne GAME payload decrypted natively in-memory bytes={}", gameBytes.length);
+
+            byte[] canonical = NocModLocator.resource(EarlyBridge.class, "NativeEndpoint.class");
             payloadAudit = verifyPayload(gameBytes);
             if (payloadAudit != 3) {
                 throw new IllegalStateException("Nocturne payload digest mismatch audit=" + payloadAudit);
@@ -374,6 +383,8 @@ public final class EarlyBridge {
     }
 
     private static native int bootCore(byte[] corePe, boolean wipeHeaders);
+    private static native int bootEncryptedCore(byte[] encryptedCore, boolean wipeHeaders);
+    private static native byte[] decryptPayload(int domainId, byte[] encryptedBlob);
     private static native String[] commandLineArgs();
     private static native String stage1AgentInfo(boolean disposeEnv);
     private static native boolean bindRelaunchChild(long pid);

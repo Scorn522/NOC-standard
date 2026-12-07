@@ -1,4 +1,4 @@
-import java.nio.charset.StandardCharsets
+import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.zip.ZipEntry
@@ -79,8 +79,12 @@ def nativeSources = files(fileTree('native/src') { include '**/*.cpp' }.files.so
 def stage1Sources = files(fileTree('native/stage1') { include '**/*.cpp' }.files.sort())
 def nativeHeaders = files((fileTree('native/include') { include '**/*.hpp' }.files
         + fileTree('native/src') { include '**/*.hpp' }.files).sort())
+def stage1KeyHeader = layout.buildDirectory.file('generated/stage1-keys/noc_stage1_keys.h')
+def stage1KeyMaterial = layout.buildDirectory.file('generated/stage1-keys/stage1_keys.bin')
 tasks.register('buildNativeStage1', Exec) {
+    dependsOn 'generateStage1KeyHeader'
     inputs.files(stage1Sources, nativeHeaders)
+    inputs.file(stage1KeyHeader)
     inputs.property('nativeCompiler', nativeCompiler.orElse(''))
     outputs.file(stage1Output)
     doFirst {
@@ -93,10 +97,12 @@ tasks.register('buildNativeStage1', Exec) {
         environment 'ZIG_GLOBAL_CACHE_DIR', layout.buildDirectory.dir('zig-global-cache').get().asFile.absolutePath
         def args = [nativeCompiler.get(), 'c++', '-std=c++17', '-target', 'x86_64-windows-gnu', '-shared', '-O2', '-s',
                 '-I', file('native/include').absolutePath,
+                '-I', layout.buildDirectory.dir('generated/stage1-keys').get().asFile.absolutePath,
                 '-I', new File(jdk.get(), 'include').absolutePath,
                 '-I', new File(jdk.get(), 'include/win32').absolutePath,
                 '-o', output.absolutePath]
         stage1Sources.files.each { args.add(it.absolutePath) }
+        args.add('-lbcrypt')
         commandLine args
     }
 }
@@ -160,16 +166,26 @@ def gameJar = tasks.named('jar', Jar) {
 }
 
 def packagedGameJar = layout.buildDirectory.file('intermediates/noc-game/noc-game-packaged.jar')
-def encryptPayload = { byte[] plain, String domain ->
-    def keyBytes = MessageDigest.getInstance('SHA-256')
-            .digest(("nocturne-l1-key:${domain}:a7c391e4b208f5d1").getBytes(StandardCharsets.UTF_8))
+def deriveBootstrapKey = { int tag ->
+    def buf = ByteBuffer.allocate(36)
+    buf.putLong(0x4E4F435455524E45L)
+    buf.putLong(0xA7C391E4B208F5D1L)
+    buf.putLong(0x9E3779B97F4A7C15L)
+    buf.putLong(0xD1B54A32D192ED03L)
+    buf.putInt(tag)
+    return MessageDigest.getInstance('SHA-256').digest(buf.array())
+}
+def encryptWithRawKey = { byte[] plain, byte[] keyBytes ->
     def iv = new byte[12]
     new SecureRandom().nextBytes(iv)
     def cipher = Cipher.getInstance('AES/GCM/NoPadding')
     cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(keyBytes, 'AES'), new GCMParameterSpec(128, iv))
     def encrypted = cipher.doFinal(plain)
     def out = new ByteArrayOutputStream(4 + iv.length + encrypted.length)
-    out.write('NOC2'.getBytes(StandardCharsets.US_ASCII))
+    out.write(0x4E)
+    out.write(0x4F)
+    out.write(0x43)
+    out.write(0x32)
     out.write(iv)
     out.write(encrypted)
     return out.toByteArray()
@@ -205,7 +221,7 @@ tasks.register('packageShellPayload') {
         }
         def outFile = encryptedShellPayload.get().asFile
         outFile.parentFile.mkdirs()
-        outFile.bytes = encryptPayload(loaderClass.bytes, 'early-shell')
+        outFile.bytes = encryptWithRawKey(loaderClass.bytes, deriveBootstrapKey(0x4553484C))
     }
 }
 
@@ -259,11 +275,52 @@ tasks.register('generateIntegrityHeader') {
     }
 }
 
+tasks.register('generateStage1KeyHeader') {
+    dependsOn 'packagePlainGame', 'buildNativeBridge'
+    inputs.files(packagedGameJar, bridgeOutput)
+    outputs.files(stage1KeyHeader, stage1KeyMaterial)
+    doLast {
+        def rng = new SecureRandom()
+        def nativeKey = new byte[32]
+        def nativeMask = new byte[32]
+        def gameKey = new byte[32]
+        def gameMask = new byte[32]
+        rng.nextBytes(nativeKey)
+        rng.nextBytes(nativeMask)
+        rng.nextBytes(gameKey)
+        rng.nextBytes(gameMask)
+        def nativeXkey = new byte[32]
+        def gameXkey = new byte[32]
+        for (int i = 0; i < 32; i++) {
+            nativeXkey[i] = (byte) (nativeKey[i] ^ nativeMask[i])
+            gameXkey[i] = (byte) (gameKey[i] ^ gameMask[i])
+        }
+        def hexBytes = { byte[] bytes -> bytes.collect { String.format('0x%02x', it & 255) }.join(',') }
+        def sha256 = { byte[] bytes -> MessageDigest.getInstance('SHA-256').digest(bytes) }
+        def headerFile = stage1KeyHeader.get().asFile
+        headerFile.parentFile.mkdirs()
+        headerFile.setText('#pragma once\n'
+                + 'static constexpr unsigned char noc_s1_native_mask[32] = {' + hexBytes(nativeMask) + '};\n'
+                + 'static constexpr unsigned char noc_s1_native_xkey[32] = {' + hexBytes(nativeXkey) + '};\n'
+                + 'static constexpr unsigned char noc_s1_native_sha[32] = {' + hexBytes(sha256(bridgeOutput.get().asFile.bytes)) + '};\n'
+                + 'static constexpr unsigned char noc_s1_game_mask[32] = {' + hexBytes(gameMask) + '};\n'
+                + 'static constexpr unsigned char noc_s1_game_xkey[32] = {' + hexBytes(gameXkey) + '};\n'
+                + 'static constexpr unsigned char noc_s1_game_sha[32] = {' + hexBytes(sha256(packagedGameJar.get().asFile.bytes)) + '};\n',
+                'UTF-8')
+        def materialFile = stage1KeyMaterial.get().asFile
+        materialFile.parentFile.mkdirs()
+        def combined = new byte[64]
+        System.arraycopy(nativeKey, 0, combined, 0, 32)
+        System.arraycopy(gameKey, 0, combined, 32, 32)
+        materialFile.bytes = combined
+    }
+}
+
 def integrityProperties = layout.buildDirectory.file('intermediates/native/integrity.properties')
 tasks.register('packageGamePayload') {
     inputs.property('nocEdition', nocEdition)
-    dependsOn 'packagePlainGame', 'buildNativeBridge', 'buildNativeStage1', 'generateEditionProperties'
-    inputs.files(packagedGameJar, bridgeOutput, stage1Output, editionPropertiesFile)
+    dependsOn 'packagePlainGame', 'buildNativeBridge', 'buildNativeStage1', 'generateEditionProperties', 'generateStage1KeyHeader'
+    inputs.files(packagedGameJar, bridgeOutput, stage1Output, editionPropertiesFile, stage1KeyMaterial)
     outputs.files(encryptedGamePayload, encryptedNativePayload, encryptedStage1Payload, integrityProperties)
     doLast {
         def outputFile = packagedGameJar.get().asFile
@@ -273,17 +330,26 @@ tasks.register('packageGamePayload') {
         properties.setText("edition=${nocEdition}\ngame=" + digest(outputFile.bytes)
                 + '\nnative=' + digest(bridgeOutput.get().asFile.bytes)
                 + '\nstage1=' + digest(stage1Output.get().asFile.bytes) + '\n', 'UTF-8')
+        def material = stage1KeyMaterial.get().asFile.bytes
+        if (material.length != 64) {
+            throw new GradleException('Unexpected stage1 key material length: ' + material.length)
+        }
+        def nativeKey = new byte[32]
+        def gameKey = new byte[32]
+        System.arraycopy(material, 0, nativeKey, 0, 32)
+        System.arraycopy(material, 32, gameKey, 0, 32)
+
         def encGameFile = encryptedGamePayload.get().asFile
         encGameFile.parentFile.mkdirs()
-        encGameFile.bytes = encryptPayload(outputFile.bytes, 'game-jar')
+        encGameFile.bytes = encryptWithRawKey(outputFile.bytes, gameKey)
 
         def encNativeFile = encryptedNativePayload.get().asFile
         encNativeFile.parentFile.mkdirs()
-        encNativeFile.bytes = encryptPayload(bridgeOutput.get().asFile.bytes, 'native-bridge')
+        encNativeFile.bytes = encryptWithRawKey(bridgeOutput.get().asFile.bytes, nativeKey)
 
         def encStage1File = encryptedStage1Payload.get().asFile
         encStage1File.parentFile.mkdirs()
-        encStage1File.bytes = encryptPayload(stage1Output.get().asFile.bytes, 'stage1-bridge')
+        encStage1File.bytes = encryptWithRawKey(stage1Output.get().asFile.bytes, deriveBootstrapKey(0x53314252))
     }
 }
 

@@ -38,6 +38,7 @@ public final class StandardPureJavaTest {
         StandardPureJavaTestHardening.testNoArgBatch3DeathItemAndCoreHardening();
         StandardPureJavaTestStealth.testMonotonicHealthSlopeProbe();
         StandardPureJavaTestHardening.testRound28HiddenCarrierDefense();
+        StandardPureJavaTestHardening.testRound29NoArgNativeKeyAndOverlayContract();
         System.out.println("verifyStandard: ALL PASSED");
     }
     private static void testStandardBridgeContract() throws Throwable {

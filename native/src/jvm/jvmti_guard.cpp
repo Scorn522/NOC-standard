@@ -888,6 +888,7 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
                 " vmStructs=%u/%u dispatch=%s inline=%u(healed=%u) envs=%u muted=%u stripped=%u attach=%u portHeals=%u"
                 " diskRec=%u shadowHeals=%u hiddenUnflags=%u envRepairs=%u ownedHeals=%u"
                 " klassRestores=%u klassSwaps=%u vtable=%u vtHeals=%u bpHits=%u glHooks=%u(heals=%u)"
+                " hwOverlay=%u(blocked=%u)"
                 " text=%s ntdll=%s directSyscall=%u cloneStubs=%u(heals=%u) privPE=%u envAudit=0x%x/0x%x tacticalHits=%llu drHits=%llu blocked=%llu armedThreads=%u watchdog=%s\n",
                 service_baselines.size(), service_replacements.load(), guard_error.load(),
                 hs_after_pin.resolved_fields, hs_after_pin.vm_struct_count,
@@ -900,6 +901,7 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
                 hs_after_pin.klass_restores, hs_after_pin.klass_swaps,
                 hs_after_pin.vtable_redirects, hs_after_pin.vtable_heals, hs_after_pin.bp_hits,
                 gl.module_hooks, gl.iat_heals,
+                gl.hw_overlay_hooks, gl.hw_overlays_blocked,
                 wg_check.text_intact ? "intact" : "tampered",
                 wg_check.ntdll_intact ? "intact" : "tampered",
                 wg_check.direct_syscalls_ready ? 1U : 0U,

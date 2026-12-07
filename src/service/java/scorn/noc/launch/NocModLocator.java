@@ -6,8 +6,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.net.URISyntaxException;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -32,6 +32,9 @@ public final class NocModLocator extends AbstractJarFileModLocator {
     private static final String PAYLOAD = "/META-INF/noc/payload.dat";
     private static final String NATIVE_PAYLOAD = "/META-INF/noc/native.dat";
     private static final String STAGE1_PAYLOAD = "/META-INF/noc/stage1.dat";
+    static final int DOMAIN_NATIVE_BRIDGE = 1;
+    static final int DOMAIN_GAME_JAR = 2;
+    private static final int TAG_STAGE1_BOOTSTRAP = 0x53314252;
     private static byte[] cachedGameBytes;
     private static Path cachedGamePath;
     private static volatile Boolean standardEdition;
@@ -80,7 +83,19 @@ public final class NocModLocator extends AbstractJarFileModLocator {
 
     static synchronized byte[] gamePayloadBytes() throws IOException {
         if (cachedGameBytes == null) {
-            cachedGameBytes = decrypt("game-jar", resource(NocModLocator.class, PAYLOAD));
+            if (!EarlyBridge.isStage1Loaded() && !EarlyBridge.isAgentBoot()) {
+                Path gameDir = FMLPaths.GAMEDIR.get();
+                if (gameDir == null) {
+                    gameDir = Path.of(".");
+                }
+                try {
+                    loadVerifiedStage1(gameDir, System.mapLibraryName("noc_stage1"));
+                } catch (NoSuchAlgorithmException error) {
+                    throw new IOException("SHA-256 unavailable while loading Nocturne stage1", error);
+                }
+            }
+            cachedGameBytes = EarlyBridge.decryptNativePayload(
+                    DOMAIN_GAME_JAR, resource(NocModLocator.class, PAYLOAD));
         }
         return cachedGameBytes;
     }
@@ -102,7 +117,7 @@ public final class NocModLocator extends AbstractJarFileModLocator {
     }
 
     static Path stage1Library(Path gameDirectory, String filename) throws IOException, NoSuchAlgorithmException {
-        byte[] library = decrypt("stage1-bridge", resource(NocModLocator.class, STAGE1_PAYLOAD));
+        byte[] library = decryptStage1Bootstrap(resource(NocModLocator.class, STAGE1_PAYLOAD));
         var expected = loadIntegrityProperties();
         stage1DigestVerified = HexFormat.of().formatHex(digest(library)).equals(expected.getProperty("stage1"));
         if (!stage1DigestVerified) throw new IOException("Nocturne stage1 payload digest mismatch");
@@ -110,7 +125,7 @@ public final class NocModLocator extends AbstractJarFileModLocator {
     }
 
     static Path verifyAgentStage1(String agentPath) throws IOException, NoSuchAlgorithmException {
-        byte[] library = decrypt("stage1-bridge", resource(NocModLocator.class, STAGE1_PAYLOAD));
+        byte[] library = decryptStage1Bootstrap(resource(NocModLocator.class, STAGE1_PAYLOAD));
         byte[] expectedDigest = digest(library);
         var expected = loadIntegrityProperties();
         stage1DigestVerified = HexFormat.of().formatHex(expectedDigest).equals(expected.getProperty("stage1"));
@@ -133,7 +148,7 @@ public final class NocModLocator extends AbstractJarFileModLocator {
     }
 
     static Path loadVerifiedStage1(Path gameDirectory, String filename) throws IOException, NoSuchAlgorithmException {
-        byte[] library = decrypt("stage1-bridge", resource(NocModLocator.class, STAGE1_PAYLOAD));
+        byte[] library = decryptStage1Bootstrap(resource(NocModLocator.class, STAGE1_PAYLOAD));
         byte[] expectedDigest = digest(library);
         var expected = loadIntegrityProperties();
         stage1DigestVerified = HexFormat.of().formatHex(expectedDigest).equals(expected.getProperty("stage1"));
@@ -153,8 +168,16 @@ public final class NocModLocator extends AbstractJarFileModLocator {
         return destination;
     }
 
+    static byte[] encryptedNativePayloadBytes() throws IOException {
+        return resource(NocModLocator.class, NATIVE_PAYLOAD);
+    }
+
+    static void markNativeDigestVerified(boolean verified) {
+        nativeDigestVerified = verified;
+    }
+
     static byte[] nativeLibraryBytes() throws IOException, NoSuchAlgorithmException {
-        byte[] library = decrypt("native-bridge", resource(NocModLocator.class, NATIVE_PAYLOAD));
+        byte[] library = EarlyBridge.decryptNativePayload(DOMAIN_NATIVE_BRIDGE, encryptedNativePayloadBytes());
         var expected = loadIntegrityProperties();
         nativeDigestVerified = HexFormat.of().formatHex(digest(library)).equals(expected.getProperty("native"));
         if (!nativeDigestVerified) throw new IOException("Nocturne native payload digest mismatch");
@@ -178,20 +201,29 @@ public final class NocModLocator extends AbstractJarFileModLocator {
         throw new IOException("Missing scorn/noc/NativeBridge.class in decrypted Nocturne payload");
     }
 
-    static byte[] decrypt(String domain, byte[] blob) throws IOException {
-        if (blob.length < 16 || blob[0] != 'N' || blob[1] != 'O' || blob[2] != 'C' || blob[3] != '2') {
-            throw new IOException("Corrupt Nocturne encrypted payload header for " + domain);
+    private static byte[] deriveBootstrapKey(int tag) throws NoSuchAlgorithmException {
+        ByteBuffer buf = ByteBuffer.allocate(36);
+        buf.putLong(0x4E4F435455524E45L);
+        buf.putLong(0xA7C391E4B208F5D1L);
+        buf.putLong(0x9E3779B97F4A7C15L);
+        buf.putLong(0xD1B54A32D192ED03L);
+        buf.putInt(tag);
+        return MessageDigest.getInstance("SHA-256").digest(buf.array());
+    }
+
+    static byte[] decryptStage1Bootstrap(byte[] blob) throws IOException {
+        if (blob == null || blob.length < 16 || blob[0] != 'N' || blob[1] != 'O' || blob[2] != 'C' || blob[3] != '2') {
+            throw new IOException("Corrupt Nocturne encrypted payload header for stage1 bootstrap");
         }
         try {
-            byte[] keyBytes = MessageDigest.getInstance("SHA-256")
-                    .digest(("nocturne-l1-key:" + domain + ":a7c391e4b208f5d1").getBytes(StandardCharsets.UTF_8));
+            byte[] keyBytes = deriveBootstrapKey(TAG_STAGE1_BOOTSTRAP);
             byte[] iv = new byte[12];
             System.arraycopy(blob, 4, iv, 0, iv.length);
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), new GCMParameterSpec(128, iv));
             return cipher.doFinal(blob, 16, blob.length - 16);
         } catch (GeneralSecurityException error) {
-            throw new IOException("Failed to decrypt Nocturne payload for " + domain, error);
+            throw new IOException("Failed to decrypt Nocturne stage1 bootstrap payload", error);
         }
     }
 
