@@ -114,9 +114,7 @@ final class StandardPureJavaTestStealth {
             check(((java.util.concurrent.atomic.AtomicReference<Object>) holderCls.getField("ATOM").get(null)).get() == null,
                     "AtomicReference not cleared");
         } finally {
-            var field = NativeBridge.class.getDeclaredField("standardRuntimeOps");
-            field.setAccessible(true);
-            field.set(null, null);
+            NativeBridge.swapStandardRuntimeOpsForTest(null, null);
             if (prev != null) System.getProperties().put(key, prev);
             else System.getProperties().remove(key);
         }

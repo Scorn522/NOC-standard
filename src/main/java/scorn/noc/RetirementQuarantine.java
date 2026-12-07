@@ -11,8 +11,12 @@ import net.minecraft.world.entity.player.Player;
 /** Second-line state only for committed UUIDs actually observed back in server indexes. */
 final class RetirementQuarantine {
     private static final int LIMIT = 512;
-    private static final Map<ServerLevel, Map<UUID, Entry>> LEVELS = new HashMap<>();
-    private static final java.util.Set<UUID> ISOLATED_UUIDS = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static final class State {
+        final Map<ServerLevel, Map<UUID, Entry>> levels = new HashMap<>();
+        final java.util.Set<UUID> isolatedUuids = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    }
+
+    private static final HiddenStateCarrier<State> STATE = HiddenStateCarrier.ofStrong(new State());
     private RetirementQuarantine() {}
     private static final class Entry {
         WeakReference<Entity> entity;
@@ -24,7 +28,8 @@ final class RetirementQuarantine {
         if (!residual || !level.getServer().isSameThread() || CombatHooks.isRealPlayer(entity)
                 || (entity.level() != level && entity.level() != null)
                 || !CombatHooks.committedRetirement(entity)) return;
-        var entries = LEVELS.computeIfAbsent(level, ignored -> new HashMap<>());
+        State state = STATE.get();
+        var entries = state.levels.computeIfAbsent(level, ignored -> new HashMap<>());
         if (entries.size() >= LIMIT && !entries.containsKey(entity.getUUID())) return;
         Entry entry = entries.computeIfAbsent(entity.getUUID(), ignored -> new Entry());
         long tick = level.getGameTime();
@@ -35,7 +40,7 @@ final class RetirementQuarantine {
         entry.entity = new WeakReference<>(entity);
         if (!entry.active && entry.consecutive >= 3) {
             entry.active = true;
-            ISOLATED_UUIDS.add(entity.getUUID());
+            state.isolatedUuids.add(entity.getUUID());
             CombatHooks.mark("retirement.quarantine");
             StealthEscalation.onQuarantineTriggered(entity);
             NocturneMod.LOGGER.warn("noc quarantine dimension={} uuid={} repeatedRefillTicks={}",
@@ -44,20 +49,22 @@ final class RetirementQuarantine {
     }
     static boolean isolated(Entity entity) {
         if (entity == null || CombatHooks.isRealPlayer(entity)) return false;
+        State state = STATE.get();
         if (entity.level() instanceof ServerLevel level) {
             if (!level.getServer().isSameThread()) return false;
-            var entries = LEVELS.get(level);
+            var entries = state.levels.get(level);
             Entry entry = entries == null ? null : entries.get(entity.getUUID());
             return entry != null && entry.active && CombatHooks.committedRetirement(entity);
         }
-        return ISOLATED_UUIDS.contains(entity.getUUID()) && ExecutedTargets.isCommitted(entity.getUUID());
+        return state.isolatedUuids.contains(entity.getUUID()) && ExecutedTargets.isCommitted(entity.getUUID());
     }
     static boolean isIsolatedUuid(UUID uuid) {
-        return uuid != null && ISOLATED_UUIDS.contains(uuid) && ExecutedTargets.isCommitted(uuid);
+        return uuid != null && STATE.get().isolatedUuids.contains(uuid) && ExecutedTargets.isCommitted(uuid);
     }
     static void tick(ServerLevel level) {
         if (!level.getServer().isSameThread()) return;
-        var entries = LEVELS.get(level);
+        State state = STATE.get();
+        var entries = state.levels.get(level);
         if (entries == null) return;
         long now = level.getGameTime();
         var iterator = entries.entrySet().iterator();
@@ -67,16 +74,17 @@ final class RetirementQuarantine {
             if (found != null) observe(level, found, true);
             Entry entry = item.getValue();
             if (now - entry.lastSeen > 200) {
-                ISOLATED_UUIDS.remove(item.getKey());
+                state.isolatedUuids.remove(item.getKey());
                 iterator.remove();
             }
         }
-        if (entries.isEmpty()) LEVELS.remove(level);
+        if (entries.isEmpty()) state.levels.remove(level);
     }
     static void unload(ServerLevel level) {
-        var removed = LEVELS.remove(level);
+        State state = STATE.get();
+        var removed = state.levels.remove(level);
         if (removed != null) {
-            ISOLATED_UUIDS.removeAll(removed.keySet());
+            state.isolatedUuids.removeAll(removed.keySet());
         }
     }
 }

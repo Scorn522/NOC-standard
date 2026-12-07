@@ -30,13 +30,19 @@ final class CombatKernel {
     private static final StackWalker EXACT_WALKER =
             StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
     private static final IsolatedStateVault.WatchMapVault<UUID, Object[]> WATCH_VAULT =
-            new IsolatedStateVault.WatchMapVault<>();
-    private static final Map<ServerLevel, Map<UUID, WeakReference<Entity>>> INCOMPLETE_EXECUTIONS = new HashMap<>();
-    private static final Map<ServerLevel, java.util.List<RespawnBlock>> RESPAWN_BLOCKS = new java.util.WeakHashMap<>();
-    private static final Map<ServerLevel, Long> LAST_MAINTAINED_TICK = new HashMap<>();
-    private static final Map<ServerLevel, Integer> LAST_SWEEP_DISARM_EPOCH = new java.util.WeakHashMap<>();
-    private static final ThreadLocal<Boolean> IN_RESTORE_VIABLE_HEALTH = ThreadLocal.withInitial(() -> Boolean.FALSE);
-    private static volatile MethodHandle nativePortAccess;
+            new IsolatedStateVault.WatchMapVault<>(true);
+
+    private static final class KernelState {
+        final Map<ServerLevel, Map<UUID, WeakReference<Entity>>> incompleteExecutions = new HashMap<>();
+        final Map<ServerLevel, java.util.List<RespawnBlock>> respawnBlocks = new java.util.WeakHashMap<>();
+        final Map<ServerLevel, Long> lastMaintainedTick = new HashMap<>();
+        final Map<ServerLevel, Integer> lastSweepDisarmEpoch = new java.util.WeakHashMap<>();
+        final ThreadLocal<Boolean> inRestoreViableHealth = ThreadLocal.withInitial(() -> Boolean.FALSE);
+        volatile MethodHandle nativePortAccess;
+    }
+
+    private static final HiddenStateCarrier<KernelState> STATE =
+            HiddenStateCarrier.ofStrong(new KernelState());
 
     private static final class RespawnBlock {
         private final Class<?> entityClass;
@@ -45,8 +51,8 @@ final class CombatKernel {
         private final double radiusSqr;
         private final long expireNanos;
 
-        private RespawnBlock(Class<?> entityClass, net.minecraft.world.entity.EntityType<?> type,
-                             net.minecraft.world.phys.Vec3 pos, double radiusSqr, long expireNanos) {
+        RespawnBlock(Class<?> entityClass, net.minecraft.world.entity.EntityType<?> type,
+                     net.minecraft.world.phys.Vec3 pos, double radiusSqr, long expireNanos) {
             this.entityClass = entityClass;
             this.type = type;
             this.pos = pos;
@@ -64,11 +70,11 @@ final class CombatKernel {
     private CombatKernel() {}
 
     public static void bootstrap(MethodHandle accessor) {
-        nativePortAccess = accessor;
+        STATE.get().nativePortAccess = accessor;
     }
 
     private static boolean isIncompleteExecution(ServerLevel level, Entity target) {
-        var map = INCOMPLETE_EXECUTIONS.get(level);
+        var map = STATE.get().incompleteExecutions.get(level);
         if (map == null) return false;
         WeakReference<Entity> ref = map.get(StealthEscalation.rawEntityUuid(target));
         return ref != null && ref.get() == target;
@@ -81,7 +87,7 @@ final class CombatKernel {
     }
 
     private static boolean markIncompleteExecution(ServerLevel level, Entity target) {
-        var map = INCOMPLETE_EXECUTIONS.computeIfAbsent(level, ignored -> new HashMap<>());
+        var map = STATE.get().incompleteExecutions.computeIfAbsent(level, ignored -> new HashMap<>());
         UUID uuid = StealthEscalation.rawEntityUuid(target);
         if (map.size() >= MAX_WATCHED_PER_LEVEL && !map.containsKey(uuid)) {
             map.entrySet().removeIf(entry -> entry.getValue().get() == null);
@@ -94,10 +100,11 @@ final class CombatKernel {
     }
 
     private static void clearIncompleteExecution(ServerLevel level, UUID uuid) {
-        var map = INCOMPLETE_EXECUTIONS.get(level);
+        var incomplete = STATE.get().incompleteExecutions;
+        var map = incomplete.get(level);
         if (map != null) {
             map.remove(uuid);
-            if (map.isEmpty()) INCOMPLETE_EXECUTIONS.remove(level);
+            if (map.isEmpty()) incomplete.remove(level);
         }
     }
 
@@ -185,7 +192,7 @@ final class CombatKernel {
                 targetLabel, targetTypeKey, Boolean.FALSE, targetFallbackLabel,
                 new java.util.ArrayList<>(preBossIds), preBossEvents
         };
-        boolean hasNativeBridge = NativeBridge.integrityState().ready() && nativePortAccess != null;
+        boolean hasNativeBridge = NativeBridge.integrityState().ready() && STATE.get().nativePortAccess != null;
         if (!markIncompleteExecution(level, target)) {
             CombatHooks.mark("attack.reject_incomplete_capacity");
             return false;
@@ -577,7 +584,7 @@ final class CombatKernel {
 
     public static void fallbackTick(ServerLevel level) {
         if (!level.getServer().isSameThread()) return;
-        Long last = LAST_MAINTAINED_TICK.get(level);
+        Long last = STATE.get().lastMaintainedTick.get(level);
         if (last == null || last.longValue() != level.getGameTime()) {
             StealthEscalation.periodicDefenseAudit(level.getGameTime());
             repairWatched(level);
@@ -586,9 +593,10 @@ final class CombatKernel {
 
     public static void unloadLevel(ServerLevel level) {
         WATCH_VAULT.removeLevel(level);
-        INCOMPLETE_EXECUTIONS.remove(level);
-        LAST_MAINTAINED_TICK.remove(level);
-        LAST_SWEEP_DISARM_EPOCH.remove(level);
+        KernelState state = STATE.get();
+        state.incompleteExecutions.remove(level);
+        state.lastMaintainedTick.remove(level);
+        state.lastSweepDisarmEpoch.remove(level);
     }
 
     public static String probeSummary(ServerLevel level, UUID uuid) {
@@ -610,7 +618,8 @@ final class CombatKernel {
 
     private static void repairWatched(ServerLevel level) {
         if (!level.getServer().isSameThread()) return;
-        LAST_MAINTAINED_TICK.put(level, Long.valueOf(level.getGameTime()));
+        KernelState state = STATE.get();
+        state.lastMaintainedTick.put(level, Long.valueOf(level.getGameTime()));
         if (WATCH_VAULT.hasLevel(level)) {
             for (Map.Entry<UUID, Object[]> entry : WATCH_VAULT.snapshotEntries(level)) {
                 Object[] watch = entry.getValue();
@@ -627,9 +636,9 @@ final class CombatKernel {
         }
         if (NocConfig.eraseEnabled() && StealthEscalation.hasDisarmedCulprits()) {
             int epoch = StealthEscalation.disarmedPrefixEpoch();
-            Integer lastEpoch = LAST_SWEEP_DISARM_EPOCH.get(level);
+            Integer lastEpoch = state.lastSweepDisarmEpoch.get(level);
             if (lastEpoch == null || lastEpoch.intValue() != epoch) {
-                LAST_SWEEP_DISARM_EPOCH.put(level, Integer.valueOf(epoch));
+                state.lastSweepDisarmEpoch.put(level, Integer.valueOf(epoch));
                 sweepNeutralizedRemovedCulprits(level);
             }
         }
@@ -645,7 +654,7 @@ final class CombatKernel {
         RetirementQuarantine.observe(level, target, !before.empty());
         Entity replacement = level.entityManager.visibleEntityStorage.byUuid.get(uuid);
         if (replacement != null && replacement != target) RetirementQuarantine.observe(level, replacement, true);
-        if ((nativePortAccess != null || NativeBridge.isStandardEdition()
+        if ((STATE.get().nativePortAccess != null || NativeBridge.isStandardEdition()
                 || StealthEscalation.hasAnomalousIdentityOrBounds(target))
                 && (target.removalReason != Entity.RemovalReason.DISCARDED
                         || target.levelCallback != EntityInLevelCallback.NULL)) {
@@ -1218,8 +1227,9 @@ final class CombatKernel {
         net.minecraft.world.phys.Vec3 rawPos = StealthEscalation.rawEntityPos(target);
         if (rawPos == null) rawPos = target.position();
         long now = System.nanoTime();
-        synchronized (RESPAWN_BLOCKS) {
-            var list = RESPAWN_BLOCKS.computeIfAbsent(level, ignored -> new java.util.ArrayList<>());
+        var blocks = STATE.get().respawnBlocks;
+        synchronized (blocks) {
+            var list = blocks.computeIfAbsent(level, ignored -> new java.util.ArrayList<>());
             list.removeIf(entry -> entry.expireNanos() <= now);
             if (list.size() >= 64) {
                 list.remove(0);
@@ -1235,8 +1245,9 @@ final class CombatKernel {
         if (rawPos == null || !Double.isFinite(rawPos.x) || !Double.isFinite(rawPos.y) || !Double.isFinite(rawPos.z)) {
             rawPos = entity.position();
         }
-        synchronized (RESPAWN_BLOCKS) {
-            var list = RESPAWN_BLOCKS.get(level);
+        var blocks = STATE.get().respawnBlocks;
+        synchronized (blocks) {
+            var list = blocks.get(level);
             if (list == null || list.isEmpty()) return false;
             list.removeIf(entry -> entry.expireNanos() <= now);
             for (RespawnBlock block : list) {
@@ -1504,10 +1515,11 @@ final class CombatKernel {
     }
 
     public static void restoreViableHealth(Player player) {
-        if (player == null || Boolean.TRUE.equals(IN_RESTORE_VIABLE_HEALTH.get())) {
+        ThreadLocal<Boolean> restoreFlag = STATE.get().inRestoreViableHealth;
+        if (player == null || Boolean.TRUE.equals(restoreFlag.get())) {
             return;
         }
-        IN_RESTORE_VIABLE_HEALTH.set(Boolean.TRUE);
+        restoreFlag.set(Boolean.TRUE);
         try {
             if (player.dead) {
                 player.dead = false;
@@ -1600,7 +1612,7 @@ final class CombatKernel {
                 }
             }
         } finally {
-            IN_RESTORE_VIABLE_HEALTH.set(Boolean.FALSE);
+            restoreFlag.set(Boolean.FALSE);
         }
     }
 
@@ -1709,7 +1721,7 @@ final class CombatKernel {
     }
 
     private static MethodHandle[] currentPorts() {
-        MethodHandle accessor = nativePortAccess;
+        MethodHandle accessor = STATE.get().nativePortAccess;
         if (accessor == null) return null;
         MethodHandle[] result = new MethodHandle[12];
         try {

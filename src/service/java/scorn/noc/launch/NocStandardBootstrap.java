@@ -1,21 +1,28 @@
 package scorn.noc.launch;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
-import java.net.URL;
-import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.CodeSource;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import sun.misc.Unsafe;
@@ -30,8 +37,8 @@ public final class NocStandardBootstrap {
     private static final String SERVICE_PAYLOAD = "/META-INF/noc/service.dat";
     private static final String RUNTIME_PLUGIN_CLASS = "scorn.noc.runtime.NocStandardPlugin";
     private static final String FALLBACK_PLUGIN_CLASS = "scorn.noc.launch.NocStandardPlugin";
-    private static volatile BooleanSupplier activator;
-    private static volatile URLClassLoader runtimeLoader;
+    private static final byte[] VAULT_SLOT_BYTES = buildVaultSlotBytes("scorn/noc/launch/BootstrapVaultSlot");
+    private static volatile MethodHandle stateReader;
     private static volatile boolean attachAttempted;
 
     private NocStandardBootstrap() {}
@@ -40,23 +47,50 @@ public final class NocStandardBootstrap {
         ensureActivated();
     }
 
+    private static Object[] readHiddenState() {
+        MethodHandle reader = stateReader;
+        if (reader == null) {
+            return null;
+        }
+        try {
+            return (Object[]) reader.invokeExact();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void storeHiddenState(BooleanSupplier activator, ClassLoader loader) {
+        Object[] state = new Object[]{activator, loader};
+        try {
+            MethodHandles.Lookup defined = MethodHandles.lookup().defineHiddenClassWithClassData(
+                    VAULT_SLOT_BYTES, state, true, MethodHandles.Lookup.ClassOption.STRONG);
+            stateReader = defined.findStatic(defined.lookupClass(), "read", MethodType.methodType(Object[].class));
+        } catch (Throwable ignored) {
+            try {
+                stateReader = MethodHandles.constant(Object[].class, state);
+            } catch (Throwable ignoredAgain) {
+            }
+        }
+    }
+
     static synchronized void ensureActivated() {
         try {
+            Object[] state = readHiddenState();
+            BooleanSupplier activator = state != null ? (BooleanSupplier) state[0] : null;
+            ClassLoader runtimeLoader = state != null ? (ClassLoader) state[1] : null;
             if (activator == null) {
                 byte[] encrypted = readOptionalServicePayload();
                 if (encrypted != null) {
                     byte[] zipBytes = NocModLocator.decrypt("service-rt", encrypted);
-                    Path rtJar = writeRuntimeTempJar(zipBytes);
-                    runtimeLoader = new URLClassLoader(
-                            "noc-std-rt",
-                            new URL[]{rtJar.toUri().toURL()},
-                            NocStandardBootstrap.class.getClassLoader());
+                    runtimeLoader = new InMemoryServiceRtLoader(
+                            zipBytes, NocStandardBootstrap.class.getClassLoader());
                     Class<?> cls = Class.forName(RUNTIME_PLUGIN_CLASS, true, runtimeLoader);
                     activator = (BooleanSupplier) cls.getConstructor().newInstance();
                 } else {
                     Class<?> cls = Class.forName(FALLBACK_PLUGIN_CLASS);
                     activator = (BooleanSupplier) cls.getConstructor().newInstance();
                 }
+                storeHiddenState(activator, runtimeLoader);
             }
             activator.getAsBoolean();
             LaunchPipelineGuard.auditStartupEnvironment();
@@ -110,8 +144,10 @@ public final class NocStandardBootstrap {
             if (attachedInst == null) {
                 attachedInst = tryAttachChannel2(selfJar, pid);
             }
+            Object[] activeState = readHiddenState();
+            Object currentActivator = activeState != null ? activeState[0] : null;
             if (attachedInst != null) {
-                if (activator instanceof Function<?, ?> fn) {
+                if (currentActivator instanceof Function<?, ?> fn) {
                     ((Function<Object, Object>) fn).apply(new Object[]{attachedInst, gameBytes});
                 }
                 return;
@@ -121,7 +157,9 @@ public final class NocStandardBootstrap {
         }
         final byte[] capturedGameBytes = gameBytes;
         Consumer<Object> lateBridge = inst -> {
-            if (inst != null && activator instanceof Function<?, ?> fn) {
+            Object[] activeState = readHiddenState();
+            Object currentActivator = activeState != null ? activeState[0] : null;
+            if (inst != null && currentActivator instanceof Function<?, ?> fn) {
                 ((Function<Object, Object>) fn).apply(new Object[]{inst, capturedGameBytes});
             }
         };
@@ -328,10 +366,124 @@ public final class NocStandardBootstrap {
         }
     }
 
-    private static Path writeRuntimeTempJar(byte[] zipBytes) throws IOException {
-        Path jar = Files.createTempFile("noc-std-rt-", ".jar");
-        Files.write(jar, zipBytes);
-        jar.toFile().deleteOnExit();
-        return jar;
+    static ClassLoader createInMemoryLoaderForTest(byte[] zipBytes) throws IOException {
+        return new InMemoryServiceRtLoader(zipBytes, NocStandardBootstrap.class.getClassLoader());
+    }
+
+    private static final class InMemoryServiceRtLoader extends ClassLoader {
+        private final Map<String, byte[]> entries;
+
+        private InMemoryServiceRtLoader(byte[] zipBytes, ClassLoader parent) throws IOException {
+            super("noc-std-rt", parent);
+            Map<String, byte[]> map = new HashMap<>();
+            try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(zipBytes))) {
+                ZipEntry entry;
+                while ((entry = zip.getNextEntry()) != null) {
+                    if (!entry.isDirectory()) {
+                        map.put(entry.getName(), zip.readAllBytes());
+                    }
+                }
+            }
+            this.entries = Collections.unmodifiableMap(map);
+        }
+
+        @Override
+        protected Class<?> findClass(String name) throws ClassNotFoundException {
+            String path = name.replace('.', '/') + ".class";
+            byte[] bytes = entries.get(path);
+            if (bytes == null) {
+                throw new ClassNotFoundException(name);
+            }
+            return defineClass(name, bytes, 0, bytes.length);
+        }
+
+        @Override
+        public InputStream getResourceAsStream(String name) {
+            byte[] bytes = entries.get(name);
+            if (bytes != null) {
+                return new ByteArrayInputStream(bytes);
+            }
+            return super.getResourceAsStream(name);
+        }
+    }
+
+    private static byte[] buildVaultSlotBytes(String internalName) {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
+            DataOutputStream out = new DataOutputStream(baos);
+            out.writeInt(0xCAFEBABE);
+            out.writeShort(0);
+            out.writeShort(61);
+            out.writeShort(20);
+            writeUtf8(out, internalName);
+            out.writeByte(7);
+            out.writeShort(1);
+            writeUtf8(out, "java/lang/Object");
+            out.writeByte(7);
+            out.writeShort(3);
+            writeUtf8(out, "read");
+            writeUtf8(out, "()[Ljava/lang/Object;");
+            writeUtf8(out, "Code");
+            writeUtf8(out, "BootstrapMethods");
+            writeUtf8(out, "java/lang/invoke/MethodHandles");
+            out.writeByte(7);
+            out.writeShort(9);
+            writeUtf8(out, "classData");
+            writeUtf8(out, "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;");
+            out.writeByte(12);
+            out.writeShort(11);
+            out.writeShort(12);
+            out.writeByte(10);
+            out.writeShort(10);
+            out.writeShort(13);
+            out.writeByte(15);
+            out.writeByte(6);
+            out.writeShort(14);
+            writeUtf8(out, "_");
+            writeUtf8(out, "[Ljava/lang/Object;");
+            out.writeByte(12);
+            out.writeShort(16);
+            out.writeShort(17);
+            out.writeByte(17);
+            out.writeShort(0);
+            out.writeShort(18);
+            out.writeShort(0x0030);
+            out.writeShort(2);
+            out.writeShort(4);
+            out.writeShort(0);
+            out.writeShort(0);
+            out.writeShort(1);
+            out.writeShort(0x0009);
+            out.writeShort(5);
+            out.writeShort(6);
+            out.writeShort(1);
+            out.writeShort(7);
+            out.writeInt(15);
+            out.writeShort(1);
+            out.writeShort(0);
+            out.writeInt(3);
+            out.writeByte(0x12);
+            out.writeByte(19);
+            out.writeByte(0xB0);
+            out.writeShort(0);
+            out.writeShort(0);
+            out.writeShort(1);
+            out.writeShort(8);
+            out.writeInt(6);
+            out.writeShort(1);
+            out.writeShort(15);
+            out.writeShort(0);
+            out.flush();
+            return baos.toByteArray();
+        } catch (IOException unexpected) {
+            throw new AssertionError(unexpected);
+        }
+    }
+
+    private static void writeUtf8(DataOutputStream out, String value) throws IOException {
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        out.writeByte(1);
+        out.writeShort(bytes.length);
+        out.write(bytes);
     }
 }

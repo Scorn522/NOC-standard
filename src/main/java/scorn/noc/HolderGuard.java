@@ -30,13 +30,19 @@ public final class HolderGuard {
     }
 
     // Strict reference identity (`==`): ServerPlayer and LocalPlayer share Entity.id / UUID in SP.
-    private static final Map<Player, HolderBinding> BINDINGS = new IdentityHashMap<>();
+    private static final HiddenStateCarrier<Map<Player, HolderBinding>> BINDINGS_CARRIER =
+            HiddenStateCarrier.ofStrong(new IdentityHashMap<>());
 
     private HolderGuard() {}
 
+    private static Map<Player, HolderBinding> bindings() {
+        return BINDINGS_CARRIER.get();
+    }
+
     private static HolderBinding getOrCreateBindingLocked(Player player) {
-        if (BINDINGS.size() > 8) {
-            Iterator<Map.Entry<Player, HolderBinding>> it = BINDINGS.entrySet().iterator();
+        Map<Player, HolderBinding> map = bindings();
+        if (map.size() > 8) {
+            Iterator<Map.Entry<Player, HolderBinding>> it = map.entrySet().iterator();
             while (it.hasNext()) {
                 Map.Entry<Player, HolderBinding> entry = it.next();
                 Player p = entry.getKey();
@@ -45,16 +51,17 @@ public final class HolderGuard {
                 }
             }
         }
-        return BINDINGS.computeIfAbsent(player, ignored -> new HolderBinding());
+        return map.computeIfAbsent(player, ignored -> new HolderBinding());
     }
 
     static void maintainJavaKlassAndData(Player player) {
         if (player == null) return;
+        Map<Player, HolderBinding> map = bindings();
         HolderBinding binding;
         SynchedEntityData expected;
         long expectedPlayerKlass;
         long expectedDataKlass;
-        synchronized (BINDINGS) {
+        synchronized (map) {
             binding = getOrCreateBindingLocked(player);
             expected = binding.entityData.get();
             expectedPlayerKlass = binding.javaPlayerKlass;
@@ -72,8 +79,8 @@ public final class HolderGuard {
         } else if (expectedPlayerKlass == 0L && trustedVanillaPlayer) {
             long captured = StealthEscalation.readOopKlass(player);
             if (captured != 0L) {
-                synchronized (BINDINGS) {
-                    HolderBinding latest = BINDINGS.get(player);
+                synchronized (map) {
+                    HolderBinding latest = map.get(player);
                     if (latest == binding && latest.javaPlayerKlass == 0L) {
                         latest.javaPlayerKlass = captured;
                     }
@@ -84,8 +91,8 @@ public final class HolderGuard {
         if (expected == null) {
             if (current != null && current.getClass() == SynchedEntityData.class) {
                 long dataKlass = StealthEscalation.readOopKlass(current);
-                synchronized (BINDINGS) {
-                    HolderBinding latest = BINDINGS.get(player);
+                synchronized (map) {
+                    HolderBinding latest = map.get(player);
                     if (latest == binding) {
                         if (latest.entityData.get() == null) {
                             latest.entityData = new WeakReference<>(current);
@@ -300,8 +307,9 @@ public final class HolderGuard {
 
     @SubscribeEvent
     public static void serverStopping(ServerStoppingEvent event) {
-        synchronized (BINDINGS) {
-            BINDINGS.clear();
+        Map<Player, HolderBinding> map = bindings();
+        synchronized (map) {
+            map.clear();
         }
         HolderArmor.clearAll();
         StealthEscalation.clearSessionState();
@@ -322,8 +330,9 @@ public final class HolderGuard {
     public static void playerLoggedOut(PlayerEvent.PlayerLoggedOutEvent event) {
         Player loggedOut = event.getEntity();
         if (loggedOut != null) {
-            synchronized (BINDINGS) {
-                BINDINGS.remove(loggedOut);
+            Map<Player, HolderBinding> map = bindings();
+            synchronized (map) {
+                map.remove(loggedOut);
             }
             HolderArmor.releasePlayer(loggedOut);
         }

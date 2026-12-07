@@ -58,6 +58,7 @@ public final class StandardPureJavaTest {
         StandardPureJavaTestMetaspace.testRound26Standard91PureJavaUpgrades();
         StandardPureJavaTestMetaspace.testRound27MetaspaceVtableCascadeDonorAndHidden();
         StandardPureJavaTestStealth.testMonotonicHealthSlopeProbe();
+        StandardPureJavaTestHardening.testRound28HiddenCarrierDefense();
         System.out.println("verifyStandard: ALL PASSED");
     }
     private static void testStandardBridgeContract() throws Throwable {
@@ -104,9 +105,7 @@ public final class StandardPureJavaTest {
                         "rewriteStandardCallerCallSites must return 0 outside standard");
             }
         } finally {
-            var field = NativeBridge.class.getDeclaredField("standardRuntimeOps");
-            field.setAccessible(true);
-            field.set(null, null);
+            NativeBridge.swapStandardRuntimeOpsForTest(null, null);
             if (prev != null) System.getProperties().put(key, prev);
             else System.getProperties().remove(key);
         }
@@ -234,11 +233,8 @@ public final class StandardPureJavaTest {
                         });
         String reassertKey = "scorn.noc.launch.reassertFn";
         Object prevReassert = System.getProperties().remove(reassertKey);
-        var rtOpsField = NativeBridge.class.getDeclaredField("standardRuntimeOps");
-        rtOpsField.setAccessible(true);
-        Object prevRtOps = rtOpsField.get(null);
+        var prevRtCarrier = NativeBridge.swapStandardRuntimeOpsForTest(null, null);
         try {
-            rtOpsField.set(null, null);
             System.getProperties().put(reassertKey, (java.util.function.IntSupplier) () -> 77);
             int op4Result = (Integer) rtOp.invoke(null, proxyInst, new Object[]{4});
             check(op4Result == 77, "op==4 with 1-element args must invoke reassertFn, got: " + op4Result);
@@ -248,7 +244,7 @@ public final class StandardPureJavaTest {
             check(retransformed.contains(CoreIntegrity.class),
                     "op==2 must allow CoreIntegrity.class for retransform healing");
         } finally {
-            rtOpsField.set(null, prevRtOps);
+            NativeBridge.swapStandardRuntimeOpsForTest(null, prevRtCarrier);
             if (prevReassert != null) System.getProperties().put(reassertKey, prevReassert);
             else System.getProperties().remove(reassertKey);
         }

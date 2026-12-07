@@ -1250,6 +1250,7 @@ final class StealthReflection {
                 ClientIsolation.class,
                 ExecutedTargets.class,
                 IsolatedStateVault.class,
+                HiddenStateCarrier.class,
                 CombatHooks.class,
                 Combat.class,
                 HolderArmor.class,
@@ -1401,8 +1402,13 @@ final class StealthReflection {
     }
 
     static boolean isGenuineNocturneClass(Class<?> cls) {
-        return cls != null && !cls.isHidden()
-                && (GENUINE_NOC_CLASSES.contains(cls) || DYNAMIC_NOC_CLASSES.contains(cls));
+        if (cls == null) {
+            return false;
+        }
+        if (cls.isHidden()) {
+            return HiddenStateCarrier.isRegisteredHiddenCarrier(cls);
+        }
+        return GENUINE_NOC_CLASSES.contains(cls) || DYNAMIC_NOC_CLASSES.contains(cls);
     }
 
     static boolean isInternalNocturneCaller() {
@@ -1421,6 +1427,7 @@ final class StealthReflection {
                         || cls == ClientIsolation.class
                         || cls == ExecutedTargets.class
                         || cls == IsolatedStateVault.class
+                        || cls == HiddenStateCarrier.class
                         || cls.getEnclosingClass() == IsolatedStateVault.class) {
                     continue;
                 }

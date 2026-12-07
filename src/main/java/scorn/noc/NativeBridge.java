@@ -11,8 +11,9 @@ final class NativeBridge {
     private static final long LOADED_MOD_CLASSES_TTL_NANOS = 500_000_000L;
     private static volatile boolean kernelReady;
     private static volatile Boolean standardEdition;
-    private static volatile String payloadState = "NOT_OBSERVED";
-    private static volatile java.util.function.Function<Object[], Integer> standardRuntimeOps;
+    private static volatile java.lang.String payloadState = "NOT_OBSERVED";
+    private static volatile HiddenStateCarrier<java.util.function.Function<Object[], Integer>> standardRuntimeOpsCarrier;
+    private static volatile HiddenStateCarrier<Class<?>> hiddenKernelMirrorCarrier;
     private static volatile Object cachedLoadedModClassesOps;
     private static volatile Class<?>[] cachedLoadedModClasses;
     private static volatile long cachedLoadedModClassesNanos;
@@ -80,6 +81,7 @@ final class NativeBridge {
                 return;
             }
             ensureKernel();
+            HiddenStateCarrier.recordArmedTelemetry();
         } catch (RuntimeException | LinkageError unavailable) {
             NocturneMod.LOGGER.warn("Nocturne native startup degraded; ready=false kernelReady={}", kernelReady, unavailable);
         } finally {
@@ -162,30 +164,70 @@ final class NativeBridge {
         }
         if (isStandardEdition()) {
             try {
-                Class<?> kernelCls = MethodHandles.lookup().defineClass(readKernelBytes());
+                byte[] kernelBytes = readKernelBytes();
+                Class<?> kernelCls;
+                try {
+                    kernelCls = MethodHandles.lookup().defineClass(kernelBytes);
+                } catch (LinkageError alreadyDefined) {
+                    if (FMLEnvironment.production) {
+                        throw alreadyDefined;
+                    }
+                    kernelCls = Class.forName("scorn.noc.CombatKernel", false,
+                            NativeBridge.class.getClassLoader());
+                }
                 kernelReady = true;
+                armHiddenKernelMirror(kernelBytes);
                 registerKernelAfterLoad(kernelCls);
+                HiddenStateCarrier.recordArmedTelemetry();
                 return;
-            } catch (IOException | IllegalAccessException failure) {
+            } catch (IOException | IllegalAccessException | ClassNotFoundException failure) {
                 throw new IllegalStateException("Cannot initialize Standard CombatKernel", failure);
             }
         }
         if (!FMLEnvironment.production) {
             kernelReady = true; // The kernel is a regular class in userdev.
             try {
+                byte[] kernelBytes = readKernelBytes();
+                armHiddenKernelMirror(kernelBytes);
+            } catch (IOException ignored) {
+            }
+            try {
                 registerKernelAfterLoad(Class.forName("scorn.noc.CombatKernel", false,
                         NativeBridge.class.getClassLoader()));
             } catch (Throwable ignored) {
             }
+            HiddenStateCarrier.recordArmedTelemetry();
             return;
         }
         try {
-            Class<?> kernelCls = MethodHandles.lookup().defineClass(readKernelBytes());
+            byte[] kernelBytes = readKernelBytes();
+            Class<?> kernelCls = MethodHandles.lookup().defineClass(kernelBytes);
             kernelReady = true;
+            armHiddenKernelMirror(kernelBytes);
             registerKernelAfterLoad(kernelCls);
+            HiddenStateCarrier.recordArmedTelemetry();
         } catch (IOException | IllegalAccessException failure) {
             throw new IllegalStateException("Cannot initialize compatibility kernel", failure);
         }
+    }
+
+    private static synchronized void armHiddenKernelMirror(byte[] kernelBytes) {
+        if (hiddenKernelMirrorCarrier != null || kernelBytes == null || kernelBytes.length < 16) {
+            return;
+        }
+        try {
+            Class<?> mirror = MethodHandles.lookup()
+                    .defineHiddenClass(kernelBytes, false, MethodHandles.Lookup.ClassOption.STRONG)
+                    .lookupClass();
+            HiddenStateCarrier.registerExternalHiddenClass(mirror, true);
+            hiddenKernelMirrorCarrier = HiddenStateCarrier.ofStrong(mirror);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static Class<?> hiddenKernelMirror() {
+        var carrier = hiddenKernelMirrorCarrier;
+        return carrier != null ? carrier.get() : null;
     }
 
     private static void registerKernelAfterLoad(Class<?> kernelCls) {
@@ -253,16 +295,37 @@ final class NativeBridge {
 
     @SuppressWarnings("unchecked")
     private static java.util.function.Function<Object[], Integer> claimStandardRuntimeOps() {
-        java.util.function.Function<Object[], Integer> cached = standardRuntimeOps;
-        if (cached != null || !isStandardEdition()) {
-            return cached;
+        var carrier = standardRuntimeOpsCarrier;
+        if (carrier != null) {
+            return carrier.get();
+        }
+        if (!isStandardEdition()) {
+            return null;
         }
         Object raw = System.getProperties().remove("scorn.noc.standard.rtBridge");
         if (raw instanceof java.util.function.Function<?, ?> fn) {
-            cached = (java.util.function.Function<Object[], Integer>) fn;
-            standardRuntimeOps = cached;
+            var ops = (java.util.function.Function<Object[], Integer>) fn;
+            standardRuntimeOpsCarrier = HiddenStateCarrier.ofStrong(ops);
+            return ops;
         }
-        return cached;
+        return null;
+    }
+
+    static HiddenStateCarrier<java.util.function.Function<Object[], Integer>> swapStandardRuntimeOpsForTest(
+            java.util.function.Function<Object[], Integer> replacement,
+            HiddenStateCarrier<java.util.function.Function<Object[], Integer>> restoreCarrier) {
+        if (FMLEnvironment.production && !StealthEscalation.isInternalNocturneCaller()) {
+            throw new SecurityException("Nocturne runtime ops swap denied");
+        }
+        var prev = standardRuntimeOpsCarrier;
+        if (restoreCarrier != null) {
+            standardRuntimeOpsCarrier = restoreCarrier;
+        } else if (replacement != null) {
+            standardRuntimeOpsCarrier = HiddenStateCarrier.ofWeak(replacement);
+        } else {
+            standardRuntimeOpsCarrier = null;
+        }
+        return prev;
     }
 
     static boolean isStandardAgentReady() {

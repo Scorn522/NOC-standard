@@ -1003,16 +1003,13 @@ final class StandardPureJavaTestRuntime {
 
         String bridgePropKey = "scorn.noc.standard.rtBridge";
         Object prevBridgeProp = System.getProperties().remove(bridgePropKey);
-        var rtOpsField = NativeBridge.class.getDeclaredField("standardRuntimeOps");
         var cacheOpsField = NativeBridge.class.getDeclaredField("cachedLoadedModClassesOps");
         var cacheArrField = NativeBridge.class.getDeclaredField("cachedLoadedModClasses");
         var cacheTimeField = NativeBridge.class.getDeclaredField("cachedLoadedModClassesNanos");
-        rtOpsField.setAccessible(true);
         cacheOpsField.setAccessible(true);
         cacheArrField.setAccessible(true);
         cacheTimeField.setAccessible(true);
-        Object prevRtOps = rtOpsField.get(null);
-        rtOpsField.set(null, null);
+        var prevRtCarrier = NativeBridge.swapStandardRuntimeOpsForTest(null, null);
         cacheOpsField.set(null, null);
         cacheArrField.set(null, null);
         cacheTimeField.setLong(null, 0L);
@@ -1050,13 +1047,13 @@ final class StandardPureJavaTestRuntime {
                 check(added >= 2 && sameMod.contains(shieldGuardCls) && !sameMod.contains(brickRecipeCls),
                         "collectSameModLoadedClasses must keep guard classes and filter passive recipe classes");
 
-                rtOpsField.set(null, bridgeB);
+                NativeBridge.swapStandardRuntimeOpsForTest(bridgeB, null);
                 Class<?>[] got3 = NativeBridge.standardLoadedModClasses();
                 check(got3 == snapB && op3CallsB.get() == 1,
                         "standardLoadedModClasses must bypass stale cache when runtimeOps reference changes");
             }
         } finally {
-            rtOpsField.set(null, prevRtOps);
+            NativeBridge.swapStandardRuntimeOpsForTest(null, prevRtCarrier);
             cacheOpsField.set(null, null);
             cacheArrField.set(null, null);
             cacheTimeField.setLong(null, 0L);
@@ -1499,10 +1496,7 @@ final class StandardPureJavaTestRuntime {
 
         String rtKey = "scorn.noc.standard.rtBridge";
         Object prevRt = System.getProperties().remove(rtKey);
-        var rtOpsField = NativeBridge.class.getDeclaredField("standardRuntimeOps");
-        rtOpsField.setAccessible(true);
-        Object prevCachedOps = rtOpsField.get(null);
-        rtOpsField.set(null, null);
+        var prevCachedOps = NativeBridge.swapStandardRuntimeOpsForTest(null, null);
         try {
             java.util.function.Function<Object[], Integer> bridge = bridgeArgs -> {
                 try {
@@ -1529,7 +1523,7 @@ final class StandardPureJavaTestRuntime {
                 }
             }
         } finally {
-            rtOpsField.set(null, prevCachedOps);
+            NativeBridge.swapStandardRuntimeOpsForTest(null, prevCachedOps);
             if (prevRt != null) {
                 System.getProperties().put(rtKey, prevRt);
             } else {

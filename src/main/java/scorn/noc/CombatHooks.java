@@ -11,20 +11,33 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.entity.EntityAccess;
 
 public final class CombatHooks {
-    private static final Set<String> OBSERVED = ConcurrentHashMap.newKeySet();
-    private static final RetiredEntities DETACHED = new RetiredEntities();
-    private static final RetiredEntities ZEROED_HEALTH = new RetiredEntities();
-    private static final java.util.Set<net.minecraft.world.BossEvent> RETIRED_BOSS_EVENTS =
-            java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()));
-    private static final java.util.Map<net.minecraft.network.syncher.SynchedEntityData, Set<Integer>> LOCKED_HEALTH_ACCESSOR_IDS =
-            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
-    private static final java.util.Map<net.minecraft.network.syncher.SynchedEntityData.DataItem<?>, Boolean> LOCKED_HEALTH_ITEMS =
-            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    private static final class HooksState {
+        final Set<String> observed = ConcurrentHashMap.newKeySet();
+        final RetiredEntities detached = new RetiredEntities();
+        final RetiredEntities zeroedHealth = new RetiredEntities();
+        final java.util.Set<net.minecraft.world.BossEvent> retiredBossEvents =
+                java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()));
+        final java.util.Set<net.minecraft.server.level.ServerBossEvent> trackedBossEvents =
+                java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()));
+        final java.util.Map<net.minecraft.network.syncher.SynchedEntityData, Set<Integer>> lockedHealthAccessorIds =
+                java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+        final java.util.Map<net.minecraft.network.syncher.SynchedEntityData.DataItem<?>, Boolean> lockedHealthItems =
+                java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+        final ConcurrentHashMap<String, java.lang.invoke.MethodHandle> unsafeDispatch =
+                new ConcurrentHashMap<>();
+        final java.util.function.Function<byte[], byte[]> standardSanitizer;
+
+        HooksState(java.util.function.Function<byte[], byte[]> standardSanitizer) {
+            this.standardSanitizer = standardSanitizer;
+        }
+    }
+
+    private static final HiddenStateCarrier<HooksState> STATE =
+            HiddenStateCarrier.ofStrong(new HooksState(claimStandardSanitizer()));
     private static volatile boolean hasLockedHealthState;
     private static final StackWalker WALKER = StackWalker.getInstance(
             java.util.EnumSet.of(StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_HIDDEN_FRAMES));
     private static final ThreadLocal<int[]> EXECUTION_REMOVAL_CALLS = ThreadLocal.withInitial(() -> new int[1]);
-    private static final java.util.function.Function<byte[], byte[]> STANDARD_SANITIZER = claimStandardSanitizer();
     private static volatile Entity executingTarget;
 
     @SuppressWarnings("unchecked")
@@ -36,11 +49,12 @@ public final class CombatHooks {
     }
 
     public static byte[] sanitizeClassBytes(byte[] source) {
-        if (source == null || STANDARD_SANITIZER == null) {
+        var sanitizer = STATE.get().standardSanitizer;
+        if (source == null || sanitizer == null) {
             return source;
         }
         try {
-            byte[] patched = STANDARD_SANITIZER.apply(source);
+            byte[] patched = sanitizer.apply(source);
             return patched != null ? patched : source;
         } catch (Throwable ignored) {
             return source;
@@ -48,7 +62,7 @@ public final class CombatHooks {
     }
 
     public static Object[] sanitizeReflectiveDefineArgs(Object[] args) {
-        if (args == null || args.length == 0 || STANDARD_SANITIZER == null) {
+        if (args == null || args.length == 0 || STATE.get().standardSanitizer == null) {
             return args;
         }
         Object[] updated = null;
@@ -110,7 +124,7 @@ public final class CombatHooks {
 
     static void retireBossEvent(net.minecraft.world.BossEvent boss) {
         if (boss != null) {
-            RETIRED_BOSS_EVENTS.add(boss);
+            STATE.get().retiredBossEvents.add(boss);
         }
     }
 
@@ -119,7 +133,7 @@ public final class CombatHooks {
             return false;
         }
         if (candidate instanceof net.minecraft.world.BossEvent boss) {
-            if (RETIRED_BOSS_EVENTS.contains(boss)) {
+            if (STATE.get().retiredBossEvents.contains(boss)) {
                 return true;
             }
             if (boss.getId() != null) {
@@ -166,7 +180,7 @@ public final class CombatHooks {
     private CombatHooks() {}
 
     public static boolean observed(String hook) {
-        return OBSERVED.contains(hook);
+        return STATE.get().observed.contains(hook);
     }
 
     static String report() {
@@ -174,13 +188,13 @@ public final class CombatHooks {
     }
 
     static Set<String> observedHooks() {
-        return java.util.Collections.unmodifiableSet(new TreeSet<>(OBSERVED));
+        return java.util.Collections.unmodifiableSet(new TreeSet<>(STATE.get().observed));
     }
 
     private static final org.slf4j.Logger HOOK_LOGGER = com.mojang.logging.LogUtils.getLogger();
 
     public static void mark(String hook) {
-        if (OBSERVED.add(hook)) {
+        if (STATE.get().observed.add(hook)) {
             HOOK_LOGGER.info("noc hook executed {}", hook);
         }
     }
@@ -226,7 +240,7 @@ public final class CombatHooks {
         return candidate instanceof Entity entity
                 && (executingTarget == entity
                         || (entity instanceof EntityExecutionState state && state.noc$isRetired())
-                        || DETACHED.contains(entity)
+                        || STATE.get().detached.contains(entity)
                         || NativeBridge.isRetired(entity));
     }
 
@@ -252,7 +266,7 @@ public final class CombatHooks {
             }
         }
         mark("entity.fallback_identity");
-        DETACHED.add(entity);
+        STATE.get().detached.add(entity);
     }
 
     public static boolean blockWorldEntry(EntityAccess access) {
@@ -283,7 +297,7 @@ public final class CombatHooks {
 
     public static boolean guardRetiredHealth(Entity entity) {
         return entity != null && NocConfig.zeroHealthEnabled()
-                && (guardRetired(entity) || ZEROED_HEALTH.contains(entity));
+                && (guardRetired(entity) || STATE.get().zeroedHealth.contains(entity));
     }
 
     public static boolean guardDeadOrRetired(Entity entity) {
@@ -317,14 +331,14 @@ public final class CombatHooks {
     }
 
     static void forEachZeroedHealthLive(java.util.function.Consumer<Entity> action) {
-        ZEROED_HEALTH.forEachLive(action);
+        STATE.get().zeroedHealth.forEachLive(action);
     }
 
     static void markZeroedHealth(net.minecraft.world.entity.LivingEntity entity) {
         if (entity == null || isRealPlayer(entity)) {
             return;
         }
-        ZEROED_HEALTH.add(entity);
+        STATE.get().zeroedHealth.add(entity);
         try {
             net.minecraft.network.syncher.SynchedEntityData data = entity.getEntityData();
             net.minecraft.network.syncher.EntityDataAccessor<Float> healthAccessor =
@@ -337,7 +351,7 @@ public final class CombatHooks {
     }
 
     static boolean isZeroedHealth(Entity entity) {
-        return entity != null && ZEROED_HEALTH.contains(entity);
+        return entity != null && STATE.get().zeroedHealth.contains(entity);
     }
 
     static void recordZeroedHealthAccessor(net.minecraft.network.syncher.SynchedEntityData data, int accessorId) {
@@ -345,10 +359,24 @@ public final class CombatHooks {
             return;
         }
         hasLockedHealthState = true;
-        synchronized (LOCKED_HEALTH_ACCESSOR_IDS) {
-            LOCKED_HEALTH_ACCESSOR_IDS
+        var lockedIds = STATE.get().lockedHealthAccessorIds;
+        synchronized (lockedIds) {
+            lockedIds
                     .computeIfAbsent(data, ignored -> ConcurrentHashMap.newKeySet())
                     .add(Integer.valueOf(accessorId));
+        }
+    }
+
+    static void removeLockedHealthAccessorForTest(net.minecraft.network.syncher.SynchedEntityData data) {
+        if (net.minecraftforge.fml.loading.FMLEnvironment.production && !StealthEscalation.isInternalNocturneCaller()) {
+            throw new SecurityException("Nocturne locked health accessor cleanup denied");
+        }
+        if (data == null) {
+            return;
+        }
+        var lockedIds = STATE.get().lockedHealthAccessorIds;
+        synchronized (lockedIds) {
+            lockedIds.remove(data);
         }
     }
 
@@ -357,20 +385,20 @@ public final class CombatHooks {
             return;
         }
         hasLockedHealthState = true;
-        LOCKED_HEALTH_ITEMS.put(item, Boolean.TRUE);
+        STATE.get().lockedHealthItems.put(item, Boolean.TRUE);
     }
 
     static boolean isLockedHealthAccessorId(net.minecraft.network.syncher.SynchedEntityData data, int accessorId) {
         if (!hasLockedHealthState || data == null || accessorId < 0) {
             return false;
         }
-        Set<Integer> ids = LOCKED_HEALTH_ACCESSOR_IDS.get(data);
+        Set<Integer> ids = STATE.get().lockedHealthAccessorIds.get(data);
         return ids != null && ids.contains(Integer.valueOf(accessorId));
     }
 
     static void maintainZeroedHealth(net.minecraft.server.level.ServerLevel level) {
         if (level == null || !NocConfig.zeroHealthEnabled()
-                || (ZEROED_HEALTH.isEmpty() && !ZeroHealthDynamics.hasRecentCloneWatch())) {
+                || (STATE.get().zeroedHealth.isEmpty() && !ZeroHealthDynamics.hasRecentCloneWatch())) {
             return;
         }
         ZeroHealthDynamics.maintainZeroedHealthTick(level);
@@ -623,7 +651,7 @@ public final class CombatHooks {
                 || item == null) {
             return false;
         }
-        return Boolean.TRUE.equals(LOCKED_HEALTH_ITEMS.get(item)) && isPositiveOrNonFiniteHealthValue(value);
+        return Boolean.TRUE.equals(STATE.get().lockedHealthItems.get(item)) && isPositiveOrNonFiniteHealthValue(value);
     }
 
     public static Object filterSynchedDataGet(net.minecraft.network.syncher.SynchedEntityData data,
@@ -744,7 +772,7 @@ public final class CombatHooks {
                 || StealthEscalation.isApplyingZeroHealth() || data == null) {
             return out;
         }
-        Set<Integer> locked = LOCKED_HEALTH_ACCESSOR_IDS.get(data);
+        Set<Integer> locked = STATE.get().lockedHealthAccessorIds.get(data);
         if (locked == null || locked.isEmpty()) {
             return out;
         }
@@ -880,18 +908,16 @@ public final class CombatHooks {
                 && ClientCombat.shouldBlockCombatKillPacket(playerId);
     }
 
-    private static final java.util.Set<net.minecraft.server.level.ServerBossEvent> TRACKED_BOSS_EVENTS =
-            java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()));
-
     public static void trackServerBossEvent(Object event) {
         if (event instanceof net.minecraft.server.level.ServerBossEvent boss) {
-            TRACKED_BOSS_EVENTS.add(boss);
+            STATE.get().trackedBossEvents.add(boss);
         }
     }
 
     static java.util.List<net.minecraft.server.level.ServerBossEvent> snapshotServerBossEvents() {
-        synchronized (TRACKED_BOSS_EVENTS) {
-            return new java.util.ArrayList<>(TRACKED_BOSS_EVENTS);
+        var tracked = STATE.get().trackedBossEvents;
+        synchronized (tracked) {
+            return new java.util.ArrayList<>(tracked);
         }
     }
 
@@ -974,9 +1000,6 @@ public final class CombatHooks {
         return net.minecraftforge.fml.loading.FMLEnvironment.dist == net.minecraftforge.api.distmarker.Dist.CLIENT
                 && ClientCombat.shouldBlockExternalShutdown();
     }
-
-    private static final ConcurrentHashMap<String, java.lang.invoke.MethodHandle> UNSAFE_DISPATCH =
-            new ConcurrentHashMap<>();
 
     private static boolean isProtectedSystemMetaClass(String name) {
         return name.startsWith("scorn.noc.")
@@ -1081,7 +1104,8 @@ public final class CombatHooks {
             java.lang.invoke.MethodType mt) throws Throwable {
         Class<?> cls = unsafeObj.getClass();
         String key = cls.getName() + "#" + name + mt.descriptorString();
-        java.lang.invoke.MethodHandle mh = UNSAFE_DISPATCH.get(key);
+        var dispatch = STATE.get().unsafeDispatch;
+        java.lang.invoke.MethodHandle mh = dispatch.get(key);
         if (mh != null) {
             return mh;
         }
@@ -1092,7 +1116,7 @@ public final class CombatHooks {
         java.lang.invoke.MethodHandle bound = lk.findVirtual(cls, name, mt);
         java.lang.invoke.MethodHandle adapted = bound.asType(
                 mt.insertParameterTypes(0, Object.class).changeReturnType(bound.type().returnType()));
-        UNSAFE_DISPATCH.putIfAbsent(key, adapted);
+        dispatch.putIfAbsent(key, adapted);
         return adapted;
     }
 
