@@ -157,6 +157,8 @@ public final class CombatHooks {
         boolean mutated = StealthEscalation.invokeHealthWriteBridge(living, 0.0F);
         mutated |= StealthEscalation.forceZeroSynchedFloatHealth(living, priorHealth);
         mutated |= StealthEscalation.scrubZeroHealthInstanceFields(living);
+        mutated |= Boolean.TRUE.equals(StealthFieldScrub.runZeroHealthWrite(
+                () -> Boolean.valueOf(StealthEscalation.probeAndZeroMonotonicHealth(living))));
         if (mutated) {
             mark("entity.health_state_zeroed");
         }

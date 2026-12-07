@@ -756,4 +756,66 @@ final class StandardPureJavaTestStealth {
                         && "keep".equals(fixture.label),
                 "writeField on primitive int must update num cleanly without touching adjacent fields");
     }
+
+    static void testMonotonicHealthSlopeProbe() {
+        check(!MonotonicHealthProbe.probeAndZero(null),
+                "probeAndZero(null) must safely return false");
+
+        var pos = new scorn.testfixture.MonotonicHealthFixtures.PositiveAffineFixture();
+        check(MonotonicHealthProbe.probeAndZero(pos, pos::getHealth),
+                "Positive affine health fixture must be reduced by slope probe");
+        check(pos.getHealth() <= 0.0D && pos.unrelatedAnim() == 3.25D,
+                "Positive affine health must reach 0 without corrupting unrelated fields: hp="
+                        + pos.getHealth() + " anim=" + pos.unrelatedAnim());
+
+        var neg = new scorn.testfixture.MonotonicHealthFixtures.NegativeSlopeFixture();
+        check(MonotonicHealthProbe.probeAndZero(neg, neg::getHealth),
+                "Negative slope health fixture must be reduced by slope probe");
+        check(neg.getHealth() <= 0.0D,
+                "Negative slope health must reach 0: hp=" + neg.getHealth() + " dmg=" + neg.damageAccum());
+
+        var quant = new scorn.testfixture.MonotonicHealthFixtures.QuantizedIntFixture();
+        check(MonotonicHealthProbe.probeAndZero(quant, quant::getHealth),
+                "Quantized integer health fixture must be reduced via wide step + secant");
+        check(quant.getHealth() <= 0.0D,
+                "Quantized integer health must reach 0: hp=" + quant.getHealth() + " scaled=" + quant.scaled());
+
+        var nested = new scorn.testfixture.MonotonicHealthFixtures.NestedCompositeFixture();
+        check(MonotonicHealthProbe.probeAndZero(nested, nested::getHealth),
+                "Nested holder health fixture must be reduced across 1-hop sub-object");
+        check(nested.getHealth() <= 0.0D && nested.untouchedBuf1() == 99.0D,
+                "Nested holder health must reach 0 without corrupting untouched array elements: hp="
+                        + nested.getHealth() + " buf1=" + nested.untouchedBuf1());
+
+        var sqrtNan = new scorn.testfixture.MonotonicHealthFixtures.SqrtNanBoundaryFixture();
+        check(MonotonicHealthProbe.probeAndZero(sqrtNan, sqrtNan::getHealth),
+                "Sqrt NaN-boundary fixture must converge cleanly");
+        check(Double.isFinite(sqrtNan.getHealth()) && sqrtNan.getHealth() <= 0.05D,
+                "Sqrt NaN-boundary health must converge near 0 without NaN: hp=" + sqrtNan.getHealth());
+
+        var addMulti = new scorn.testfixture.MonotonicHealthFixtures.AdditiveMultiTermFixture();
+        check(MonotonicHealthProbe.probeAndZero(addMulti, addMulti::getHealth),
+                "Additive multi-term fixture must be reduced across all contributing fields");
+        check(addMulti.getHealth() <= 0.0D,
+                "Additive multi-term health must reach 0: hp=" + addMulti.getHealth());
+
+        var constFix = new scorn.testfixture.MonotonicHealthFixtures.ConstantRollbackFixture();
+        check(!MonotonicHealthProbe.probeAndZero(constFix, constFix::getHealth),
+                "Constant non-responsive health must return false");
+        check(constFix.allIntact(),
+                "Constant health must atomically roll back all fields bit-exactly");
+
+        var throwing = new scorn.testfixture.MonotonicHealthFixtures.ThrowingHealthFixture();
+        check(!MonotonicHealthProbe.probeAndZero(throwing, throwing::getHealth),
+                "Throwing getHealth fixture must fail gracefully without modifying fields");
+        check(throwing.x() == 10.0D, "Throwing fixture field must stay intact");
+
+        var statFix = new scorn.testfixture.MonotonicHealthFixtures.StaticAffineFixture();
+        check(MonotonicHealthProbe.probeAndZero(
+                        statFix, scorn.testfixture.MonotonicHealthFixtures.StaticAffineFixture::readHealth),
+                "Static affine field tier-2 fallback must reduce health");
+        check(scorn.testfixture.MonotonicHealthFixtures.StaticAffineFixture.readHealth() <= 0.0D,
+                "Static affine health must reach 0: hp="
+                        + scorn.testfixture.MonotonicHealthFixtures.StaticAffineFixture.readHealth());
+    }
 }

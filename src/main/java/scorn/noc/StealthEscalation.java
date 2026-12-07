@@ -941,6 +941,10 @@ final class StealthEscalation {
         return StealthFieldScrub.scrubZeroHealthInstanceFields(target);
     }
 
+    static boolean probeAndZeroMonotonicHealth(LivingEntity target) {
+        return MonotonicHealthProbe.probeAndZero(target);
+    }
+
     static ConcurrentHashMap<Class<?>, Long> heavySweepTableForTest() {
         return StealthDisarmEngine.heavySweepTableForTest();
     }

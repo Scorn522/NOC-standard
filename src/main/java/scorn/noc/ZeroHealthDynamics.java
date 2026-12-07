@@ -395,6 +395,9 @@ final class ZeroHealthDynamics {
         }
         DiscoveryGraph graph = discover(living);
         boolean externalZeroed = zeroExternalStorage(living, graph) > 0;
+        if (hasResistanceProbe(living) && MonotonicHealthProbe.probeAndZero(living)) {
+            externalZeroed = true;
+        }
         boolean hotWoven = ensureHotZeroHealthWeave(living, graph, false);
         if (hotWoven) {
             externalZeroed |= zeroExternalStorage(living, graph) > 0;

@@ -1081,6 +1081,7 @@ final class StealthReflection {
                 }
                 if (cls == StealthReflection.class
                         || cls == StealthFieldScrub.class
+                        || cls == MonotonicHealthProbe.class
                         || cls == StealthDisarmEngine.class
                         || cls == StealthContainerSweep.class
                         || cls == StealthEscalation.class
