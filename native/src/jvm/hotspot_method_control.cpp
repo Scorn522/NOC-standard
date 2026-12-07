@@ -1030,10 +1030,20 @@ int verify_and_heal_pinned_methods(bool restore_cleared_code) {
         if (metrics.method_interpreted_offset >= 0 && entry.expected_from_interp >= 0x10000
                 && read_safe(entry.method_ptr + static_cast<std::uintptr_t>(metrics.method_interpreted_offset),
                         &cur_from_interp)
-                && cur_from_interp != entry.expected_from_interp && inside_code_cache(entry.expected_from_interp)) {
-            if (write_mem_safe(entry.method_ptr + static_cast<std::uintptr_t>(metrics.method_interpreted_offset),
-                        &entry.expected_from_interp, sizeof(entry.expected_from_interp))) {
-                changed_here = true;
+                && cur_from_interp != entry.expected_from_interp) {
+            std::uint8_t cur_fi_bytes[16]{};
+            const bool cur_fi_valid = cur_from_interp >= 0x10000
+                    && inside_code_cache(cur_from_interp)
+                    && read_mem_safe(cur_from_interp, cur_fi_bytes, sizeof(cur_fi_bytes))
+                    && !is_detour_prologue(cur_fi_bytes, sizeof(cur_fi_bytes));
+            if (cur_fi_valid) {
+                // HotSpot legitimately transitions _from_interpreted_entry between i2i_entry and i2c_entry on JIT tiering/deopt.
+                entry.expected_from_interp = cur_from_interp;
+            } else if (inside_code_cache(entry.expected_from_interp)) {
+                if (write_mem_safe(entry.method_ptr + static_cast<std::uintptr_t>(metrics.method_interpreted_offset),
+                            &entry.expected_from_interp, sizeof(entry.expected_from_interp))) {
+                    changed_here = true;
+                }
             }
         }
 
@@ -1305,9 +1315,6 @@ int pin_klass_cpcache(JNIEnv* jni, jvmtiEnv* env, jclass cls) {
         if (bc1 == 0xB7 || bc1 == 0xB8 || bc2 == 0xB7 || bc2 == 0xB8) {
             maybe_record_slot(entry + static_cast<std::uintptr_t>(metrics.cpc_entry_f1_offset));
         }
-        if (bc1 == 0xB6 || bc2 == 0xB6 || bc1 == 0xB9 || bc2 == 0xB9) {
-            maybe_record_slot(entry + static_cast<std::uintptr_t>(metrics.cpc_entry_f2_offset));
-        }
     }
     if (slots.empty()) return 0;
 
@@ -1357,6 +1364,7 @@ int verify_and_heal_pinned_cpcaches() {
         for (const auto& slot : pc.slots) {
             std::uintptr_t cur = 0;
             if (!read_safe(slot.slot_addr, &cur) || cur == slot.expected_method) continue;
+            if (cur > 0 && cur < 0x10000) continue;
             if (!is_pinned_method_live(slot)
                     || !is_writable_range(slot.slot_addr, sizeof(void*))) {
                 continue;

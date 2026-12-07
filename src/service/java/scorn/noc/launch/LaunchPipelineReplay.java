@@ -330,6 +330,10 @@ public final class LaunchPipelineReplay {
     }
 
     static byte[] replayPluginsOnly(String internalName, ClassLoader preferredLoader) {
+        return replayPluginsOnly(internalName, preferredLoader, true);
+    }
+
+    static byte[] replayPluginsOnly(String internalName, ClassLoader preferredLoader, boolean includeMixin) {
         if (internalName == null || internalName.isEmpty()) return null;
         String normName = internalName.replace('.', '/');
         byte[] raw = readRawResourceBytes(normName, preferredLoader);
@@ -345,6 +349,7 @@ public final class LaunchPipelineReplay {
                 for (ILaunchPluginService.Phase phase : new ILaunchPluginService.Phase[]{
                         ILaunchPluginService.Phase.BEFORE, ILaunchPluginService.Phase.AFTER}) {
                     for (String pluginName : CORE_PLUGIN_ORDER) {
+                        if (!includeMixin && "mixin".equals(pluginName)) continue;
                         ILaunchPluginService plugin = corePlugins.get(pluginName);
                         if (plugin == null) continue;
                         try {
