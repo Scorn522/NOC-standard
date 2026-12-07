@@ -1068,6 +1068,13 @@ bool replace_method_with_isolated_donor(JNIEnv* jni, jvmtiEnv* env,
         }
     }
 
+    if (metrics.const_method_idnum_offset >= 0) {
+        const auto id_off = static_cast<std::uintptr_t>(metrics.const_method_idnum_offset);
+        std::uint16_t orig_idnum = 0;
+        if (read_safe(target_cm + id_off, &orig_idnum) && is_writable_range(donor_cm + id_off, sizeof(orig_idnum))) {
+            write_mem_safe(donor_cm + id_off, &orig_idnum, sizeof(orig_idnum));
+        }
+    }
     InterlockedExchangePointer(
             reinterpret_cast<PVOID volatile*>(holder_slot), reinterpret_cast<PVOID>(target_ik));
     InterlockedExchangePointer(

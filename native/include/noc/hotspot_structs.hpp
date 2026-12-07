@@ -54,6 +54,7 @@ struct HotSpotMetrics {
     std::int64_t ik_nonstatic_oop_map_size_offset{-1};
     std::int64_t const_constants_offset{-1};
     std::int64_t const_params_size_offset{-1};
+    std::int64_t const_method_idnum_offset{-1};
     std::int64_t const_code_size_offset{-1};
     std::int64_t const_size_offset{-1};
     std::int64_t cp_pool_holder_offset{-1};

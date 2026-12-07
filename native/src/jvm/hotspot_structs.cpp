@@ -253,6 +253,7 @@ void resolve_vm_structs(HMODULE jvm) {
         {"Method", "_from_interpreted_entry", &metrics.method_interpreted_offset},
         {"ConstMethod", "_constants", &metrics.const_constants_offset},
         {"ConstMethod", "_size_of_parameters", &metrics.const_params_size_offset},
+        {"ConstMethod", "_method_idnum", &metrics.const_method_idnum_offset},
         {"ConstMethod", "_code_size", &metrics.const_code_size_offset},
         {"ConstMethod", "_constMethod_size", &metrics.const_size_offset},
         {"ConstantPool", "_pool_holder", &metrics.cp_pool_holder_offset},
