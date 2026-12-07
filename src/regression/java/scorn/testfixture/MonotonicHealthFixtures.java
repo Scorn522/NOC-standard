@@ -295,15 +295,48 @@ public final class MonotonicHealthFixtures {
         }
     }
 
+    /** Dual-slot XOR checksum lock where checksum is declared BEFORE hp to test bidirectional pairing. */
+    public static final class ReversedXorChecksumPairFixture {
+        private static final int SALT = 0x5A3C19E7;
+        private int checksum = 100 ^ SALT;
+        private int hp = 100;
+
+        public double getHealth() {
+            if ((hp ^ checksum) != SALT) {
+                return 100.0D;
+            }
+            return Math.max(0.0D, hp);
+        }
+    }
+
+    /** Health stored in a static WeakHashMap using raw IEEE-754 float bits XORed with a secret key. */
+    public static final class StaticMapXorFloatHealthFixture {
+        private static final int KEY = 0x5A3C19E7;
+        private static final java.util.Map<Object, Float> MAP = new java.util.WeakHashMap<>();
+
+        public StaticMapXorFloatHealthFixture() {
+            MAP.put(this, Float.intBitsToFloat(Float.floatToRawIntBits(88.5F) ^ KEY));
+        }
+
+        public double getHealth() {
+            Float v = MAP.get(this);
+            if (v == null) return 0.0D;
+            float real = Float.intBitsToFloat(Float.floatToRawIntBits(v.floatValue()) ^ KEY);
+            return Float.isFinite(real) ? Math.max(0.0D, real) : 0.0D;
+        }
+    }
+
     /** External package CallSite holder fixture for testing CallSiteSurgery. */
     public static final class CallSiteHolderFixture {
         private static int mutableHook() { return 42; }
         private static int volatileHook() { return 77; }
         private static int constantHook() { return 99; }
+        private static int finalMhHook() { return 55; }
 
         public static final java.lang.invoke.MutableCallSite MCS;
         public static final java.lang.invoke.VolatileCallSite VCS;
         public static final java.lang.invoke.ConstantCallSite CCS;
+        public static final java.lang.invoke.MethodHandle FINAL_MH;
 
         static {
             try {
@@ -315,6 +348,7 @@ public final class MonotonicHealthFixtures {
                         lk.findStatic(CallSiteHolderFixture.class, "volatileHook", sig));
                 CCS = new java.lang.invoke.ConstantCallSite(
                         lk.findStatic(CallSiteHolderFixture.class, "constantHook", sig));
+                FINAL_MH = lk.findStatic(CallSiteHolderFixture.class, "finalMhHook", sig);
             } catch (Throwable t) {
                 throw new AssertionError(t);
             }

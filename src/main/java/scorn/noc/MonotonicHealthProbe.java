@@ -195,6 +195,9 @@ final class MonotonicHealthProbe {
                 List<NumericSlot> tier2 = collectCandidates(root, true);
                 List<CommittedSlot> staticMutations = new ArrayList<>();
                 hCur = runTier(tier2, hCur, healthReader, budget, staticMutations);
+                if (hCur > 0.0D && !budget.exhausted() && tier2.size() >= 2) {
+                    hCur = probePairwiseLinkedSlots(tier2, hCur, healthReader, budget, staticMutations);
+                }
                 if (!Double.isFinite(hCur) || hCur > 0.0D) {
                     for (int i = staticMutations.size() - 1; i >= 0; i--) {
                         CommittedSlot m = staticMutations.get(i);
@@ -337,7 +340,7 @@ final class MonotonicHealthProbe {
             }
         }
 
-        // Pattern 3: Bitwise XOR checksum pairs (slotA ^ slotB == checksumSalt).
+        // Pattern 3: Bitwise XOR checksum pairs (slotA ^ slotB == checksumSalt), tested in both orders.
         int bwA = a.bitWidth();
         int bwB = b.bitWidth();
         if (bestH > 0.0D && bwA == bwB && (bwA == 32 || bwA == 64) && !budget.exhausted()) {
@@ -350,44 +353,48 @@ final class MonotonicHealthProbe {
                 long maxInt = bwA == 32 ? (long) Integer.MAX_VALUE : Long.MAX_VALUE / 2L;
                 if (Math.abs(h0 - Math.rint(h0)) <= 1.0e-4D && h0 >= 2.0D && h0 <= maxInt) {
                     long halfInt = Math.max(1L, Math.round(h0) / 2L);
-                    long[] intCandsA = new long[]{maskSlotBits(bwA, halfInt), 0L};
-                    for (long ca : intCandsA) {
+                    long[] intCands = new long[]{maskSlotBits(bwA, halfInt), 0L};
+                    for (long cand : intCands) {
                         if (bestH <= 0.0D || budget.exhausted()) break;
-                        long cb = maskSlotBits(bwA, ca ^ salt);
-                        double hXor = writePairBitsAndRead(a, ca, b, cb, reader, budget);
-                        if (Double.isFinite(hXor)
-                                && (hXor < bestH - MIN_DELTA_H || (hXor <= 0.0D && bestH > 0.0D))) {
-                            bestH = hXor;
-                            bestBitsA = ca;
-                            bestBitsB = cb;
-                            useBits = true;
+                        long partner = maskSlotBits(bwA, cand ^ salt);
+                        for (int dir = 0; dir < 2 && bestH > 0.0D && !budget.exhausted(); dir++) {
+                            long tryA = dir == 0 ? cand : partner;
+                            long tryB = dir == 0 ? partner : cand;
+                            double hXor = writePairBitsAndRead(a, tryA, b, tryB, reader, budget);
+                            if (Double.isFinite(hXor)
+                                    && (hXor < bestH - MIN_DELTA_H || (hXor <= 0.0D && bestH > 0.0D))) {
+                                bestH = hXor;
+                                bestBitsA = tryA;
+                                bestBitsB = tryB;
+                                useBits = true;
+                            }
                         }
                     }
                 }
                 if (bestH > 0.0D && !budget.exhausted()) {
                     double halfF = h0 * 0.5D;
-                    long caHalf = bwA == 32
+                    long fHalf = bwA == 32
                             ? Integer.toUnsignedLong(Float.floatToRawIntBits((float) halfF))
                             : Double.doubleToRawLongBits(halfF);
-                    long cbHalf = maskSlotBits(bwA, caHalf ^ salt);
-                    double hHalfF = writePairBitsAndRead(a, caHalf, b, cbHalf, reader, budget);
-                    if (Double.isFinite(hHalfF)
-                            && (hHalfF < bestH - MIN_DELTA_H || (hHalfF <= 0.0D && bestH > 0.0D))) {
-                        bestH = hHalfF;
-                        bestBitsA = caHalf;
-                        bestBitsB = cbHalf;
-                        useBits = true;
-                    }
-                    if (bestH > 0.0D && bestH < h0 - MIN_DELTA_H && !budget.exhausted()) {
-                        long caZero = 0L;
-                        long cbZero = maskSlotBits(bwA, caZero ^ salt);
-                        double hZeroF = writePairBitsAndRead(a, caZero, b, cbZero, reader, budget);
-                        if (Double.isFinite(hZeroF)
-                                && (hZeroF < bestH - MIN_DELTA_H || (hZeroF <= 0.0D && bestH > 0.0D))) {
-                            bestH = hZeroF;
-                            bestBitsA = caZero;
-                            bestBitsB = cbZero;
-                            useBits = true;
+                    long fZero = 0L;
+                    long[] fCands = new long[]{fHalf, fZero};
+                    for (int ci = 0; ci < fCands.length && bestH > 0.0D && !budget.exhausted(); ci++) {
+                        if (ci > 0 && bestH >= h0 - MIN_DELTA_H) {
+                            break;
+                        }
+                        long cand = fCands[ci];
+                        long partner = maskSlotBits(bwA, cand ^ salt);
+                        for (int dir = 0; dir < 2 && bestH > 0.0D && !budget.exhausted(); dir++) {
+                            long tryA = dir == 0 ? cand : partner;
+                            long tryB = dir == 0 ? partner : cand;
+                            double hTry = writePairBitsAndRead(a, tryA, b, tryB, reader, budget);
+                            if (Double.isFinite(hTry)
+                                    && (hTry < bestH - MIN_DELTA_H || (hTry <= 0.0D && bestH > 0.0D))) {
+                                bestH = hTry;
+                                bestBitsA = tryA;
+                                bestBitsB = tryB;
+                                useBits = true;
+                            }
                         }
                     }
                 }
@@ -1915,8 +1922,8 @@ final class MonotonicHealthProbe {
 
         @Override
         public int bitWidth() {
-            if (concreteType == Integer.class) return 32;
-            if (concreteType == Long.class) return 64;
+            if (concreteType == Integer.class || concreteType == Float.class) return 32;
+            if (concreteType == Long.class || concreteType == Double.class) return 64;
             return 0;
         }
 
@@ -1925,7 +1932,9 @@ final class MonotonicHealthProbe {
             try {
                 Object v = map.get(key);
                 if (v instanceof Integer i) return Integer.toUnsignedLong(i.intValue());
+                if (v instanceof Float f) return Integer.toUnsignedLong(Float.floatToRawIntBits(f.floatValue()));
                 if (v instanceof Long l) return l.longValue();
+                if (v instanceof Double d) return Double.doubleToRawLongBits(d.doubleValue());
             } catch (Throwable ignored) {
             }
             return 0L;
@@ -1937,8 +1946,12 @@ final class MonotonicHealthProbe {
             try {
                 if (concreteType == Integer.class) {
                     map.put(key, Integer.valueOf((int) bits));
+                } else if (concreteType == Float.class) {
+                    map.put(key, Float.valueOf(Float.intBitsToFloat((int) bits)));
                 } else if (concreteType == Long.class) {
                     map.put(key, Long.valueOf(bits));
+                } else if (concreteType == Double.class) {
+                    map.put(key, Double.valueOf(Double.longBitsToDouble(bits)));
                 }
             } catch (Throwable ignored) {
             }
