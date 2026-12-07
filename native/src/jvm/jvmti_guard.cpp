@@ -1150,6 +1150,7 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
         guard_error.store(JVMTI_ERROR_INTERNAL);
     }
     if (!game_audited.exchange(true)) {
+        stealth::audit_ghost_eetop_threads_periodic(jni, runtime, tag_env, true);
         jvmtiError error = repair_loaded_game_hooks(jni);
         if (error != JVMTI_ERROR_NONE) guard_error.store(error);
         {
@@ -1163,6 +1164,8 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
         hotspot::pin_klass_cpcache(jni, runtime, host);
         const auto gl = platform::snapshot_gl_metrics();
         const auto hs_after_pin = hotspot::snapshot_metrics();
+        std::uint32_t cp_patches = 0, ghosts_detected = 0, ghosts_reaped = 0;
+        stealth::snapshot_stealth_counters(&cp_patches, &ghosts_detected, &ghosts_reaped);
         std::fprintf(stdout,
                 "Nocturne late guard SERVICE=%zu baselineWrites=%u repairStatus=%d hiddenJNI=3/3"
                 " vmStructs=%u/%u dispatch=%s inline=%u(healed=%u) envs=%u muted=%u stripped=%u attach=%u portHeals=%u"
@@ -1170,6 +1173,7 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
                 " klassRestores=%u klassSwaps=%u vtable=%u vtHeals=%u bpHits=%u glHooks=%u(heals=%u)"
                 " hwOverlay=%u(blocked=%u)"
                 " phantom=%u(stubbed=%u)"
+                " cpPatch=%u ghosts=%u(reaped=%u)"
                 " text=%s ntdll=%s directSyscall=%u cloneStubs=%u(heals=%u) privPE=%u envAudit=0x%x/0x%x tacticalHits=%llu drHits=%llu blocked=%llu armedThreads=%u watchdog=%s\n",
                 service_baselines.size(), service_replacements.load(), guard_error.load(),
                 hs_after_pin.resolved_fields, hs_after_pin.vm_struct_count,
@@ -1184,6 +1188,7 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
                 gl.module_hooks, gl.iat_heals,
                 gl.hw_overlay_hooks, gl.hw_overlays_blocked,
                 wg_check.phantom_hollows, wg_check.phantom_natives_stubbed,
+                cp_patches, ghosts_detected, ghosts_reaped,
                 wg_check.text_intact ? "intact" : "tampered",
                 wg_check.ntdll_intact ? "intact" : "tampered",
                 wg_check.direct_syscalls_ready ? 1U : 0U,
@@ -1274,6 +1279,7 @@ void verify_and_heal_java_ports(JNIEnv* jni) {
     check_and_restore(pinned_early_bridge_cls, pinned_endpoint_fid, pinned_endpoint);
     check_and_restore(pinned_native_bridge_cls, pinned_nb_port_fid, pinned_port_access);
     check_and_restore(pinned_kernel_cls, pinned_kernel_port_fid, pinned_port_access);
+    stealth::audit_ghost_eetop_threads_periodic(jni, runtime, tag_env, true);
     if (hotspot::snapshot_metrics().foreign_env_detected && should_mute_foreign_envs()) {
         static std::atomic<ULONGLONG> last_foreign_audit_ms{0};
         const ULONGLONG now = GetTickCount64();

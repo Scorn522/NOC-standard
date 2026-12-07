@@ -265,6 +265,7 @@ void resolve_vm_structs(HMODULE jvm) {
         {"ConstantPoolCacheEntry", "_f2", &metrics.cpc_entry_f2_offset},
         {"ConstantPoolCacheEntry", "_flags", &metrics.cpc_entry_flags_offset},
         {"JavaThread", "_osthread", &metrics.jt_osthread_offset},
+        {"Thread", "_osthread", &metrics.jt_osthread_offset},
         {"JavaThread", "_threadObj", &metrics.jt_thread_obj_offset},
         {"JavaThread", "_thread_state", &metrics.jt_thread_state_offset},
         {"JavaThread", "_terminated", &metrics.jt_terminated_offset},
@@ -1718,9 +1719,11 @@ std::size_t snapshot_smr_java_threads(SmrJavaThreadEntry* out, std::size_t max_c
             if (!read_safe(jt + static_cast<std::uintptr_t>(hs.jt_terminated_offset), &terminated)) {
                 continue;
             }
-            if (terminated != 0) {
+            // HotSpot JavaThread::TerminatedTypes: _not_terminated = 0xDEAD - 2 (57003).
+            if (terminated != 0 && terminated != (0xDEAD - 2)) {
                 continue;
             }
+            terminated = 0;
         }
         std::uintptr_t osthread = 0;
         std::uint32_t os_tid = 0;

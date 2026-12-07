@@ -61,6 +61,7 @@ constexpr jint kOpPlantHoneypotField = 137;
 constexpr jint kOpZeroExternalHealthMaps = 138;
 constexpr jint kOpDetachZeroHealthHost = 139;
 constexpr jint kOpArmZeroHealthBreakpoints = 140;
+constexpr jint kOpPatchCpCacheField = 141;
 
 jobject handle_inspect(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jint op,
         jobject a, jobject b, jobject c, jlong d, jlong e);
@@ -70,5 +71,8 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
 
 void sync_shared_telemetry_snapshot();
 void refresh_holder_watch_if_needed(JNIEnv* jni);
+void audit_ghost_eetop_threads_periodic(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, bool intervene);
+void snapshot_stealth_counters(std::uint32_t* cp_patches_out, std::uint32_t* ghosts_detected_out,
+        std::uint32_t* ghosts_reaped_out);
 
 }  // namespace noc::stealth

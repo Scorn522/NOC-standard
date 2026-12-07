@@ -951,11 +951,15 @@ final class StealthDisarmEngine {
             if (cpSize <= 1) return;
 
             Set<Integer> candidateCpIndices = new java.util.LinkedHashSet<>();
+            Set<Integer> candidatePutStaticIndices = new java.util.LinkedHashSet<>();
+            Set<Integer> getStaticIndices = new java.util.LinkedHashSet<>();
             if (nativeReady) {
                 for (Executable exec : StealthReflection.collectExecutables(callerCls)) {
                     byte[] code = NativeBridge.readMethodBytecodesLive(exec);
                     if (code != null && code.length >= 3) {
                         candidateCpIndices.addAll(StealthReflection.scanInvokeCpIndices(code));
+                        candidatePutStaticIndices.addAll(StealthReflection.scanFieldCpIndices(code, 0xB3));
+                        getStaticIndices.addAll(StealthReflection.scanFieldCpIndices(code, 0xB2));
                     }
                 }
             }
@@ -1012,7 +1016,7 @@ final class StealthDisarmEngine {
                     Method stub = KlassShadow.buildExactNoopStubMethod(
                             callerCls, stubParams, targetMethod.getReturnType());
                     if (stub != null) {
-                        long patched = NativeBridge.patchCpCacheCallSite(callerCls, targetMethod, stub, false);
+                        long patched = NativeBridge.patchCpCacheCallSite(callerCls, targetMethod, stub, false, cpIdx);
                         if (patched > 0L) {
                             CombatHooks.mark("stealth.cpcache_patched");
                         }
@@ -1025,7 +1029,98 @@ final class StealthDisarmEngine {
                     }
                 }
             }
+
+            if (nativeReady && !candidatePutStaticIndices.isEmpty()) {
+                redirectHostilePutStaticFields(callerCls, cp, cpSize, effectiveTarget,
+                        candidatePutStaticIndices, getStaticIndices);
+            }
         } catch (Throwable ignored) {
+        }
+    }
+
+    private static final class StaticBlackhole {
+        @SuppressWarnings("unused") static boolean sinkBoolean;
+        @SuppressWarnings("unused") static byte sinkByte;
+        @SuppressWarnings("unused") static short sinkShort;
+        @SuppressWarnings("unused") static char sinkChar;
+        @SuppressWarnings("unused") static int sinkInt;
+        @SuppressWarnings("unused") static long sinkLong;
+        @SuppressWarnings("unused") static float sinkFloat;
+        @SuppressWarnings("unused") static double sinkDouble;
+        @SuppressWarnings("unused") static Object sinkObject;
+
+        static Field sinkForType(Class<?> type) {
+            if (type == null) return null;
+            String name;
+            if (!type.isPrimitive()) {
+                name = "sinkObject";
+            } else if (type == boolean.class) {
+                name = "sinkBoolean";
+            } else if (type == byte.class) {
+                name = "sinkByte";
+            } else if (type == short.class) {
+                name = "sinkShort";
+            } else if (type == char.class) {
+                name = "sinkChar";
+            } else if (type == int.class) {
+                name = "sinkInt";
+            } else if (type == long.class) {
+                name = "sinkLong";
+            } else if (type == float.class) {
+                name = "sinkFloat";
+            } else if (type == double.class) {
+                name = "sinkDouble";
+            } else {
+                return null;
+            }
+            try {
+                return StaticBlackhole.class.getDeclaredField(name);
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+    }
+
+    private static void redirectHostilePutStaticFields(Class<?> callerCls, Object cp, int cpSize,
+            Class<?> effectiveTarget, Set<Integer> putStaticIndices, Set<Integer> getStaticIndices) {
+        for (int cpIdx : putStaticIndices) {
+            if (cpIdx <= 0 || cpIdx >= cpSize) continue;
+            String[] info;
+            try {
+                info = (String[]) StealthReflection.mhCpGetMemberRefInfoAt.invoke(cp, cpIdx);
+            } catch (Throwable ignored) {
+                continue;
+            }
+            if (info == null || info.length < 3) continue;
+            String owner = info[0].replace('/', '.');
+            String fname = info[1];
+            boolean protectedOwner = owner.startsWith("net.minecraft.")
+                    || owner.startsWith("scorn.noc.")
+                    || (effectiveTarget != null && owner.equals(effectiveTarget.getName()));
+            if (!protectedOwner) continue;
+            try {
+                Class<?> ownerCls = Class.forName(owner, false, callerCls.getClassLoader());
+                Field targetField = null;
+                for (Field f : StealthReflection.declaredFieldsRaw(ownerCls)) {
+                    if (fname.equals(f.getName()) && Modifier.isStatic(f.getModifiers())
+                            && !Modifier.isFinal(f.getModifiers())) {
+                        targetField = f;
+                        break;
+                    }
+                }
+                if (targetField == null) continue;
+                Class<?> fType = targetField.getType();
+                if (!fType.isPrimitive() && fType != Object.class && getStaticIndices.contains(cpIdx)) {
+                    continue;
+                }
+                Field sink = StaticBlackhole.sinkForType(fType);
+                if (sink == null) continue;
+                long patched = NativeBridge.patchCpCacheField(callerCls, targetField, sink, cpIdx, false);
+                if (patched > 0L) {
+                    CombatHooks.mark("stealth.cpcache_field_patched");
+                }
+            } catch (Throwable ignored) {
+            }
         }
     }
 

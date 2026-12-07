@@ -21,6 +21,8 @@ extern std::atomic<std::uint32_t> cp_cache_patch_count;
 extern std::atomic<std::uint32_t> jit_stub_bind_count;
 extern std::atomic<std::uint32_t> jplis_scrub_count;
 extern std::atomic<std::uint32_t> frozen_thread_count;
+extern std::atomic<std::uint32_t> ghost_threads_detected;
+extern std::atomic<std::uint32_t> ghost_threads_reaped;
 
 // JVM inspection, CP-cache / JIT stub patching, thread intervention, JPLIS scrub, redefine.
 jobject extract_impl_lookup(JNIEnv* jni);
@@ -31,11 +33,14 @@ jlongArray inspect_method_structs(JNIEnv* jni, jobject executable);
 jlongArray inspect_java_thread(JNIEnv* jni, jobject thread_obj);
 jlongArray inspect_klass_info(JNIEnv* jni, jvmtiEnv* runtime, jobject obj_or_cls);
 jlong patch_cpcache_callsite(JNIEnv* jni, jvmtiEnv* runtime, jclass caller_cls,
-        jobject target_exec, jobject replacement_exec, bool restore);
+        jobject target_exec, jobject replacement_exec, bool restore, jint expected_cp_index = 0);
+jlong patch_cpcache_field(JNIEnv* jni, jvmtiEnv* runtime, jclass caller_cls,
+        jobject target_field_obj, jobject repl_field_obj, bool restore, jint expected_cp_index = 0);
 jlong bind_jit_leaf_stub(JNIEnv* jni, jobject method_obj, jint ret_val, jlong mode);
 jlong intervene_java_thread(JNIEnv* jni, jvmtiEnv* runtime, jobject thread_obj, jlong action);
 jlong audit_and_scrub_jplis(JNIEnv* jni, jvmtiEnv* tag_env, bool scrub);
-jlong reconcile_hidden_eetop_threads(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, bool intervene);
+jlong reconcile_hidden_eetop_threads(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env,
+        bool intervene, bool force_immediate = true);
 jlong redefine_class_bytes(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* late_guard,
         jclass target_cls, jbyteArray bytes);
 

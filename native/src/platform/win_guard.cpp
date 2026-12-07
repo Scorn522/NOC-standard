@@ -1252,6 +1252,10 @@ void register_protected_thread() {
     arm_current_thread();
 }
 
+bool is_protected_thread_id(std::uint32_t tid) {
+    return is_protected_tid(static_cast<DWORD>(tid));
+}
+
 void shutdown_win_guard() {
     {
         std::lock_guard<std::mutex> region_lock(guarded_regions_mutex);

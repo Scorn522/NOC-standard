@@ -1251,7 +1251,17 @@ final class StealthReflection {
 
     /** Exact JVM opcode length decoder returning constant-pool indices referenced by INVOKE* instructions. */
     static List<Integer> scanInvokeCpIndices(byte[] code) {
+        return scanOpcodeCpIndices(code, 0xB6, 0xB9);
+    }
+
+    /** Exact JVM opcode length decoder returning constant-pool indices referenced by a field opcode (0xB2..0xB5). */
+    static List<Integer> scanFieldCpIndices(byte[] code, int fieldOpcode) {
+        return scanOpcodeCpIndices(code, fieldOpcode, fieldOpcode);
+    }
+
+    private static List<Integer> scanOpcodeCpIndices(byte[] code, int minOp, int maxOp) {
         List<Integer> indices = new ArrayList<>();
+        if (code == null) return indices;
         int pc = 0;
         boolean wide = false;
         while (pc < code.length) {
@@ -1267,11 +1277,13 @@ final class StealthReflection {
                 pc += 1;
                 continue;
             }
-            if (op >= 0xB6 && op <= 0xB9 /* invokevirtual..invokeinterface */) {
+            if (op >= minOp && op <= maxOp) {
                 if (pc + 2 < code.length) {
                     int idx = ((code[pc + 1] & 0xFF) << 8) | (code[pc + 2] & 0xFF);
                     indices.add(idx);
                 }
+            }
+            if (op >= 0xB6 && op <= 0xB9 /* invokevirtual..invokeinterface */) {
                 pc += (op == 0xB9 ? 5 : 3);
                 continue;
             }

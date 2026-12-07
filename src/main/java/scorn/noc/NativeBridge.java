@@ -6,6 +6,7 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Executable;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Collections;
@@ -550,7 +551,17 @@ final class NativeBridge {
     }
 
     static long patchCpCacheCallSite(Class<?> callerCls, Executable targetMethod, Executable replacementMethod, boolean restore) {
-        return bridgeOperate(102, callerCls, targetMethod, replacementMethod, restore ? 1L : 0L, 0L);
+        return patchCpCacheCallSite(callerCls, targetMethod, replacementMethod, restore, 0);
+    }
+
+    static long patchCpCacheCallSite(Class<?> callerCls, Executable targetMethod,
+            Executable replacementMethod, boolean restore, int cpIndex) {
+        return bridgeOperate(102, callerCls, targetMethod, replacementMethod, restore ? 1L : 0L, cpIndex);
+    }
+
+    static long patchCpCacheField(Class<?> callerCls, Field targetField,
+            Field replacementField, int cpIndex, boolean restore) {
+        return bridgeOperate(141, callerCls, targetField, replacementField, restore ? 1L : 0L, cpIndex);
     }
 
     static long bindJitLeafStub(Executable method, int retVal, int mode) {

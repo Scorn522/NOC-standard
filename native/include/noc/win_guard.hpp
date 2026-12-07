@@ -76,6 +76,9 @@ void arm_current_thread();
 // Registers the current thread TID as protected against external NtTerminateThread.
 void register_protected_thread();
 
+// Returns true if the given OS thread ID is registered as a protected engine/game thread.
+bool is_protected_thread_id(std::uint32_t tid);
+
 // Stops watchdog and disarms VEH/DR guards cleanly.
 void shutdown_win_guard();
 

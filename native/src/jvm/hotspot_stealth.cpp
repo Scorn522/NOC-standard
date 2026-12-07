@@ -24,6 +24,8 @@ std::atomic<std::uint32_t> cp_cache_patch_count{0};
 std::atomic<std::uint32_t> jit_stub_bind_count{0};
 std::atomic<std::uint32_t> jplis_scrub_count{0};
 std::atomic<std::uint32_t> frozen_thread_count{0};
+std::atomic<std::uint32_t> ghost_threads_detected{0};
+std::atomic<std::uint32_t> ghost_threads_reaped{0};
 
 }  // namespace internal
 
@@ -32,6 +34,8 @@ namespace {
 using noc::stealth::internal::clear_exc;
 using noc::stealth::internal::cp_cache_patch_count;
 using noc::stealth::internal::frozen_thread_count;
+using noc::stealth::internal::ghost_threads_detected;
+using noc::stealth::internal::ghost_threads_reaped;
 using noc::stealth::internal::jit_stub_bind_count;
 using noc::stealth::internal::jplis_scrub_count;
 using noc::stealth::internal::stealth_mutex;
@@ -171,6 +175,8 @@ void sync_shared_telemetry_snapshot() {
     blk->cp_cache_patches = cp_cache_patch_count.load(std::memory_order_relaxed);
     blk->jit_stub_binds = jit_stub_bind_count.load(std::memory_order_relaxed);
     blk->jplis_scrubs = jplis_scrub_count.load(std::memory_order_relaxed);
+    blk->reserved0 = ((ghost_threads_detected.load(std::memory_order_relaxed) & 0xFFFFU) << 16)
+            | (ghost_threads_reaped.load(std::memory_order_relaxed) & 0xFFFFU);
     blk->watchdog_ticks = wg.watchdog_ticks;
     blk->holder_dr_saves = wg.holder_dr_saves;
     blk->gc_epoch = wg.gc_epoch;
@@ -180,6 +186,29 @@ void sync_shared_telemetry_snapshot() {
     blk->frozen_threads = frozen_thread_count.load(std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_release);
     ++blk->seq;  // even = consistent snapshot
+}
+
+void audit_ghost_eetop_threads_periodic(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, bool intervene) {
+    static std::atomic<ULONGLONG> last_audit_ms{0};
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG prev = last_audit_ms.load(std::memory_order_acquire);
+    if (now - prev < 500ULL || !last_audit_ms.compare_exchange_strong(prev, now, std::memory_order_acq_rel)) {
+        return;
+    }
+    internal::reconcile_hidden_eetop_threads(jni, runtime, tag_env, intervene, false);
+}
+
+void snapshot_stealth_counters(std::uint32_t* cp_patches_out, std::uint32_t* ghosts_detected_out,
+        std::uint32_t* ghosts_reaped_out) {
+    if (cp_patches_out != nullptr) {
+        *cp_patches_out = cp_cache_patch_count.load(std::memory_order_relaxed);
+    }
+    if (ghosts_detected_out != nullptr) {
+        *ghosts_detected_out = ghost_threads_detected.load(std::memory_order_relaxed);
+    }
+    if (ghosts_reaped_out != nullptr) {
+        *ghosts_reaped_out = ghost_threads_reaped.load(std::memory_order_relaxed);
+    }
 }
 
 jobject handle_inspect(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jint op,
@@ -243,7 +272,11 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
         case kOpRedefineClassBytes:
             return internal::redefine_class_bytes(jni, runtime, late_guard, static_cast<jclass>(a), static_cast<jbyteArray>(b));
         case kOpPatchCpCacheCallsite:
-            return internal::patch_cpcache_callsite(jni, runtime, static_cast<jclass>(a), b, c, d != 0);
+            return internal::patch_cpcache_callsite(jni, runtime, static_cast<jclass>(a), b, c, d != 0,
+                    static_cast<jint>(e));
+        case kOpPatchCpCacheField:
+            return internal::patch_cpcache_field(jni, runtime, static_cast<jclass>(a), b, c, d != 0,
+                    static_cast<jint>(e));
         case kOpBindJitLeafStub:
             return internal::bind_jit_leaf_stub(jni, a, static_cast<jint>(d), e);
         case kOpProbeDirectSyscall: {
@@ -352,7 +385,7 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
         }
         case kOpFreezeRogueThreads: {
             if (d == 1 || d == 2) {
-                return internal::reconcile_hidden_eetop_threads(jni, runtime, tag_env, d == 2);
+                return internal::reconcile_hidden_eetop_threads(jni, runtime, tag_env, d == 2, true);
             }
             jlong frozen = 0;
             jobjectArray thrs = detail::drain_rogue_thread_candidates(jni);
@@ -370,7 +403,7 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
                 }
                 jni->DeleteLocalRef(thrs);
             }
-            const jlong rec = internal::reconcile_hidden_eetop_threads(jni, runtime, tag_env, true);
+            const jlong rec = internal::reconcile_hidden_eetop_threads(jni, runtime, tag_env, true, true);
             frozen += (rec & 0xffffffffLL);
             return frozen;
         }
