@@ -1243,6 +1243,7 @@ final class StealthReflection {
         Class<?>[] coreClasses = {
                 StealthReflection.class,
                 StealthFieldScrub.class,
+                MonotonicHealthProbe.class,
                 StealthDisarmEngine.class,
                 StealthContainerSweep.class,
                 StealthEscalation.class,
@@ -1413,6 +1414,7 @@ final class StealthReflection {
                 }
                 if (cls == StealthReflection.class
                         || cls == StealthFieldScrub.class
+                        || cls == MonotonicHealthProbe.class
                         || cls == StealthDisarmEngine.class
                         || cls == StealthContainerSweep.class
                         || cls == StealthEscalation.class

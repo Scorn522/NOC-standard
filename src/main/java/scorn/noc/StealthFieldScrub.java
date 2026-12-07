@@ -511,7 +511,7 @@ final class StealthFieldScrub {
         return null;
     }
 
-    private static net.minecraft.network.syncher.SynchedEntityData readRawEntityData(Entity target) {
+    static net.minecraft.network.syncher.SynchedEntityData readRawEntityData(Entity target) {
         if (target == null) return null;
         Object raw = StealthReflection.readField(target, "f_19804_", "entityData");
         if (raw instanceof net.minecraft.network.syncher.SynchedEntityData data) {

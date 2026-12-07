@@ -404,6 +404,7 @@ final class CombatKernel {
                 dataZeroed |= StealthEscalation.forceZeroSynchedFloatHealth(living, postSetHealth);
             }
             boolean fieldZeroed = StealthEscalation.scrubZeroHealthInstanceFields(living);
+            fieldZeroed |= StealthEscalation.probeAndZeroMonotonicHealth(living);
             CombatHooks.markZeroedHealth(living);
             return new boolean[]{bridgeWritten, dataZeroed, fieldZeroed};
         });

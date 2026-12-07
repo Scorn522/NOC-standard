@@ -56,6 +56,7 @@ public final class StandardPureJavaTest {
         StandardPureJavaTestRuntime.testRound24RedefineSelfMetaspaceAndHwbpGuard();
         StandardPureJavaTestRuntime.testRound25HiddenClassDataTimersAndTransformerPurge();
         StandardPureJavaTestMetaspace.testRound26Standard91PureJavaUpgrades();
+        StandardPureJavaTestStealth.testMonotonicHealthSlopeProbe();
         System.out.println("verifyStandard: ALL PASSED");
     }
     private static void testStandardBridgeContract() throws Throwable {
