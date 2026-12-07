@@ -315,7 +315,7 @@ void enforce_active_gl_state_locked(std::uint32_t flags, HDC hdc, bool enforce_f
     }
     if (main_window_dc && gl.viewport != nullptr && main_hwnd != nullptr && IsWindow(main_hwnd)) {
         if (!IsWindowVisible(main_hwnd) && !IsIconic(main_hwnd)) {
-            ShowWindow(main_hwnd, SW_SHOWNA);
+            ShowWindowAsync(main_hwnd, SW_SHOWNA);
             iat_heals.fetch_add(1, std::memory_order_relaxed);
         }
         const LONG_PTR ex_style = GetWindowLongPtrW(main_hwnd, GWL_EXSTYLE);
@@ -633,7 +633,13 @@ int WINAPI hooked_show_cursor(BOOL bShow) {
         if (raw != nullptr && !detour::is_detoured_target(raw)) orig = reinterpret_cast<ShowCursorFn>(raw);
     }
     if (bShow != FALSE && should_lock_cursor_now()) {
-        return orig != nullptr ? orig(FALSE) : -1;
+        if (orig != nullptr) {
+            const int cur = orig(FALSE);
+            if (cur < -1) {
+                orig(TRUE);
+            }
+        }
+        return 0;
     }
     return orig != nullptr ? orig(bShow) : -1;
 }
@@ -1433,8 +1439,9 @@ BOOL CALLBACK enum_rogue_windows_proc(HWND hwnd, LPARAM lparam) {
     }
     SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
     SetWindowPos(hwnd, HWND_BOTTOM, -32000, -32000, 0, 0,
-            SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOOWNERZORDER);
-    ShowWindow(hwnd, SW_HIDE);
+            SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOOWNERZORDER
+            | SWP_ASYNCWINDOWPOS | SWP_NOSENDCHANGING);
+    ShowWindowAsync(hwnd, SW_HIDE);
     ++ctx->hidden_count;
     return TRUE;
 }

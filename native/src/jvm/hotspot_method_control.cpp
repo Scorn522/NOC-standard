@@ -10,6 +10,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 #include <windows.h>
 
@@ -224,13 +225,94 @@ bool inside_code_cache(std::uintptr_t addr) {
     return (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
 }
 
-bool is_detour_prologue(const std::uint8_t* b, std::size_t len) {
+std::mutex code_heap_mutex;
+std::vector<std::pair<std::uintptr_t, std::uintptr_t>> code_heap_ranges;
+
+bool is_hotspot_code_heap_addr(std::uintptr_t addr) {
+    if (addr < 0x10000) return false;
+    {
+        std::lock_guard<std::mutex> lock(code_heap_mutex);
+        for (const auto& r : code_heap_ranges) {
+            if (addr >= r.first && addr < r.second) {
+                return inside_code_cache(addr);
+            }
+        }
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0) return false;
+    if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE || mbi.AllocationBase == nullptr) return false;
+    if ((mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) {
+        return false;
+    }
+    const std::uintptr_t alloc_base = reinterpret_cast<std::uintptr_t>(mbi.AllocationBase);
+    std::uintptr_t cursor = alloc_base;
+    std::uintptr_t alloc_end = alloc_base;
+    for (int step = 0; step < 64; ++step) {
+        MEMORY_BASIC_INFORMATION cur{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &cur, sizeof(cur)) == 0) break;
+        if (cur.AllocationBase != mbi.AllocationBase || cur.RegionSize == 0) break;
+        const std::uintptr_t next = reinterpret_cast<std::uintptr_t>(cur.BaseAddress) + cur.RegionSize;
+        if (next <= alloc_end) break;
+        alloc_end = next;
+        cursor = next;
+    }
+    if (alloc_end <= alloc_base || (alloc_end - alloc_base) < 512ULL * 1024ULL) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(code_heap_mutex);
+        bool duplicate = false;
+        for (const auto& r : code_heap_ranges) {
+            if (r.first == alloc_base && r.second == alloc_end) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate && code_heap_ranges.size() < 16) {
+            code_heap_ranges.emplace_back(alloc_base, alloc_end);
+        }
+    }
+    return true;
+}
+
+bool is_direct_trampoline_bytes(const std::uint8_t* b, std::size_t len) {
     if (b == nullptr || len == 0) return true;
-    if (b[0] == 0xE9 || b[0] == 0xCC) return true;
+    if (b[0] == 0xCC) return true;
     if (len >= 6 && b[0] == 0xFF && b[1] == 0x25) return true;
     if (len >= 12 && b[0] == 0x48 && b[1] == 0xB8 && b[10] == 0xFF && b[11] == 0xE0) return true;
     if (len >= 13 && b[0] == 0x49 && b[1] == 0xBB && b[10] == 0x41 && b[11] == 0xFF && b[12] == 0xE3) return true;
     if (len >= 6 && b[0] == 0x68 && b[5] == 0xC3) return true;
+    return false;
+}
+
+bool is_foreign_detour_prologue(std::uintptr_t addr, const std::uint8_t* b, std::size_t len) {
+    if (b == nullptr || len == 0) return true;
+    if (is_direct_trampoline_bytes(b, len)) return true;
+    if (b[0] == 0xE9) {
+        if (len < 5 || addr < 0x10000) return true;
+        std::int32_t rel = 0;
+        std::memcpy(&rel, b + 1, sizeof(rel));
+        const std::uintptr_t target = static_cast<std::uintptr_t>(static_cast<std::intptr_t>(addr + 5) + rel);
+        if (target < 0x10000 || (!is_hotspot_code_heap_addr(target) && !inside_jvm(target))) {
+            return true;
+        }
+        std::uint8_t tb[16]{};
+        if (!read_mem_safe(target, tb, sizeof(tb))) {
+            return true;
+        }
+        if (is_direct_trampoline_bytes(tb, sizeof(tb))) {
+            return true;
+        }
+        if (tb[0] == 0xE9) {
+            std::int32_t rel2 = 0;
+            std::memcpy(&rel2, tb + 1, sizeof(rel2));
+            const std::uintptr_t target2 = static_cast<std::uintptr_t>(
+                    static_cast<std::intptr_t>(target + 5) + rel2);
+            if (target2 < 0x10000 || (!is_hotspot_code_heap_addr(target2) && !inside_jvm(target2))) {
+                return true;
+            }
+        }
+    }
     return false;
 }
 
@@ -290,7 +372,7 @@ void guard_interpreter_entry_once(std::uintptr_t addr) {
             if (base == addr) return;
         }
         std::uint8_t buf[32]{};
-        if (!read_mem_safe(addr, buf, sizeof(buf)) || is_detour_prologue(buf, sizeof(buf))) {
+        if (!read_mem_safe(addr, buf, sizeof(buf)) || is_foreign_detour_prologue(addr, buf, sizeof(buf))) {
             return;
         }
         guarded_interp_entries.push_back(addr);
@@ -877,7 +959,7 @@ int pin_compiled_method(JNIEnv*, jmethodID mid) {
         }
         if (vep >= 0x10000 && inside_code_cache(vep)
                 && read_mem_safe(vep, bytes.data(), bytes.size())
-                && !is_detour_prologue(bytes.data(), bytes.size())) {
+                && !is_foreign_detour_prologue(vep, bytes.data(), bytes.size())) {
             has_compiled = true;
         }
     }
@@ -1033,9 +1115,9 @@ int verify_and_heal_pinned_methods(bool restore_cleared_code) {
                 && cur_from_interp != entry.expected_from_interp) {
             std::uint8_t cur_fi_bytes[16]{};
             const bool cur_fi_valid = cur_from_interp >= 0x10000
-                    && inside_code_cache(cur_from_interp)
+                    && is_hotspot_code_heap_addr(cur_from_interp)
                     && read_mem_safe(cur_from_interp, cur_fi_bytes, sizeof(cur_fi_bytes))
-                    && !is_detour_prologue(cur_fi_bytes, sizeof(cur_fi_bytes));
+                    && !is_foreign_detour_prologue(cur_from_interp, cur_fi_bytes, sizeof(cur_fi_bytes));
             if (cur_fi_valid) {
                 // HotSpot legitimately transitions _from_interpreted_entry between i2i_entry and i2c_entry on JIT tiering/deopt.
                 entry.expected_from_interp = cur_from_interp;
@@ -1070,7 +1152,7 @@ int verify_and_heal_pinned_methods(bool restore_cleared_code) {
             std::array<std::uint8_t, 32> new_bytes{};
             if (new_vep >= 0x10000 && inside_code_cache(new_vep)
                     && read_mem_safe(new_vep, new_bytes.data(), new_bytes.size())
-                    && !is_detour_prologue(new_bytes.data(), new_bytes.size())) {
+                    && !is_foreign_detour_prologue(new_vep, new_bytes.data(), new_bytes.size())) {
                 entry.expected_code = cur_code;
                 entry.expected_from_compiled = cur_from;
                 entry.expected_vep = new_vep;
@@ -1121,9 +1203,19 @@ int verify_and_heal_pinned_methods(bool restore_cleared_code) {
             continue;
         }
         if (std::memcmp(cur_vep_bytes.data(), entry.expected_vep_bytes.data(), 16) != 0) {
-            if (cur_code == entry.expected_code && is_detour_prologue(cur_vep_bytes.data(), 16)
-                    && write_exec_bytes(entry.expected_vep, entry.expected_vep_bytes.data(), 16)) {
-                changed_here = true;
+            if (cur_code == entry.expected_code
+                    && is_foreign_detour_prologue(entry.expected_vep, cur_vep_bytes.data(), 16)) {
+                if (write_exec_bytes(entry.expected_vep, entry.expected_vep_bytes.data(), 16)) {
+                    changed_here = true;
+                }
+            } else if (cur_vep_bytes[0] == 0xE9) {
+                // Legitimate HotSpot not-entrant VEP jump inside CodeCache: detach stale pin cleanly.
+                entry.has_compiled = false;
+                entry.expected_code = 0;
+                entry.expected_from_compiled = 0;
+                entry.expected_vep = 0;
+                if (changed_here) ++healed;
+                continue;
             }
         }
         if (cur_code == 0 && (restore_cleared_code || !const_intact)) {
