@@ -169,6 +169,8 @@ int redirect_target_methods(JNIEnv* jni, jvmtiEnv* env, jclass target_cls, jclas
 namespace {
 
 struct PinnedNMethod {
+    jmethodID mid{nullptr};
+    std::uintptr_t owner_ik{0};
     std::uintptr_t method_ptr{0};
     std::uintptr_t expected_const{0};
     std::uintptr_t expected_i2i{0};
@@ -182,13 +184,37 @@ struct PinnedNMethod {
     std::uint16_t expected_bc_size{0};
     std::size_t expected_bc_head_len{0};
     bool has_compiled{false};
+    bool stale_after_retransform{false};
 };
 
 std::mutex pin_mutex;
+std::atomic<int> pin_heal_paused{0};
 std::vector<PinnedNMethod> pinned_nmethods;
 std::vector<std::uintptr_t> guarded_interp_entries;
 std::atomic<std::uint32_t> hidden_method_sweeps{0};
 std::atomic<std::uint32_t> pinned_nmethod_heals{0};
+
+std::uintptr_t read_method_const_ptr(std::uintptr_t method_ptr) {
+    if (method_ptr < 0x10000 || metrics.method_const_offset < 0) return 0;
+    std::uintptr_t cm = 0;
+    return read_safe(method_ptr + static_cast<std::uintptr_t>(metrics.method_const_offset), &cm)
+            && cm >= 0x10000 ? cm : 0;
+}
+
+std::uintptr_t read_const_holder_ptr(std::uintptr_t const_method_ptr) {
+    if (const_method_ptr < 0x10000 || metrics.const_constants_offset < 0
+            || metrics.cp_pool_holder_offset < 0) {
+        return 0;
+    }
+    std::uintptr_t cp = 0;
+    if (!read_safe(const_method_ptr + static_cast<std::uintptr_t>(metrics.const_constants_offset), &cp)
+            || cp < 0x10000) {
+        return 0;
+    }
+    std::uintptr_t holder = 0;
+    return read_safe(cp + static_cast<std::uintptr_t>(metrics.cp_pool_holder_offset), &holder)
+            && holder >= 0x10000 ? holder : 0;
+}
 
 bool inside_code_cache(std::uintptr_t addr) {
     if (addr < 0x10000) return false;
@@ -860,9 +886,17 @@ int pin_compiled_method(JNIEnv*, jmethodID mid) {
         return -3;
     }
 
+    std::uintptr_t owner_ik = read_const_holder_ptr(const_ptr);
+    if (owner_ik == 0) {
+        owner_ik = resolve_instance_klass_from_method(m);
+    }
+
     std::lock_guard<std::mutex> lock(pin_mutex);
     for (auto& entry : pinned_nmethods) {
         if (entry.method_ptr == m) {
+            entry.mid = mid;
+            if (owner_ik >= 0x10000) entry.owner_ik = owner_ik;
+            entry.stale_after_retransform = false;
             if (const_ptr >= 0x10000) entry.expected_const = const_ptr;
             if (i2i >= 0x10000) entry.expected_i2i = i2i;
             if (from_interp >= 0x10000) entry.expected_from_interp = from_interp;
@@ -884,6 +918,8 @@ int pin_compiled_method(JNIEnv*, jmethodID mid) {
     }
     if (pinned_nmethods.size() >= 256) return -8;
     PinnedNMethod rec{};
+    rec.mid = mid;
+    rec.owner_ik = owner_ik;
     rec.method_ptr = m;
     rec.expected_const = const_ptr;
     rec.expected_i2i = i2i;
@@ -897,22 +933,46 @@ int pin_compiled_method(JNIEnv*, jmethodID mid) {
     rec.expected_bc_size = bc_size;
     rec.expected_bc_head_len = bc_head_len;
     rec.has_compiled = has_compiled;
+    rec.stale_after_retransform = false;
     pinned_nmethods.push_back(rec);
     return has_compiled ? 2 : 1;
 }
 
 int verify_and_heal_pinned_methods(bool restore_cleared_code) {
+    if (pin_heal_paused.load(std::memory_order_acquire) > 0) return 0;
     std::lock_guard<std::mutex> lock(pin_mutex);
     int healed = 0;
     for (auto& entry : pinned_nmethods) {
-        if (!is_readable_range(entry.method_ptr, 88)) continue;
+        if (entry.stale_after_retransform || !is_readable_range(entry.method_ptr, 88)) continue;
         bool changed_here = false;
 
         std::uintptr_t cur_const = 0;
         if (metrics.method_const_offset >= 0
                 && read_safe(entry.method_ptr + static_cast<std::uintptr_t>(metrics.method_const_offset), &cur_const)
                 && entry.expected_const >= 0x10000 && cur_const != entry.expected_const) {
-            if (write_mem_safe(entry.method_ptr + static_cast<std::uintptr_t>(metrics.method_const_offset),
+            if (cur_const >= 0x10000 && entry.owner_ik >= 0x10000
+                    && read_const_holder_ptr(cur_const) == entry.owner_ik) {
+                entry.expected_const = cur_const;
+                std::uint64_t new_bc_hash = 0;
+                std::uint16_t new_bc_size = 0;
+                std::array<std::uint8_t, 16> new_bc_head{};
+                std::size_t new_bc_head_len = 0;
+                if (hash_const_method_bytecode(cur_const, &new_bc_hash, &new_bc_size,
+                            new_bc_head.data(), &new_bc_head_len)) {
+                    entry.expected_bc_hash = new_bc_hash;
+                    entry.expected_bc_size = new_bc_size;
+                    entry.expected_bc_head = new_bc_head;
+                    entry.expected_bc_head_len = new_bc_head_len;
+                }
+                entry.has_compiled = false;
+                entry.expected_code = 0;
+                entry.expected_from_compiled = 0;
+                entry.expected_vep = 0;
+                continue;
+            }
+            if ((cur_const == 0 || read_const_holder_ptr(cur_const) != entry.owner_ik)
+                    && read_const_holder_ptr(entry.expected_const) == entry.owner_ik
+                    && write_mem_safe(entry.method_ptr + static_cast<std::uintptr_t>(metrics.method_const_offset),
                         &entry.expected_const, sizeof(entry.expected_const))) {
                 changed_here = true;
             }
@@ -1015,6 +1075,26 @@ int verify_and_heal_pinned_methods(bool restore_cleared_code) {
             if (changed_here) ++healed;
             continue;
         }
+        if (entry.expected_code < 0x10000 || !is_readable_range(entry.expected_code, 128)) {
+            entry.has_compiled = false;
+            entry.expected_code = 0;
+            entry.expected_from_compiled = 0;
+            entry.expected_vep = 0;
+            if (changed_here) ++healed;
+            continue;
+        }
+        if (metrics.nm_state_offset >= 0) {
+            signed char nm_state = 0;
+            if (!read_safe(entry.expected_code + static_cast<std::uintptr_t>(metrics.nm_state_offset), &nm_state)
+                    || nm_state != 0) {
+                entry.has_compiled = false;
+                entry.expected_code = 0;
+                entry.expected_from_compiled = 0;
+                entry.expected_vep = 0;
+                if (changed_here) ++healed;
+                continue;
+            }
+        }
         if (!inside_code_cache(entry.expected_vep)) {
             if (changed_here) ++healed;
             continue;
@@ -1031,7 +1111,8 @@ int verify_and_heal_pinned_methods(bool restore_cleared_code) {
             continue;
         }
         if (std::memcmp(cur_vep_bytes.data(), entry.expected_vep_bytes.data(), 16) != 0) {
-            if (write_exec_bytes(entry.expected_vep, entry.expected_vep_bytes.data(), 16)) {
+            if (cur_code == entry.expected_code && is_detour_prologue(cur_vep_bytes.data(), 16)
+                    && write_exec_bytes(entry.expected_vep, entry.expected_vep_bytes.data(), 16)) {
                 changed_here = true;
             }
         }
@@ -1078,28 +1159,6 @@ struct PinnedCpCache {
 
 std::vector<PinnedVtable> pinned_vtables;
 std::vector<PinnedCpCache> pinned_cpcaches;
-
-std::uintptr_t read_method_const_ptr(std::uintptr_t method_ptr) {
-    if (method_ptr < 0x10000 || metrics.method_const_offset < 0) return 0;
-    std::uintptr_t cm = 0;
-    return read_safe(method_ptr + static_cast<std::uintptr_t>(metrics.method_const_offset), &cm)
-            && cm >= 0x10000 ? cm : 0;
-}
-
-std::uintptr_t read_const_holder_ptr(std::uintptr_t const_method_ptr) {
-    if (const_method_ptr < 0x10000 || metrics.const_constants_offset < 0
-            || metrics.cp_pool_holder_offset < 0) {
-        return 0;
-    }
-    std::uintptr_t cp = 0;
-    if (!read_safe(const_method_ptr + static_cast<std::uintptr_t>(metrics.const_constants_offset), &cp)
-            || cp < 0x10000) {
-        return 0;
-    }
-    std::uintptr_t holder = 0;
-    return read_safe(cp + static_cast<std::uintptr_t>(metrics.cp_pool_holder_offset), &holder)
-            && holder >= 0x10000 ? holder : 0;
-}
 
 bool is_pinned_method_live(const PinnedVtableSlot& slot) {
     if (!is_readable_range(slot.expected_method, 64)) return false;
@@ -1168,6 +1227,7 @@ int pin_klass_vtable(JNIEnv* jni, jvmtiEnv* env, jclass cls) {
 }
 
 int verify_and_heal_pinned_vtables() {
+    if (pin_heal_paused.load(std::memory_order_acquire) > 0) return 0;
     std::lock_guard<std::mutex> lock(pin_mutex);
     int healed = 0;
     for (const auto& pv : pinned_vtables) {
@@ -1280,10 +1340,20 @@ int pin_klass_cpcache(JNIEnv* jni, jvmtiEnv* env, jclass cls) {
 }
 
 int verify_and_heal_pinned_cpcaches() {
+    if (pin_heal_paused.load(std::memory_order_acquire) > 0) return 0;
     std::lock_guard<std::mutex> lock(pin_mutex);
     int healed = 0;
     for (const auto& pc : pinned_cpcaches) {
         if (!is_readable_range(pc.ik, 64) || !is_readable_range(pc.cpc, 16)) continue;
+        std::uintptr_t cur_cp = 0;
+        std::uintptr_t cur_cpc = 0;
+        if (metrics.klass_constants_offset < 0 || metrics.cp_cache_offset < 0
+                || !read_safe(pc.ik + static_cast<std::uintptr_t>(metrics.klass_constants_offset), &cur_cp)
+                || cur_cp < 0x10000
+                || !read_safe(cur_cp + static_cast<std::uintptr_t>(metrics.cp_cache_offset), &cur_cpc)
+                || cur_cpc != pc.cpc) {
+            continue;
+        }
         for (const auto& slot : pc.slots) {
             std::uintptr_t cur = 0;
             if (!read_safe(slot.slot_addr, &cur) || cur == slot.expected_method) continue;
@@ -1321,6 +1391,126 @@ void snapshot_pin_and_sweep_metrics(std::uint32_t* hidden_sweeps_out, std::uint3
         std::lock_guard<std::mutex> lock(pin_mutex);
         *pinned_count_out = static_cast<std::uint32_t>(pinned_nmethods.size());
     }
+}
+
+namespace {
+
+std::vector<std::uintptr_t> collect_target_iks(JNIEnv* jni, jvmtiEnv* env, const jclass* classes, jint count) {
+    std::vector<std::uintptr_t> iks;
+    if (jni == nullptr || env == nullptr || classes == nullptr || count <= 0) return iks;
+    iks.reserve(static_cast<std::size_t>(count));
+    for (jint i = 0; i < count; ++i) {
+        if (classes[i] == nullptr) continue;
+        const std::uintptr_t ik = resolve_instance_klass_for_jclass(jni, env, classes[i]);
+        if (ik >= 0x10000 && std::find(iks.begin(), iks.end(), ik) == iks.end()) {
+            iks.push_back(ik);
+        }
+    }
+    return iks;
+}
+
+bool contains_ik(const std::vector<std::uintptr_t>& iks, std::uintptr_t ik) {
+    return ik >= 0x10000 && std::find(iks.begin(), iks.end(), ik) != iks.end();
+}
+
+}  // namespace
+
+void begin_owned_retransform(JNIEnv* jni, jvmtiEnv* env, const jclass* classes, jint count) {
+    pin_heal_paused.fetch_add(1, std::memory_order_acq_rel);
+    const std::vector<std::uintptr_t> iks = collect_target_iks(jni, env, classes, count);
+    std::lock_guard<std::mutex> lock(pin_mutex);
+    if (iks.empty()) return;
+
+    pinned_vtables.erase(
+            std::remove_if(pinned_vtables.begin(), pinned_vtables.end(),
+                    [&](const PinnedVtable& pv) { return contains_ik(iks, pv.ik); }),
+            pinned_vtables.end());
+    for (auto& pv : pinned_vtables) {
+        pv.slots.erase(
+                std::remove_if(pv.slots.begin(), pv.slots.end(),
+                        [&](const PinnedVtableSlot& s) { return contains_ik(iks, s.expected_holder); }),
+                pv.slots.end());
+    }
+
+    pinned_cpcaches.erase(
+            std::remove_if(pinned_cpcaches.begin(), pinned_cpcaches.end(),
+                    [&](const PinnedCpCache& pc) { return contains_ik(iks, pc.ik); }),
+            pinned_cpcaches.end());
+    for (auto& pc : pinned_cpcaches) {
+        pc.slots.erase(
+                std::remove_if(pc.slots.begin(), pc.slots.end(),
+                        [&](const PinnedVtableSlot& s) { return contains_ik(iks, s.expected_holder); }),
+                pc.slots.end());
+    }
+
+    for (auto& entry : pinned_nmethods) {
+        if (contains_ik(iks, entry.owner_ik)) {
+            entry.stale_after_retransform = true;
+            entry.has_compiled = false;
+            entry.expected_code = 0;
+            entry.expected_from_compiled = 0;
+            entry.expected_vep = 0;
+        }
+    }
+}
+
+void end_owned_retransform(JNIEnv* jni, jvmtiEnv* env, const jclass* classes, jint count, bool re_pin) {
+    const std::vector<std::uintptr_t> iks = collect_target_iks(jni, env, classes, count);
+    if (re_pin && !iks.empty()) {
+        {
+            std::lock_guard<std::mutex> lock(pin_mutex);
+            for (auto& entry : pinned_nmethods) {
+                if (!entry.stale_after_retransform || !contains_ik(iks, entry.owner_ik)) continue;
+                const std::uintptr_t m = entry.mid != nullptr ? resolve_method_ptr(entry.mid) : 0;
+                if (m == 0 || !is_readable_range(m, 88)) continue;
+                std::uintptr_t const_ptr = read_method_const_ptr(m);
+                std::uintptr_t i2i = 0;
+                std::uintptr_t from_interp = 0;
+                if (metrics.method_i2i_offset >= 0) {
+                    read_safe(m + static_cast<std::uintptr_t>(metrics.method_i2i_offset), &i2i);
+                }
+                if (metrics.method_interpreted_offset >= 0) {
+                    read_safe(m + static_cast<std::uintptr_t>(metrics.method_interpreted_offset), &from_interp);
+                }
+                entry.method_ptr = m;
+                if (const_ptr >= 0x10000) {
+                    entry.expected_const = const_ptr;
+                    std::uint64_t new_bc_hash = 0;
+                    std::uint16_t new_bc_size = 0;
+                    std::array<std::uint8_t, 16> new_bc_head{};
+                    std::size_t new_bc_head_len = 0;
+                    if (hash_const_method_bytecode(const_ptr, &new_bc_hash, &new_bc_size,
+                                new_bc_head.data(), &new_bc_head_len)) {
+                        entry.expected_bc_hash = new_bc_hash;
+                        entry.expected_bc_size = new_bc_size;
+                        entry.expected_bc_head = new_bc_head;
+                        entry.expected_bc_head_len = new_bc_head_len;
+                    }
+                }
+                if (i2i >= 0x10000) entry.expected_i2i = i2i;
+                if (from_interp >= 0x10000) entry.expected_from_interp = from_interp;
+                entry.has_compiled = false;
+                entry.expected_code = 0;
+                entry.expected_from_compiled = 0;
+                entry.expected_vep = 0;
+                entry.stale_after_retransform = false;
+            }
+        }
+        for (jint i = 0; i < count; ++i) {
+            if (classes[i] == nullptr) continue;
+            pin_klass_vtable(jni, env, classes[i]);
+            pin_klass_cpcache(jni, env, classes[i]);
+        }
+    } else if (!re_pin && !iks.empty()) {
+        std::lock_guard<std::mutex> lock(pin_mutex);
+        pinned_nmethods.erase(
+                std::remove_if(pinned_nmethods.begin(), pinned_nmethods.end(),
+                        [&](const PinnedNMethod& entry) {
+                            return entry.stale_after_retransform && contains_ik(iks, entry.owner_ik);
+                        }),
+                pinned_nmethods.end());
+    }
+    pin_heal_paused.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 bool lock_method_metaspace(jmethodID mid, bool lock) {

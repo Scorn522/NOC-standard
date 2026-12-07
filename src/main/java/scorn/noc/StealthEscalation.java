@@ -768,7 +768,8 @@ final class StealthEscalation {
 
         syncAndVerifyNativeStateMirror();
         pinCriticalDefenseMethods();
-        if (NativeBridge.healPinnedMethods(false) > 0) {
+        int nmethodHealed = NativeBridge.healPinnedMethods(false);
+        if (nmethodHealed > 0) {
             CombatHooks.mark("stealth.nmethod_healed");
         }
         NativeBridge.refreshHolderFieldWatch();
@@ -776,14 +777,18 @@ final class StealthEscalation {
             CombatHooks.mark("stealth.jni_guard_reassert_failed");
         }
         long coreIntervalNanos = vigilant ? 5_000_000_000L : 15_000_000_000L;
-        if (!CoreIntegrity.asmActive() || lastCoreHealNanos == Long.MIN_VALUE
-                || nowNanos - lastCoreHealNanos >= coreIntervalNanos) {
+        boolean dueCoreCheck = !CoreIntegrity.asmActive() || lastCoreHealNanos == Long.MIN_VALUE
+                || nowNanos - lastCoreHealNanos >= coreIntervalNanos;
+        if (dueCoreCheck) {
             lastCoreHealNanos = nowNanos;
-            if (healStandardCoreTargets() > 0) {
-                CombatHooks.mark("stealth.native_core_healed");
-            }
-            if (!NativeBridge.verifyRetransformCanary()) {
+            boolean canaryOk = NativeBridge.verifyRetransformCanary();
+            if (!canaryOk) {
                 CombatHooks.mark("stealth.retransform_canary_failed");
+            }
+            if (!CoreIntegrity.asmActive() || !canaryOk || vigilant || nmethodHealed > 0) {
+                if (healStandardCoreTargets() > 0) {
+                    CombatHooks.mark("stealth.native_core_healed");
+                }
             }
         }
 

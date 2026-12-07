@@ -183,6 +183,13 @@ int pin_klass_cpcache(JNIEnv* jni, jvmtiEnv* env, jclass cls);
 // Verifies all pinned ConstantPoolCache slots and restores tampered Method* pointers; returns heal count.
 int verify_and_heal_pinned_cpcaches();
 
+// Pauses background pin healing and invalidates pinned vtable/CPCache/Method snapshots for classes
+// about to be retransformed by Nocturne itself, preventing stale metadata rollback after VM_RedefineClasses.
+void begin_owned_retransform(JNIEnv* jni, jvmtiEnv* env, const jclass* classes, jint count);
+
+// Refreshes pinned Method/vtable/CPCache snapshots after Nocturne's RetransformClasses and resumes pin healing.
+void end_owned_retransform(JNIEnv* jni, jvmtiEnv* env, const jclass* classes, jint count, bool re_pin);
+
 // Resolves the live heap address (oop + VM field offset) for a jfieldID on a live Java object.
 std::uintptr_t resolve_oop_field_addr(JNIEnv* jni, jobject obj, jfieldID fid);
 

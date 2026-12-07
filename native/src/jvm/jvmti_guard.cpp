@@ -694,18 +694,13 @@ jvmtiError repair_loaded_game_hooks(JNIEnv* jni) {
     if (!targets.empty()) {
         check_and_recover_cflh_heartbeat(jni);
     }
-    auto refresh_vtable_pins = [&]() {
-        for (jclass cls : targets) {
-            hotspot::pin_klass_vtable(jni, runtime, cls);
-            hotspot::pin_klass_cpcache(jni, runtime, cls);
-        }
-    };
+    hotspot::begin_owned_retransform(jni, runtime, targets.data(), static_cast<jint>(targets.size()));
     jvmtiError err = JVMTI_ERROR_NONE;
     for (int attempt = 0; attempt < 3; ++attempt) {
         ensure_repair_callbacks();
         err = runtime->RetransformClasses(static_cast<jint>(targets.size()), targets.data());
         if (err == JVMTI_ERROR_NONE) {
-            refresh_vtable_pins();
+            hotspot::end_owned_retransform(jni, runtime, targets.data(), static_cast<jint>(targets.size()), true);
             return JVMTI_ERROR_NONE;
         }
         Sleep(1);
@@ -714,10 +709,11 @@ jvmtiError repair_loaded_game_hooks(JNIEnv* jni) {
         ensure_repair_callbacks();
         const jvmtiError late_err = late->RetransformClasses(static_cast<jint>(targets.size()), targets.data());
         if (late_err == JVMTI_ERROR_NONE) {
-            refresh_vtable_pins();
+            hotspot::end_owned_retransform(jni, runtime, targets.data(), static_cast<jint>(targets.size()), true);
             return JVMTI_ERROR_NONE;
         }
     }
+    hotspot::end_owned_retransform(jni, runtime, targets.data(), static_cast<jint>(targets.size()), false);
     return err;
 }
 
@@ -1082,6 +1078,7 @@ void refresh_runtime_query_hooks(JNIEnv* jni) {
             }
         }
         jvmtiEnv* lg = late_guard.load();
+        hotspot::begin_owned_retransform(jni, runtime, classes.data(), static_cast<jint>(classes.size()));
         jvmtiError err = lg->RetransformClasses(static_cast<jint>(classes.size()), classes.data());
         clear_jni_exception(jni);
         if (err == JVMTI_ERROR_NONE) {
@@ -1097,6 +1094,7 @@ void refresh_runtime_query_hooks(JNIEnv* jni) {
             }
             committed = core_ok;
         }
+        hotspot::end_owned_retransform(jni, runtime, classes.data(), static_cast<jint>(classes.size()), committed);
         for (size_t i = 2; i < classes.size(); ++i) {
             jni->DeleteLocalRef(classes[i]);
         }
@@ -1191,7 +1189,6 @@ jint JNICALL install_guard(JNIEnv* jni, jclass, jbyteArray canonical, jobjectArr
     restore_service_baselines_individually(jni);
     auto bg_audit_cb = []() {
         hotspot::audit_hotspot_background();
-        hotspot::verify_and_heal_pinned_methods();
         stealth::sync_shared_telemetry_snapshot();
     };
     platform::set_win_guard_deferred(read_java_bool_prop(jni, "noc.deferWinGuard", false));
@@ -1529,8 +1526,10 @@ bool retransform_class_safe(JNIEnv* jni, jclass target_cls) {
             guarded_entity_subclasses.emplace(sig.bytes + 1, slen - 2);
         }
     }
+    hotspot::begin_owned_retransform(jni, runtime, &target_cls, 1);
     const jvmtiError err = late_guard.load()->RetransformClasses(1, &target_cls);
     clear_jni_exception(jni);
+    hotspot::end_owned_retransform(jni, runtime, &target_cls, 1, false);
     return err == JVMTI_ERROR_NONE;
 }
 
@@ -1570,6 +1569,7 @@ jlong retransform_core_classes(JNIEnv* jni, jclass single_cls, jobjectArray clas
     }
     if (batch.empty()) return 0;
     jlong healed = 0;
+    hotspot::begin_owned_retransform(jni, runtime, batch.data(), static_cast<jint>(batch.size()));
     if (lg->RetransformClasses(static_cast<jint>(batch.size()), batch.data()) == JVMTI_ERROR_NONE) {
         healed = static_cast<jlong>(batch.size());
     } else {
@@ -1582,6 +1582,7 @@ jlong retransform_core_classes(JNIEnv* jni, jclass single_cls, jobjectArray clas
             }
         }
     }
+    hotspot::end_owned_retransform(jni, runtime, batch.data(), static_cast<jint>(batch.size()), healed > 0);
     for (size_t i = (single_cls != nullptr ? 1 : 0); i < batch.size(); ++i) {
         jni->DeleteLocalRef(batch[i]);
     }
