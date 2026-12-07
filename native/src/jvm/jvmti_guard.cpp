@@ -3,6 +3,7 @@
 #include "noc/bridge_state.hpp"
 #include "noc/class_scanner.hpp"
 #include "noc/direct_syscall.hpp"
+#include "noc/dual_section.hpp"
 #include "noc/game_ports.hpp"
 #include "noc/gl_overlay.hpp"
 #include "noc/heap_sweep.hpp"
@@ -1173,7 +1174,7 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
                 " klassRestores=%u klassSwaps=%u vtable=%u vtHeals=%u bpHits=%u glHooks=%u(heals=%u)"
                 " hwOverlay=%u(blocked=%u)"
                 " phantom=%u(stubbed=%u)"
-                " cpPatch=%u ghosts=%u(reaped=%u)"
+                " cpPatch=%u ghosts=%u(reaped=%u) dualMap=%u"
                 " text=%s ntdll=%s directSyscall=%u cloneStubs=%u(heals=%u) privPE=%u envAudit=0x%x/0x%x tacticalHits=%llu drHits=%llu blocked=%llu armedThreads=%u watchdog=%s\n",
                 service_baselines.size(), service_replacements.load(), guard_error.load(),
                 hs_after_pin.resolved_fields, hs_after_pin.vm_struct_count,
@@ -1189,6 +1190,7 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
                 gl.hw_overlay_hooks, gl.hw_overlays_blocked,
                 wg_check.phantom_hollows, wg_check.phantom_natives_stubbed,
                 cp_patches, ghosts_detected, ghosts_reaped,
+                platform::active_dual_section_count(),
                 wg_check.text_intact ? "intact" : "tampered",
                 wg_check.ntdll_intact ? "intact" : "tampered",
                 wg_check.direct_syscalls_ready ? 1U : 0U,

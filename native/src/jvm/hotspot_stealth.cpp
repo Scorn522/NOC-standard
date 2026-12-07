@@ -1,6 +1,7 @@
 #include "hotspot_stealth_internal.hpp"
 #include "noc/bridge_state.hpp"
 #include "noc/direct_syscall.hpp"
+#include "noc/dual_section.hpp"
 #include "noc/gl_overlay.hpp"
 #include "noc/heap_sweep.hpp"
 #include "noc/hotspot_structs.hpp"
@@ -113,21 +114,47 @@ jobjectArray copy_string_vector(JNIEnv* jni, const std::vector<std::string>& src
 }
 
 std::mutex telemetry_mutex;
-SharedTelemetryBlock* shared_telemetry = nullptr;
+platform::DualSection telemetry_section{};
+SharedTelemetryBlock* shared_telemetry_fallback = nullptr;
 std::uint32_t* watch_test_cell = nullptr;
 
-SharedTelemetryBlock* ensure_telemetry_block() {
-    std::lock_guard<std::mutex> lock(stealth_mutex);
-    if (shared_telemetry == nullptr) {
-        void* p = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (p != nullptr) {
-            std::memset(p, 0, 4096);
-            shared_telemetry = reinterpret_cast<SharedTelemetryBlock*>(p);
-            shared_telemetry->magic = 0x4E4F4354454C4D31ULL;
-            shared_telemetry->version = 1U;
-        }
+void init_telemetry_section_locked() {
+    if (telemetry_section.active || shared_telemetry_fallback != nullptr) {
+        return;
     }
-    return shared_telemetry;
+    if (platform::allocate_dual_section(4096, platform::DualPublicAccess::ReadOnly, &telemetry_section)) {
+        void* rw = platform::dual_section_rw(telemetry_section);
+        std::memset(rw, 0, 4096);
+        auto* blk = reinterpret_cast<SharedTelemetryBlock*>(rw);
+        blk->magic = 0x4E4F4354454C4D31ULL;
+        blk->version = 1U;
+        return;
+    }
+    void* p = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (p != nullptr) {
+        std::memset(p, 0, 4096);
+        shared_telemetry_fallback = reinterpret_cast<SharedTelemetryBlock*>(p);
+        shared_telemetry_fallback->magic = 0x4E4F4354454C4D31ULL;
+        shared_telemetry_fallback->version = 1U;
+    }
+}
+
+SharedTelemetryBlock* ensure_telemetry_block_rw() {
+    std::lock_guard<std::mutex> lock(stealth_mutex);
+    init_telemetry_section_locked();
+    if (telemetry_section.active) {
+        return reinterpret_cast<SharedTelemetryBlock*>(platform::dual_section_rw(telemetry_section));
+    }
+    return shared_telemetry_fallback;
+}
+
+SharedTelemetryBlock* ensure_telemetry_block_ro() {
+    std::lock_guard<std::mutex> lock(stealth_mutex);
+    init_telemetry_section_locked();
+    if (telemetry_section.active) {
+        return reinterpret_cast<SharedTelemetryBlock*>(platform::dual_section_public(telemetry_section));
+    }
+    return shared_telemetry_fallback;
 }
 
 std::uint32_t* ensure_watch_cell() {
@@ -147,7 +174,7 @@ std::uint32_t* ensure_watch_cell() {
 
 void sync_shared_telemetry_snapshot() {
     std::lock_guard<std::mutex> lock(telemetry_mutex);
-    SharedTelemetryBlock* blk = ensure_telemetry_block();
+    SharedTelemetryBlock* blk = ensure_telemetry_block_rw();
     if (blk == nullptr) return;
     const auto hs = hotspot::snapshot_metrics();
     const auto wg = platform::snapshot_metrics();
@@ -228,10 +255,10 @@ jobject handle_inspect(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jint o
         case kInspectJavaThread:
             return internal::inspect_java_thread(jni, a);
         case kInspectSharedTelemetry: {
-            SharedTelemetryBlock* blk = ensure_telemetry_block();
-            if (blk == nullptr || jni == nullptr) return nullptr;
             sync_shared_telemetry_snapshot();
-            return jni->NewDirectByteBuffer(blk, sizeof(SharedTelemetryBlock));
+            SharedTelemetryBlock* blk_ro = ensure_telemetry_block_ro();
+            if (blk_ro == nullptr || jni == nullptr) return nullptr;
+            return jni->NewDirectByteBuffer(blk_ro, sizeof(SharedTelemetryBlock));
         }
         case kInspectKlassInfo:
             return internal::inspect_klass_info(jni, runtime, a);
@@ -281,6 +308,29 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
             return internal::bind_jit_leaf_stub(jni, a, static_cast<jint>(d), e);
         case kOpProbeDirectSyscall: {
             if (!direct_syscall::ready() && !direct_syscall::init()) return -1;
+            if (d == 1) {
+                std::uintptr_t slab_base = 0;
+                std::size_t slab_size = 0;
+                MEMORY_BASIC_INFORMATION mbi_slab{};
+                bool slab_rx = direct_syscall::stub_slab_range(&slab_base, &slab_size)
+                        && slab_base != 0
+                        && VirtualQuery(reinterpret_cast<LPCVOID>(slab_base), &mbi_slab, sizeof(mbi_slab))
+                                == sizeof(mbi_slab)
+                        && mbi_slab.Protect == PAGE_EXECUTE_READ;
+                SharedTelemetryBlock* blk_ro = ensure_telemetry_block_ro();
+                MEMORY_BASIC_INFORMATION mbi_tel{};
+                bool tel_ro = blk_ro != nullptr
+                        && VirtualQuery(reinterpret_cast<LPCVOID>(blk_ro), &mbi_tel, sizeof(mbi_tel))
+                                == sizeof(mbi_tel)
+                        && mbi_tel.Protect == PAGE_READONLY;
+                jlong flags = 0;
+                if (direct_syscall::is_dual_mapped()) flags |= 1LL;
+                if (slab_rx) flags |= 2LL;
+                if (telemetry_section.active) flags |= 4LL;
+                if (tel_ro) flags |= 8LL;
+                flags |= static_cast<jlong>(platform::active_dual_section_count()) << 16;
+                return flags;
+            }
             const auto ssn = direct_syscall::ssn_of(direct_syscall::SyscallId::NtQuerySystemInformation);
             const LONG st = direct_syscall::probe_query_basic_info();
             return (static_cast<jlong>(ssn) << 32) | (static_cast<jlong>(st) & 0xffffffffLL);
@@ -316,7 +366,7 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
         }
         case kOpSyncSharedTelemetry: {
             sync_shared_telemetry_snapshot();
-            SharedTelemetryBlock* blk = ensure_telemetry_block();
+            SharedTelemetryBlock* blk = ensure_telemetry_block_rw();
             return blk != nullptr ? static_cast<jlong>(blk->seq) : 0;
         }
         case kOpReadTacticalStats: {

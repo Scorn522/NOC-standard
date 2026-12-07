@@ -1,4 +1,5 @@
 #include "noc/direct_syscall.hpp"
+#include "noc/dual_section.hpp"
 
 #include <algorithm>
 #include <array>
@@ -24,6 +25,7 @@ struct SyscallEntry {
 std::mutex init_mutex;
 std::atomic<bool> initialized{false};
 std::atomic<bool> syscalls_ready{false};
+platform::DualSection stub_section{};
 std::uintptr_t stub_slab{0};
 std::size_t leaf_cursor = kLeafOffset;
 
@@ -263,17 +265,25 @@ std::uintptr_t alloc_leaf_bytes(const unsigned char* code, std::size_t len) {
     if (stub_slab == 0) return 0;
     const std::size_t aligned = (len + 15U) & ~static_cast<std::size_t>(15U);
     if (leaf_cursor + aligned > kSlabSize) return 0;
+    const std::uintptr_t rx_addr = stub_slab + leaf_cursor;
+    if (stub_section.active) {
+        auto* rw_buf = static_cast<unsigned char*>(platform::dual_section_rw(stub_section));
+        if (rw_buf == nullptr) return 0;
+        std::memcpy(rw_buf + leaf_cursor, code, len);
+        leaf_cursor += aligned;
+        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(rx_addr), len);
+        return rx_addr;
+    }
     DWORD old_prot = 0;
     if (!VirtualProtect(reinterpret_cast<LPVOID>(stub_slab), kSlabSize, PAGE_READWRITE, &old_prot)) {
         return 0;
     }
-    const std::uintptr_t addr = stub_slab + leaf_cursor;
-    std::memcpy(reinterpret_cast<void*>(addr), code, len);
+    std::memcpy(reinterpret_cast<void*>(rx_addr), code, len);
     leaf_cursor += aligned;
     DWORD dummy = 0;
     VirtualProtect(reinterpret_cast<LPVOID>(stub_slab), kSlabSize, PAGE_EXECUTE_READ, &dummy);
-    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), len);
-    return addr;
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(rx_addr), len);
+    return rx_addr;
 }
 
 }  // namespace
@@ -286,9 +296,20 @@ bool init() {
     initialized.store(true, std::memory_order_release);
 
     if (!extract_ssns_from_disk()) return false;
-    void* mem = VirtualAlloc(nullptr, kSlabSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (mem == nullptr) return false;
-    auto* buf = reinterpret_cast<unsigned char*>(mem);
+    const bool use_dual = platform::allocate_dual_section(
+            kSlabSize, platform::DualPublicAccess::ExecuteRead, &stub_section);
+    void* fallback_mem = nullptr;
+    unsigned char* buf = nullptr;
+    std::uintptr_t rx_base = 0;
+    if (use_dual) {
+        buf = static_cast<unsigned char*>(platform::dual_section_rw(stub_section));
+        rx_base = stub_section.public_va;
+    } else {
+        fallback_mem = VirtualAlloc(nullptr, kSlabSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (fallback_mem == nullptr) return false;
+        buf = reinterpret_cast<unsigned char*>(fallback_mem);
+        rx_base = reinterpret_cast<std::uintptr_t>(fallback_mem);
+    }
     std::memset(buf, 0xCC, kSlabSize);  // Fill unused space with INT3 traps.
 
     for (std::size_t i = 0; i < kSyscallCount; ++i) {
@@ -304,26 +325,26 @@ bool init() {
         p[8] = 0x0F;
         p[9] = 0x05;
         p[10] = 0xC3;
-        table[i].stub = reinterpret_cast<std::uintptr_t>(p);
+        table[i].stub = rx_base + i * kStubStride;
     }
 
-    // Pre-emit base void & float-zero leaf stubs cleanly inside initial RW pass.
+    // Pre-emit base void & float-zero leaf stubs cleanly inside initial writable pass.
     // HotSpot x64 verified entry preserves r12/r15/rbx/rbp/rsi/rdi/r13/r14 untouched.
     buf[kLeafOffset] = 0xC3;  // ret
-    void_stub_addr = reinterpret_cast<std::uintptr_t>(buf + kLeafOffset);
+    void_stub_addr = rx_base + kLeafOffset;
 
     const std::size_t fzero_off = kLeafOffset + 16;
     buf[fzero_off + 0] = 0x0F;  // xorps xmm0, xmm0
     buf[fzero_off + 1] = 0x57;
     buf[fzero_off + 2] = 0xC0;
     buf[fzero_off + 3] = 0xC3;  // ret
-    float_zero_stub_addr = reinterpret_cast<std::uintptr_t>(buf + fzero_off);
+    float_zero_stub_addr = rx_base + fzero_off;
 
     const std::size_t izero_off = kLeafOffset + 32;
     buf[izero_off + 0] = 0x31;  // xor eax, eax
     buf[izero_off + 1] = 0xC0;
     buf[izero_off + 2] = 0xC3;  // ret
-    zero_int_stub_addr = reinterpret_cast<std::uintptr_t>(buf + izero_off);
+    zero_int_stub_addr = rx_base + izero_off;
 
     const std::size_t ione_off = kLeafOffset + 48;
     buf[ione_off + 0] = 0xB8;  // mov eax, 1
@@ -332,7 +353,7 @@ bool init() {
     buf[ione_off + 3] = 0x00;
     buf[ione_off + 4] = 0x00;
     buf[ione_off + 5] = 0xC3;  // ret
-    one_int_stub_addr = reinterpret_cast<std::uintptr_t>(buf + ione_off);
+    one_int_stub_addr = rx_base + ione_off;
     leaf_cursor = kLeafOffset + 64;
 
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
@@ -349,23 +370,29 @@ bool init() {
         std::memcpy(sb + 15, &sleep_fn, sizeof(sleep_fn));
         sb[23] = 0xFF; sb[24] = 0xD0;
         sb[25] = 0xEB; sb[26] = 0xED;
-        sandbox_sleep_stub_addr = reinterpret_cast<std::uintptr_t>(sb);
+        sandbox_sleep_stub_addr = rx_base + sb_off;
         leaf_cursor = kLeafOffset + 96;
     }
 
-    DWORD old_prot = 0;
-    if (!VirtualProtect(mem, kSlabSize, PAGE_EXECUTE_READ, &old_prot)) {
-        VirtualFree(mem, 0, MEM_RELEASE);
-        return false;
+    if (!use_dual) {
+        DWORD old_prot = 0;
+        if (!VirtualProtect(fallback_mem, kSlabSize, PAGE_EXECUTE_READ, &old_prot)) {
+            VirtualFree(fallback_mem, 0, MEM_RELEASE);
+            return false;
+        }
     }
-    FlushInstructionCache(GetCurrentProcess(), mem, kSlabSize);
-    stub_slab = reinterpret_cast<std::uintptr_t>(mem);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(rx_base), kSlabSize);
+    stub_slab = rx_base;
     syscalls_ready.store(true, std::memory_order_release);
     return true;
 }
 
 bool ready() {
     return syscalls_ready.load(std::memory_order_acquire);
+}
+
+bool is_dual_mapped() {
+    return ready() && stub_section.active;
 }
 
 std::int32_t ssn_of(SyscallId id) {

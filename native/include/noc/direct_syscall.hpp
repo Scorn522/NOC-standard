@@ -29,6 +29,9 @@ bool init();
 // Returns true if clean ntdll SSNs and executable stub page are ready.
 bool ready();
 
+// Returns true if the syscall/leaf stub slab is backed by a dual-mapped RX/RW section.
+bool is_dual_mapped();
+
 // Returns extracted System Service Number for a syscall ID (-1 if unavailable).
 std::int32_t ssn_of(SyscallId id);
 
