@@ -1733,45 +1733,77 @@ final class StandardNativeShield {
         if (!(attachFn instanceof java.util.function.Consumer<?>)) {
             return false;
         }
-        if (jarPath != null && !jarPath.isBlank()) {
-            String javaHome = System.getProperty("java.home", "");
-            String jvmFallback = javaHome.isEmpty() ? null : Path.of(javaHome, "bin", "server", "jvm.dll").toString();
-            String instFallback = javaHome.isEmpty() ? null : Path.of(javaHome, "bin", "instrument.dll").toString();
-            long fnGetVms = resolveInProcessAttachProc("jvm.dll", jvmFallback, "JNI_GetCreatedJavaVMs");
-            long fnOnAttach = resolveInProcessAttachProc("instrument.dll", instFallback, "Agent_OnAttach");
-            if (fnGetVms != 0L && fnOnAttach != 0L) {
-                snapHealCachedJvmSpans();
-                try (MemoryStack stack = MemoryStack.stackPush()) {
-                    ByteBuffer vmBuf = stack.malloc(8);
-                    IntBuffer nVms = stack.mallocInt(1);
-                    int vmRc = JNI.invokePPI(MemoryUtil.memAddress(vmBuf), 1, MemoryUtil.memAddress(nVms), fnGetVms);
-                    if (vmRc == 0 && nVms.get(0) >= 1) {
-                        long javaVmPtr = vmBuf.getLong(0);
-                        if (javaVmPtr != 0L) {
-                            String token = "scorn.noc.std.inproc." + UUID.randomUUID();
-                            System.getProperties().put(token, attachFn);
-                            try {
-                                ByteBuffer opts = stack.UTF8(jarPath + "=" + token, true);
-                                int attachRc = JNI.invokePPPI(javaVmPtr, MemoryUtil.memAddress(opts), 0L, fnOnAttach);
-                                boolean ok = attachRc == 0 && "true".equals(System.getProperty("scorn.noc.standard.agentReady"));
-                                if (ok) {
-                                    cachedSelfJarPath = null;
-                                    cachedLateAttachFn = null;
-                                    CombatHooks.mark("standard.inproc_attach_ok");
-                                    NocturneMod.LOGGER.info("Nocturne Standard Channel 3 in-process agent attach succeeded");
+        String javaHome = System.getProperty("java.home", "");
+        String jvmFallback = javaHome.isEmpty() ? null : Path.of(javaHome, "bin", "server", "jvm.dll").toString();
+        String instFallback = javaHome.isEmpty() ? null : Path.of(javaHome, "bin", "instrument.dll").toString();
+        long fnGetVms = resolveInProcessAttachProc("jvm.dll", jvmFallback, "JNI_GetCreatedJavaVMs");
+        long fnOnAttach = resolveInProcessAttachProc("instrument.dll", instFallback, "Agent_OnAttach");
+        if (fnGetVms != 0L && fnOnAttach != 0L) {
+            snapHealCachedJvmSpans();
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                ByteBuffer vmBuf = stack.malloc(8);
+                IntBuffer nVms = stack.mallocInt(1);
+                int vmRc = JNI.invokePPI(MemoryUtil.memAddress(vmBuf), 1, MemoryUtil.memAddress(nVms), fnGetVms);
+                if (vmRc == 0 && nVms.get(0) >= 1) {
+                    long javaVmPtr = vmBuf.getLong(0);
+                    if (javaVmPtr != 0L) {
+                        if (jarPath != null && !jarPath.isBlank()
+                                && invokeAgentOnAttach(javaVmPtr, fnOnAttach, jarPath, attachFn,
+                                        "standard.inproc_attach_ok")) {
+                            return true;
+                        }
+                        Path tempJar = null;
+                        try {
+                            Class<?> bootstrapCls = Class.forName("scorn.noc.launch.NocStandardBootstrap",
+                                    false, StandardNativeShield.class.getClassLoader());
+                            Object created = bootstrapCls.getMethod("createManifestOnlyAgentJar").invoke(null);
+                            if (created instanceof Path p) {
+                                tempJar = p;
+                                if (invokeAgentOnAttach(javaVmPtr, fnOnAttach, tempJar.toString(), attachFn,
+                                        "standard.bootstrap_agent_attach_ok")) {
                                     return true;
                                 }
-                            } finally {
-                                System.getProperties().remove(token);
+                            }
+                        } catch (Throwable failure) {
+                            NocturneMod.LOGGER.debug("Nocturne Standard Manifest-only Channel 3 attach failed", failure);
+                        } finally {
+                            if (tempJar != null) {
+                                try {
+                                    Files.deleteIfExists(tempJar);
+                                } catch (Throwable ignored) {
+                                }
                             }
                         }
                     }
-                } catch (Throwable failure) {
-                    NocturneMod.LOGGER.debug("Nocturne Standard Channel 3 in-process attach failed", failure);
                 }
+            } catch (Throwable failure) {
+                NocturneMod.LOGGER.debug("Nocturne Standard Channel 3 in-process attach failed", failure);
             }
         }
         return tryChannel4Attach(attachFn);
+    }
+
+    private static boolean invokeAgentOnAttach(
+            long javaVmPtr, long fnOnAttach, String jarPath, Object attachFn, String markHook) {
+        String token = "scorn.noc.std.inproc." + UUID.randomUUID();
+        System.getProperties().put(token, attachFn);
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            ByteBuffer opts = stack.UTF8(jarPath + "=" + token, true);
+            int attachRc = JNI.invokePPPI(javaVmPtr, MemoryUtil.memAddress(opts), 0L, fnOnAttach);
+            boolean ok = attachRc == 0 && "true".equals(System.getProperty("scorn.noc.standard.agentReady"));
+            if (ok) {
+                cachedSelfJarPath = null;
+                cachedLateAttachFn = null;
+                CombatHooks.mark(markHook);
+                NocturneMod.LOGGER.info("Nocturne Standard Channel 3 in-process agent attach succeeded ({})", markHook);
+                return true;
+            }
+        } catch (Throwable failure) {
+            NocturneMod.LOGGER.debug("Agent_OnAttach invocation failed for {}", jarPath, failure);
+        } finally {
+            System.getProperties().remove(token);
+        }
+        return false;
     }
 
     @SuppressWarnings("unchecked")

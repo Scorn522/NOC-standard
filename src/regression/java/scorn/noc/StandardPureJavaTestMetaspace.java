@@ -1686,7 +1686,9 @@ final class StandardPureJavaTestMetaspace {
                 "replaceWithIsolatedDonor must reject mixing static donor into instance target");
         check(MetaspaceSurgery.replaceWithIsolatedDonor(hotStaticMethod, staticDonorMethod),
                 "replaceWithIsolatedDonor must replace hot C2-compiled static method cleanly");
-        int postStatic = ((Integer) hotStaticMethod.invoke(null, Integer.valueOf(88))).intValue();
+        int postStatic = (int) java.lang.invoke.MethodHandles.publicLookup()
+                .unreflect(hotStaticMethod)
+                .invokeExact(88);
         check(postStatic == 888, "hot C2 static method after donor swap must return 888, got " + postStatic);
     }
 

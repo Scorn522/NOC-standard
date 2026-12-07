@@ -59,6 +59,7 @@ public final class StandardPureJavaTest {
         StandardPureJavaTestMetaspace.testRound27MetaspaceVtableCascadeDonorAndHidden();
         StandardPureJavaTestStealth.testMonotonicHealthSlopeProbe();
         StandardPureJavaTestHardening.testRound28HiddenCarrierDefense();
+        StandardPureJavaTestHardening.testRound29BootstrapManifestOnlyAgentAttach();
         System.out.println("verifyStandard: ALL PASSED");
     }
     private static void testStandardBridgeContract() throws Throwable {

@@ -2055,4 +2055,76 @@ final class StandardPureJavaTestHardening {
                 "InMemoryServiceRtLoader must define classes solely from in-memory zip bytes");
     }
 
+    static void testRound29BootstrapManifestOnlyAgentAttach() throws Throwable {
+        Class<?> bootstrapCls = Class.forName("scorn.noc.launch.NocStandardBootstrap");
+
+        // 1. Bootstrap NocBootAgent class definition on Bootstrap ClassLoader (loader == null)
+        Method defineMethod = bootstrapCls.getMethod("ensureBootstrapAgentClassDefined");
+        Class<?> bootAgentCls = (Class<?>) defineMethod.invoke(null);
+        check(bootAgentCls != null && "scorn.noc.boot.NocBootAgent".equals(bootAgentCls.getName()),
+                "ensureBootstrapAgentClassDefined must define scorn.noc.boot.NocBootAgent");
+        check(bootAgentCls.getClassLoader() == null,
+                "NocBootAgent must be defined on Bootstrap ClassLoader (loader == null), got="
+                        + bootAgentCls.getClassLoader());
+        check(ClassLoader.getSystemClassLoader().loadClass("scorn.noc.boot.NocBootAgent") == bootAgentCls,
+                "SystemClassLoader must resolve Bootstrap NocBootAgent identically");
+
+        // 2. Direct agentmain(token, proxyInst) handoff
+        Object[] callbackSlot = new Object[1];
+        java.lang.instrument.Instrumentation proxyInst =
+                (java.lang.instrument.Instrumentation) java.lang.reflect.Proxy.newProxyInstance(
+                        StandardPureJavaTestHardening.class.getClassLoader(),
+                        new Class<?>[]{java.lang.instrument.Instrumentation.class},
+                        (proxy, method, args) -> switch (method.getName()) {
+                            case "isRedefineClassesSupported", "isRetransformClassesSupported" -> Boolean.TRUE;
+                            default -> null;
+                        });
+        String token = "scorn.noc.round29.direct." + java.util.UUID.randomUUID();
+        java.util.function.Consumer<Object> cb = inst -> callbackSlot[0] = inst;
+        System.getProperties().put(token, cb);
+        try {
+            Method agentmain = bootAgentCls.getMethod(
+                    "agentmain", String.class, java.lang.instrument.Instrumentation.class);
+            agentmain.invoke(null, token, proxyInst);
+            check(callbackSlot[0] == proxyInst, "NocBootAgent.agentmain must forward Instrumentation to callback");
+            check(!System.getProperties().containsKey(token),
+                    "NocBootAgent.agentmain must remove callback token from System.getProperties()");
+        } finally {
+            System.getProperties().remove(token);
+        }
+
+        // 3. Manifest-only temp JAR verification (single entry META-INF/MANIFEST.MF, 0 .class entries)
+        Method createJar = bootstrapCls.getMethod("createManifestOnlyAgentJar");
+        java.nio.file.Path manifestJar = (java.nio.file.Path) createJar.invoke(null);
+        try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(manifestJar.toFile())) {
+            java.util.List<String> entryNames = new java.util.ArrayList<>();
+            var entries = zip.entries();
+            while (entries.hasMoreElements()) {
+                entryNames.add(entries.nextElement().getName());
+            }
+            check(entryNames.size() == 1 && "META-INF/MANIFEST.MF".equals(entryNames.get(0)),
+                    "Manifest-only Agent JAR must contain strictly META-INF/MANIFEST.MF, got=" + entryNames);
+            java.util.jar.Manifest mf = new java.util.jar.Manifest(
+                    zip.getInputStream(zip.getEntry("META-INF/MANIFEST.MF")));
+            var attrs = mf.getMainAttributes();
+            check("scorn.noc.boot.NocBootAgent".equals(attrs.getValue("Agent-Class"))
+                            && "true".equalsIgnoreCase(attrs.getValue("Can-Redefine-Classes"))
+                            && "true".equalsIgnoreCase(attrs.getValue("Can-Retransform-Classes")),
+                    "Manifest-only Agent JAR attributes mismatch: " + attrs);
+        } finally {
+            java.nio.file.Files.deleteIfExists(manifestJar);
+        }
+
+        // 4. Live self-attach via Bootstrap Manifest-only temp JAR
+        Method testAttach = bootstrapCls.getDeclaredMethod("tryAttachBootstrapManifestOnlyForTest", String.class);
+        testAttach.setAccessible(true);
+        String pid = Long.toString(ProcessHandle.current().pid());
+        Object liveInstObj = testAttach.invoke(null, pid);
+        check(liveInstObj instanceof java.lang.instrument.Instrumentation,
+                "Live self-attach via Manifest-only temp JAR must return Instrumentation, got=" + liveInstObj);
+        java.lang.instrument.Instrumentation liveInst = (java.lang.instrument.Instrumentation) liveInstObj;
+        check(liveInst.isRedefineClassesSupported() && liveInst.isRetransformClassesSupported(),
+                "Live Bootstrap Instrumentation must support redefine & retransform classes");
+    }
+
 }
