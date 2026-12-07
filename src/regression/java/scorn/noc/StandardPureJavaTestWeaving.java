@@ -200,10 +200,6 @@ final class StandardPureJavaTestWeaving {
         var hasLockedField = CombatHooks.class.getDeclaredField("hasLockedHealthState");
         hasLockedField.setAccessible(true);
         boolean prevHasLocked = hasLockedField.getBoolean(null);
-        var mapField = CombatHooks.class.getDeclaredField("LOCKED_HEALTH_ACCESSOR_IDS");
-        mapField.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        var lockedMap = (java.util.Map<net.minecraft.network.syncher.SynchedEntityData, Set<Integer>>) mapField.get(null);
         try {
             CombatHooks.recordZeroedHealthAccessor(fakeData, 13);
             List<net.minecraft.network.syncher.SynchedEntityData.DataValue<?>> filtered =
@@ -215,9 +211,7 @@ final class StandardPureJavaTestWeaving {
             check(!CombatHooks.guardSynchedAssignValue(fakeData, null, otherVal),
                     "guardSynchedAssignValue should allow unlocked accessor id");
         } finally {
-            synchronized (lockedMap) {
-                lockedMap.remove(fakeData);
-            }
+            CombatHooks.removeLockedHealthAccessorForTest(fakeData);
             hasLockedField.setBoolean(null, prevHasLocked);
         }
 
@@ -683,7 +677,7 @@ final class StandardPureJavaTestWeaving {
         plainCw.visitEnd();
         Class<?> plainBeanCls = defineBytes("com.example.thirdparty.PlainBean", plainCw.toByteArray());
         java.lang.reflect.Field benignField = plainBeanCls.getDeclaredField("secret");
-        java.lang.reflect.Field protectedField = CombatHooks.class.getDeclaredField("UNSAFE_DISPATCH");
+        java.lang.reflect.Field protectedField = CombatHooks.class.getDeclaredField("STATE");
         check(Boolean.FALSE.equals(blockUnsafeMethod.invoke(null, benignField, 12L)),
                 "Benign non-protected Member must not be blocked at offset >= 12");
         check(Boolean.TRUE.equals(blockUnsafeMethod.invoke(null, protectedField, 12L)),

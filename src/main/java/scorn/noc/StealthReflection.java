@@ -1087,8 +1087,12 @@ final class StealthReflection {
                         || cls == StealthEscalation.class
                         || cls == ClientIsolation.class
                         || cls == ExecutedTargets.class
+                        || cls == HiddenStateCarrier.class
                         || cls.getName().startsWith("scorn.noc.IsolatedStateVault")) {
                     continue;
+                }
+                if (cls.isHidden()) {
+                    return HiddenStateCarrier.isRegisteredHiddenCarrier(cls);
                 }
                 return cls.getName().startsWith("scorn.noc.")
                         && cls.getClassLoader() == StealthReflection.class.getClassLoader();
@@ -1102,10 +1106,16 @@ final class StealthReflection {
     }
 
     static boolean isDisguisedFrameworkClass(Class<?> cls, boolean enforceJpms) {
-        if (!enforceJpms || cls == null) {
+        if (cls == null) {
             return false;
         }
         String name = cls.getName();
+        if (cls.isHidden() && name.startsWith("scorn.noc.") && !name.startsWith("scorn.noc.launch.")) {
+            return !HiddenStateCarrier.isRegisteredHiddenCarrier(cls);
+        }
+        if (!enforceJpms) {
+            return false;
+        }
         if (name.startsWith("net.minecraftforge.eventbus.ASMEventHandler")) {
             return false;
         }
@@ -1191,7 +1201,16 @@ final class StealthReflection {
     }
 
     static boolean isSystemOrEngineClass(Class<?> cls) {
-        return cls != null && isSystemOrEnginePackage(cls.getName()) && !isDisguisedFrameworkClass(cls);
+        if (cls == null) {
+            return false;
+        }
+        if (cls.isHidden()) {
+            String name = cls.getName();
+            if (name.startsWith("scorn.noc.") && !name.startsWith("scorn.noc.launch.")) {
+                return HiddenStateCarrier.isRegisteredHiddenCarrier(cls);
+            }
+        }
+        return isSystemOrEnginePackage(cls.getName()) && !isDisguisedFrameworkClass(cls);
     }
 
     static boolean isSystemOrEnginePackage(String name) {

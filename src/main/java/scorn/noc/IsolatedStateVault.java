@@ -31,30 +31,44 @@ final class IsolatedStateVault {
             }
         }
 
-        private final Backing backing;
+        private final HiddenStateCarrier<Backing> carrier;
 
         RemovedUuidVault(int maxEntries) {
-            this.backing = new Backing(maxEntries);
+            this(maxEntries, false);
+        }
+
+        RemovedUuidVault(int maxEntries, boolean strong) {
+            Backing init = new Backing(maxEntries);
+            this.carrier = strong ? HiddenStateCarrier.ofStrong(init) : HiddenStateCarrier.ofWeak(init);
+        }
+
+        private Backing backing() {
+            return carrier.get();
+        }
+
+        boolean isHiddenBacked() {
+            return carrier.isHiddenBacked();
         }
 
         void record(UUID uuid) {
             if (uuid == null) return;
-            synchronized (backing) {
-                backing.lru.remove(uuid);
-                backing.lru.add(uuid);
-                backing.set.add(uuid);
-                while (backing.lru.size() > backing.maxEntries) {
-                    Iterator<UUID> it = backing.lru.iterator();
+            Backing b = backing();
+            synchronized (b) {
+                b.lru.remove(uuid);
+                b.lru.add(uuid);
+                b.set.add(uuid);
+                while (b.lru.size() > b.maxEntries) {
+                    Iterator<UUID> it = b.lru.iterator();
                     if (!it.hasNext()) break;
                     UUID oldest = it.next();
                     it.remove();
-                    backing.set.remove(oldest);
+                    b.set.remove(oldest);
                 }
             }
         }
 
         boolean contains(UUID uuid) {
-            return uuid != null && backing.set.contains(uuid);
+            return uuid != null && backing().set.contains(uuid);
         }
 
         void clear() {
@@ -62,26 +76,29 @@ final class IsolatedStateVault {
                 CombatHooks.mark("stealth.session_clear_blocked");
                 throw new SecurityException("Nocturne removed UUID vault clear denied");
             }
-            synchronized (backing) {
-                backing.lru.clear();
-                backing.set.clear();
+            Backing b = backing();
+            synchronized (b) {
+                b.lru.clear();
+                b.set.clear();
             }
         }
 
         int size() {
-            synchronized (backing) {
-                return backing.set.size();
+            Backing b = backing();
+            synchronized (b) {
+                return b.set.size();
             }
         }
 
         int lruSize() {
-            synchronized (backing) {
-                return backing.lru.size();
+            Backing b = backing();
+            synchronized (b) {
+                return b.lru.size();
             }
         }
 
         Object exclusionRoot() {
-            return backing;
+            return backing();
         }
     }
 
@@ -93,36 +110,58 @@ final class IsolatedStateVault {
                     new java.util.concurrent.ConcurrentLinkedQueue<>();
         }
 
-        private final Backing backing = new Backing();
+        private final HiddenStateCarrier<Backing> carrier;
+
+        StringSetVault() {
+            this(false);
+        }
+
+        StringSetVault(boolean strong) {
+            Backing init = new Backing();
+            this.carrier = strong ? HiddenStateCarrier.ofStrong(init) : HiddenStateCarrier.ofWeak(init);
+        }
+
+        private Backing backing() {
+            return carrier.get();
+        }
+
+        boolean isHiddenBacked() {
+            return carrier.isHiddenBacked();
+        }
 
         boolean add(String value) {
             if (value == null) {
                 return false;
             }
-            if (backing.entries.add(value)) {
-                backing.order.offer(value);
+            Backing b = backing();
+            if (b.entries.add(value)) {
+                b.order.offer(value);
                 return true;
             }
             return false;
         }
 
         boolean addWithEviction(String value, int limit) {
-            if (value == null || limit <= 0 || backing.entries.contains(value)) {
+            if (value == null || limit <= 0) {
                 return false;
             }
-            synchronized (backing) {
-                if (backing.entries.contains(value)) {
+            Backing b = backing();
+            if (b.entries.contains(value)) {
+                return false;
+            }
+            synchronized (b) {
+                if (b.entries.contains(value)) {
                     return false;
                 }
-                while (backing.entries.size() >= limit) {
-                    String oldest = backing.order.poll();
+                while (b.entries.size() >= limit) {
+                    String oldest = b.order.poll();
                     if (oldest == null) {
                         break;
                     }
-                    backing.entries.remove(oldest);
+                    b.entries.remove(oldest);
                 }
-                if (backing.entries.add(value)) {
-                    backing.order.offer(value);
+                if (b.entries.add(value)) {
+                    b.order.offer(value);
                     return true;
                 }
                 return false;
@@ -137,9 +176,10 @@ final class IsolatedStateVault {
             if (value == null) {
                 return false;
             }
-            boolean removed = backing.entries.remove(value);
+            Backing b = backing();
+            boolean removed = b.entries.remove(value);
             if (removed) {
-                backing.order.remove(value);
+                b.order.remove(value);
             }
             return removed;
         }
@@ -158,23 +198,24 @@ final class IsolatedStateVault {
         }
 
         boolean contains(String value) {
-            return value != null && backing.entries.contains(value);
+            return value != null && backing().entries.contains(value);
         }
 
         boolean isEmpty() {
-            return backing.entries.isEmpty();
+            return backing().entries.isEmpty();
         }
 
         int size() {
-            return backing.entries.size();
+            return backing().entries.size();
         }
 
         List<String> snapshot() {
-            return backing.entries.isEmpty() ? List.of() : List.copyOf(backing.entries);
+            Backing b = backing();
+            return b.entries.isEmpty() ? List.of() : List.copyOf(b.entries);
         }
 
         Set<String> unmodifiableView() {
-            return backing.unmodifiable;
+            return backing().unmodifiable;
         }
 
         void clear() {
@@ -182,9 +223,10 @@ final class IsolatedStateVault {
                 CombatHooks.mark("stealth.session_clear_blocked");
                 throw new SecurityException("Nocturne disarmed string vault clear denied");
             }
-            synchronized (backing) {
-                backing.entries.clear();
-                backing.order.clear();
+            Backing b = backing();
+            synchronized (b) {
+                b.entries.clear();
+                b.order.clear();
             }
         }
     }
@@ -194,40 +236,58 @@ final class IsolatedStateVault {
             final Map<ServerLevel, Map<K, V>> levels = new HashMap<>();
         }
 
-        private final Backing<K, V> backing = new Backing<>();
+        private final HiddenStateCarrier<Backing<K, V>> carrier;
+
+        WatchMapVault() {
+            this(false);
+        }
+
+        WatchMapVault(boolean strong) {
+            Backing<K, V> init = new Backing<>();
+            this.carrier = strong ? HiddenStateCarrier.ofStrong(init) : HiddenStateCarrier.ofWeak(init);
+        }
+
+        private Backing<K, V> backing() {
+            return carrier.get();
+        }
+
+        boolean isHiddenBacked() {
+            return carrier.isHiddenBacked();
+        }
 
         synchronized V get(ServerLevel level, K key) {
-            Map<K, V> map = backing.levels.get(level);
+            Map<K, V> map = backing().levels.get(level);
             return map == null ? null : map.get(key);
         }
 
         synchronized void put(ServerLevel level, K key, V value) {
             if (level == null || key == null) return;
-            backing.levels.computeIfAbsent(level, ignored -> new HashMap<>()).put(key, value);
+            backing().levels.computeIfAbsent(level, ignored -> new HashMap<>()).put(key, value);
         }
 
         synchronized V remove(ServerLevel level, K key) {
-            Map<K, V> map = backing.levels.get(level);
+            Backing<K, V> b = backing();
+            Map<K, V> map = b.levels.get(level);
             if (map == null) return null;
             V prev = map.remove(key);
             if (map.isEmpty()) {
-                backing.levels.remove(level);
+                b.levels.remove(level);
             }
             return prev;
         }
 
         synchronized int size(ServerLevel level) {
-            Map<K, V> map = backing.levels.get(level);
+            Map<K, V> map = backing().levels.get(level);
             return map == null ? 0 : map.size();
         }
 
         synchronized boolean hasLevel(ServerLevel level) {
-            Map<K, V> map = backing.levels.get(level);
+            Map<K, V> map = backing().levels.get(level);
             return map != null && !map.isEmpty();
         }
 
         synchronized boolean isEmpty() {
-            return backing.levels.isEmpty();
+            return backing().levels.isEmpty();
         }
 
         synchronized void removeLevel(ServerLevel level) {
@@ -235,16 +295,17 @@ final class IsolatedStateVault {
                 CombatHooks.mark("stealth.session_clear_blocked");
                 throw new SecurityException("Nocturne watch vault level clear denied");
             }
-            backing.levels.remove(level);
+            backing().levels.remove(level);
         }
 
         synchronized List<Map.Entry<K, V>> snapshotEntries(ServerLevel level) {
-            Map<K, V> map = backing.levels.get(level);
+            Map<K, V> map = backing().levels.get(level);
             return (map == null || map.isEmpty()) ? List.of() : new ArrayList<>(map.entrySet());
         }
 
         synchronized List<ServerLevel> snapshotLevels() {
-            return backing.levels.isEmpty() ? List.of() : new ArrayList<>(backing.levels.keySet());
+            Backing<K, V> b = backing();
+            return b.levels.isEmpty() ? List.of() : new ArrayList<>(b.levels.keySet());
         }
 
         synchronized void clear() {
@@ -252,11 +313,11 @@ final class IsolatedStateVault {
                 CombatHooks.mark("stealth.session_clear_blocked");
                 throw new SecurityException("Nocturne watch vault clear denied");
             }
-            backing.levels.clear();
+            backing().levels.clear();
         }
 
         Object exclusionRoot() {
-            return backing;
+            return backing();
         }
     }
 }

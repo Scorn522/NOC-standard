@@ -41,7 +41,8 @@ final class NativeBridge {
     // Published by ClassPrepare. Only JDK types cross the SERVICE/GAME boundary.
     private static volatile MethodHandle portAccess;
     private static volatile String payloadState = "NOT_OBSERVED";
-    private static volatile java.util.function.Function<Object[], Integer> standardRuntimeOps;
+    private static volatile HiddenStateCarrier<java.util.function.Function<Object[], Integer>> standardRuntimeOpsCarrier;
+    private static volatile HiddenStateCarrier<Class<?>> hiddenKernelMirrorCarrier;
 
     private NativeBridge() {}
 
@@ -105,6 +106,7 @@ final class NativeBridge {
             if (ready) {
                 StealthEscalation.pinCriticalDefenseMethods();
             }
+            HiddenStateCarrier.recordArmedTelemetry();
         } catch (RuntimeException | LinkageError unavailable) {
             NocturneMod.LOGGER.warn("Nocturne native startup degraded; ready=false kernelReady={}", kernelReady, unavailable);
         } finally {
@@ -171,8 +173,17 @@ final class NativeBridge {
         }
         if (isStandardEdition()) {
             try {
-                MethodHandles.lookup().defineClass(readKernelBytes());
+                byte[] kernelBytes = readKernelBytes();
+                try {
+                    MethodHandles.lookup().defineClass(kernelBytes);
+                } catch (LinkageError alreadyDefined) {
+                    if (FMLEnvironment.production) {
+                        throw alreadyDefined;
+                    }
+                }
                 kernelReady = true;
+                armHiddenKernelMirror(kernelBytes);
+                HiddenStateCarrier.recordArmedTelemetry();
                 return;
             } catch (IOException | IllegalAccessException failure) {
                 throw new IllegalStateException("Cannot initialize Standard CombatKernel", failure);
@@ -188,6 +199,11 @@ final class NativeBridge {
         }
         if (active == null && !FMLEnvironment.production) {
             kernelReady = true; // The kernel is a regular class in userdev.
+            try {
+                armHiddenKernelMirror(readKernelBytes());
+            } catch (IOException ignored) {
+            }
+            HiddenStateCarrier.recordArmedTelemetry();
             return;
         }
         int verified = verifiedPorts(active);
@@ -197,8 +213,17 @@ final class NativeBridge {
             }
             // Only the normal Java compatibility kernel is available without a healthy native bridge.
             try {
-                MethodHandles.lookup().defineClass(readKernelBytes());
+                byte[] kernelBytes = readKernelBytes();
+                try {
+                    MethodHandles.lookup().defineClass(kernelBytes);
+                } catch (LinkageError alreadyDefined) {
+                    if (FMLEnvironment.production) {
+                        throw alreadyDefined;
+                    }
+                }
                 kernelReady = true;
+                armHiddenKernelMirror(kernelBytes);
+                HiddenStateCarrier.recordArmedTelemetry();
                 NocturneMod.LOGGER.warn("Nocturne Java compatibility kernel; native ports unavailable");
                 return;
             } catch (IOException | IllegalAccessException failure) {
@@ -212,11 +237,32 @@ final class NativeBridge {
                 throw new IllegalStateException("Native CombatKernel definition returned false");
             }
             kernelReady = true;
+            armHiddenKernelMirror(bytes);
+            HiddenStateCarrier.recordArmedTelemetry();
         } catch (RuntimeException | Error failure) {
             throw failure;
         } catch (Throwable failure) {
             throw new IllegalStateException("Unable to initialize Nocturne combat kernel", failure);
         }
+    }
+
+    private static synchronized void armHiddenKernelMirror(byte[] kernelBytes) {
+        if (hiddenKernelMirrorCarrier != null || kernelBytes == null || kernelBytes.length < 16) {
+            return;
+        }
+        try {
+            Class<?> mirror = MethodHandles.lookup()
+                    .defineHiddenClass(kernelBytes, false, MethodHandles.Lookup.ClassOption.STRONG)
+                    .lookupClass();
+            HiddenStateCarrier.registerExternalHiddenClass(mirror, true);
+            hiddenKernelMirrorCarrier = HiddenStateCarrier.ofStrong(mirror);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static Class<?> hiddenKernelMirror() {
+        var carrier = hiddenKernelMirrorCarrier;
+        return carrier != null ? carrier.get() : null;
     }
 
     static synchronized void bindPorts(MethodHandle[] supplied, String integrity) {
@@ -231,8 +277,10 @@ final class NativeBridge {
         MethodHandle accessor = null;
         try (InputStream resource = NativeBridge.class.getResourceAsStream("/META-INF/noc/PortState.bin")) {
             if (resource == null) throw new IOException("Missing immutable port carrier");
-            var hidden = MethodHandles.lookup().defineHiddenClassWithClassData(resource.readAllBytes(), data, true);
+            var hidden = MethodHandles.lookup().defineHiddenClassWithClassData(
+                    resource.readAllBytes(), data, true, MethodHandles.Lookup.ClassOption.STRONG);
             if (hidden.lookupClass().isHidden() && hidden.lookupClass() != Object.class) {
+                HiddenStateCarrier.registerExternalHiddenClass(hidden.lookupClass(), true);
                 accessor = hidden.findStatic(hidden.lookupClass(), "port",
                         MethodType.methodType(MethodHandle.class, int.class));
             }
@@ -436,25 +484,26 @@ final class NativeBridge {
     private record LoadedClassesCacheEntry(Class<?>[] classes, long expiresNanos) {
     }
 
-    private static final Map<String, LoadedClassesCacheEntry> LOADED_CLASSES_CACHE =
-            Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+    private static final HiddenStateCarrier<Map<String, LoadedClassesCacheEntry>> LOADED_CLASSES_CACHE_CARRIER =
+            HiddenStateCarrier.ofStrong(Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<String, LoadedClassesCacheEntry> eldest) {
                     return size() > LOADED_CLASSES_CACHE_MAX_ENTRIES;
                 }
-            });
+            }));
 
     static Class<?>[] loadedClasses(String internalPrefix, int limit) {
         if (internalPrefix != null && limit > 0) {
             long now = System.nanoTime();
             String cacheKey = internalPrefix + "#" + limit;
-            LoadedClassesCacheEntry cached = LOADED_CLASSES_CACHE.get(cacheKey);
+            Map<String, LoadedClassesCacheEntry> cache = LOADED_CLASSES_CACHE_CARRIER.get();
+            LoadedClassesCacheEntry cached = cache.get(cacheKey);
             if (cached != null && now <= cached.expiresNanos()) {
                 return cached.classes();
             }
             Class<?>[] fresh = bridgeInspect(3, internalPrefix, null, null, limit, 0L) instanceof Class<?>[] arr
                     ? arr : new Class<?>[0];
-            LOADED_CLASSES_CACHE.put(cacheKey, new LoadedClassesCacheEntry(fresh, now + LOADED_CLASSES_CACHE_TTL_NANOS));
+            cache.put(cacheKey, new LoadedClassesCacheEntry(fresh, now + LOADED_CLASSES_CACHE_TTL_NANOS));
             return fresh;
         }
         return bridgeInspect(3, internalPrefix, null, null, limit, 0L) instanceof Class<?>[] arr ? arr : new Class<?>[0];
@@ -904,16 +953,37 @@ final class NativeBridge {
 
     @SuppressWarnings("unchecked")
     private static java.util.function.Function<Object[], Integer> claimStandardRuntimeOps() {
-        java.util.function.Function<Object[], Integer> cached = standardRuntimeOps;
-        if (cached != null || !isStandardEdition()) {
-            return cached;
+        var carrier = standardRuntimeOpsCarrier;
+        if (carrier != null) {
+            return carrier.get();
+        }
+        if (!isStandardEdition()) {
+            return null;
         }
         Object raw = System.getProperties().remove("scorn.noc.standard.rtBridge");
         if (raw instanceof java.util.function.Function<?, ?> fn) {
-            cached = (java.util.function.Function<Object[], Integer>) fn;
-            standardRuntimeOps = cached;
+            var ops = (java.util.function.Function<Object[], Integer>) fn;
+            standardRuntimeOpsCarrier = HiddenStateCarrier.ofStrong(ops);
+            return ops;
         }
-        return cached;
+        return null;
+    }
+
+    static HiddenStateCarrier<java.util.function.Function<Object[], Integer>> swapStandardRuntimeOpsForTest(
+            java.util.function.Function<Object[], Integer> replacement,
+            HiddenStateCarrier<java.util.function.Function<Object[], Integer>> restoreCarrier) {
+        if (FMLEnvironment.production && !StealthEscalation.isInternalNocturneCaller()) {
+            throw new SecurityException("Nocturne runtime ops swap denied");
+        }
+        var prev = standardRuntimeOpsCarrier;
+        if (restoreCarrier != null) {
+            standardRuntimeOpsCarrier = restoreCarrier;
+        } else if (replacement != null) {
+            standardRuntimeOpsCarrier = HiddenStateCarrier.ofWeak(replacement);
+        } else {
+            standardRuntimeOpsCarrier = null;
+        }
+        return prev;
     }
 
     static boolean isStandardAgentReady() {

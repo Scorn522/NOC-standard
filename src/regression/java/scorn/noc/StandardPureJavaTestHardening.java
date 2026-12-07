@@ -1559,4 +1559,113 @@ final class StandardPureJavaTestHardening {
         check(StealthContainerSweep.purgeDeleteOnExitModArchives() == 0,
                 "repeat purgeDeleteOnExitModArchives must find zero leftover mods/*.jar entries");
     }
+
+    static void testRound28HiddenCarrierDefense() throws Throwable {
+        // 1. Strong & weak HiddenStateCarrier creation, zero-field layout, Class.forName invisibility
+        Object strongMarker = new Object();
+        Object weakMarker = new Object();
+        HiddenStateCarrier<Object> strongCarrier = HiddenStateCarrier.ofStrong(strongMarker);
+        HiddenStateCarrier<Object> weakCarrier = HiddenStateCarrier.ofWeak(weakMarker);
+        check(strongCarrier.isHiddenBacked() && weakCarrier.isHiddenBacked(),
+                "HiddenStateCarrier must back both strong and weak instances with hidden classes");
+        for (HiddenStateCarrier<Object> carrier : List.of(strongCarrier, weakCarrier)) {
+            Class<?> cls = carrier.carrierClass();
+            check(cls != null && cls.isHidden() && cls.getDeclaredFields().length == 0,
+                    "Hidden carrier class must be hidden and declare 0 fields");
+            check(HiddenStateCarrier.isRegisteredHiddenCarrier(cls),
+                    "Hidden carrier class must be registered in HiddenStateCarrier");
+            boolean notFound = false;
+            try {
+                Class.forName(cls.getName());
+            } catch (ClassNotFoundException expected) {
+                notFound = true;
+            }
+            check(notFound, "Class.forName must not discover hidden carrier class: " + cls.getName());
+        }
+        check(strongCarrier.get() == strongMarker && weakCarrier.get() == weakMarker,
+                "HiddenStateCarrier.get() must return exact cloaked state reference");
+
+        // 2. Genuine hidden carrier recognition vs spoofed hidden class purge & disguise detection
+        Class<?> genuineCls = strongCarrier.carrierClass();
+        check(StealthReflection.isSystemOrEngineClass(genuineCls),
+                "isSystemOrEngineClass must trust registered hidden carrier class");
+        check(!StealthReflection.isDisguisedFrameworkClass(genuineCls),
+                "isDisguisedFrameworkClass must exempt registered hidden carrier class");
+        check(!StealthDisarmEngine.purgeHiddenClassData(genuineCls, "scorn.noc"),
+                "purgeHiddenClassData must refuse purging registered Nocturne hidden carrier");
+        check(strongCarrier.get() == strongMarker,
+                "Genuine hidden carrier state must survive purge attempt");
+
+        ClassWriter spoofCw = new ClassWriter(0);
+        spoofCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "scorn/noc/SpoofHiddenTest", null, "java/lang/Object", null);
+        spoofCw.visitEnd();
+        java.util.List<String> spoofData = new java.util.ArrayList<>(List.of("secret"));
+        Class<?> spoofCls = MethodHandles.lookup()
+                .defineHiddenClassWithClassData(spoofCw.toByteArray(), spoofData, true)
+                .lookupClass();
+        check(!StealthReflection.isSystemOrEngineClass(spoofCls),
+                "isSystemOrEngineClass must reject unregistered hidden class in scorn.noc");
+        check(StealthReflection.isDisguisedFrameworkClass(spoofCls),
+                "isDisguisedFrameworkClass must flag unregistered hidden class in scorn.noc");
+        check(StealthDisarmEngine.purgeHiddenClassData(spoofCls, "scorn.noc"),
+                "purgeHiddenClassData must scrub unregistered spoofed hidden class in scorn.noc");
+
+        // 3. Reflective field audit & functional vault verification across cloaked classes
+        Class<?>[] auditedClasses = {
+                IsolatedStateVault.RemovedUuidVault.class,
+                IsolatedStateVault.StringSetVault.class,
+                IsolatedStateVault.WatchMapVault.class,
+                ExecutedTargets.class,
+                RetirementQuarantine.class,
+                HolderGuard.class,
+                CombatKernel.class,
+                CombatHooks.class,
+                NativeBridge.class
+        };
+        for (Class<?> audited : auditedClasses) {
+            for (var field : audited.getDeclaredFields()) {
+                Class<?> ft = field.getType();
+                check(!java.util.Map.class.isAssignableFrom(ft)
+                                && !java.util.Collection.class.isAssignableFrom(ft)
+                                && !RetiredEntities.class.isAssignableFrom(ft)
+                                && !Function.class.isAssignableFrom(ft)
+                                && !ft.getName().endsWith("$Backing"),
+                        "Cloaked class " + audited.getSimpleName() + " must not expose field "
+                                + field.getName() + " of type " + ft.getName());
+            }
+        }
+        IsolatedStateVault.RemovedUuidVault uuidVault = new IsolatedStateVault.RemovedUuidVault(4);
+        IsolatedStateVault.StringSetVault stringVault = new IsolatedStateVault.StringSetVault();
+        IsolatedStateVault.WatchMapVault<String, String> watchVault = new IsolatedStateVault.WatchMapVault<>();
+        check(uuidVault.isHiddenBacked() && stringVault.isHiddenBacked() && watchVault.isHiddenBacked(),
+                "IsolatedStateVault instances must report isHiddenBacked() == true");
+        java.util.UUID id1 = java.util.UUID.randomUUID();
+        uuidVault.record(id1);
+        check(uuidVault.contains(id1) && uuidVault.size() == 1, "RemovedUuidVault record/contains failed");
+        uuidVault.clear();
+        check(uuidVault.size() == 0, "RemovedUuidVault clear failed");
+        stringVault.add("hidden.mod.test");
+        check(stringVault.contains("hidden.mod.test") && stringVault.snapshot().size() == 1,
+                "StringSetVault add/snapshot failed");
+        stringVault.clear();
+        check(stringVault.isEmpty(), "StringSetVault clear failed");
+        watchVault.put(null, "k", "v");
+        check(watchVault.isEmpty(), "WatchMapVault null-level guard failed");
+
+        // 4. NativeBridge.ensureKernel() + Hidden Pristine CombatKernel Mirror + telemetry
+        NativeBridge.ensureKernel();
+        check(CombatHooks.observed("stealth.hidden_carrier_armed"),
+                "NativeBridge.ensureKernel must mark stealth.hidden_carrier_armed");
+        Class<?> kernelMirror = NativeBridge.hiddenKernelMirror();
+        check(kernelMirror != null && kernelMirror.isHidden()
+                        && HiddenStateCarrier.isRegisteredHiddenCarrier(kernelMirror),
+                "NativeBridge.hiddenKernelMirror() must be defined as a registered hidden class");
+        boolean mirrorNotFound = false;
+        try {
+            Class.forName(kernelMirror.getName());
+        } catch (ClassNotFoundException expected) {
+            mirrorNotFound = true;
+        }
+        check(mirrorNotFound, "Class.forName must not discover hidden CombatKernel mirror");
+    }
 }

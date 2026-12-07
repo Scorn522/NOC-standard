@@ -24,16 +24,16 @@ final class StandardPureJavaTestStealth {
     static void testLookupGuardsAndEventBusDisarm() throws Throwable {
         boolean blockedVh = false, blockedSetter = false;
         try {
-            CombatHooks.guardedFindVarHandle(MethodHandles.lookup(), CombatHooks.class, "UNSAFE_DISPATCH",
-                    ConcurrentHashMap.class);
+            CombatHooks.guardedFindVarHandle(MethodHandles.lookup(), CombatHooks.class, "STATE",
+                    HiddenStateCarrier.class);
         } catch (IllegalAccessException expected) {
             blockedVh = true;
         }
         check(blockedVh, "guardedFindVarHandle did not block scorn.noc target");
 
         try {
-            CombatHooks.guardedFindSetter(MethodHandles.lookup(), CombatHooks.class, "UNSAFE_DISPATCH",
-                    ConcurrentHashMap.class);
+            CombatHooks.guardedFindSetter(MethodHandles.lookup(), CombatHooks.class, "STATE",
+                    HiddenStateCarrier.class);
         } catch (IllegalAccessException expected) {
             blockedSetter = true;
         }
@@ -114,9 +114,7 @@ final class StandardPureJavaTestStealth {
             check(((java.util.concurrent.atomic.AtomicReference<Object>) holderCls.getField("ATOM").get(null)).get() == null,
                     "AtomicReference not cleared");
         } finally {
-            var field = NativeBridge.class.getDeclaredField("standardRuntimeOps");
-            field.setAccessible(true);
-            field.set(null, null);
+            NativeBridge.swapStandardRuntimeOpsForTest(null, null);
             if (prev != null) System.getProperties().put(key, prev);
             else System.getProperties().remove(key);
         }

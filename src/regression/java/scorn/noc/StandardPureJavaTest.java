@@ -37,6 +37,7 @@ public final class StandardPureJavaTest {
         StandardPureJavaTestHardening.testNoArgBatch2HoneypotBatchAndConfigHost();
         StandardPureJavaTestHardening.testNoArgBatch3DeathItemAndCoreHardening();
         StandardPureJavaTestStealth.testMonotonicHealthSlopeProbe();
+        StandardPureJavaTestHardening.testRound28HiddenCarrierDefense();
         System.out.println("verifyStandard: ALL PASSED");
     }
     private static void testStandardBridgeContract() throws Throwable {
@@ -74,9 +75,7 @@ public final class StandardPureJavaTest {
                         "healStandardCoreClasses must return 0 outside standard");
             }
         } finally {
-            var field = NativeBridge.class.getDeclaredField("standardRuntimeOps");
-            field.setAccessible(true);
-            field.set(null, null);
+            NativeBridge.swapStandardRuntimeOpsForTest(null, null);
             if (prev != null) System.getProperties().put(key, prev);
             else System.getProperties().remove(key);
         }

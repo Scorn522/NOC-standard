@@ -61,7 +61,7 @@ public final class ClientCombat {
             InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_UNKNOWN, "key.categories.noc");
     private static final int MAX_REMOVED_UUIDS = 4096;
     private static final IsolatedStateVault.RemovedUuidVault REMOVED_VAULT =
-            new IsolatedStateVault.RemovedUuidVault(MAX_REMOVED_UUIDS);
+            new IsolatedStateVault.RemovedUuidVault(MAX_REMOVED_UUIDS, true);
     private static final ThreadLocal<Integer> GL_SUPPRESS_EVENT_DEPTH = ThreadLocal.withInitial(() -> 0);
     private static boolean glGateArmedSynced;
 

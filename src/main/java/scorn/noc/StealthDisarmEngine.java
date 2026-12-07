@@ -35,10 +35,12 @@ final class StealthDisarmEngine {
     static final java.util.concurrent.ConcurrentLinkedQueue<Class<?>> SUSPICIOUS_CALLERS_ORDER =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
     static final Set<Thread> CAPTURED_ROGUE_THREADS = Collections.newSetFromMap(new ConcurrentHashMap<>());
-    static final IsolatedStateVault.StringSetVault DISARMED_EVENT_PREFIXES = new IsolatedStateVault.StringSetVault();
-    static final IsolatedStateVault.StringSetVault DISARMED_CULPRIT_CLASSES = new IsolatedStateVault.StringSetVault();
+    static final IsolatedStateVault.StringSetVault DISARMED_EVENT_PREFIXES =
+            new IsolatedStateVault.StringSetVault(true);
+    static final IsolatedStateVault.StringSetVault DISARMED_CULPRIT_CLASSES =
+            new IsolatedStateVault.StringSetVault(true);
     static final IsolatedStateVault.StringSetVault DISARMED_INTERNAL_PREFIXES =
-            new IsolatedStateVault.StringSetVault();
+            new IsolatedStateVault.StringSetVault(true);
     static final Set<String> DISARMED_INTERNAL_PREFIXES_VIEW = DISARMED_INTERNAL_PREFIXES.unmodifiableView();
     static final AtomicInteger DISARMED_PREFIX_EPOCH = new AtomicInteger(1);
     private static final ClassValue<long[]> DISARMED_CLASS_CACHE = new ClassValue<>() {
@@ -2063,7 +2065,8 @@ final class StealthDisarmEngine {
     }
 
     static boolean purgeHiddenClassData(Class<?> cls, String modPkg) {
-        if (cls == null || !cls.isHidden() || StealthReflection.isSystemOrEngineClass(cls)) {
+        if (cls == null || !cls.isHidden() || StealthReflection.isSystemOrEngineClass(cls)
+                || HiddenStateCarrier.isRegisteredHiddenCarrier(cls)) {
             return false;
         }
         if (modPkg != null && !modPkg.isEmpty()) {
