@@ -275,8 +275,6 @@ void resolve_vm_structs(HMODULE jvm) {
         {"ThreadShadow", "_pending_exception", &metrics.ts_pending_exc_offset},
         {"OSThread", "_thread_id", &metrics.os_thread_id_offset},
         {"CompiledMethod", "_verified_entry_point", &metrics.cm_verified_entry_offset},
-        {"CompiledMethod", "_method", &metrics.cm_method_offset},
-        {"nmethod", "_method", &metrics.cm_method_offset},
         {"CompiledMethod", "_state", &metrics.nm_state_offset},
         {"nmethod", "_state", &metrics.nm_state_offset},
         {"CodeBlob", "_code_begin", &metrics.cb_code_begin_offset},

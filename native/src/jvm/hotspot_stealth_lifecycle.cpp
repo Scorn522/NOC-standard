@@ -682,6 +682,12 @@ bool is_protected_engine_thread_name(const char* name) {
             "IO-Worker",
             "Sound engine",
             "Chunk",
+            "modloading-worker",
+            "ForkJoinPool",
+            "LWJGL",
+            "Server console",
+            "Server Watchdog",
+            "User Authenticator",
     };
     for (const char* p : kKeepPrefixes) {
         if (std::strncmp(name, p, std::strlen(p)) == 0) {
@@ -700,6 +706,7 @@ bool is_critical_waiter_name(const char* name) {
 struct MonitorHoldRecord {
     jlong thread_hash{0};
     ULONGLONG first_seen_ms{0};
+    ULONGLONG last_seen_ms{0};
 };
 
 std::mutex monitor_hold_mutex;
@@ -802,8 +809,19 @@ jlong audit_object_monitor_lockout(JNIEnv* jni, jvmtiEnv* runtime, jobject targe
                 key_hash = key_hash * 131LL + static_cast<jlong>(c);
             }
         }
+        jint obj_hash = 0;
+        if (runtime->GetObjectHashCode(target_obj, &obj_hash) == JVMTI_ERROR_NONE) {
+            key_hash = (key_hash * 1315423911LL) ^ static_cast<jlong>(obj_hash);
+        }
         const ULONGLONG now = GetTickCount64();
         std::lock_guard<std::mutex> lock(monitor_hold_mutex);
+        for (std::size_t i = 0; i < monitor_holds.size();) {
+            if ((now - monitor_holds[i].last_seen_ms) > 30000ULL) {
+                monitor_holds.erase(monitor_holds.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
         MonitorHoldRecord* rec = nullptr;
         for (auto& e : monitor_holds) {
             if (e.thread_hash == key_hash) {
@@ -815,10 +833,17 @@ jlong audit_object_monitor_lockout(JNIEnv* jni, jvmtiEnv* runtime, jobject targe
             if (monitor_holds.size() >= 64) {
                 monitor_holds.erase(monitor_holds.begin());
             }
-            monitor_holds.push_back(MonitorHoldRecord{key_hash, now});
-        } else if ((now - rec->first_seen_ms) >= (blocks_critical_waiter ? 400ULL : 1500ULL)) {
-            should_intervene = true;
+            monitor_holds.push_back(MonitorHoldRecord{key_hash, now, now});
+        } else if ((now - rec->last_seen_ms) > 3500ULL) {
+            // Non-continuous hold (gap > 3.5s between polls): restart timer to avoid false-positive kills.
             rec->first_seen_ms = now;
+            rec->last_seen_ms = now;
+        } else {
+            rec->last_seen_ms = now;
+            if ((now - rec->first_seen_ms) >= (blocks_critical_waiter ? 1400ULL : 2800ULL)) {
+                should_intervene = true;
+                rec->first_seen_ms = now;
+            }
         }
     }
 

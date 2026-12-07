@@ -72,7 +72,6 @@ struct HotSpotMetrics {
     std::int64_t ts_pending_exc_offset{-1};
     std::int64_t os_thread_id_offset{-1};
     std::int64_t cm_verified_entry_offset{-1};
-    std::int64_t cm_method_offset{-1};
     std::int64_t nm_state_offset{-1};
     std::int64_t cb_code_begin_offset{-1};
     std::int64_t cb_code_end_offset{-1};

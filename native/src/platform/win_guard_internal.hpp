@@ -14,7 +14,7 @@ namespace noc::platform::internal {
 constexpr std::size_t kMaxMetaspaceLocks = 64;
 constexpr std::size_t kMaxStepRestores = 16;
 constexpr std::size_t kMaxPageGuardWatches = 64;
-constexpr std::size_t kMaxPendingPageGuardRearms = 32;
+constexpr std::size_t kMaxPendingPageGuardRearms = 64;
 
 struct MetaspaceLockSlot {
     std::atomic<std::uintptr_t> page_base{0};
@@ -36,6 +36,7 @@ struct PageGuardWatchSlot {
     std::atomic<std::uint64_t> expected_val{0};
     std::atomic<std::uint8_t> width{4};
     std::atomic<bool> enforce_snapback{false};
+    std::atomic<DWORD> orig_protect{PAGE_READWRITE};
     std::atomic<std::uintptr_t> last_rip{0};
     std::atomic<std::uint32_t> hits{0};
 };

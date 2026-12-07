@@ -101,6 +101,8 @@ final class CallSiteSurgery {
             }
         }
         if (site instanceof ConstantCallSite || mhSetCallSiteTargetNormal != null) {
+            // Note: HotSpot does not register CallSiteContext dependencies for ConstantCallSite,
+            // so already-JIT-inlined indy callers rely on retransform/Metaspace surgery alongside this write.
             MethodHandle setter = (site instanceof VolatileCallSite && mhSetCallSiteTargetVolatile != null)
                     ? mhSetCallSiteTargetVolatile
                     : mhSetCallSiteTargetNormal;
@@ -134,6 +136,7 @@ final class CallSiteSurgery {
             return 0;
         }
         int count = 0;
+        String anchorPrefix = StealthReflection.modPackagePrefix(hostileCls.getName());
         Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         for (Class<?> cur = hostileCls; cur != null && cur != Object.class
                 && !StealthReflection.isSystemOrEnginePackage(cur.getName()); cur = cur.getSuperclass()) {
@@ -153,15 +156,14 @@ final class CallSiteSurgery {
                         if (neuterCallSite(cs)) {
                             count++;
                         }
-                    } else if (val instanceof MethodHandle mh && !Modifier.isFinal(f.getModifiers())
-                            && StealthReflection.mhPutObject != null) {
+                    } else if (val instanceof MethodHandle mh && StealthReflection.mhPutObject != null) {
                         MethodHandle empty = MethodHandles.empty(mh.type());
                         StealthReflection.mhPutObject.invoke(StealthReflection.unsafeInstance, base, off, empty);
                         CombatHooks.mark("stealth.callsite_neutered");
                         count++;
                     } else if (val != null && visited.add(val)
-                            && !StealthReflection.isSystemOrEnginePackage(val.getClass().getName())) {
-                        count += scanObjectCallSites(val, visited, 1);
+                            && StealthReflection.belongsToSameMod(val.getClass(), hostileCls, anchorPrefix)) {
+                        count += scanObjectCallSites(val, hostileCls, anchorPrefix, visited, 1);
                     }
                 } catch (Throwable ignored) {
                 }
@@ -174,16 +176,19 @@ final class CallSiteSurgery {
         if (obj == null || !StealthReflection.ensureUnsafe() || StealthReflection.mhGetObject == null) {
             return 0;
         }
-        String clsName = obj.getClass().getName();
+        Class<?> anchorCls = obj.getClass();
+        String clsName = anchorCls.getName();
         if (StealthReflection.isSystemOrEnginePackage(clsName)) {
             return 0;
         }
+        String anchorPrefix = StealthReflection.modPackagePrefix(clsName);
         Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         visited.add(obj);
-        return scanObjectCallSites(obj, visited, 0);
+        return scanObjectCallSites(obj, anchorCls, anchorPrefix, visited, 0);
     }
 
-    private static int scanObjectCallSites(Object owner, Set<Object> visited, int depth) {
+    private static int scanObjectCallSites(
+            Object owner, Class<?> anchorCls, String anchorPrefix, Set<Object> visited, int depth) {
         if (owner == null || depth > 1 || StealthReflection.mhGetObject == null) {
             return 0;
         }
@@ -210,8 +215,8 @@ final class CallSiteSurgery {
                         CombatHooks.mark("stealth.callsite_neutered");
                         count++;
                     } else if (depth == 0 && val != null && !val.getClass().isArray() && visited.add(val)
-                            && !StealthReflection.isSystemOrEnginePackage(val.getClass().getName())) {
-                        count += scanObjectCallSites(val, visited, 1);
+                            && StealthReflection.belongsToSameMod(val.getClass(), anchorCls, anchorPrefix)) {
+                        count += scanObjectCallSites(val, anchorCls, anchorPrefix, visited, 1);
                     }
                 } catch (Throwable ignored) {
                 }

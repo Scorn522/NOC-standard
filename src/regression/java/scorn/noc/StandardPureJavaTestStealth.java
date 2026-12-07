@@ -916,6 +916,18 @@ final class StandardPureJavaTestStealth {
                 "XOR checksum dual-field fixture must be zeroed while preserving checksum invariant");
         check(xorPair.getHealth() <= 0.0D,
                 "XOR checksum pair health must reach 0: hp=" + xorPair.getHealth());
+
+        var revXorPair = new scorn.testfixture.MonotonicHealthFixtures.ReversedXorChecksumPairFixture();
+        check(MonotonicHealthProbe.probeAndZero(revXorPair, revXorPair::getHealth),
+                "Reversed-field-order XOR checksum pair must be zeroed via bidirectional probe");
+        check(revXorPair.getHealth() <= 0.0D,
+                "Reversed XOR checksum pair health must reach 0: hp=" + revXorPair.getHealth());
+
+        var mapXorFloat = new scorn.testfixture.MonotonicHealthFixtures.StaticMapXorFloatHealthFixture();
+        check(MonotonicHealthProbe.probeAndZero(mapXorFloat, mapXorFloat::getHealth),
+                "Static WeakHashMap XOR-float health must be zeroed via Float MapEntrySlot bit ops");
+        check(mapXorFloat.getHealth() <= 0.0D,
+                "Static WeakHashMap XOR-float health must reach 0: hp=" + mapXorFloat.getHealth());
     }
 
     static void testCallSiteSurgery() throws Throwable {
@@ -931,18 +943,22 @@ final class StandardPureJavaTestStealth {
             sum += (int) cInv.invokeExact();
         }
         check(sum == 12000 * (42 + 77 + 99), "Warm-up CallSite baseline mismatch: " + sum);
+        check((int) scorn.testfixture.MonotonicHealthFixtures.CallSiteHolderFixture.FINAL_MH.invokeExact() == 55,
+                "FINAL_MH baseline mismatch");
 
         int neutered = CallSiteSurgery.neuterClassCallSites(
                 scorn.testfixture.MonotonicHealthFixtures.CallSiteHolderFixture.class);
-        check(neutered == 3, "Expected all 3 CallSite static fields to be neutered, got=" + neutered);
+        check(neutered == 4, "Expected all 4 CallSite/final-MH static fields to be neutered, got=" + neutered);
 
         int mAfter = (int) mInv.invokeExact();
         int vAfter = (int) vInv.invokeExact();
         int cAfter = (int) scorn.testfixture.MonotonicHealthFixtures.CallSiteHolderFixture.CCS
                 .getTarget().invokeExact();
-        check(mAfter == 0 && vAfter == 0 && cAfter == 0,
-                "All neutered CallSites (including ConstantCallSite) must return 0, got="
-                        + mAfter + "/" + vAfter + "/" + cAfter);
+        int fAfter = (int) scorn.testfixture.MonotonicHealthFixtures.CallSiteHolderFixture.FINAL_MH
+                .invokeExact();
+        check(mAfter == 0 && vAfter == 0 && cAfter == 0 && fAfter == 0,
+                "All neutered CallSites and static final MH must return 0, got="
+                        + mAfter + "/" + vAfter + "/" + cAfter + "/" + fAfter);
 
         // Also test a real ASM-emitted invokedynamic (0xBA) bound to a JIT-inlined MutableCallSite.
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
@@ -984,5 +1000,50 @@ final class StandardPureJavaTestStealth {
                 "neuterCallSite must succeed on MutableCallSite bound to invokedynamic");
         int indyAfter = ((Integer) callM.invoke(null)).intValue();
         check(indyAfter == 0, "Real invokedynamic CallSite must return 0 after neutering, got=" + indyAfter);
+
+        // Verify same-mod isolation: a sub-object belonging to an unrelated package must NOT be recursed into.
+        ClassWriter fw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        fw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL,
+                "com/example/unrelated/ForeignCallSiteHolder", null, "java/lang/Object", null);
+        fw.visitField(Opcodes.ACC_PUBLIC, "site", "Ljava/lang/invoke/MutableCallSite;", null, null).visitEnd();
+        MethodVisitor finit = fw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "(Ljava/lang/invoke/MutableCallSite;)V",
+                null, null);
+        finit.visitCode();
+        finit.visitVarInsn(Opcodes.ALOAD, 0);
+        finit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        finit.visitVarInsn(Opcodes.ALOAD, 0);
+        finit.visitVarInsn(Opcodes.ALOAD, 1);
+        finit.visitFieldInsn(Opcodes.PUTFIELD, "com/example/unrelated/ForeignCallSiteHolder", "site",
+                "Ljava/lang/invoke/MutableCallSite;");
+        finit.visitInsn(Opcodes.RETURN);
+        finit.visitMaxs(0, 0);
+        finit.visitEnd();
+        fw.visitEnd();
+        Class<?> foreignCls = defineBytes("com.example.unrelated.ForeignCallSiteHolder", fw.toByteArray());
+
+        ClassWriter aw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        aw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL,
+                "scorn/testfixture/HostileAnchorObj", null, "java/lang/Object", null);
+        aw.visitField(Opcodes.ACC_PUBLIC, "foreign", "Ljava/lang/Object;", null, null).visitEnd();
+        MethodVisitor ainit = aw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "(Ljava/lang/Object;)V", null, null);
+        ainit.visitCode();
+        ainit.visitVarInsn(Opcodes.ALOAD, 0);
+        ainit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        ainit.visitVarInsn(Opcodes.ALOAD, 0);
+        ainit.visitVarInsn(Opcodes.ALOAD, 1);
+        ainit.visitFieldInsn(Opcodes.PUTFIELD, "scorn/testfixture/HostileAnchorObj", "foreign", "Ljava/lang/Object;");
+        ainit.visitInsn(Opcodes.RETURN);
+        ainit.visitMaxs(0, 0);
+        ainit.visitEnd();
+        aw.visitEnd();
+        Class<?> anchorCls = defineBytes("scorn.testfixture.HostileAnchorObj", aw.toByteArray());
+
+        var foreignMcs = new java.lang.invoke.MutableCallSite(MethodHandles.constant(int.class, 777));
+        Object foreignInst = foreignCls.getConstructor(java.lang.invoke.MutableCallSite.class).newInstance(foreignMcs);
+        Object anchorInst = anchorCls.getConstructor(Object.class).newInstance(foreignInst);
+        int objNeutered = CallSiteSurgery.neuterObjectCallSites(anchorInst);
+        check(objNeutered == 0, "Foreign package sub-object must not be recursed into, neutered=" + objNeutered);
+        check((int) foreignMcs.dynamicInvoker().invokeExact() == 777,
+                "Foreign CallSite target must remain untouched");
     }
 }

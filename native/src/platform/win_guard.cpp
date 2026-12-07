@@ -977,8 +977,13 @@ VOID CALLBACK tp_heartbeat_callback(PTP_CALLBACK_INSTANCE, PVOID, PTP_TIMER) {
                     last_watchdog_alive_ms.store(GetTickCount64(), std::memory_order_release);
                     metrics.watchdog_active = (watchdog_thread != nullptr);
                 } else {
-                    ULONG prev_suspend = 0;
-                    direct_syscall::nt_resume_thread(watchdog_thread, &prev_suspend);
+                    for (int r = 0; r < 16; ++r) {
+                        ULONG prev_suspend = 0;
+                        const LONG st = direct_syscall::nt_resume_thread(watchdog_thread, &prev_suspend);
+                        if (st < 0 || prev_suspend <= 1U) {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1355,11 +1360,13 @@ void shutdown_win_guard() {
             const auto pb = pg.page_base.exchange(0, std::memory_order_acq_rel);
             pg.watch_addr.store(0, std::memory_order_release);
             if (pb != 0) {
+                DWORD restore_prot = pg.orig_protect.load(std::memory_order_acquire);
+                if (restore_prot == 0) restore_prot = PAGE_READWRITE;
                 PVOID prot_base = reinterpret_cast<PVOID>(pb);
                 SIZE_T prot_sz = 0x1000;
                 ULONG old_prot = 0;
                 direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz,
-                        PAGE_READWRITE, &old_prot);
+                        restore_prot, &old_prot);
             }
         }
         atomic_page_guard_slots_active.store(0, std::memory_order_release);
@@ -1715,7 +1722,15 @@ std::int32_t arm_page_guard_watch(std::uintptr_t address, std::uint64_t expected
     if ((address + w) > (page_base + 0x1000)) {
         return -2;
     }
-    if (!is_writable_ptr(address, w)) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(page_base), &mbi, sizeof(mbi)) != sizeof(mbi)
+            || mbi.State != MEM_COMMIT) {
+        return -3;
+    }
+    const DWORD base_prot = mbi.Protect & ~PAGE_GUARD;
+    const bool is_writable_prot = (base_prot == PAGE_READWRITE || base_prot == PAGE_WRITECOPY
+            || base_prot == PAGE_EXECUTE_READWRITE || base_prot == PAGE_EXECUTE_WRITECOPY);
+    if (!is_writable_prot) {
         return -3;
     }
     std::lock_guard<std::mutex> lock(guard_mutex);
@@ -1734,6 +1749,13 @@ std::int32_t arm_page_guard_watch(std::uintptr_t address, std::uint64_t expected
         return -4;
     }
     ScopedSelfProtect auth;
+    if ((mbi.Protect & PAGE_GUARD) != 0) {
+        PVOID strip_base = reinterpret_cast<PVOID>(page_base);
+        SIZE_T strip_sz = 0x1000;
+        ULONG strip_old = 0;
+        direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &strip_base, &strip_sz,
+                base_prot, &strip_old);
+    }
     if (w == 8) {
         std::memcpy(reinterpret_cast<void*>(address), &expected_value, sizeof(expected_value));
     } else {
@@ -1745,6 +1767,7 @@ std::int32_t arm_page_guard_watch(std::uintptr_t address, std::uint64_t expected
     slot.expected_val.store(expected_value, std::memory_order_release);
     slot.width.store(w, std::memory_order_release);
     slot.enforce_snapback.store(enforce_snapback, std::memory_order_release);
+    slot.orig_protect.store(base_prot, std::memory_order_release);
     slot.last_rip.store(0, std::memory_order_release);
     slot.hits.store(0, std::memory_order_release);
     slot.page_base.store(page_base, std::memory_order_release);
@@ -1753,7 +1776,7 @@ std::int32_t arm_page_guard_watch(std::uintptr_t address, std::uint64_t expected
     SIZE_T prot_sz = 0x1000;
     ULONG old_prot = 0;
     const LONG st = direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz,
-            PAGE_READWRITE | PAGE_GUARD, &old_prot);
+            base_prot | PAGE_GUARD, &old_prot);
     if (st < 0) {
         slot.page_base.store(0, std::memory_order_release);
         slot.watch_addr.store(0, std::memory_order_release);
@@ -1789,12 +1812,14 @@ bool disarm_page_guard_watch(std::int32_t slot_idx) {
     }
     atomic_page_guard_slots_active.store(active_cnt, std::memory_order_release);
     if (!page_still_used) {
+        DWORD restore_prot = slot.orig_protect.load(std::memory_order_acquire);
+        if (restore_prot == 0) restore_prot = PAGE_READWRITE;
         ScopedSelfProtect auth;
         PVOID prot_base = reinterpret_cast<PVOID>(pb);
         SIZE_T prot_sz = 0x1000;
         ULONG old_prot = 0;
         direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz,
-                PAGE_READWRITE, &old_prot);
+                restore_prot, &old_prot);
     }
     return true;
 }

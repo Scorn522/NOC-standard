@@ -450,6 +450,26 @@ void suspend_repeat_rogue_strikers() {
     }
 }
 
+void rearm_page_guard_if_active(std::uintptr_t pb) {
+    if (pb == 0) return;
+    DWORD base_prot = 0;
+    for (std::size_t i = 0; i < kMaxPageGuardWatches; ++i) {
+        if (page_guard_slots[i].page_base.load(std::memory_order_acquire) == pb) {
+            base_prot = page_guard_slots[i].orig_protect.load(std::memory_order_acquire);
+            break;
+        }
+    }
+    if (base_prot == 0) {
+        // Page was disarmed concurrently.
+        return;
+    }
+    PVOID prot_base = reinterpret_cast<PVOID>(pb);
+    SIZE_T prot_sz = 0x1000;
+    ULONG old_prot = 0;
+    direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz,
+            base_prot | PAGE_GUARD, &old_prot);
+}
+
 LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
     if (info == nullptr || info->ExceptionRecord == nullptr || info->ContextRecord == nullptr) {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -474,6 +494,10 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
     const DWORD exc_code = info->ExceptionRecord->ExceptionCode;
     CONTEXT* ctx = info->ContextRecord;
     const DWORD cur_tid = GetCurrentThreadId();
+    auto handled = [&]() -> LONG {
+        mark_veh_handled_code(exc_code);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    };
 
     if (exc_code == STATUS_GUARD_PAGE_VIOLATION
             && info->ExceptionRecord->NumberParameters >= 2) {
@@ -506,8 +530,7 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
                 pending.was_write = is_write;
                 pending.offending_rip = rip_now;
                 ctx->EFlags |= 0x100U;
-                mark_veh_handled_code(exc_code);
-                return EXCEPTION_CONTINUE_EXECUTION;
+                return handled();
             }
         }
         if (is_write && hit_slot >= 0 && !is_self_tid_authorized(cur_tid)) {
@@ -515,8 +538,8 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
             page_guard_slots[hit_slot].hits.fetch_add(1U, std::memory_order_relaxed);
             atomic_page_guard_hits.fetch_add(1ULL, std::memory_order_relaxed);
         }
-        mark_veh_handled_code(exc_code);
-        return EXCEPTION_CONTINUE_EXECUTION;
+        rearm_page_guard_if_active(matched_page);
+        return handled();
     }
 
     if (exc_code == EXCEPTION_ACCESS_VIOLATION
@@ -539,61 +562,7 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
         if (matched_page == 0) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        for (auto& pending : pending_pg_rearms) {
-        if (pending.tid.load(std::memory_order_acquire) == cur_tid) {
-            const std::uintptr_t pb = pending.page_base;
-            const std::int32_t sidx = pending.slot_idx;
-            const bool was_write = pending.was_write;
-            const std::uintptr_t offending_rip = pending.offending_rip;
-            pending.page_base = 0;
-            pending.slot_idx = -1;
-            pending.was_write = false;
-            pending.offending_rip = 0;
-            pending.tid.store(0, std::memory_order_release);
-            if (was_write && sidx >= 0 && static_cast<std::size_t>(sidx) < kMaxPageGuardWatches
-                    && !is_self_tid_authorized(cur_tid)) {
-                auto& slot = page_guard_slots[sidx];
-                const auto wa = slot.watch_addr.load(std::memory_order_acquire);
-                const auto exp = slot.expected_val.load(std::memory_order_acquire);
-                const auto w = slot.width.load(std::memory_order_acquire);
-                const bool snap = slot.enforce_snapback.load(std::memory_order_acquire);
-                slot.last_rip.store(offending_rip, std::memory_order_release);
-                slot.hits.fetch_add(1U, std::memory_order_relaxed);
-                atomic_page_guard_hits.fetch_add(1ULL, std::memory_order_relaxed);
-                if (snap && wa != 0 && is_writable_ptr(wa, w == 8 ? 8 : 4)) {
-                    if (w == 8) {
-                        std::memcpy(reinterpret_cast<void*>(wa), &exp, sizeof(exp));
-                    } else {
-                        const auto v32 = static_cast<std::uint32_t>(exp);
-                        std::memcpy(reinterpret_cast<void*>(wa), &v32, sizeof(v32));
-                    }
-                    atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
-                }
-            }
-            if (pb != 0) {
-                bool still_armed = false;
-                for (std::size_t i = 0; i < kMaxPageGuardWatches; ++i) {
-                    if (page_guard_slots[i].page_base.load(std::memory_order_acquire) == pb) {
-                        still_armed = true;
-                        break;
-                    }
-                }
-                if (still_armed) {
-                    PVOID prot_base = reinterpret_cast<PVOID>(pb);
-                    SIZE_T prot_sz = 0x1000;
-                    ULONG old_prot = 0;
-                    direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz,
-                            PAGE_READWRITE | PAGE_GUARD, &old_prot);
-                }
-            }
-            ctx->EFlags &= ~0x100U;
-            ctx->Dr6 &= ~0x4000ULL;
-            mark_veh_handled_code(exc_code);
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-    }
-
-    for (auto& pending : pending_ms_restores) {
+        for (auto& pending : pending_ms_restores) {
             DWORD exp_tid = 0;
             if (pending.tid.compare_exchange_strong(exp_tid, cur_tid, std::memory_order_acq_rel)) {
                 pending.page_base = matched_page;
@@ -613,7 +582,7 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
                     }
                 }
                 ctx->EFlags |= 0x100U;
-                return EXCEPTION_CONTINUE_EXECUTION;
+                return handled();
             }
         }
         return EXCEPTION_CONTINUE_SEARCH;
@@ -654,26 +623,10 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
                     atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
                 }
             }
-            if (pb != 0) {
-                bool still_armed = false;
-                for (std::size_t i = 0; i < kMaxPageGuardWatches; ++i) {
-                    if (page_guard_slots[i].page_base.load(std::memory_order_acquire) == pb) {
-                        still_armed = true;
-                        break;
-                    }
-                }
-                if (still_armed) {
-                    PVOID prot_base = reinterpret_cast<PVOID>(pb);
-                    SIZE_T prot_sz = 0x1000;
-                    ULONG old_prot = 0;
-                    direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz,
-                            PAGE_READWRITE | PAGE_GUARD, &old_prot);
-                }
-            }
+            rearm_page_guard_if_active(pb);
             ctx->EFlags &= ~0x100U;
             ctx->Dr6 &= ~0x4000ULL;
-            mark_veh_handled_code(exc_code);
-            return EXCEPTION_CONTINUE_EXECUTION;
+            return handled();
         }
     }
 
@@ -701,7 +654,7 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
             }
             ctx->EFlags &= ~0x100U;
             ctx->Dr6 &= ~0x4000ULL;
-            return EXCEPTION_CONTINUE_EXECUTION;
+            return handled();
         }
     }
 
@@ -725,7 +678,7 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
         if (t_mode == 1) {
             snap_back_watched_word(dr3, tactical_expected.load(std::memory_order_acquire),
                     tactical_width.load(std::memory_order_acquire), &atomic_tactical_hits);
-            return EXCEPTION_CONTINUE_EXECUTION;
+            return handled();
         }
         if (t_mode == 3) {
             if (!gc_in_progress.load(std::memory_order_acquire)
@@ -733,7 +686,7 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
                 snap_back_watched_word(dr3, holder_expected.load(std::memory_order_acquire),
                         holder_width.load(std::memory_order_acquire), &atomic_holder_dr_saves);
             }
-            return EXCEPTION_CONTINUE_EXECUTION;
+            return handled();
         }
         const std::uint64_t expected_val = tactical_expected.load(std::memory_order_acquire);
         if (t_mode == 2 && rip == dr3 && is_readable_ptr(ctx->Rsp, sizeof(std::uintptr_t))) {
@@ -743,7 +696,7 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
             ctx->Rip = return_ip;
             ctx->Rsp += sizeof(std::uintptr_t);
             atomic_tactical_hits.fetch_add(1, std::memory_order_relaxed);
-            return EXCEPTION_CONTINUE_EXECUTION;
+            return handled();
         }
     }
 
@@ -753,7 +706,7 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
         if (dr3 != 0) ctx->Dr7 |= (1ULL << 6);
         ctx->Dr6 &= ~0x8ULL;
         ctx->EFlags |= 0x10000U;
-        return EXCEPTION_CONTINUE_EXECUTION;
+        return handled();
     }
 
     if (rip != dr0 && rip != dr1 && rip != dr2 && (t_mode != 0 || rip != dr3)) {
@@ -812,13 +765,13 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
                         atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
                         ctx->Rip = freeze_stub;
                         ctx->EFlags &= ~0x10100U;
-                        return EXCEPTION_CONTINUE_EXECUTION;
+                        return handled();
                     }
                 }
             }
             if (deny_syscall_stub(ctx)) {
                 atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
-                return EXCEPTION_CONTINUE_EXECUTION;
+                return handled();
             }
         }
     } else if (rip == dr1 && is_self_process) {
@@ -843,13 +796,13 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
                         atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
                         ctx->Rip = freeze_stub;
                         ctx->EFlags &= ~0x10100U;
-                        return EXCEPTION_CONTINUE_EXECUTION;
+                        return handled();
                     }
                 }
             }
             if (deny_syscall_stub(ctx)) {
                 atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
-                return EXCEPTION_CONTINUE_EXECUTION;
+                return handled();
             }
         }
     } else if (rip == dr2 && !is_authorized_tid) {
@@ -879,7 +832,7 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
                     }
                     if (deny_syscall_stub(ctx)) {
                         atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
-                        return EXCEPTION_CONTINUE_EXECUTION;
+                        return handled();
                     }
                 }
             }
@@ -888,7 +841,7 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
         if (dr3_is_antidebug.load(std::memory_order_acquire)) {
             if (deny_syscall_stub(ctx)) {
                 atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
-                return EXCEPTION_CONTINUE_EXECUTION;
+                return handled();
             }
         } else if (!is_authorized_tid && ctx->Rcx != static_cast<DWORD64>(-2) && ctx->Rcx != 0) {
             // NtTerminateThread(HANDLE ThreadHandle[rcx], NTSTATUS ExitStatus[rdx])
@@ -900,15 +853,14 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
                 }
                 if (deny_syscall_stub(ctx)) {
                     atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
-                    return EXCEPTION_CONTINUE_EXECUTION;
+                    return handled();
                 }
             }
         }
     }
 
     ctx->EFlags |= 0x10000U;  // Resume Flag skips cleanly past the hardware breakpoint.
-    mark_veh_handled_code(exc_code);
-    return EXCEPTION_CONTINUE_EXECUTION;
+    return handled();
 }
 
 LONG CALLBACK portal_vch_handler_impl(PEXCEPTION_POINTERS info) {
@@ -943,11 +895,16 @@ LONG CALLBACK portal_vch_handler_impl(PEXCEPTION_POINTERS info) {
         }
         if (!needs_recovery && (ctx->Dr6 & 0xFULL) != 0) {
             const auto rip = static_cast<std::uintptr_t>(ctx->Rip);
-            if ((ctx->Dr6 & 0x8ULL) != 0 && tactical_mode.load(std::memory_order_acquire) != 0) {
+            std::uintptr_t dr3 = 0;
+            DWORD64 dr3_rw_len = 0;
+            std::uint8_t t_mode = 0;
+            effective_dr3_slot(&dr3, &dr3_rw_len, &t_mode);
+            if ((ctx->Dr6 & 0x8ULL) != 0 && t_mode != 0) {
                 needs_recovery = true;
             } else if (rip == dr0_protect_addr.load(std::memory_order_acquire)
                     || rip == dr1_write_addr.load(std::memory_order_acquire)
-                    || rip == dr2_setctx_addr.load(std::memory_order_acquire)) {
+                    || rip == dr2_setctx_addr.load(std::memory_order_acquire)
+                    || (t_mode == 0 && dr3 != 0 && rip == dr3)) {
                 needs_recovery = true;
             }
         }
@@ -975,6 +932,26 @@ LONG CALLBACK portal_vch_handler_impl(PEXCEPTION_POINTERS info) {
 }  // namespace
 
 namespace internal {
+
+void rearm_page_guard_if_active(std::uintptr_t pb) {
+    if (pb == 0) return;
+    DWORD base_prot = 0;
+    for (std::size_t i = 0; i < kMaxPageGuardWatches; ++i) {
+        if (page_guard_slots[i].page_base.load(std::memory_order_acquire) == pb) {
+            base_prot = page_guard_slots[i].orig_protect.load(std::memory_order_acquire);
+            break;
+        }
+    }
+    if (base_prot == 0) {
+        // Page was disarmed concurrently.
+        return;
+    }
+    PVOID prot_base = reinterpret_cast<PVOID>(pb);
+    SIZE_T prot_sz = 0x1000;
+    ULONG old_prot = 0;
+    direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz,
+            base_prot | PAGE_GUARD, &old_prot);
+}
 
 LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
     return noc::platform::portal_veh_handler(info);
