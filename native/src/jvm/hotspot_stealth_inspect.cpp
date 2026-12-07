@@ -683,8 +683,12 @@ jlong audit_and_scrub_jplis(JNIEnv* jni, jvmtiEnv* tag_env, bool scrub) {
                         if (!hotspot::read_mem_safe(embedded_env, &fn_tbl, sizeof(fn_tbl)) || fn_tbl <= 0x10000) {
                             return;
                         }
+                        const bool already_shadowed = hotspot::internal::is_shadow_jvmti_table_ptr(fn_tbl);
+                        if (!hotspot::internal::inside_jvm(fn_tbl) && !already_shadowed) {
+                            return;
+                        }
                         ++verified_envs;
-                        if (scrub) {
+                        if (scrub && !already_shadowed) {
                             std::uint32_t muted = 0;
                             std::uint32_t stripped = 0;
                             std::uint32_t shadowed = 0;
@@ -751,13 +755,59 @@ jlong audit_and_scrub_jplis(JNIEnv* jni, jvmtiEnv* tag_env, bool scrub) {
     return ((found_impls & 0xffffLL) << 32) | ((verified_envs & 0xffffLL) << 16) | (cleared_entries & 0xffffLL);
 }
 
+std::int64_t resolve_thread_eetop_offset(JNIEnv* jni, jclass thr_cls, jfieldID eetop_fid) {
+    static std::atomic<std::int64_t> cached_eetop_offset{-1};
+    const std::int64_t existing = cached_eetop_offset.load(std::memory_order_acquire);
+    if (existing >= 16) {
+        return existing;
+    }
+    if (jni == nullptr || thr_cls == nullptr || eetop_fid == nullptr) {
+        return -1;
+    }
+    jmethodID cur_mid = jni->GetStaticMethodID(thr_cls, "currentThread", "()Ljava/lang/Thread;");
+    clear_exc(jni);
+    if (cur_mid == nullptr) {
+        return -1;
+    }
+    jobject self_thr = jni->CallStaticObjectMethod(thr_cls, cur_mid);
+    if (self_thr == nullptr || jni->ExceptionCheck()) {
+        if (self_thr != nullptr) jni->DeleteLocalRef(self_thr);
+        clear_exc(jni);
+        return -1;
+    }
+    const jlong self_eetop = jni->GetLongField(self_thr, eetop_fid);
+    clear_exc(jni);
+    std::uintptr_t self_oop = 0;
+    const auto handle_ptr = reinterpret_cast<std::uintptr_t>(self_thr) & ~static_cast<std::uintptr_t>(3ULL);
+    if (self_eetop > 0x10000
+            && hotspot::read_mem_safe(handle_ptr, &self_oop, sizeof(self_oop))
+            && self_oop >= 0x10000) {
+        std::int64_t matched_off = -1;
+        int match_count = 0;
+        for (std::int64_t off = 16; off <= 128; off += 8) {
+            jlong cand = 0;
+            if (hotspot::read_mem_safe(self_oop + static_cast<std::uintptr_t>(off), &cand, sizeof(cand))
+                    && cand == self_eetop) {
+                matched_off = off;
+                ++match_count;
+            }
+        }
+        if (match_count == 1) {
+            cached_eetop_offset.store(matched_off, std::memory_order_release);
+            jni->DeleteLocalRef(self_thr);
+            return matched_off;
+        }
+    }
+    jni->DeleteLocalRef(self_thr);
+    return -1;
+}
+
 jlong reconcile_hidden_eetop_threads(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, bool intervene) {
     if (jni == nullptr || tag_env == nullptr || hotspot::internal::is_zgc_active()) return 0;
     const auto hs = hotspot::snapshot_metrics();
     std::vector<hotspot::SmrJavaThreadEntry> live_jts(512);
-    const std::size_t live_cnt = hotspot::snapshot_smr_java_threads(live_jts.data(), live_jts.size());
-    if (live_cnt == 0) return 0;
-    live_jts.resize(live_cnt);
+    const std::size_t initial_cnt = hotspot::snapshot_smr_java_threads(live_jts.data(), live_jts.size());
+    if (initial_cnt == 0) return 0;
 
     jclass thr_cls = jni->FindClass("java/lang/Thread");
     if (thr_cls == nullptr || jni->ExceptionCheck()) {
@@ -772,6 +822,34 @@ jlong reconcile_hidden_eetop_threads(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* t
         return 0;
     }
 
+    const DWORD self_tid = GetCurrentThreadId();
+    const std::int64_t eetop_off = resolve_thread_eetop_offset(jni, thr_cls, eetop_fid);
+    if (eetop_off >= 16) {
+        bool any_suspect = false;
+        for (std::size_t i = 0; i < initial_cnt; ++i) {
+            const auto& rec = live_jts[i];
+            if (rec.os_tid == self_tid) continue;
+            std::uintptr_t obj_oop = 0;
+            if (!hotspot::read_mem_safe(rec.oop_slot, &obj_oop, sizeof(obj_oop)) || obj_oop < 0x10000) {
+                continue;
+            }
+            if (hs.heap_start != 0 && hs.heap_end > hs.heap_start
+                    && (obj_oop < hs.heap_start || obj_oop >= hs.heap_end)) {
+                continue;
+            }
+            jlong raw_eetop = -1;
+            if (hotspot::read_mem_safe(obj_oop + static_cast<std::uintptr_t>(eetop_off), &raw_eetop, sizeof(raw_eetop))
+                    && raw_eetop == 0LL) {
+                any_suspect = true;
+                break;
+            }
+        }
+        if (!any_suspect) {
+            jni->DeleteLocalRef(thr_cls);
+            return 0;
+        }
+    }
+
     constexpr jlong kEetopTag = 0x4E4F434545544F50LL;
     jvmtiHeapCallbacks hc{};
     hc.heap_iteration_callback = [](jlong, jlong, jlong* tag_ptr, jint, void*) -> jint {
@@ -780,12 +858,14 @@ jlong reconcile_hidden_eetop_threads(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* t
     };
     jlong reconciled = 0;
     jlong intervened = 0;
-    const DWORD self_tid = GetCurrentThreadId();
     if (tag_env->IterateThroughHeap(0, thr_cls, &hc, nullptr) == JVMTI_ERROR_NONE) {
         jint cnt = 0;
         jobject* objs = nullptr;
         jlong* tags = nullptr;
         if (tag_env->GetObjectsWithTags(1, &kEetopTag, &cnt, &objs, &tags) == JVMTI_ERROR_NONE && objs != nullptr) {
+            live_jts.assign(512, hotspot::SmrJavaThreadEntry{});
+            const std::size_t fresh_cnt = hotspot::snapshot_smr_java_threads(live_jts.data(), live_jts.size());
+            live_jts.resize(fresh_cnt);
             for (jint i = 0; i < cnt; ++i) {
                 jobject thr = objs[i];
                 tag_env->SetTag(thr, 0);
@@ -794,7 +874,9 @@ jlong reconcile_hidden_eetop_threads(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* t
                 clear_exc(jni);
                 if (eetop == 0LL && (status & 0x0001) != 0 && (status & 0x0002) == 0) {
                     std::uintptr_t thr_oop = 0;
-                    if (hotspot::read_mem_safe(reinterpret_cast<std::uintptr_t>(thr), &thr_oop, sizeof(thr_oop))
+                    const auto thr_handle = reinterpret_cast<std::uintptr_t>(thr)
+                            & ~static_cast<std::uintptr_t>(3ULL);
+                    if (hotspot::read_mem_safe(thr_handle, &thr_oop, sizeof(thr_oop))
                             && thr_oop >= 0x10000) {
                         for (const auto& rec : live_jts) {
                             if (rec.os_tid == self_tid) continue;

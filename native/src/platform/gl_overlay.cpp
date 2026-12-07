@@ -21,6 +21,7 @@ using BitBltFn = BOOL(WINAPI*)(HDC, int, int, int, int, HDC, int, int, DWORD);
 using StretchBltFn = BOOL(WINAPI*)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD);
 using AlphaBlendFn = BOOL(WINAPI*)(HDC, int, int, int, int, HDC, int, int, int, int, BLENDFUNCTION);
 using UpdateLayeredWindowFn = BOOL(WINAPI*)(HWND, HDC, POINT*, SIZE*, HDC, POINT*, COLORREF, BLENDFUNCTION*, DWORD);
+using UpdateLayeredWindowIndirectFn = BOOL(WINAPI*)(HWND, const void*);
 using GlDrawArraysFn = void(WINAPI*)(unsigned int, int, int);
 using GlDrawElementsFn = void(WINAPI*)(unsigned int, int, unsigned int, const void*);
 using GlDrawArraysInstancedFn = void(WINAPI*)(unsigned int, int, int, int);
@@ -81,7 +82,9 @@ detour::InlineDetour detour_wgl_swap_layer_buffers{};
 detour::InlineDetour detour_bit_blt{};
 detour::InlineDetour detour_stretch_blt{};
 detour::InlineDetour detour_alpha_blend{};
+detour::InlineDetour detour_gdi_alpha_blend{};
 detour::InlineDetour detour_update_layered_window{};
+detour::InlineDetour detour_update_layered_window_indirect{};
 std::atomic<void*> inline_orig_show_cursor{nullptr};
 std::atomic<void*> inline_orig_clip_cursor{nullptr};
 std::atomic<void*> inline_orig_set_cursor{nullptr};
@@ -91,7 +94,9 @@ std::atomic<void*> inline_orig_wgl_swap_layer_buffers{nullptr};
 std::atomic<void*> inline_orig_bit_blt{nullptr};
 std::atomic<void*> inline_orig_stretch_blt{nullptr};
 std::atomic<void*> inline_orig_alpha_blend{nullptr};
+std::atomic<void*> inline_orig_gdi_alpha_blend{nullptr};
 std::atomic<void*> inline_orig_update_layered_window{nullptr};
+std::atomic<void*> inline_orig_update_layered_window_indirect{nullptr};
 std::atomic<GlDrawArraysFn> real_gl_draw_arrays{nullptr};
 std::atomic<GlDrawElementsFn> real_gl_draw_elements{nullptr};
 std::atomic<GlDrawArraysInstancedFn> real_gl_draw_arrays_instanced{nullptr};
@@ -330,10 +335,6 @@ void enforce_active_gl_state_locked(std::uint32_t flags, HDC hdc, bool enforce_f
             ShowWindowAsync(main_hwnd, SW_SHOWNA);
             iat_heals.fetch_add(1, std::memory_order_relaxed);
         }
-        if (!IsWindowEnabled(main_hwnd)) {
-            EnableWindow(main_hwnd, TRUE);
-            iat_heals.fetch_add(1, std::memory_order_relaxed);
-        }
         const LONG_PTR ex_style = GetWindowLongPtrW(main_hwnd, GWL_EXSTYLE);
         if ((ex_style & WS_EX_LAYERED) != 0) {
             COLORREF cr = 0;
@@ -558,7 +559,9 @@ void repair_patched_slots_locked() {
         &detour_bit_blt,
         &detour_stretch_blt,
         &detour_alpha_blend,
+        &detour_gdi_alpha_blend,
         &detour_update_layered_window,
+        &detour_update_layered_window_indirect,
     };
     for (auto* d : gl_detours) {
         if (detour::verify_and_heal_detour(d)) {
@@ -742,7 +745,7 @@ bool should_filter_screen_blit(HDC hdc_dest, void* ret_addr) {
         HMODULE gdi = GetModuleHandleA("gdi32.dll");
         return gdi != nullptr ? reinterpret_cast<GetObjectTypeFn>(GetProcAddress(gdi, "GetObjectType")) : nullptr;
     }();
-    if (s_get_obj_type != nullptr && s_get_obj_type(hdc_dest) != OBJ_DC) {
+    if (s_get_obj_type == nullptr || s_get_obj_type(hdc_dest) != OBJ_DC) {
         return false;
     }
     HWND target_hwnd = WindowFromDC(hdc_dest);
@@ -840,6 +843,42 @@ BOOL WINAPI hooked_update_layered_window(HWND hWnd, HDC hdcDst, POINT* pptDst, S
     return orig != nullptr
             ? orig(hWnd, hdcDst, pptDst, psize, hdcSrc, pptSrc, crKey, pblend, dwFlags)
             : FALSE;
+}
+
+BOOL WINAPI hooked_gdi_alpha_blend(HDC hdcDest, int xoriginDest, int yoriginDest, int wDest, int hDest,
+        HDC hdcSrc, int xoriginSrc, int yoriginSrc, int wSrc, int hSrc, BLENDFUNCTION ftn) {
+    if (should_filter_screen_blit(hdcDest, __builtin_return_address(0))) {
+        rogue_windows_hidden.fetch_add(1, std::memory_order_relaxed);
+        return TRUE;
+    }
+    auto orig = reinterpret_cast<AlphaBlendFn>(inline_orig_gdi_alpha_blend.load(std::memory_order_acquire));
+    if (orig == nullptr) {
+        HMODULE gdi = GetModuleHandleA("gdi32.dll");
+        void* raw = gdi != nullptr ? reinterpret_cast<void*>(GetProcAddress(gdi, "GdiAlphaBlend")) : nullptr;
+        if (raw != nullptr && !detour::is_detoured_target(raw)) orig = reinterpret_cast<AlphaBlendFn>(raw);
+    }
+    return orig != nullptr
+            ? orig(hdcDest, xoriginDest, yoriginDest, wDest, hDest, hdcSrc, xoriginSrc, yoriginSrc, wSrc, hSrc, ftn)
+            : FALSE;
+}
+
+BOOL WINAPI hooked_update_layered_window_indirect(HWND hWnd, const void* pULWInfo) {
+    if (should_filter_layered_update(hWnd, __builtin_return_address(0))) {
+        ShowWindowAsync(hWnd, SW_HIDE);
+        rogue_windows_hidden.fetch_add(1, std::memory_order_relaxed);
+        return TRUE;
+    }
+    auto orig = reinterpret_cast<UpdateLayeredWindowIndirectFn>(
+            inline_orig_update_layered_window_indirect.load(std::memory_order_acquire));
+    if (orig == nullptr) {
+        HMODULE u32 = GetModuleHandleA("user32.dll");
+        void* raw = u32 != nullptr
+                ? reinterpret_cast<void*>(GetProcAddress(u32, "UpdateLayeredWindowIndirect")) : nullptr;
+        if (raw != nullptr && !detour::is_detoured_target(raw)) {
+            orig = reinterpret_cast<UpdateLayeredWindowIndirectFn>(raw);
+        }
+    }
+    return orig != nullptr ? orig(hWnd, pULWInfo) : FALSE;
 }
 
 BOOL WINAPI hooked_wgl_make_current(HDC hdc, HGLRC hglrc) {
@@ -1251,6 +1290,11 @@ void install_gl_cursor_inline_detours_locked() {
             detour::install_detour(fn, reinterpret_cast<void*>(&hooked_update_layered_window),
                     &detour_update_layered_window, true, &inline_orig_update_layered_window);
         }
+        if (!detour_update_layered_window_indirect.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(u32, "UpdateLayeredWindowIndirect"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_update_layered_window_indirect),
+                    &detour_update_layered_window_indirect, true, &inline_orig_update_layered_window_indirect);
+        }
     }
     if (HMODULE gdi = GetModuleHandleA("gdi32.dll")) {
         if (!detour_gdi_swap_buffers.patched) {
@@ -1269,6 +1313,11 @@ void install_gl_cursor_inline_detours_locked() {
             void* fn = reinterpret_cast<void*>(GetProcAddress(gdi, "StretchBlt"));
             detour::install_detour(fn, reinterpret_cast<void*>(&hooked_stretch_blt),
                     &detour_stretch_blt, true, &inline_orig_stretch_blt);
+        }
+        if (!detour_gdi_alpha_blend.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(gdi, "GdiAlphaBlend"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_gdi_alpha_blend),
+                    &detour_gdi_alpha_blend, true, &inline_orig_gdi_alpha_blend);
         }
     }
     if (HMODULE msimg = GetModuleHandleA("msimg32.dll")) {
@@ -1362,7 +1411,9 @@ void install_if_loaded_locked() {
     snapshot_swap_prologue_locked("user32.dll", "SetWindowLongPtrA");
     snapshot_swap_prologue_locked("user32.dll", "SetWindowLongPtrW");
     snapshot_swap_prologue_locked("user32.dll", "UpdateLayeredWindow");
+    snapshot_swap_prologue_locked("user32.dll", "UpdateLayeredWindowIndirect");
     snapshot_swap_prologue_locked("user32.dll", "LockWindowUpdate");
+    snapshot_swap_prologue_locked("gdi32.dll", "GdiAlphaBlend");
     snapshot_swap_prologue_locked("msimg32.dll", "AlphaBlend");
     static constexpr const char* kGlfwDlls[] = {"glfw.dll", "glfw3.dll"};
     static constexpr const char* kGlfwProcs[] = {
@@ -1398,7 +1449,9 @@ void install_if_loaded_locked() {
             {"hooked_bit_blt", reinterpret_cast<void*>(&hooked_bit_blt)},
             {"hooked_stretch_blt", reinterpret_cast<void*>(&hooked_stretch_blt)},
             {"hooked_alpha_blend", reinterpret_cast<void*>(&hooked_alpha_blend)},
+            {"hooked_gdi_alpha_blend", reinterpret_cast<void*>(&hooked_gdi_alpha_blend)},
             {"hooked_update_layered_window", reinterpret_cast<void*>(&hooked_update_layered_window)},
+            {"hooked_update_layered_window_indirect", reinterpret_cast<void*>(&hooked_update_layered_window_indirect)},
         };
         for (const auto& d : kDetours) {
             const std::uint64_t tok = register_guarded_region(d.name, d.fn, 16);
@@ -1493,8 +1546,12 @@ void shutdown_gl_overlay() {
     inline_orig_stretch_blt.store(nullptr, std::memory_order_release);
     detour::remove_detour(&detour_alpha_blend);
     inline_orig_alpha_blend.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_gdi_alpha_blend);
+    inline_orig_gdi_alpha_blend.store(nullptr, std::memory_order_release);
     detour::remove_detour(&detour_update_layered_window);
     inline_orig_update_layered_window.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_update_layered_window_indirect);
+    inline_orig_update_layered_window_indirect.store(nullptr, std::memory_order_release);
 }
 
 GlOverlayMetrics snapshot_gl_metrics() {

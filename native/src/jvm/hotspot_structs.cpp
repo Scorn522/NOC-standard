@@ -1731,10 +1731,16 @@ std::size_t snapshot_smr_java_threads(SmrJavaThreadEntry* out, std::size_t max_c
         if (hs.jt_thread_state_offset >= 0) {
             read_safe(jt + static_cast<std::uintptr_t>(hs.jt_thread_state_offset), &state);
         }
-        const std::uintptr_t oop_slot = jt + static_cast<std::uintptr_t>(hs.jt_thread_obj_offset)
+        const std::uintptr_t handle_addr = jt + static_cast<std::uintptr_t>(hs.jt_thread_obj_offset)
                 + static_cast<std::uintptr_t>(oop_obj_off);
+        std::uintptr_t oop_slot = 0;
         std::uintptr_t oop_val = 0;
-        if (!read_safe(oop_slot, &oop_val) || oop_val < 0x10000) {
+        if (!read_safe(handle_addr, &oop_slot) || oop_slot < 0x10000
+                || !read_safe(oop_slot, &oop_val) || oop_val < 0x10000) {
+            continue;
+        }
+        if (hs.heap_start != 0 && hs.heap_end > hs.heap_start
+                && (oop_val < hs.heap_start || oop_val >= hs.heap_end)) {
             continue;
         }
         SmrJavaThreadEntry entry{};

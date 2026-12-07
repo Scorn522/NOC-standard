@@ -1115,7 +1115,7 @@ int verify_and_heal_pinned_methods(bool restore_cleared_code) {
                 && cur_from_interp != entry.expected_from_interp) {
             std::uint8_t cur_fi_bytes[16]{};
             const bool cur_fi_valid = cur_from_interp >= 0x10000
-                    && is_hotspot_code_heap_addr(cur_from_interp)
+                    && (is_hotspot_code_heap_addr(cur_from_interp) || inside_jvm(cur_from_interp))
                     && read_mem_safe(cur_from_interp, cur_fi_bytes, sizeof(cur_fi_bytes))
                     && !is_foreign_detour_prologue(cur_from_interp, cur_fi_bytes, sizeof(cur_fi_bytes));
             if (cur_fi_valid) {
