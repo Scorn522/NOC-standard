@@ -196,4 +196,59 @@ public final class MonotonicHealthFixtures {
             return shared;
         }
     }
+
+    /** Linear health shifted away from zero with an anti-tamper reset when raw drops below zero-health preimage. */
+    public static final class BoundedAffineAntiZeroFixture {
+        private double raw = 1040.0D;
+
+        public double getHealth() {
+            if (raw < 1000.0D - 1.0e-6D) {
+                return 50.0D;
+            }
+            return Math.max(0.0D, 2.0D * (raw - 1000.0D));
+        }
+
+        public double raw() {
+            return raw;
+        }
+    }
+
+    /** 32-bit int holding IEEE-754 float bits XORed with a secret mask, rejecting non-finite or negative decodes. */
+    public static final class XorFloatBitsFixture {
+        private static final int KEY = 0x5A3C91E7;
+        private int enc = Float.floatToRawIntBits(42.5F) ^ KEY;
+
+        public double getHealth() {
+            float v = Float.intBitsToFloat(enc ^ KEY);
+            if (!Float.isFinite(v) || v < 0.0F) {
+                return 42.5D;
+            }
+            return v;
+        }
+    }
+
+    /** 64-bit long holding IEEE-754 double bits XORed with a 64-bit key, rejecting non-finite or negative decodes. */
+    public static final class XorDoubleBitsFixture {
+        private static final long KEY = 0x13579BDF2468ACE0L;
+        private long enc = Double.doubleToRawLongBits(88.25D) ^ KEY;
+
+        public double getHealth() {
+            double v = Double.longBitsToDouble(enc ^ KEY);
+            if (!Double.isFinite(v) || v < 0.0D) {
+                return 88.25D;
+            }
+            return v;
+        }
+    }
+
+    /** Scaled integer health stored XORed so neither arithmetic secant nor raw float XOR matches directly. */
+    public static final class ScaledXorIntFixture {
+        private static final int KEY = 0x2F4B6D81;
+        private int enc = 2500 ^ KEY;
+
+        public double getHealth() {
+            int raw = enc ^ KEY;
+            return Math.max(0.0D, raw / 100.0D);
+        }
+    }
 }

@@ -872,5 +872,30 @@ final class StandardPureJavaTestStealth {
                         && synchedItem.isDirty()
                         && synchedData.isDirty(),
                 "SynchedDataItemSlot partial reduction must mark item and entityData dirty");
+
+        var boundedAffine = new scorn.testfixture.MonotonicHealthFixtures.BoundedAffineAntiZeroFixture();
+        check(MonotonicHealthProbe.probeAndZero(boundedAffine, boundedAffine::getHealth),
+                "Bounded affine anti-zero fixture must solve exact 3-point preimage without triggering reset");
+        check(boundedAffine.getHealth() <= 0.0D && Math.abs(boundedAffine.raw() - 1000.0D) <= 1.0e-5D,
+                "Bounded affine fixture must land at exact zero preimage 1000.0, got raw="
+                        + boundedAffine.raw() + " hp=" + boundedAffine.getHealth());
+
+        var xorFloat = new scorn.testfixture.MonotonicHealthFixtures.XorFloatBitsFixture();
+        check(MonotonicHealthProbe.probeAndZero(xorFloat, xorFloat::getHealth),
+                "IEEE-754 XORed 32-bit float health fixture must be inverted to zero");
+        check(xorFloat.getHealth() <= 0.0D,
+                "XOR float health must reach 0: hp=" + xorFloat.getHealth());
+
+        var xorDouble = new scorn.testfixture.MonotonicHealthFixtures.XorDoubleBitsFixture();
+        check(MonotonicHealthProbe.probeAndZero(xorDouble, xorDouble::getHealth),
+                "IEEE-754 XORed 64-bit double health fixture must be inverted to zero");
+        check(xorDouble.getHealth() <= 0.0D,
+                "XOR double health must reach 0: hp=" + xorDouble.getHealth());
+
+        var scaledXor = new scorn.testfixture.MonotonicHealthFixtures.ScaledXorIntFixture();
+        check(MonotonicHealthProbe.probeAndZero(scaledXor, scaledXor::getHealth),
+                "Scaled XOR integer health fixture must be reduced to zero via bitwise descent");
+        check(scaledXor.getHealth() <= 0.0D,
+                "Scaled XOR integer health must reach 0: hp=" + scaledXor.getHealth());
     }
 }

@@ -299,7 +299,7 @@ public final class NocStandardBootstrap {
             throw new IOException("Unable to define bootstrap agent class " + BOOTSTRAP_AGENT_NAME);
         }
         Path jar = Files.createTempFile("noc-agent-", ".jar");
-        jar.toFile().deleteOnExit();
+        // Callers explicitly delete the Manifest-only JAR in finally to avoid DeleteOnExitHook path traces.
         String manifest = "Manifest-Version: 1.0\r\n"
                 + "Agent-Class: " + BOOTSTRAP_AGENT_NAME + "\r\n"
                 + "Can-Redefine-Classes: true\r\n"

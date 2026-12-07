@@ -6,9 +6,13 @@ import java.nio.ByteOrder;
 import java.nio.IntBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1754,14 +1758,15 @@ final class StandardNativeShield {
                         }
                         Path tempJar = null;
                         try {
-                            Class<?> bootstrapCls = Class.forName("scorn.noc.launch.NocStandardBootstrap",
-                                    false, StandardNativeShield.class.getClassLoader());
-                            Object created = bootstrapCls.getMethod("createManifestOnlyAgentJar").invoke(null);
-                            if (created instanceof Path p) {
-                                tempJar = p;
-                                if (invokeAgentOnAttach(javaVmPtr, fnOnAttach, tempJar.toString(), attachFn,
-                                        "standard.bootstrap_agent_attach_ok")) {
-                                    return true;
+                            Class<?> bootstrapCls = resolveStandardBootstrapClass();
+                            if (bootstrapCls != null) {
+                                Object created = bootstrapCls.getMethod("createManifestOnlyAgentJar").invoke(null);
+                                if (created instanceof Path p) {
+                                    tempJar = p;
+                                    if (invokeAgentOnAttach(javaVmPtr, fnOnAttach, tempJar.toString(), attachFn,
+                                            "standard.bootstrap_agent_attach_ok")) {
+                                        return true;
+                                    }
                                 }
                             }
                         } catch (Throwable failure) {
@@ -1781,6 +1786,79 @@ final class StandardNativeShield {
             }
         }
         return tryChannel4Attach(attachFn);
+    }
+
+    static Class<?> resolveStandardBootstrapClass() {
+        String name = "scorn.noc.launch.NocStandardBootstrap";
+        Map<ClassLoader, Boolean> triedLoaders = new IdentityHashMap<>();
+        Class<?> found = tryLoadClass(name, StandardNativeShield.class.getClassLoader(), triedLoaders);
+        if (found != null) {
+            return found;
+        }
+        try {
+            found = tryLoadClass(name, Thread.currentThread().getContextClassLoader(), triedLoaders);
+            if (found != null) {
+                return found;
+            }
+        } catch (Throwable ignored) {
+        }
+        ClassLoader cursor = StandardNativeShield.class.getClassLoader();
+        for (int depth = 0; depth < 8 && cursor != null; depth++) {
+            cursor = cursor.getParent();
+            found = tryLoadClass(name, cursor, triedLoaders);
+            if (found != null) {
+                return found;
+            }
+        }
+        try {
+            ModuleLayer startLayer = StandardNativeShield.class.getModule().getLayer();
+            if (startLayer != null) {
+                Deque<ModuleLayer> queue = new ArrayDeque<>();
+                Map<ModuleLayer, Boolean> visitedLayers = new IdentityHashMap<>();
+                queue.add(startLayer);
+                visitedLayers.put(startLayer, Boolean.TRUE);
+                while (!queue.isEmpty()) {
+                    ModuleLayer layer = queue.poll();
+                    for (Module mod : layer.modules()) {
+                        if (mod.getPackages().contains("scorn.noc.launch")) {
+                            found = tryLoadClass(name, mod.getClassLoader(), triedLoaders);
+                            if (found != null) {
+                                return found;
+                            }
+                        }
+                    }
+                    for (Module mod : layer.modules()) {
+                        found = tryLoadClass(name, mod.getClassLoader(), triedLoaders);
+                        if (found != null) {
+                            return found;
+                        }
+                    }
+                    for (ModuleLayer parent : layer.parents()) {
+                        if (parent != null && visitedLayers.put(parent, Boolean.TRUE) == null) {
+                            queue.add(parent);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            return tryLoadClass(name, ClassLoader.getSystemClassLoader(), triedLoaders);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Class<?> tryLoadClass(
+            String className, ClassLoader loader, Map<ClassLoader, Boolean> triedLoaders) {
+        if (loader == null || triedLoaders.put(loader, Boolean.TRUE) != null) {
+            return null;
+        }
+        try {
+            return Class.forName(className, false, loader);
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static boolean invokeAgentOnAttach(

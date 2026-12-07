@@ -35,7 +35,7 @@ final class MonotonicHealthProbe {
     private static final int MAX_SECANT_STEPS = 12;
     private static final int MAX_NAN_BISECTIONS = 4;
     private static final int MAX_ARRAY_PROBE_ELEMS = 8;
-    private static final int MAX_TOTAL_PROBES = 256;
+    private static final int MAX_TOTAL_PROBES = 384;
     private static final long MAX_PROBE_NANOS = 50_000_000L;
     private static final double MIN_DELTA_H = 1.0e-6D;
     private static final double MIN_SLOPE = 1.0e-12D;
@@ -255,6 +255,19 @@ final class MonotonicHealthProbe {
             }
         }
         if (!Double.isFinite(x1)) {
+            if ((slot.bitWidth() == 32 || slot.bitWidth() == 64) && !budget.exhausted()) {
+                double[] bitHit = probeBitwiseXorInversion(slot, origRaw, h0, reader, budget);
+                if (bitHit != null) {
+                    long bestBits = Double.doubleToRawLongBits(bitHit[0]);
+                    double hBit = bitHit[1];
+                    slot.writeRawBits(bestBits);
+                    slot.onCommitted(hBit <= 0.0D);
+                    if (committedSink != null) {
+                        committedSink.add(new CommittedSlot(slot, origRaw));
+                    }
+                    return hBit;
+                }
+            }
             safeRestore(slot, origRaw);
             return h0;
         }
@@ -277,6 +290,35 @@ final class MonotonicHealthProbe {
         double decreasingSign = (h1 < h0) ? Math.signum(x1 - x0) : -Math.signum(x1 - x0);
         if (decreasingSign == 0.0D) {
             decreasingSign = -1.0D;
+        }
+
+        double[] affineHit = tryExactAffinePreimage(
+                slot, x0, h0, x1, h1, xBest, hBest, decreasingSign, reader, budget);
+        if (affineHit != null) {
+            double ax = affineHit[0];
+            double ah = affineHit[1];
+            if (Double.isFinite(ah) && (ah < hBest - MIN_DELTA_H || (ah <= 0.0D && hBest > 0.0D))) {
+                xBest = ax;
+                hBest = ah;
+                if (hBest <= 0.0D) {
+                    safeWriteOnly(slot, xBest);
+                    slot.onCommitted(true);
+                    if (committedSink != null) {
+                        committedSink.add(new CommittedSlot(slot, origRaw));
+                    }
+                    return hBest;
+                }
+                if (ax != xCur) {
+                    xPrev = xCur;
+                    hPrev = hCur;
+                    xCur = ax;
+                    hCur = ah;
+                    double slope = (hCur - hPrev) / (xCur - xPrev);
+                    if (Double.isFinite(slope) && Math.abs(slope) > MIN_SLOPE) {
+                        decreasingSign = slope > 0.0D ? -1.0D : 1.0D;
+                    }
+                }
+            }
         }
 
         boolean testedZero = (x0 == 0.0D || x1 == 0.0D);
@@ -353,6 +395,23 @@ final class MonotonicHealthProbe {
             }
         }
 
+        if (hBest > 0.0D && (slot.bitWidth() == 32 || slot.bitWidth() == 64) && !budget.exhausted()) {
+            double[] bitHit = probeBitwiseXorInversion(slot, origRaw, h0, reader, budget);
+            if (bitHit != null) {
+                long bestBits = Double.doubleToRawLongBits(bitHit[0]);
+                double hBit = bitHit[1];
+                boolean bitWins = hBit <= 0.0D || hBit < hBest - MIN_DELTA_H;
+                if (bitWins && (hBit < h0 - 1.0e-5D || (hBit <= 0.0D && h0 > 0.0D))) {
+                    slot.writeRawBits(bestBits);
+                    slot.onCommitted(hBit <= 0.0D);
+                    if (committedSink != null) {
+                        committedSink.add(new CommittedSlot(slot, origRaw));
+                    }
+                    return hBit;
+                }
+            }
+        }
+
         if (hBest < h0 - 1.0e-5D || (hBest <= 0.0D && h0 > 0.0D)) {
             safeWriteOnly(slot, xBest);
             slot.onCommitted(hBest <= 0.0D);
@@ -363,6 +422,333 @@ final class MonotonicHealthProbe {
         }
         safeRestore(slot, origRaw);
         return h0;
+    }
+
+    private static double[] tryExactAffinePreimage(
+            NumericSlot slot, double x0, double h0, double x1, double h1,
+            double xBestInit, double hBestInit, double decreasingSign,
+            DoubleSupplier reader, ProbeBudget budget) {
+        if (budget.exhausted()) {
+            return null;
+        }
+        double dx01 = x1 - x0;
+        if (!Double.isFinite(dx01) || Math.abs(dx01) <= 1.0e-12D) {
+            return null;
+        }
+        double slope = (h1 - h0) / dx01;
+        if (!Double.isFinite(slope) || Math.abs(slope) <= MIN_SLOPE) {
+            return null;
+        }
+        double x2;
+        if (!slot.isIntegral() || Math.abs(dx01) >= 2.0D) {
+            double mid = x0 + 0.5D * dx01;
+            x2 = slot.isIntegral() ? Math.rint(mid) : mid;
+            if (x2 == x0 || x2 == x1) {
+                x2 = (h1 < h0) ? (x1 + dx01) : (x0 - dx01);
+            }
+        } else {
+            x2 = (h1 < h0) ? (x1 + dx01) : (x0 - dx01);
+        }
+        if (!Double.isFinite(x2) || x2 == x0 || x2 == x1) {
+            return null;
+        }
+        double bestX = xBestInit;
+        double bestH = hBestInit;
+        double h2 = writeAndRead(slot, x2, reader, budget);
+        if (!Double.isFinite(h2)) {
+            return null;
+        }
+        if (h2 < bestH - MIN_DELTA_H || (h2 <= 0.0D && bestH > 0.0D)) {
+            bestX = x2;
+            bestH = h2;
+            if (bestH <= 0.0D) {
+                return new double[]{bestX, bestH};
+            }
+        }
+        double expectedH2 = h0 + slope * (x2 - x0);
+        double scale = Math.max(1.0D, Math.max(Math.abs(h0), Math.abs(h1)));
+        if (Math.abs(h2 - expectedH2) > 1.0e-4D * scale) {
+            return bestH < hBestInit - MIN_DELTA_H ? new double[]{bestX, bestH} : null;
+        }
+        double xZero = x0 - h0 / slope;
+        if (!Double.isFinite(xZero)) {
+            return bestH < hBestInit - MIN_DELTA_H ? new double[]{bestX, bestH} : null;
+        }
+        double[] targets;
+        if (slot.isIntegral()) {
+            targets = new double[]{Math.rint(xZero), Math.floor(xZero), Math.ceil(xZero)};
+        } else {
+            double nudge = Math.max(1.0e-6D, Math.ulp((float) xZero)) * decreasingSign;
+            targets = new double[]{xZero, xZero + nudge};
+        }
+        for (int i = 0; i < targets.length && !budget.exhausted(); i++) {
+            double cand = targets[i];
+            if (!Double.isFinite(cand)) {
+                continue;
+            }
+            boolean duplicate = false;
+            for (int j = 0; j < i; j++) {
+                if (targets[j] == cand) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) {
+                continue;
+            }
+            double hc = writeAndRead(slot, cand, reader, budget);
+            if (Double.isFinite(hc) && (hc < bestH - MIN_DELTA_H || (hc <= 0.0D && bestH > 0.0D))) {
+                bestX = cand;
+                bestH = hc;
+                if (bestH <= 0.0D) {
+                    break;
+                }
+            }
+        }
+        return bestH < hBestInit - MIN_DELTA_H || (bestH <= 0.0D && hBestInit > 0.0D)
+                ? new double[]{bestX, bestH}
+                : null;
+    }
+
+    private static double[] probeBitwiseXorInversion(
+            NumericSlot slot, Object origRaw, double h0, DoubleSupplier reader, ProbeBudget budget) {
+        int bw = slot.bitWidth();
+        if ((bw != 32 && bw != 64) || budget.exhausted()) {
+            return null;
+        }
+        safeRestore(slot, origRaw);
+        long origBits = slot.readRawBits();
+        long bestBits = origBits;
+        double bestH = h0;
+
+        // Phase B1: O(1) direct IEEE-754 XOR key recovery (bits(h0) ^ origBits -> key)
+        if (bw == 32) {
+            int key32 = ((int) origBits) ^ Float.floatToRawIntBits((float) h0);
+            double[] hit = verifyAndZeroFloatXorKey(
+                    slot, 0L, key32, false, h0, reader, budget);
+            if (hit != null) {
+                long hitBits = Double.doubleToRawLongBits(hit[0]);
+                if (hit[1] < bestH - MIN_DELTA_H || (hit[1] <= 0.0D && bestH > 0.0D)) {
+                    bestBits = hitBits;
+                    bestH = hit[1];
+                }
+                if (bestH <= 0.0D) {
+                    return new double[]{Double.longBitsToDouble(bestBits), bestH};
+                }
+            }
+        } else {
+            long key64 = origBits ^ Double.doubleToRawLongBits(h0);
+            double[] hit64 = verifyAndZeroDoubleXorKey(slot, key64, h0, reader, budget);
+            if (hit64 != null) {
+                long hitBits = Double.doubleToRawLongBits(hit64[0]);
+                if (hit64[1] < bestH - MIN_DELTA_H || (hit64[1] <= 0.0D && bestH > 0.0D)) {
+                    bestBits = hitBits;
+                    bestH = hit64[1];
+                }
+                if (bestH <= 0.0D) {
+                    return new double[]{Double.longBitsToDouble(bestBits), bestH};
+                }
+            }
+            if (bestH > 0.0D && !budget.exhausted()) {
+                int key32 = ((int) origBits) ^ Float.floatToRawIntBits((float) h0);
+                double[] hitLow32 = verifyAndZeroFloatXorKey(
+                        slot, origBits & 0xFFFFFFFF00000000L, key32, true, h0, reader, budget);
+                if (hitLow32 != null) {
+                    long hitBits = Double.doubleToRawLongBits(hitLow32[0]);
+                    if (hitLow32[1] < bestH - MIN_DELTA_H || (hitLow32[1] <= 0.0D && bestH > 0.0D)) {
+                        bestBits = hitBits;
+                        bestH = hitLow32[1];
+                    }
+                    if (bestH <= 0.0D) {
+                        return new double[]{Double.longBitsToDouble(bestBits), bestH};
+                    }
+                }
+            }
+        }
+
+        // Phase B2: O(1) plain-integer XOR key recovery
+        long maxIntRange = bw == 32 ? (long) Integer.MAX_VALUE : Long.MAX_VALUE / 2L;
+        if (!budget.exhausted() && Math.abs(h0 - Math.rint(h0)) <= 1.0e-4D
+                && h0 >= 2.0D && h0 <= maxIntRange) {
+            long iv = Math.round(h0);
+            long keyInt = origBits ^ iv;
+            long halfIv = Math.max(1L, iv / 2L);
+            long probeBits = maskSlotBits(bw, keyInt ^ halfIv);
+            double hHalf = writeBitsAndRead(slot, probeBits, reader, budget);
+            double tol = Math.max(1.0e-3D, 1.0e-3D * halfIv);
+            if (Double.isFinite(hHalf) && Math.abs(hHalf - halfIv) <= tol) {
+                if (hHalf < bestH - MIN_DELTA_H || (hHalf <= 0.0D && bestH > 0.0D)) {
+                    bestBits = probeBits;
+                    bestH = hHalf;
+                }
+                long zeroBits = maskSlotBits(bw, keyInt);
+                double hZero = writeBitsAndRead(slot, zeroBits, reader, budget);
+                if (Double.isFinite(hZero) && (hZero < bestH - MIN_DELTA_H || (hZero <= 0.0D && bestH > 0.0D))) {
+                    bestBits = zeroBits;
+                    bestH = hZero;
+                }
+                if (bestH <= 0.0D) {
+                    return new double[]{Double.longBitsToDouble(bestBits), bestH};
+                }
+            }
+        }
+
+        // Phase B3: Responsive sentinel + MSB-to-LSB single-bit descent for affine+XOR / scaled XOR ciphers
+        if (!budget.exhausted()) {
+            int[] sentinels = bw == 32 ? new int[]{30, 25, 24, 23, 7, 3} : new int[]{62, 54, 53, 52, 7, 3};
+            boolean responsive = false;
+            for (int bit : sentinels) {
+                if (budget.exhausted()) {
+                    break;
+                }
+                long cand = maskSlotBits(bw, origBits ^ (1L << bit));
+                double hc = writeBitsAndRead(slot, cand, reader, budget);
+                if (!Double.isFinite(hc) || Math.abs(hc - h0) > MIN_DELTA_H) {
+                    responsive = true;
+                    if (Double.isFinite(hc) && (hc < bestH - MIN_DELTA_H || (hc <= 0.0D && bestH > 0.0D))) {
+                        bestBits = cand;
+                        bestH = hc;
+                    }
+                    break;
+                }
+            }
+            if (responsive && bestH > 0.0D) {
+                long curBits = bestBits;
+                for (int bit = bw - 2; bit >= 0 && bestH > 0.0D && !budget.exhausted(); bit--) {
+                    long cand = maskSlotBits(bw, curBits ^ (1L << bit));
+                    double hc = writeBitsAndRead(slot, cand, reader, budget);
+                    if (Double.isFinite(hc) && (hc < bestH - MIN_DELTA_H || (hc <= 0.0D && bestH > 0.0D))) {
+                        curBits = cand;
+                        bestBits = cand;
+                        bestH = hc;
+                    }
+                }
+                if (bestH > 0.0D && !budget.exhausted()) {
+                    long signFlip = maskSlotBits(bw, curBits ^ (1L << (bw - 1)));
+                    double hc = writeBitsAndRead(slot, signFlip, reader, budget);
+                    if (Double.isFinite(hc) && (hc < bestH - MIN_DELTA_H || (hc <= 0.0D && bestH > 0.0D))) {
+                        bestBits = signFlip;
+                        bestH = hc;
+                    }
+                }
+            }
+        }
+
+        if (bestH < h0 - 1.0e-5D || (bestH <= 0.0D && h0 > 0.0D)) {
+            return new double[]{Double.longBitsToDouble(bestBits), bestH};
+        }
+        return null;
+    }
+
+    private static long maskSlotBits(int bw, long bits) {
+        return bw == 32 ? Integer.toUnsignedLong((int) bits) : bits;
+    }
+
+    private static double[] verifyAndZeroFloatXorKey(
+            NumericSlot slot, long hiMask, int key32, boolean preserveHi,
+            double h0, DoubleSupplier reader, ProbeBudget budget) {
+        if (budget.exhausted()) {
+            return null;
+        }
+        double targetHalf = h0 * 0.5D;
+        long candHalf = (preserveHi ? hiMask : 0L)
+                | Integer.toUnsignedLong(key32 ^ Float.floatToRawIntBits((float) targetHalf));
+        double hHalf = writeBitsAndRead(slot, candHalf, reader, budget);
+        double tolHalf = Math.max(1.0e-3D, 1.0e-3D * Math.abs(h0));
+        boolean verified = Double.isFinite(hHalf) && Math.abs(hHalf - targetHalf) <= tolHalf;
+        long bestBits = candHalf;
+        double bestH = Double.isFinite(hHalf) ? hHalf : h0;
+        if (!verified && (!Double.isFinite(hHalf) || Math.abs(hHalf - h0) > MIN_DELTA_H) && !budget.exhausted()) {
+            double targetThreeQuarter = h0 * 0.75D;
+            long candTq = (preserveHi ? hiMask : 0L)
+                    | Integer.toUnsignedLong(key32 ^ Float.floatToRawIntBits((float) targetThreeQuarter));
+            double hTq = writeBitsAndRead(slot, candTq, reader, budget);
+            if (Double.isFinite(hTq) && Math.abs(hTq - targetThreeQuarter) <= tolHalf) {
+                verified = true;
+                if (hTq < bestH) {
+                    bestBits = candTq;
+                    bestH = hTq;
+                }
+            }
+        }
+        if (!verified) {
+            return null;
+        }
+        float[] zeros = new float[]{0.0F, -0.0F, -1.0F};
+        for (float z : zeros) {
+            if (budget.exhausted()) {
+                break;
+            }
+            long candZero = (preserveHi ? hiMask : 0L)
+                    | Integer.toUnsignedLong(key32 ^ Float.floatToRawIntBits(z));
+            double hz = writeBitsAndRead(slot, candZero, reader, budget);
+            if (Double.isFinite(hz) && (hz < bestH - MIN_DELTA_H || (hz <= 0.0D && bestH > 0.0D))) {
+                bestBits = candZero;
+                bestH = hz;
+                if (bestH <= 0.0D) {
+                    break;
+                }
+            }
+        }
+        return new double[]{Double.longBitsToDouble(bestBits), bestH};
+    }
+
+    private static double[] verifyAndZeroDoubleXorKey(
+            NumericSlot slot, long key64, double h0, DoubleSupplier reader, ProbeBudget budget) {
+        if (budget.exhausted()) {
+            return null;
+        }
+        double targetHalf = h0 * 0.5D;
+        long candHalf = key64 ^ Double.doubleToRawLongBits(targetHalf);
+        double hHalf = writeBitsAndRead(slot, candHalf, reader, budget);
+        double tolHalf = Math.max(1.0e-3D, 1.0e-3D * Math.abs(h0));
+        boolean verified = Double.isFinite(hHalf) && Math.abs(hHalf - targetHalf) <= tolHalf;
+        long bestBits = candHalf;
+        double bestH = Double.isFinite(hHalf) ? hHalf : h0;
+        if (!verified && (!Double.isFinite(hHalf) || Math.abs(hHalf - h0) > MIN_DELTA_H) && !budget.exhausted()) {
+            double targetThreeQuarter = h0 * 0.75D;
+            long candTq = key64 ^ Double.doubleToRawLongBits(targetThreeQuarter);
+            double hTq = writeBitsAndRead(slot, candTq, reader, budget);
+            if (Double.isFinite(hTq) && Math.abs(hTq - targetThreeQuarter) <= tolHalf) {
+                verified = true;
+                if (hTq < bestH) {
+                    bestBits = candTq;
+                    bestH = hTq;
+                }
+            }
+        }
+        if (!verified) {
+            return null;
+        }
+        double[] zeros = new double[]{0.0D, -0.0D, -1.0D};
+        for (double z : zeros) {
+            if (budget.exhausted()) {
+                break;
+            }
+            long candZero = key64 ^ Double.doubleToRawLongBits(z);
+            double hz = writeBitsAndRead(slot, candZero, reader, budget);
+            if (Double.isFinite(hz) && (hz < bestH - MIN_DELTA_H || (hz <= 0.0D && bestH > 0.0D))) {
+                bestBits = candZero;
+                bestH = hz;
+                if (bestH <= 0.0D) {
+                    break;
+                }
+            }
+        }
+        return new double[]{Double.longBitsToDouble(bestBits), bestH};
+    }
+
+    private static double writeBitsAndRead(
+            NumericSlot slot, long bits, DoubleSupplier reader, ProbeBudget budget) {
+        if (!budget.consume()) {
+            return Double.NaN;
+        }
+        try {
+            slot.writeRawBits(bits);
+            return safeReadHealth(reader);
+        } catch (Throwable ignored) {
+            return Double.NaN;
+        }
     }
 
     private static double computeNextSecantOrFallback(
@@ -714,6 +1100,9 @@ final class MonotonicHealthProbe {
         Object snapshotRaw();
         void writeDouble(double value);
         void restoreRaw(Object raw);
+        default int bitWidth() { return 0; }
+        default long readRawBits() { return 0L; }
+        default void writeRawBits(long bits) {}
         default void onCommitted(boolean reachedZero) {}
     }
 
@@ -731,6 +1120,44 @@ final class MonotonicHealthProbe {
         @Override
         public boolean isIntegral() {
             return type == int.class || type == long.class;
+        }
+
+        @Override
+        public int bitWidth() {
+            if (type == int.class) return 32;
+            if (type == long.class) return 64;
+            return 0;
+        }
+
+        @Override
+        public long readRawBits() {
+            try {
+                if (type == int.class) {
+                    int v = ((Integer) StealthReflection.mhGetInt.invoke(
+                            StealthReflection.unsafeInstance, owner, offset)).intValue();
+                    return Integer.toUnsignedLong(v);
+                }
+                if (type == long.class) {
+                    return ((Long) StealthReflection.mhGetLong.invoke(
+                            StealthReflection.unsafeInstance, owner, offset)).longValue();
+                }
+            } catch (Throwable ignored) {
+            }
+            return 0L;
+        }
+
+        @Override
+        public void writeRawBits(long bits) {
+            try {
+                if (type == int.class) {
+                    StealthReflection.mhPutInt.invoke(
+                            StealthReflection.unsafeInstance, owner, offset, (int) bits);
+                } else if (type == long.class) {
+                    StealthReflection.mhPutLong.invoke(
+                            StealthReflection.unsafeInstance, owner, offset, bits);
+                }
+            } catch (Throwable ignored) {
+            }
         }
 
         @Override
@@ -836,6 +1263,30 @@ final class MonotonicHealthProbe {
         }
 
         @Override
+        public int bitWidth() {
+            if (concreteType == Integer.class) return 32;
+            if (concreteType == Long.class) return 64;
+            return 0;
+        }
+
+        @Override
+        public long readRawBits() {
+            Object v = readObjectUnsafe(owner, offset);
+            if (v instanceof Integer i) return Integer.toUnsignedLong(i.intValue());
+            if (v instanceof Long l) return l.longValue();
+            return 0L;
+        }
+
+        @Override
+        public void writeRawBits(long bits) {
+            if (concreteType == Integer.class) {
+                restoreRaw(Integer.valueOf((int) bits));
+            } else if (concreteType == Long.class) {
+                restoreRaw(Long.valueOf(bits));
+            }
+        }
+
+        @Override
         public double readDouble() {
             Object v = readObjectUnsafe(owner, offset);
             return v instanceof Number n ? n.doubleValue() : Double.NaN;
@@ -872,6 +1323,9 @@ final class MonotonicHealthProbe {
         }
 
         @Override public boolean isIntegral() { return true; }
+        @Override public int bitWidth() { return 32; }
+        @Override public long readRawBits() { return Integer.toUnsignedLong(ref.get()); }
+        @Override public void writeRawBits(long bits) { ref.set((int) bits); }
         @Override public double readDouble() { return ref.get(); }
         @Override public Object snapshotRaw() { return Integer.valueOf(ref.get()); }
         @Override public void writeDouble(double value) { ref.set(clampToInt(value)); }
@@ -888,6 +1342,9 @@ final class MonotonicHealthProbe {
         }
 
         @Override public boolean isIntegral() { return true; }
+        @Override public int bitWidth() { return 64; }
+        @Override public long readRawBits() { return ref.get(); }
+        @Override public void writeRawBits(long bits) { ref.set(bits); }
         @Override public double readDouble() { return ref.get(); }
         @Override public Object snapshotRaw() { return Long.valueOf(ref.get()); }
         @Override public void writeDouble(double value) { ref.set(clampToLong(value)); }
@@ -910,6 +1367,31 @@ final class MonotonicHealthProbe {
         @Override
         public boolean isIntegral() {
             return concreteType == Integer.class || concreteType == Long.class || concreteType == BigInteger.class;
+        }
+
+        @Override
+        public int bitWidth() {
+            if (concreteType == Integer.class) return 32;
+            if (concreteType == Long.class) return 64;
+            return 0;
+        }
+
+        @Override
+        public long readRawBits() {
+            Object v = ref.get();
+            if (v instanceof Integer i) return Integer.toUnsignedLong(i.intValue());
+            if (v instanceof Long l) return l.longValue();
+            return 0L;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public void writeRawBits(long bits) {
+            if (concreteType == Integer.class) {
+                ref.set(Integer.valueOf((int) bits));
+            } else if (concreteType == Long.class) {
+                ref.set(Long.valueOf(bits));
+            }
         }
 
         @Override
@@ -986,6 +1468,9 @@ final class MonotonicHealthProbe {
         }
 
         @Override public boolean isIntegral() { return true; }
+        @Override public int bitWidth() { return 32; }
+        @Override public long readRawBits() { return Integer.toUnsignedLong(arr[idx]); }
+        @Override public void writeRawBits(long bits) { arr[idx] = (int) bits; }
         @Override public double readDouble() { return arr[idx]; }
         @Override public Object snapshotRaw() { return Integer.valueOf(arr[idx]); }
         @Override public void writeDouble(double value) { arr[idx] = clampToInt(value); }
@@ -1004,6 +1489,9 @@ final class MonotonicHealthProbe {
         }
 
         @Override public boolean isIntegral() { return true; }
+        @Override public int bitWidth() { return 64; }
+        @Override public long readRawBits() { return arr[idx]; }
+        @Override public void writeRawBits(long bits) { arr[idx] = bits; }
         @Override public double readDouble() { return arr[idx]; }
         @Override public Object snapshotRaw() { return Long.valueOf(arr[idx]); }
         @Override public void writeDouble(double value) { arr[idx] = clampToLong(value); }
@@ -1029,6 +1517,30 @@ final class MonotonicHealthProbe {
         @Override
         public boolean isIntegral() {
             return concreteType == Integer.class || concreteType == Long.class || concreteType == BigInteger.class;
+        }
+
+        @Override
+        public int bitWidth() {
+            if (concreteType == Integer.class) return 32;
+            if (concreteType == Long.class) return 64;
+            return 0;
+        }
+
+        @Override
+        public long readRawBits() {
+            Object cur = StealthReflection.readField(item, "f_135391_", "value");
+            if (cur instanceof Integer i) return Integer.toUnsignedLong(i.intValue());
+            if (cur instanceof Long l) return l.longValue();
+            return 0L;
+        }
+
+        @Override
+        public void writeRawBits(long bits) {
+            if (concreteType == Integer.class) {
+                StealthReflection.writeField(item, "f_135391_", "value", Integer.valueOf((int) bits));
+            } else if (concreteType == Long.class) {
+                StealthReflection.writeField(item, "f_135391_", "value", Long.valueOf(bits));
+            }
         }
 
         @Override

@@ -2094,9 +2094,32 @@ final class StandardPureJavaTestHardening {
         }
 
         // 3. Manifest-only temp JAR verification (single entry META-INF/MANIFEST.MF, 0 .class entries)
+        check(StandardNativeShield.resolveStandardBootstrapClass() == bootstrapCls,
+                "resolveStandardBootstrapClass must locate NocStandardBootstrap cleanly across classloaders");
         Method createJar = bootstrapCls.getMethod("createManifestOnlyAgentJar");
         java.nio.file.Path manifestJar = (java.nio.file.Path) createJar.invoke(null);
         try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(manifestJar.toFile())) {
+            if (StealthReflection.ensureUnsafe()
+                    && StealthReflection.mhStaticFieldBase != null
+                    && StealthReflection.mhStaticFieldOffset != null
+                    && StealthReflection.mhGetObject != null) {
+                Class<?> hookCls = Class.forName("java.io.DeleteOnExitHook");
+                java.lang.reflect.Field filesField = hookCls.getDeclaredField("files");
+                Object base = StealthReflection.mhStaticFieldBase.invoke(
+                        StealthReflection.unsafeInstance, filesField);
+                long off = (long) StealthReflection.mhStaticFieldOffset.invoke(
+                        StealthReflection.unsafeInstance, filesField);
+                Object hookFiles = StealthReflection.mhGetObject.invoke(
+                        StealthReflection.unsafeInstance, base, off);
+                if (hookFiles instanceof java.util.Collection<?> registered) {
+                    String jarPathStr = manifestJar.toFile().getPath();
+                    synchronized (hookCls) {
+                        check(!registered.contains(jarPathStr),
+                                "createManifestOnlyAgentJar must not retain path in DeleteOnExitHook: "
+                                        + jarPathStr);
+                    }
+                }
+            }
             java.util.List<String> entryNames = new java.util.ArrayList<>();
             var entries = zip.entries();
             while (entries.hasMoreElements()) {
