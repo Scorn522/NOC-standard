@@ -2,6 +2,7 @@
 #include "noc/jvmti_guard.hpp"
 #include "noc/bridge_state.hpp"
 #include "noc/class_scanner.hpp"
+#include "noc/direct_syscall.hpp"
 #include "noc/game_ports.hpp"
 #include "noc/gl_overlay.hpp"
 #include "noc/heap_sweep.hpp"
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <string>
 #include <unordered_set>
 #include <vector>
 #include <windows.h>
@@ -528,8 +530,280 @@ void JNICALL on_gc_finish(jvmtiEnv*) {
     platform::set_gc_in_progress(false);
 }
 
+std::mutex phantom_jars_mutex;
+std::vector<std::string> phantom_hollowed_jars;
+std::atomic<bool> has_phantom_hollowed_jars{false};
+DWORD in_phantom_register_tls_slot() {
+    static std::atomic<DWORD> slot{TLS_OUT_OF_INDEXES};
+    DWORD current = slot.load(std::memory_order_acquire);
+    if (current != TLS_OUT_OF_INDEXES) {
+        return current;
+    }
+    DWORD allocated = TlsAlloc();
+    if (allocated == TLS_OUT_OF_INDEXES) {
+        return TLS_OUT_OF_INDEXES;
+    }
+    DWORD expected = TLS_OUT_OF_INDEXES;
+    if (!slot.compare_exchange_strong(expected, allocated, std::memory_order_acq_rel)) {
+        TlsFree(allocated);
+        return expected;
+    }
+    return allocated;
+}
+
+bool is_in_phantom_register_natives() {
+    DWORD slot = in_phantom_register_tls_slot();
+    return slot != TLS_OUT_OF_INDEXES && TlsGetValue(slot) != nullptr;
+}
+
+void set_in_phantom_register_natives(bool active) {
+    DWORD slot = in_phantom_register_tls_slot();
+    if (slot != TLS_OUT_OF_INDEXES) {
+        TlsSetValue(slot, active ? reinterpret_cast<void*>(1) : nullptr);
+    }
+}
+
+struct ScopedPhantomRegisterFlag {
+    ScopedPhantomRegisterFlag() { set_in_phantom_register_natives(true); }
+    ~ScopedPhantomRegisterFlag() { set_in_phantom_register_natives(false); }
+};
+
+bool is_system_or_own_sig(const char* sig) {
+    if (sig == nullptr) return true;
+    static constexpr const char* kSkipPrefixes[] = {
+        "Ljava/", "Ljavax/", "Ljdk/", "Lsun/", "Lcom/sun/",
+        "Lnet/minecraft/", "Lnet/minecraftforge/", "Lcpw/mods/",
+        "Lorg/lwjgl/", "Lorg/objectweb/", "Lorg/spongepowered/",
+        "Lorg/slf4j/", "Lorg/apache/", "Lcom/mojang/", "Lit/unimi/",
+        "Lscorn/noc/",
+    };
+    for (const char* prefix : kSkipPrefixes) {
+        if (std::strncmp(sig, prefix, std::strlen(prefix)) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string extract_normalized_jar_key(JNIEnv* jni, jclass cls) {
+    if (jni == nullptr || cls == nullptr || jni->ExceptionCheck()) return {};
+    jclass cls_cls = jni->FindClass("java/lang/Class");
+    jclass pd_cls = jni->FindClass("java/security/ProtectionDomain");
+    jclass cs_cls = jni->FindClass("java/security/CodeSource");
+    jclass url_cls = jni->FindClass("java/net/URL");
+    if (cls_cls == nullptr || pd_cls == nullptr || cs_cls == nullptr || url_cls == nullptr
+            || jni->ExceptionCheck()) {
+        clear_jni_exception(jni);
+        if (cls_cls) jni->DeleteLocalRef(cls_cls);
+        if (pd_cls) jni->DeleteLocalRef(pd_cls);
+        if (cs_cls) jni->DeleteLocalRef(cs_cls);
+        if (url_cls) jni->DeleteLocalRef(url_cls);
+        return {};
+    }
+    jmethodID get_pd = jni->GetMethodID(cls_cls, "getProtectionDomain", "()Ljava/security/ProtectionDomain;");
+    jmethodID get_cs = jni->GetMethodID(pd_cls, "getCodeSource", "()Ljava/security/CodeSource;");
+    jmethodID get_loc = jni->GetMethodID(cs_cls, "getLocation", "()Ljava/net/URL;");
+    jmethodID to_str = jni->GetMethodID(url_cls, "toString", "()Ljava/lang/String;");
+    jni->DeleteLocalRef(cls_cls);
+    jni->DeleteLocalRef(pd_cls);
+    jni->DeleteLocalRef(cs_cls);
+    jni->DeleteLocalRef(url_cls);
+    if (get_pd == nullptr || get_cs == nullptr || get_loc == nullptr || to_str == nullptr
+            || jni->ExceptionCheck()) {
+        clear_jni_exception(jni);
+        return {};
+    }
+    jobject pd = jni->CallObjectMethod(cls, get_pd);
+    jobject cs = (pd != nullptr && !jni->ExceptionCheck()) ? jni->CallObjectMethod(pd, get_cs) : nullptr;
+    jobject url = (cs != nullptr && !jni->ExceptionCheck()) ? jni->CallObjectMethod(cs, get_loc) : nullptr;
+    auto str_obj = (url != nullptr && !jni->ExceptionCheck())
+            ? static_cast<jstring>(jni->CallObjectMethod(url, to_str)) : nullptr;
+    if (jni->ExceptionCheck()) {
+        clear_jni_exception(jni);
+        if (str_obj) { jni->DeleteLocalRef(str_obj); str_obj = nullptr; }
+    }
+    if (url) jni->DeleteLocalRef(url);
+    if (cs) jni->DeleteLocalRef(cs);
+    if (pd) jni->DeleteLocalRef(pd);
+    if (str_obj == nullptr) return {};
+
+    const char* utf = jni->GetStringUTFChars(str_obj, nullptr);
+    std::string s = utf != nullptr ? utf : "";
+    if (utf != nullptr) jni->ReleaseStringUTFChars(str_obj, utf);
+    jni->DeleteLocalRef(str_obj);
+    if (s.empty()) return {};
+
+    bool stripped = true;
+    while (stripped) {
+        stripped = false;
+        if (s.compare(0, 4, "jar:") == 0) { s.erase(0, 4); stripped = true; }
+        else if (s.compare(0, 6, "union:") == 0) { s.erase(0, 6); stripped = true; }
+        else if (s.compare(0, 5, "file:") == 0) { s.erase(0, 5); stripped = true; }
+    }
+    while (!s.empty() && s.front() == '/') {
+        s.erase(0, 1);
+    }
+    const std::size_t mod_sep = s.find("%23");
+    if (mod_sep != std::string::npos) {
+        s.resize(mod_sep);
+    }
+    const std::size_t bang_sep = s.find('!');
+    if (bang_sep != std::string::npos) {
+        s.resize(bang_sep);
+    }
+    const std::size_t hash_sep = s.find('#');
+    if (hash_sep != std::string::npos) {
+        s.resize(hash_sep);
+    }
+    for (char& ch : s) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch + 32);
+        } else if (ch == '/') {
+            ch = '\\';
+        }
+    }
+    return s;
+}
+
+bool is_phantom_hollowed_jar_key(const std::string& jar_key) {
+    if (jar_key.empty()) return false;
+    std::lock_guard<std::mutex> lock(phantom_jars_mutex);
+    for (const auto& entry : phantom_hollowed_jars) {
+        if (entry == jar_key) return true;
+    }
+    return false;
+}
+
+void stub_class_native_methods(jvmtiEnv* env, JNIEnv* jni, jclass cls) {
+    if (env == nullptr || jni == nullptr || cls == nullptr) return;
+    const std::uintptr_t stub_addr = direct_syscall::acquire_universal_jni_zero_stub();
+    if (stub_addr == 0) return;
+
+    JvmtiBuffer<jmethodID> methods;
+    jint count = 0;
+    if (env->GetClassMethods(cls, &count, &methods.bytes) != JVMTI_ERROR_NONE || count <= 0) {
+        return;
+    }
+    struct OwnedNativeName {
+        std::string name;
+        std::string sig;
+    };
+    std::vector<OwnedNativeName> owned;
+    owned.reserve(static_cast<std::size_t>(count));
+
+    for (jint i = 0; i < count; ++i) {
+        jmethodID mid = methods.bytes[i];
+        jint mods = 0;
+        if (mid == nullptr || env->GetMethodModifiers(mid, &mods) != JVMTI_ERROR_NONE) continue;
+        if ((mods & native_flag) == 0) continue;
+        JvmtiBuffer<char> name_buf;
+        JvmtiBuffer<char> sig_buf;
+        if (env->GetMethodName(mid, &name_buf.bytes, &sig_buf.bytes, nullptr) != JVMTI_ERROR_NONE
+                || name_buf.bytes == nullptr || sig_buf.bytes == nullptr) {
+            continue;
+        }
+        owned.push_back(OwnedNativeName{
+            std::string(name_buf.bytes),
+            std::string(sig_buf.bytes)
+        });
+    }
+    if (owned.empty()) return;
+
+    std::vector<JNINativeMethod> natives;
+    natives.reserve(owned.size());
+    for (auto& item : owned) {
+        natives.push_back(JNINativeMethod{
+            const_cast<char*>(item.name.c_str()),
+            const_cast<char*>(item.sig.c_str()),
+            reinterpret_cast<void*>(stub_addr)
+        });
+    }
+
+    jint reg_rc = JNI_ERR;
+    {
+        ScopedPhantomRegisterFlag flag;
+        reg_rc = jni->RegisterNatives(cls, natives.data(), static_cast<jint>(natives.size()));
+        clear_jni_exception(jni);
+    }
+    if (reg_rc == JNI_OK) {
+        platform::record_phantom_native_stubbed(static_cast<std::uint32_t>(natives.size()));
+    }
+}
+
+void on_phantom_jni_onload(void* raw_vm) {
+    if (raw_vm == nullptr || runtime == nullptr) return;
+    JNIEnv* jni = nullptr;
+    auto* vm = reinterpret_cast<JavaVM*>(raw_vm);
+    if (vm->GetEnv(reinterpret_cast<void**>(&jni), JNI_VERSION_1_8) != JNI_OK || jni == nullptr) {
+        return;
+    }
+    jvmtiFrameInfo frames[24]{};
+    jint frame_count = 0;
+    if (runtime->GetStackTrace(nullptr, 0, 24, frames, &frame_count) != JVMTI_ERROR_NONE || frame_count <= 0) {
+        return;
+    }
+    std::string jar_key;
+    for (jint i = 0; i < frame_count; ++i) {
+        if (frames[i].method == nullptr) continue;
+        jclass decl = nullptr;
+        if (runtime->GetMethodDeclaringClass(frames[i].method, &decl) != JVMTI_ERROR_NONE || decl == nullptr) {
+            continue;
+        }
+        JvmtiBuffer<char> sig;
+        const bool ok_sig = runtime->GetClassSignature(decl, &sig.bytes, nullptr) == JVMTI_ERROR_NONE
+                && sig.bytes != nullptr;
+        if (ok_sig && !is_system_or_own_sig(sig.bytes)) {
+            jar_key = extract_normalized_jar_key(jni, decl);
+        }
+        jni->DeleteLocalRef(decl);
+        if (!jar_key.empty()) break;
+    }
+    if (jar_key.empty()) {
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(phantom_jars_mutex);
+        bool exists = false;
+        for (const auto& entry : phantom_hollowed_jars) {
+            if (entry == jar_key) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists && phantom_hollowed_jars.size() < 64) {
+            phantom_hollowed_jars.push_back(jar_key);
+        }
+        has_phantom_hollowed_jars.store(true, std::memory_order_release);
+    }
+
+    jint cls_count = 0;
+    JvmtiBuffer<jclass> classes;
+    if (runtime->GetLoadedClasses(&cls_count, &classes.bytes) == JVMTI_ERROR_NONE && classes.bytes != nullptr) {
+        for (jint i = 0; i < cls_count; ++i) {
+            jclass cls = classes.bytes[i];
+            if (cls == nullptr) continue;
+            jint cstatus = 0;
+            if (runtime->GetClassStatus(cls, &cstatus) != JVMTI_ERROR_NONE
+                    || (cstatus & JVMTI_CLASS_STATUS_PREPARED) == 0) {
+                jni->DeleteLocalRef(cls);
+                continue;
+            }
+            JvmtiBuffer<char> sig;
+            if (runtime->GetClassSignature(cls, &sig.bytes, nullptr) == JVMTI_ERROR_NONE
+                    && sig.bytes != nullptr && !is_system_or_own_sig(sig.bytes)) {
+                if (extract_normalized_jar_key(jni, cls) == jar_key) {
+                    stub_class_native_methods(runtime, jni, cls);
+                }
+            }
+            jni->DeleteLocalRef(cls);
+        }
+    }
+}
+
 void JNICALL on_native_method_bind(jvmtiEnv* env, JNIEnv* jni, jthread, jmethodID method,
         void* address, void** new_address_ptr) {
+    if (is_in_phantom_register_natives()) return;
     if (env == nullptr || jni == nullptr || method == nullptr || address == nullptr) return;
     bool muted = false;
     bool wrapped_lwjgl = false;
@@ -735,6 +1009,12 @@ void JNICALL prepare_game_bridge(jvmtiEnv*, JNIEnv* jni, jthread, jclass host) {
     if (jni->ExceptionCheck()) return;
     JvmtiBuffer<char> signature;
     if (runtime->GetClassSignature(host, &signature.bytes, nullptr) != JVMTI_ERROR_NONE) return;
+    if (has_phantom_hollowed_jars.load(std::memory_order_acquire)
+            && !is_system_or_own_sig(signature.bytes)) {
+        if (is_phantom_hollowed_jar_key(extract_normalized_jar_key(jni, host))) {
+            stub_class_native_methods(runtime, jni, host);
+        }
+    }
     if (std::strcmp(signature.bytes, "Lsun/instrument/InstrumentationImpl;") == 0) {
         register_instrumentation_guards(jni, host);
         return;
@@ -889,6 +1169,7 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
                 " diskRec=%u shadowHeals=%u hiddenUnflags=%u envRepairs=%u ownedHeals=%u"
                 " klassRestores=%u klassSwaps=%u vtable=%u vtHeals=%u bpHits=%u glHooks=%u(heals=%u)"
                 " hwOverlay=%u(blocked=%u)"
+                " phantom=%u(stubbed=%u)"
                 " text=%s ntdll=%s directSyscall=%u cloneStubs=%u(heals=%u) privPE=%u envAudit=0x%x/0x%x tacticalHits=%llu drHits=%llu blocked=%llu armedThreads=%u watchdog=%s\n",
                 service_baselines.size(), service_replacements.load(), guard_error.load(),
                 hs_after_pin.resolved_fields, hs_after_pin.vm_struct_count,
@@ -902,6 +1183,7 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
                 hs_after_pin.vtable_redirects, hs_after_pin.vtable_heals, hs_after_pin.bp_hits,
                 gl.module_hooks, gl.iat_heals,
                 gl.hw_overlay_hooks, gl.hw_overlays_blocked,
+                wg_check.phantom_hollows, wg_check.phantom_natives_stubbed,
                 wg_check.text_intact ? "intact" : "tampered",
                 wg_check.ntdll_intact ? "intact" : "tampered",
                 wg_check.direct_syscalls_ready ? 1U : 0U,
@@ -1193,6 +1475,7 @@ jint JNICALL install_guard(JNIEnv* jni, jclass, jbyteArray canonical, jobjectArr
         hotspot::audit_hotspot_background();
         stealth::sync_shared_telemetry_snapshot();
     };
+    platform::set_phantom_onload_callback(&on_phantom_jni_onload);
     platform::set_win_guard_deferred(read_java_bool_prop(jni, "noc.deferWinGuard", false));
     platform::init_win_guard(runtime, reinterpret_cast<void*>(&install_guard),
             hs.jvm_base, hs.jvm_size, bg_audit_cb);

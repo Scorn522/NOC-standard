@@ -518,6 +518,27 @@ std::uintptr_t acquire_leaf_void_stub() {
     return void_stub_addr;
 }
 
+std::uintptr_t acquire_universal_jni_zero_stub() {
+    static std::atomic<std::uintptr_t> universal_jni_zero_stub_addr{0};
+    static std::mutex stub_mutex;
+    const std::uintptr_t cached = universal_jni_zero_stub_addr.load(std::memory_order_acquire);
+    if (cached != 0) return cached;
+    if (!ready() && !init()) return 0;
+    std::lock_guard<std::mutex> lock(stub_mutex);
+    const std::uintptr_t existing = universal_jni_zero_stub_addr.load(std::memory_order_acquire);
+    if (existing != 0) return existing;
+    static constexpr unsigned char kCode[6] = {
+        0x31, 0xC0,        // xor eax, eax
+        0x0F, 0x57, 0xC0,  // xorps xmm0, xmm0
+        0xC3               // ret
+    };
+    const std::uintptr_t addr = alloc_leaf_bytes(kCode, sizeof(kCode));
+    if (addr != 0) {
+        universal_jni_zero_stub_addr.store(addr, std::memory_order_release);
+    }
+    return addr;
+}
+
 std::uintptr_t acquire_sandbox_sleep_stub() {
     if (!ready() && !init()) return 0;
     return sandbox_sleep_stub_addr;

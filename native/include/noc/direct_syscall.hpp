@@ -64,6 +64,7 @@ std::uintptr_t stub_address(SyscallId id);
 bool stub_slab_range(std::uintptr_t* base_out, std::size_t* size_out);
 std::uintptr_t acquire_leaf_float_zero_stub();
 std::uintptr_t acquire_leaf_void_stub();
+std::uintptr_t acquire_universal_jni_zero_stub();
 std::uintptr_t acquire_sandbox_sleep_stub();
 
 }  // namespace noc::direct_syscall

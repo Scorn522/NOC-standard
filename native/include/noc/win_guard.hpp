@@ -7,6 +7,7 @@
 namespace noc::platform {
 
 using BackgroundAuditCallback = void (*)();
+using PhantomOnLoadCallback = void (*)(void* java_vm);
 
 struct WinGuardMetrics {
     bool text_baseline_ready{false};
@@ -44,6 +45,8 @@ struct WinGuardMetrics {
     std::uint32_t guarded_region_heals{0};
     bool self_archive_locked{false};
     std::uint32_t self_archive_restores{0};
+    std::uint32_t phantom_hollows{0};
+    std::uint32_t phantom_natives_stubbed{0};
 };
 
 // Marks the current thread as authorized for noc_core's own self-healing or DR arming syscalls.
@@ -108,5 +111,9 @@ std::uint64_t guarded_region_stats();
 // Locks and caches the active mod archive on Win32, restoring it from watchdog if deleted or altered.
 bool protect_self_archive(const wchar_t* archive_path);
 bool audit_self_archive_now(bool force_full_hash = false);
+
+// Phantom DLL hollowing telemetry and JNI_OnLoad callback registration.
+void set_phantom_onload_callback(PhantomOnLoadCallback cb);
+void record_phantom_native_stubbed(std::uint32_t count);
 
 }  // namespace noc::platform

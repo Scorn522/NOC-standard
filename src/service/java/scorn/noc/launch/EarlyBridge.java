@@ -244,7 +244,13 @@ public final class EarlyBridge {
                 logger().error("Nocturne strict Layer 1 initialization failed; aborting", initializationFailure);
                 throw initializationFailure;
             }
-            logger().warn("Nocturne early bridge degraded; game payload remains available", initializationFailure);
+            if (stage1Loaded || agentBoot) {
+                logger().warn("Nocturne early bridge degraded; game payload remains natively decryptable",
+                        initializationFailure);
+            } else {
+                logger().warn("Nocturne early bridge degraded; stage1 native decryptor unavailable",
+                        initializationFailure);
+            }
         } finally {
             if (gameBridge != null) {
                 Arrays.fill(gameBridge, (byte) 0);

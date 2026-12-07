@@ -182,36 +182,35 @@ bool decrypt_noc2_aes_gcm(const unsigned char key[32], const unsigned char* blob
     if (status < 0 || key_obj_len == 0) return false;
 
     std::vector<unsigned char> key_obj(key_obj_len);
-    ScopedKeyHandle hkey;
-    status = BCryptGenerateSymmetricKey(alg.handle, &hkey.handle, key_obj.data(), key_obj_len,
-            const_cast<PUCHAR>(key), 32, 0);
-    if (status < 0) {
-        SecureZeroMemory(key_obj.data(), key_obj.size());
-        return false;
-    }
-
     const std::size_t cipher_len = blob_len - 32;
     out_plain.resize(cipher_len);
 
-    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO auth_info{};
-    BCRYPT_INIT_AUTH_MODE_INFO(auth_info);
-    auth_info.pbNonce = const_cast<PUCHAR>(blob + 4);
-    auth_info.cbNonce = 12;
-    auth_info.pbTag = const_cast<PUCHAR>(blob + blob_len - 16);
-    auth_info.cbTag = 16;
-
     ULONG plain_len = 0;
-    status = BCryptDecrypt(
-            hkey.handle,
-            const_cast<PUCHAR>(blob + 16),
-            static_cast<ULONG>(cipher_len),
-            &auth_info,
-            nullptr,
-            0,
-            out_plain.empty() ? nullptr : out_plain.data(),
-            static_cast<ULONG>(cipher_len),
-            &plain_len,
-            0);
+    {
+        ScopedKeyHandle hkey;
+        status = BCryptGenerateSymmetricKey(alg.handle, &hkey.handle, key_obj.data(), key_obj_len,
+                const_cast<PUCHAR>(key), 32, 0);
+        if (status >= 0) {
+            BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO auth_info{};
+            BCRYPT_INIT_AUTH_MODE_INFO(auth_info);
+            auth_info.pbNonce = const_cast<PUCHAR>(blob + 4);
+            auth_info.cbNonce = 12;
+            auth_info.pbTag = const_cast<PUCHAR>(blob + blob_len - 16);
+            auth_info.cbTag = 16;
+
+            status = BCryptDecrypt(
+                    hkey.handle,
+                    const_cast<PUCHAR>(blob + 16),
+                    static_cast<ULONG>(cipher_len),
+                    &auth_info,
+                    nullptr,
+                    0,
+                    out_plain.empty() ? nullptr : out_plain.data(),
+                    static_cast<ULONG>(cipher_len),
+                    &plain_len,
+                    0);
+        }
+    }
     SecureZeroMemory(key_obj.data(), key_obj.size());
     if (status < 0 || plain_len != cipher_len) {
         if (!out_plain.empty()) {

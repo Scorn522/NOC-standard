@@ -46,6 +46,9 @@ std::atomic<std::uint64_t> atomic_dr_hits{0};
 std::atomic<std::uint64_t> atomic_blocked_tamper{0};
 std::atomic<std::uint32_t> atomic_blocked_dll_loads{0};
 std::atomic<std::uint32_t> atomic_blocked_injections{0};
+std::atomic<std::uint32_t> atomic_phantom_hollows{0};
+std::atomic<std::uint32_t> atomic_phantom_natives_stubbed{0};
+std::atomic<PhantomOnLoadCallback> phantom_onload_callback{nullptr};
 std::mutex self_archive_mutex;
 std::wstring self_archive_path;
 std::wstring self_archive_norm_path;
@@ -1582,7 +1585,19 @@ WinGuardMetrics snapshot_metrics() {
     copy.guarded_region_heals = atomic_guarded_region_heals.load(std::memory_order_relaxed);
     copy.self_archive_locked = internal::atomic_self_archive_locked.load(std::memory_order_acquire);
     copy.self_archive_restores = internal::atomic_self_archive_restores.load(std::memory_order_relaxed);
+    copy.phantom_hollows = internal::atomic_phantom_hollows.load(std::memory_order_relaxed);
+    copy.phantom_natives_stubbed = internal::atomic_phantom_natives_stubbed.load(std::memory_order_relaxed);
     return copy;
+}
+
+void set_phantom_onload_callback(PhantomOnLoadCallback cb) {
+    internal::phantom_onload_callback.store(cb, std::memory_order_release);
+}
+
+void record_phantom_native_stubbed(std::uint32_t count) {
+    if (count > 0) {
+        internal::atomic_phantom_natives_stubbed.fetch_add(count, std::memory_order_relaxed);
+    }
 }
 
 std::uint64_t register_guarded_region(const char* name, void* address, std::size_t size) {

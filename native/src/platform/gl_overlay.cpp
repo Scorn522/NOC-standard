@@ -737,6 +737,12 @@ HCURSOR WINAPI hooked_set_cursor(HCURSOR hCursor) {
 
 bool is_system_helper_window_class(HWND hwnd);
 
+bool has_drive_root_prefix(const char* path, std::size_t len, const char* suffix) {
+    if (path == nullptr || suffix == nullptr) return false;
+    const std::size_t slen = std::strlen(suffix);
+    return len >= 2 + slen && path[1] == ':' && std::strncmp(path + 2, suffix, slen) == 0;
+}
+
 bool is_trusted_system_caller(void* ret_addr) {
     if (ret_addr == nullptr) return false;
     HMODULE owner_mod = nullptr;
@@ -755,10 +761,13 @@ bool is_trusted_system_caller(void* ret_addr) {
             mod_name[i] = '\\';
         }
     }
-    return std::strstr(mod_name, "\\windows\\system32\\") != nullptr
-            || std::strstr(mod_name, "\\windows\\syswow64\\") != nullptr
-            || std::strstr(mod_name, "glfw.dll") != nullptr
-            || std::strstr(mod_name, "glfw3.dll") != nullptr;
+    if (has_drive_root_prefix(mod_name, nlen, "\\windows\\system32\\")
+            || has_drive_root_prefix(mod_name, nlen, "\\windows\\syswow64\\")) {
+        return true;
+    }
+    const char* base = std::strrchr(mod_name, '\\');
+    base = (base != nullptr) ? (base + 1) : mod_name;
+    return std::strcmp(base, "glfw.dll") == 0 || std::strcmp(base, "glfw3.dll") == 0;
 }
 
 bool should_filter_screen_blit(HDC hdc_dest, void* ret_addr) {
@@ -932,12 +941,12 @@ bool is_trusted_graphics_caller(void* ret_addr) {
             mod_name[i] = '\\';
         }
     }
-    if (std::strstr(mod_name, "\\windows\\winsxs\\") != nullptr) {
+    if (has_drive_root_prefix(mod_name, nlen, "\\windows\\winsxs\\")) {
         return true;
     }
-    const bool in_system_or_pf = std::strstr(mod_name, "\\windows\\") != nullptr
-            || std::strstr(mod_name, "\\program files\\") != nullptr
-            || std::strstr(mod_name, "\\program files (x86)\\") != nullptr;
+    const bool in_system_or_pf = has_drive_root_prefix(mod_name, nlen, "\\windows\\")
+            || has_drive_root_prefix(mod_name, nlen, "\\program files\\")
+            || has_drive_root_prefix(mod_name, nlen, "\\program files (x86)\\");
     if (!in_system_or_pf) {
         return false;
     }
