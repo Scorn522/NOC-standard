@@ -1610,6 +1610,173 @@ final class StandardPureJavaTestMetaspace {
         check(hiddenDonorCls.isHidden(), "isHidden() must be restored to true after withHiddenClassUnflagged returns");
         check(CombatHooks.observed("standard.hidden_class_unflagged"),
                 "missing mark standard.hidden_class_unflagged");
+
+        // 4. Reject mismatched signatures, static mismatch, non-isolated donor classes, and reused donor ConstantPool.
+        String mismatchFloatInternal = "scorn/noc/synth/Round27FloatStub";
+        byte[] mismatchFloatBytes = buildRound27FloatStubBytes(mismatchFloatInternal);
+        String multiMethodInternal = "scorn/noc/synth/Round27MultiMethod";
+        byte[] multiMethodBytes = buildRound27MultiMethodBytes(multiMethodInternal);
+        ClassLoader mismatchLoader = new ClassLoader(StandardPureJavaTestMetaspace.class.getClassLoader()) {
+            final Map<String, byte[]> mdefs = Map.of(
+                    mismatchFloatInternal.replace('/', '.'), mismatchFloatBytes,
+                    multiMethodInternal.replace('/', '.'), multiMethodBytes);
+
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = mdefs.get(name);
+                return b != null ? defineClass(name, b, 0, b.length) : super.findClass(name);
+            }
+        };
+        Class<?> floatStubCls = Class.forName(mismatchFloatInternal.replace('/', '.'), true, mismatchLoader);
+        Method floatStubMethod = floatStubCls.getMethod("stubFloat");
+        check(MetaspaceSurgery.cascadeVtableRedirect(baseCls, "score", "()I", floatStubMethod, true) == 0,
+                "cascadeVtableRedirect must reject return-type family mismatch (float vs int)");
+        check(!MetaspaceSurgery.replaceWithIsolatedDonor(shortMethod, floatStubMethod),
+                "replaceWithIsolatedDonor must reject return-type family mismatch");
+
+        Class<?> multiCls = Class.forName(multiMethodInternal.replace('/', '.'), true, mismatchLoader);
+        Method multiMethod = multiCls.getMethod("firstScore");
+        check(!MetaspaceSurgery.replaceWithIsolatedDonor(shortMethod, multiMethod),
+                "replaceWithIsolatedDonor must reject non-hidden multi-method donor class");
+
+        byte[] dummy2Bytes = buildRound27ScoreClassBytes(
+                "scorn/noc/Round27SecondTarget", "java/lang/Object", true, 5);
+        Class<?> secondTargetCls = java.lang.invoke.MethodHandles.lookup()
+                .defineHiddenClass(dummy2Bytes, false).lookupClass();
+        Method secondMethod = secondTargetCls.getMethod("score");
+        check(!MetaspaceSurgery.replaceWithIsolatedDonor(secondMethod, hiddenDonorMethod),
+                "replaceWithIsolatedDonor must reject reusing an already-consumed donor ConstantPool");
+
+        // 5. Strong retention across GC when swapping from an isolated non-strong hidden class.
+        Object[] gcPair = createGcResilientSwappedPair();
+        System.gc();
+        Thread.sleep(10);
+        System.gc();
+        Object gcObj = gcPair[0];
+        Method gcMethod = (Method) gcPair[1];
+        check(((Integer) gcMethod.invoke(gcObj)).intValue() == 777,
+                "swapped method must remain executable after donor reference drops and System.gc()");
+
+        // 6. Hot C2-compiled static method invalidated via CompiledMethod::_state not_entrant + donor swap.
+        String staticTargetInternal = "scorn/noc/synth/Round27StaticTarget";
+        byte[] staticTargetBytes = buildRound27StaticTargetBytes(staticTargetInternal);
+        ClassLoader staticLoader = new ClassLoader(StandardPureJavaTestMetaspace.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if (staticTargetInternal.replace('/', '.').equals(name)) {
+                    return defineClass(name, staticTargetBytes, 0, staticTargetBytes.length);
+                }
+                return super.findClass(name);
+            }
+        };
+        Class<?> staticTargetCls = Class.forName(staticTargetInternal.replace('/', '.'), true, staticLoader);
+        Method hotStaticMethod = staticTargetCls.getMethod("hotStatic", int.class);
+        long warmStaticSum = 0L;
+        for (int i = 0; i < 25_000; i++) {
+            warmStaticSum += ((Integer) hotStaticMethod.invoke(null, Integer.valueOf(i & 31))).intValue();
+        }
+        check(warmStaticSum > 0L && ((Integer) hotStaticMethod.invoke(null, Integer.valueOf(88))).intValue() == 98,
+                "pre-donor warmed hotStatic(88) must return 98");
+
+        byte[] staticDonorBytes = buildRound27StaticDonorBytes("scorn/noc/Round27StaticDonor");
+        Class<?> staticDonorCls = java.lang.invoke.MethodHandles.lookup()
+                .defineHiddenClass(staticDonorBytes, false).lookupClass();
+        Method staticDonorMethod = staticDonorCls.getMethod("donorStatic", int.class);
+        check(!MetaspaceSurgery.replaceWithIsolatedDonor(shortMethod, staticDonorMethod),
+                "replaceWithIsolatedDonor must reject mixing static donor into instance target");
+        check(MetaspaceSurgery.replaceWithIsolatedDonor(hotStaticMethod, staticDonorMethod),
+                "replaceWithIsolatedDonor must replace hot C2-compiled static method cleanly");
+        int postStatic = ((Integer) hotStaticMethod.invoke(null, Integer.valueOf(88))).intValue();
+        check(postStatic == 888, "hot C2 static method after donor swap must return 888, got " + postStatic);
+    }
+
+    private static Object[] createGcResilientSwappedPair() throws Throwable {
+        byte[] tgtBytes = buildRound27ScoreClassBytes(
+                "scorn/noc/Round27GcTarget", "java/lang/Object", true, 3);
+        Class<?> tgtCls = java.lang.invoke.MethodHandles.lookup()
+                .defineHiddenClass(tgtBytes, false).lookupClass();
+        Object tgtObj = tgtCls.getConstructor().newInstance();
+        Method tgtMethod = tgtCls.getMethod("score");
+
+        byte[] dnrBytes = buildRound27LongDonorBytes("scorn/noc/Round27GcDonor");
+        Class<?> dnrCls = java.lang.invoke.MethodHandles.lookup()
+                .defineHiddenClass(dnrBytes, false).lookupClass();
+        Method dnrMethod = dnrCls.getMethod("donorScore");
+        check(MetaspaceSurgery.replaceWithIsolatedDonor(tgtMethod, dnrMethod),
+                "GC resilience donor swap must succeed");
+        return new Object[]{tgtObj, tgtMethod};
+    }
+
+    private static byte[] buildRound27FloatStubBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "stubFloat", "()F", null, null);
+        mv.visitCode();
+        mv.visitInsn(Opcodes.FCONST_0);
+        mv.visitInsn(Opcodes.FRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildRound27MultiMethodBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        for (String name : new String[]{"firstScore", "secondScore"}) {
+            MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, name, "()I", null, null);
+            mv.visitCode();
+            mv.visitInsn(Opcodes.ICONST_2);
+            mv.visitInsn(Opcodes.IRETURN);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+        }
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildRound27StaticTargetBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "hotStatic", "(I)I", null, null);
+        mv.visitCode();
+        org.objectweb.asm.Label normalBody = new org.objectweb.asm.Label();
+        mv.visitVarInsn(Opcodes.ILOAD, 0);
+        mv.visitIntInsn(Opcodes.SIPUSH, -9999);
+        mv.visitJumpInsn(Opcodes.IF_ICMPNE, normalBody);
+        // Unreachable padding (> 325 bytes) so C2 compiles hotStatic standalone instead of inlining it
+        // into GeneratedMethodAccessor (FreqInlineSize = 325).
+        mv.visitInsn(Opcodes.ICONST_0);
+        mv.visitVarInsn(Opcodes.ISTORE, 1);
+        for (int pad = 0; pad < 130; pad++) {
+            mv.visitIincInsn(1, 1);
+        }
+        mv.visitVarInsn(Opcodes.ILOAD, 1);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitLabel(normalBody);
+        mv.visitVarInsn(Opcodes.ILOAD, 0);
+        mv.visitIntInsn(Opcodes.BIPUSH, 10);
+        mv.visitInsn(Opcodes.IADD);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildRound27StaticDonorBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "donorStatic", "(I)I", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ILOAD, 0);
+        mv.visitIntInsn(Opcodes.SIPUSH, 800);
+        mv.visitInsn(Opcodes.IADD);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
     }
 
     private static byte[] buildRound27ScoreClassBytes(
