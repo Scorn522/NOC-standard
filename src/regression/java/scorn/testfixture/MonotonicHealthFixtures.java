@@ -129,5 +129,71 @@ public final class MonotonicHealthFixtures {
         public static double readHealth() {
             return Math.max(0.0D, 2.0D * globalHp + 8.0D);
         }
+
+        public static double globalHp() {
+            return globalHp;
+        }
+    }
+
+    public static final class HugeFloatHealthFixture {
+        private float hp = 1.0e20F;
+
+        public double getHealth() {
+            return Math.max(0.0D, hp);
+        }
+
+        public float hp() {
+            return hp;
+        }
+    }
+
+    public static final class FloatMaxHealthFixture {
+        private float hp = Float.MAX_VALUE;
+
+        public double getHealth() {
+            return Math.max(0.0D, hp);
+        }
+
+        public float hp() {
+            return hp;
+        }
+    }
+
+    public static final class TinyPositiveHealthFixture {
+        private double hp = 1.0e-7D;
+
+        public double getHealth() {
+            return Math.max(0.0D, hp);
+        }
+    }
+
+    public static final class ReentrantHealthFixture {
+        private double hp = 30.0D;
+        private Runnable onRead;
+        public boolean nestedAttempted;
+        public boolean nestedReturned;
+
+        public void setOnRead(Runnable onRead) {
+            this.onRead = onRead;
+        }
+
+        public double getHealth() {
+            if (onRead != null) {
+                onRead.run();
+            }
+            return Math.max(0.0D, hp);
+        }
+    }
+
+    public static final class PartialStaticRollbackFixture {
+        private static double shared = 20.0D;
+
+        public static double readHealth() {
+            return 30.0D + Math.max(0.0D, shared);
+        }
+
+        public static double shared() {
+            return shared;
+        }
     }
 }

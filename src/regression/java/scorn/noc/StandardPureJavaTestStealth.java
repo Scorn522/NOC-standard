@@ -811,11 +811,68 @@ final class StandardPureJavaTestStealth {
         check(throwing.x() == 10.0D, "Throwing fixture field must stay intact");
 
         var statFix = new scorn.testfixture.MonotonicHealthFixtures.StaticAffineFixture();
+        check(!MonotonicHealthProbe.probeAndZero(
+                        statFix, scorn.testfixture.MonotonicHealthFixtures.StaticAffineFixture::readHealth, false),
+                "Blocked Tier-2 static probe must leave static field untouched");
+        check(scorn.testfixture.MonotonicHealthFixtures.StaticAffineFixture.globalHp() == 14.0D,
+                "Blocked Tier-2 static field must remain 14.0");
         check(MonotonicHealthProbe.probeAndZero(
                         statFix, scorn.testfixture.MonotonicHealthFixtures.StaticAffineFixture::readHealth),
                 "Static affine field tier-2 fallback must reduce health");
         check(scorn.testfixture.MonotonicHealthFixtures.StaticAffineFixture.readHealth() <= 0.0D,
                 "Static affine health must reach 0: hp="
                         + scorn.testfixture.MonotonicHealthFixtures.StaticAffineFixture.readHealth());
+
+        var partialStatic = new scorn.testfixture.MonotonicHealthFixtures.PartialStaticRollbackFixture();
+        check(!MonotonicHealthProbe.probeAndZero(
+                        partialStatic, scorn.testfixture.MonotonicHealthFixtures.PartialStaticRollbackFixture::readHealth),
+                "Tier-2 static field that cannot zero health must roll back cleanly");
+        check(Double.doubleToRawLongBits(
+                        scorn.testfixture.MonotonicHealthFixtures.PartialStaticRollbackFixture.shared())
+                        == Double.doubleToRawLongBits(20.0D),
+                "Partial Tier-2 static mutation must roll back atomically");
+
+        var hugeFloat = new scorn.testfixture.MonotonicHealthFixtures.HugeFloatHealthFixture();
+        check(MonotonicHealthProbe.probeAndZero(hugeFloat, hugeFloat::getHealth),
+                "Huge float health fixture (1e20) must converge cleanly without step-cap stall");
+        check(Float.isFinite(hugeFloat.hp()) && hugeFloat.getHealth() <= 0.0D,
+                "Huge float health must reach 0 finely: hp=" + hugeFloat.getHealth());
+
+        var maxFloat = new scorn.testfixture.MonotonicHealthFixtures.FloatMaxHealthFixture();
+        check(MonotonicHealthProbe.probeAndZero(maxFloat, maxFloat::getHealth),
+                "Float.MAX_VALUE health fixture must converge cleanly without +Infinity overflow");
+        check(Float.isFinite(maxFloat.hp()) && maxFloat.getHealth() <= 0.0D,
+                "Float.MAX_VALUE health must reach 0 finitely: hp=" + maxFloat.getHealth());
+
+        var tiny = new scorn.testfixture.MonotonicHealthFixtures.TinyPositiveHealthFixture();
+        check(MonotonicHealthProbe.probeAndZero(tiny, tiny::getHealth),
+                "Tiny positive health fixture (1e-7) must return true when reduced to 0");
+        check(tiny.getHealth() <= 0.0D,
+                "Tiny positive health must reach 0: hp=" + tiny.getHealth());
+
+        var reentrant = new scorn.testfixture.MonotonicHealthFixtures.ReentrantHealthFixture();
+        reentrant.setOnRead(() -> {
+            if (!reentrant.nestedAttempted) {
+                reentrant.nestedAttempted = true;
+                reentrant.nestedReturned = MonotonicHealthProbe.probeAndZero(reentrant, reentrant::getHealth);
+            }
+        });
+        check(MonotonicHealthProbe.probeAndZero(reentrant, reentrant::getHealth),
+                "Outer probe with re-entrant reader must succeed");
+        check(reentrant.nestedAttempted && !reentrant.nestedReturned && reentrant.getHealth() <= 0.0D,
+                "Re-entrant probe inside reader must short-circuit to false without corrupting outer convergence");
+
+        var synchedData = new net.minecraft.network.syncher.SynchedEntityData(null);
+        var synchedItem = new net.minecraft.network.syncher.SynchedEntityData.DataItem<>(null, Float.valueOf(20.0F));
+        check(MonotonicHealthProbe.probeSynchedItemForTest(
+                        synchedData,
+                        synchedItem,
+                        99,
+                        () -> 30.0D + Math.max(0.0D, synchedItem.getValue().doubleValue())),
+                "SynchedDataItemSlot partial reduction must commit and report true");
+        check(synchedItem.getValue().floatValue() <= 0.0F
+                        && synchedItem.isDirty()
+                        && synchedData.isDirty(),
+                "SynchedDataItemSlot partial reduction must mark item and entityData dirty");
     }
 }

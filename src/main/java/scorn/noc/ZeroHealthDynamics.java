@@ -393,12 +393,14 @@ final class ZeroHealthDynamics {
         }
         DiscoveryGraph graph = discover(living);
         boolean externalZeroed = zeroExternalStorage(living, graph) > 0;
-        if (hasResistanceProbe(living) && MonotonicHealthProbe.probeAndZero(living)) {
-            externalZeroed = true;
-        }
         boolean hotWoven = ensureHotZeroHealthWeave(living, graph, false);
         if (hotWoven) {
             externalZeroed |= zeroExternalStorage(living, graph) > 0;
+        }
+        if ((externalZeroed || hotWoven) && hasResistanceProbe(living)
+                && Boolean.TRUE.equals(StealthFieldScrub.runZeroHealthWrite(
+                        () -> Boolean.valueOf(MonotonicHealthProbe.probeAndZero(living))))) {
+            externalZeroed = true;
         }
         boolean hostDetached = detachHost(living, graph, false) > 0;
 
