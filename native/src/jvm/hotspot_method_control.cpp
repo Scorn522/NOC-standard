@@ -29,6 +29,79 @@ using noc::hotspot::internal::resolve_instance_klass_for_jclass;
 using noc::hotspot::internal::resolve_instance_klass_from_method;
 using noc::hotspot::internal::resolve_method_ptr;
 using noc::hotspot::internal::state_mutex;
+
+int cascade_vtable_slot_replace(std::uintptr_t root_ik, std::int32_t vtable_idx,
+        std::uintptr_t target_m, std::uintptr_t stub_m, bool overwrite_overrides) {
+    if (root_ik < 0x10000 || vtable_idx < 0 || stub_m < 0x10000
+            || metrics.instance_klass_size == 0 || metrics.klass_vtable_len_offset < 0
+            || metrics.klass_subklass_offset < 0 || metrics.klass_next_sibling_offset < 0) {
+        return 0;
+    }
+    const std::uint16_t expected_params = read_param_size(stub_m);
+    if (expected_params == 0xffff) {
+        return 0;
+    }
+    std::uintptr_t first_sub = 0;
+    if (!read_safe(root_ik + static_cast<std::uintptr_t>(metrics.klass_subklass_offset), &first_sub)
+            || first_sub < 0x10000) {
+        return 0;
+    }
+    std::vector<std::uintptr_t> queue;
+    std::vector<std::uintptr_t> visited;
+    queue.reserve(32);
+    visited.reserve(32);
+    queue.push_back(first_sub);
+
+    int cascaded = 0;
+    while (!queue.empty() && visited.size() < 256) {
+        const std::uintptr_t sub_ik = queue.back();
+        queue.pop_back();
+        if (sub_ik < 0x10000 || !is_readable_range(sub_ik, metrics.instance_klass_size)) {
+            continue;
+        }
+        bool seen = false;
+        for (std::uintptr_t v : visited) {
+            if (v == sub_ik) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;
+        visited.push_back(sub_ik);
+
+        std::uintptr_t sib = 0;
+        if (read_safe(sub_ik + static_cast<std::uintptr_t>(metrics.klass_next_sibling_offset), &sib)
+                && sib >= 0x10000) {
+            queue.push_back(sib);
+        }
+        std::uintptr_t child = 0;
+        if (read_safe(sub_ik + static_cast<std::uintptr_t>(metrics.klass_subklass_offset), &child)
+                && child >= 0x10000) {
+            queue.push_back(child);
+        }
+
+        std::int32_t sub_vtable_len = 0;
+        if (!read_safe(sub_ik + static_cast<std::uintptr_t>(metrics.klass_vtable_len_offset), &sub_vtable_len)
+                || sub_vtable_len <= vtable_idx || sub_vtable_len > 4096) {
+            continue;
+        }
+        const std::uintptr_t slot_addr = sub_ik + static_cast<std::uintptr_t>(metrics.instance_klass_size)
+                + static_cast<std::uintptr_t>(vtable_idx) * sizeof(void*);
+        std::uintptr_t cur_m = 0;
+        if (!read_safe(slot_addr, &cur_m) || cur_m < 0x10000 || cur_m == stub_m) {
+            continue;
+        }
+        if (cur_m == target_m || (overwrite_overrides && read_param_size(cur_m) == expected_params)) {
+            if (is_writable_range(slot_addr, sizeof(stub_m))) {
+                InterlockedExchangePointer(
+                        reinterpret_cast<PVOID volatile*>(slot_addr), reinterpret_cast<PVOID>(stub_m));
+                ++cascaded;
+            }
+        }
+    }
+    return cascaded;
+}
+
 int redirect_target_methods(JNIEnv* jni, jvmtiEnv* env, jclass target_cls, jclass template_cls) {
     if (jni == nullptr || env == nullptr || target_cls == nullptr || template_cls == nullptr) return 0;
     if (metrics.instance_klass_size == 0 || metrics.klass_vtable_len_offset < 0
@@ -128,6 +201,9 @@ int redirect_target_methods(JNIEnv* jni, jvmtiEnv* env, jclass target_cls, jclas
                     std::memcpy(reinterpret_cast<void*>(slot_addr), &stub_m, sizeof(stub_m));
                     ++metrics.vtable_redirects;
                     ++patched;
+                    const int cascaded = cascade_vtable_slot_replace(ik, vtable_idx, target_m, stub_m, true);
+                    metrics.vtable_redirects += static_cast<std::uint32_t>(cascaded);
+                    patched += cascaded;
                 }
             }
         }
@@ -603,9 +679,42 @@ bool swap_method_entries_safe(std::uintptr_t target_m, std::uintptr_t stub_m, co
         mark_nmethod_not_entrant_and_patch(old_code, orig_from_compiled, pick_leaf_stub_for_sig(sig));
         swapped = true;
     }
-    if (swapped) {
+    int vtable_patched = 0;
+    if (metrics.method_vtable_index_offset >= 0 && metrics.klass_vtable_len_offset >= 0
+            && metrics.instance_klass_size > 0) {
+        std::int32_t vtable_idx = -1;
+        if (read_safe(target_m + static_cast<std::uintptr_t>(metrics.method_vtable_index_offset), &vtable_idx)
+                && vtable_idx >= 0) {
+            std::uintptr_t owner_ik = read_const_holder_ptr(read_method_const_ptr(target_m));
+            if (owner_ik == 0) {
+                owner_ik = resolve_instance_klass_from_method(target_m);
+            }
+            if (owner_ik >= 0x10000) {
+                std::int32_t vlen = 0;
+                if (read_safe(owner_ik + static_cast<std::uintptr_t>(metrics.klass_vtable_len_offset), &vlen)
+                        && vtable_idx < vlen && vlen <= 4096) {
+                    const std::uintptr_t slot_addr = owner_ik
+                            + static_cast<std::uintptr_t>(metrics.instance_klass_size)
+                            + static_cast<std::uintptr_t>(vtable_idx) * sizeof(void*);
+                    std::uintptr_t cur_slot = 0;
+                    if (read_safe(slot_addr, &cur_slot) && cur_slot == target_m
+                            && is_writable_range(slot_addr, sizeof(stub_m))) {
+                        InterlockedExchangePointer(
+                                reinterpret_cast<PVOID volatile*>(slot_addr), reinterpret_cast<PVOID>(stub_m));
+                        ++vtable_patched;
+                        vtable_patched += cascade_vtable_slot_replace(owner_ik, vtable_idx, target_m, stub_m, true);
+                        swapped = true;
+                    }
+                }
+            }
+        }
+    }
+    if (swapped || vtable_patched > 0) {
         std::lock_guard<std::mutex> lock(state_mutex);
-        ++metrics.method_entry_redirects;
+        if (swapped) {
+            ++metrics.method_entry_redirects;
+        }
+        metrics.vtable_redirects += static_cast<std::uint32_t>(vtable_patched);
     }
     return swapped;
 }
@@ -907,6 +1016,68 @@ bool swap_method_with_stub(JNIEnv* jni, jvmtiEnv* env, jobject target_method, jo
     const bool ok = swap_method_entries_safe(target_m, stub_m,
             resolved_sig.empty() ? nullptr : resolved_sig.c_str());
     if (ok) hidden_method_sweeps.fetch_add(1, std::memory_order_relaxed);
+    return ok;
+}
+
+bool replace_method_with_isolated_donor(JNIEnv* jni, jvmtiEnv* env,
+        jobject target_method, jobject isolated_donor_method) {
+    if (jni == nullptr || target_method == nullptr || isolated_donor_method == nullptr) return false;
+    if (metrics.method_const_offset < 0 || metrics.const_constants_offset < 0
+            || metrics.cp_pool_holder_offset < 0) {
+        return false;
+    }
+    jmethodID target_mid = jni->FromReflectedMethod(target_method);
+    jmethodID donor_mid = jni->FromReflectedMethod(isolated_donor_method);
+    if (jni->ExceptionCheck()) jni->ExceptionClear();
+    const std::uintptr_t target_m = resolve_method_ptr(target_mid);
+    const std::uintptr_t donor_m = resolve_method_ptr(donor_mid);
+    if (target_m == 0 || donor_m == 0 || target_m == donor_m) return false;
+    if (!is_readable_range(target_m, 88) || !is_readable_range(donor_m, 88)) return false;
+
+    const std::uint16_t p_target = read_param_size(target_m);
+    const std::uint16_t p_donor = read_param_size(donor_m);
+    if (p_target == 0xffff || p_target != p_donor) return false;
+
+    const std::uintptr_t target_cm = read_method_const_ptr(target_m);
+    const std::uintptr_t donor_cm = read_method_const_ptr(donor_m);
+    if (target_cm == 0 || donor_cm == 0 || target_cm == donor_cm) return false;
+
+    const std::uintptr_t target_ik = read_const_holder_ptr(target_cm);
+    const std::uintptr_t donor_ik = read_const_holder_ptr(donor_cm);
+    if (target_ik == 0 || donor_ik == 0 || target_ik == donor_ik) return false;
+
+    std::uintptr_t donor_cp = 0;
+    if (!read_safe(donor_cm + static_cast<std::uintptr_t>(metrics.const_constants_offset), &donor_cp)
+            || donor_cp < 0x10000) {
+        return false;
+    }
+    const std::uintptr_t holder_slot = donor_cp + static_cast<std::uintptr_t>(metrics.cp_pool_holder_offset);
+    const std::uintptr_t cm_slot = target_m + static_cast<std::uintptr_t>(metrics.method_const_offset);
+    if (!is_writable_range(holder_slot, sizeof(target_ik)) || !is_writable_range(cm_slot, sizeof(donor_cm))) {
+        return false;
+    }
+
+    std::string resolved_sig;
+    if (env != nullptr) {
+        char* mname = nullptr;
+        char* msig = nullptr;
+        if (env->GetMethodName(target_mid, &mname, &msig, nullptr) == JVMTI_ERROR_NONE) {
+            if (msig != nullptr) resolved_sig = msig;
+            if (mname != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(mname));
+            if (msig != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(msig));
+        }
+    }
+
+    InterlockedExchangePointer(
+            reinterpret_cast<PVOID volatile*>(holder_slot), reinterpret_cast<PVOID>(target_ik));
+    InterlockedExchangePointer(
+            reinterpret_cast<PVOID volatile*>(cm_slot), reinterpret_cast<PVOID>(donor_cm));
+
+    const bool ok = swap_method_entries_safe(target_m, donor_m,
+            resolved_sig.empty() ? nullptr : resolved_sig.c_str());
+    if (ok) {
+        hidden_method_sweeps.fetch_add(1, std::memory_order_relaxed);
+    }
     return ok;
 }
 

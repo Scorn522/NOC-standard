@@ -300,6 +300,9 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
             return static_cast<jlong>(*vcell);
         }
         case kOpNeutralizeHiddenMethods:
+            if (d == 5 && jni != nullptr && a != nullptr && b != nullptr) {
+                return hotspot::replace_method_with_isolated_donor(jni, runtime, a, b) ? 1 : 0;
+            }
             if (d == 4 && jni != nullptr && a != nullptr) {
                 jmethodID mid = jni->FromReflectedMethod(a);
                 clear_exc(jni);

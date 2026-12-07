@@ -241,6 +241,8 @@ void resolve_vm_structs(HMODULE jvm) {
         {"Klass", "_vtable_len", &metrics.klass_vtable_len_offset},
         {"Klass", "_layout_helper", &metrics.klass_layout_helper_offset},
         {"Klass", "_access_flags", &metrics.klass_access_flags_offset},
+        {"Klass", "_subklass", &metrics.klass_subklass_offset},
+        {"Klass", "_next_sibling", &metrics.klass_next_sibling_offset},
         {"AccessFlags", "_flags", &metrics.af_flags_offset},
         {"Method", "_constMethod", &metrics.method_const_offset},
         {"Method", "_access_flags", &metrics.method_access_flags_offset},

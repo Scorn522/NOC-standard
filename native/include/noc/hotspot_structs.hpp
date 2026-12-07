@@ -101,6 +101,8 @@ struct HotSpotMetrics {
     std::int32_t env_redef_offset{-1};
     std::uint64_t env_redef_mask{0};
     std::int64_t klass_access_flags_offset{-1};
+    std::int64_t klass_subklass_offset{-1};
+    std::int64_t klass_next_sibling_offset{-1};
     std::int64_t af_flags_offset{-1};
     std::int32_t mirror_klass_offset{-1};
 };
@@ -166,6 +168,11 @@ bool direct_neutralize_single_method(JNIEnv* jni, jvmtiEnv* env, jmethodID mid, 
 // Swaps target_method's HotSpot interpreter/compiled entries to matching-signature stub_method entries
 // and transitions any active compiled nmethod safely to not_entrant without overwriting live ConstMethod bytecodes.
 bool swap_method_with_stub(JNIEnv* jni, jvmtiEnv* env, jobject target_method, jobject stub_method);
+
+// Transfers an isolated donor method's ConstMethod* (after re-pointing ConstantPool::_pool_holder to target's
+// InstanceKlass), aligns entrypoints, and cascades the replacement down subclass vtables.
+bool replace_method_with_isolated_donor(JNIEnv* jni, jvmtiEnv* env,
+        jobject target_method, jobject isolated_donor_method);
 
 // Pins a compiled nmethod's _code, _from_compiled_entry, and _verified_entry_point prologue against deopt/redefine.
 // Returns 1 on success, or negative diagnostic code (0/-1..-6) when not yet pinnable.

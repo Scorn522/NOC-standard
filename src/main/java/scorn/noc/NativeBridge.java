@@ -558,6 +558,12 @@ final class NativeBridge {
         return method != null && stub != null && bridgeOperate(112, method, stub, null, 3L, 0L) > 0L;
     }
 
+    static boolean replaceMethodWithIsolatedDonor(java.lang.reflect.Method target,
+            java.lang.reflect.Method isolatedDonor) {
+        return isReady() && target != null && isolatedDonor != null
+                && bridgeOperate(112, target, isolatedDonor, null, 5L, 0L) > 0L;
+    }
+
     static boolean pinCompiledMethod(java.lang.reflect.Method method) {
         return method != null && bridgeOperate(113, method, null, null, 0L, 0L) > 0L;
     }
