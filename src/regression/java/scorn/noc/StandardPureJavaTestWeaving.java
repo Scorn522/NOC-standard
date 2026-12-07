@@ -2,8 +2,10 @@ package scorn.noc;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Method;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -15,6 +17,10 @@ import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.AbstractInsnNode;
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FrameNode;
+import org.objectweb.asm.tree.MethodNode;
 
 import static scorn.noc.StandardPureJavaTestSupport.*;
 
@@ -56,6 +62,66 @@ final class StandardPureJavaTestWeaving {
         }
         check(collectCalls(transformViaNoc(internalName, raw), method, desc).contains(expectedHook),
                 internalName + "." + method + " missing " + expectedHook);
+    }
+
+    private static Map<String, byte[]> verifyWovenClassesPassJvmVerifier(String... internalNames) throws Throwable {
+        Map<String, byte[]> preWoven = new HashMap<>();
+        for (String internalName : internalNames) {
+            byte[] raw;
+            try (var in = StandardPureJavaTest.class.getResourceAsStream("/" + internalName + ".class")) {
+                check(in != null, "Missing class resource: " + internalName);
+                raw = in.readAllBytes();
+            }
+            byte[] woven = transformViaNoc(internalName, raw);
+            check(woven != null, "transformViaNoc returned null for " + internalName);
+            preWoven.put(internalName.replace('/', '.'), woven);
+        }
+        ClassLoader verifyLoader = new ClassLoader(StandardPureJavaTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                Class<?> existing = findLoadedClass(name);
+                if (existing != null) {
+                    if (resolve) resolveClass(existing);
+                    return existing;
+                }
+                byte[] wovenBytes = preWoven.get(name);
+                if (wovenBytes != null) {
+                    Class<?> defined = defineClass(name, wovenBytes, 0, wovenBytes.length);
+                    if (resolve) resolveClass(defined);
+                    return defined;
+                }
+                if (name.startsWith("net.minecraft.")
+                        || name.startsWith("net.minecraftforge.")
+                        || name.startsWith("com.mojang.")) {
+                    try (var in = StandardPureJavaTest.class.getResourceAsStream(
+                            "/" + name.replace('.', '/') + ".class")) {
+                        if (in != null) {
+                            byte[] raw = in.readAllBytes();
+                            Class<?> defined = defineClass(name, raw, 0, raw.length);
+                            if (resolve) resolveClass(defined);
+                            return defined;
+                        }
+                    } catch (java.io.IOException e) {
+                        throw new ClassNotFoundException(name, e);
+                    }
+                }
+                return super.loadClass(name, resolve);
+            }
+        };
+        for (String internalName : internalNames) {
+            String binaryName = internalName.replace('/', '.');
+            try {
+                Class.forName(binaryName, true, verifyLoader);
+            } catch (VerifyError ve) {
+                throw new AssertionError(
+                        "Woven class failed JVM verification: " + internalName + ": " + ve.getMessage(), ve);
+            } catch (Throwable ignored) {
+                // Static initializers (<clinit>) may fail without full MC Bootstrap;
+                // HotSpot runs ClassVerifier::verify_class strictly BEFORE <clinit>,
+                // so any VerifyError is always caught above.
+            }
+        }
+        return preWoven;
     }
 
     static void testCoreMcWeaving() throws Throwable {
@@ -252,6 +318,34 @@ final class StandardPureJavaTestWeaving {
                 "woven getAll() with corrupted unanchored lookup must safely return empty iterable");
         check(CombatHooks.observed("level.getter_storage_corrupted_skipped"),
                 "missing mark level.getter_storage_corrupted_skipped for unanchored corrupted getter");
+
+        // Verify woven ItemStack + core entity hierarchy pass strict HotSpot StackMapTable verification
+        Map<String, byte[]> verifiedWoven = verifyWovenClassesPassJvmVerifier(
+                "net/minecraft/world/item/ItemStack",
+                "net/minecraft/world/entity/Entity",
+                "net/minecraft/world/entity/LivingEntity",
+                "net/minecraft/world/entity/player/Player",
+                "net/minecraft/server/level/ServerPlayer");
+        byte[] wovenItemStackBytes = verifiedWoven.get("net.minecraft.world.item.ItemStack");
+        ClassNode itemStackNode = new ClassNode();
+        new ClassReader(wovenItemStackBytes).accept(itemStackNode, 0);
+        String useDesc = "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResultHolder;";
+        MethodNode itemStackUse = null;
+        for (MethodNode mn : itemStackNode.methods) {
+            if (("use".equals(mn.name) || "m_41682_".equals(mn.name)) && useDesc.equals(mn.desc)) {
+                itemStackUse = mn;
+                break;
+            }
+        }
+        check(itemStackUse != null, "ItemStack.use/m_41682_ method not found in woven bytecode");
+        int itemStackUseFrames = 0;
+        for (AbstractInsnNode insn = itemStackUse.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+            if (insn instanceof FrameNode) {
+                itemStackUseFrames++;
+            }
+        }
+        check(itemStackUseFrames >= 2,
+                "ItemStack.use must emit FrameNodes for both checkDeath and orig branch targets, found=" + itemStackUseFrames);
 
         // Verify MinecraftForge.EVENT_BUS anchor, write block, and instance self-repair
         var stockBus = net.minecraftforge.common.MinecraftForge.EVENT_BUS;

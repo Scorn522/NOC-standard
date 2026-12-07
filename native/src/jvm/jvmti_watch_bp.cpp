@@ -28,8 +28,9 @@ struct BpRule {
     bool match_zero_health;
 };
 
+std::mutex bp_op_mutex;
 std::mutex bp_mutex;
-jvmtiEnv* bp_env = nullptr;
+std::atomic<jvmtiEnv*> bp_env{nullptr};
 std::vector<BpRule> bp_rules;
 constexpr std::size_t kMaxBreakpoints = 128;
 
@@ -54,7 +55,8 @@ void JNICALL on_target_breakpoint(jvmtiEnv* env, JNIEnv* jni, jthread thread, jm
     bool match_zero_health = false;
     bool found = false;
     {
-        std::lock_guard<std::mutex> lock(bp_mutex);
+        std::unique_lock<std::mutex> lock(bp_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return;
         for (const auto& rule : bp_rules) {
             if (rule.method == method) {
                 action = rule.action;
@@ -94,9 +96,9 @@ void JNICALL on_target_breakpoint(jvmtiEnv* env, JNIEnv* jni, jthread thread, jm
     }
 }
 
-bool ensure_bp_env_locked() {
+bool ensure_bp_env_op_locked() {
     static std::atomic<bool> bp_unavailable{false};
-    if (bp_env != nullptr) return true;
+    if (bp_env.load(std::memory_order_acquire) != nullptr) return true;
     if (bp_unavailable.load(std::memory_order_acquire) || java_vm == nullptr) return false;
     jvmtiEnv* env = nullptr;
     if (java_vm->GetEnv(reinterpret_cast<void**>(&env), JVMTI_VERSION_1_2) != JNI_OK || env == nullptr) {
@@ -127,8 +129,8 @@ bool ensure_bp_env_locked() {
         env->DisposeEnvironment();
         return false;
     }
-    bp_env = env;
     hotspot::register_owned_env(env);
+    bp_env.store(env, std::memory_order_release);
     return true;
 }
 
@@ -136,8 +138,14 @@ bool ensure_bp_env_locked() {
 
 jint arm_target_breakpoints(JNIEnv* jni, jclass target_cls) {
     if (jni == nullptr || target_cls == nullptr || runtime == nullptr) return 0;
-    std::lock_guard<std::mutex> lock(bp_mutex);
-    if (bp_rules.size() >= kMaxBreakpoints || !ensure_bp_env_locked()) return 0;
+    std::lock_guard<std::mutex> op_lock(bp_op_mutex);
+    if (!ensure_bp_env_op_locked()) return 0;
+    jvmtiEnv* b_env = bp_env.load(std::memory_order_acquire);
+    if (b_env == nullptr) return 0;
+    {
+        std::lock_guard<std::mutex> lock(bp_mutex);
+        if (bp_rules.size() >= kMaxBreakpoints) return 0;
+    }
 
     jmethodID* methods = nullptr;
     jint count = 0;
@@ -155,7 +163,11 @@ jint arm_target_breakpoints(JNIEnv* jni, jclass target_cls) {
         {"getHealth", "m_21223_", "()F", BpAction::ZeroFloatReturn},
     };
     jint added = 0;
-    for (jint i = 0; i < count && bp_rules.size() < kMaxBreakpoints; ++i) {
+    for (jint i = 0; i < count; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(bp_mutex);
+            if (bp_rules.size() >= kMaxBreakpoints) break;
+        }
         jmethodID mid = methods[i];
         jclass decl = nullptr;
         if (runtime->GetMethodDeclaringClass(mid, &decl) != JVMTI_ERROR_NONE || decl == nullptr) continue;
@@ -163,8 +175,11 @@ jint arm_target_breakpoints(JNIEnv* jni, jclass target_cls) {
         jni->DeleteLocalRef(decl);
         if (!declared_here) continue;
         bool already = false;
-        for (const auto& existing : bp_rules) {
-            if (existing.method == mid) { already = true; break; }
+        {
+            std::lock_guard<std::mutex> lock(bp_mutex);
+            for (const auto& existing : bp_rules) {
+                if (existing.method == mid) { already = true; break; }
+            }
         }
         if (already) continue;
 
@@ -174,9 +189,12 @@ jint arm_target_breakpoints(JNIEnv* jni, jclass target_cls) {
         for (const auto& t : kTargets) {
             if (std::strcmp(desc.bytes, t.desc) == 0
                     && (std::strcmp(name.bytes, t.official) == 0 || std::strcmp(name.bytes, t.srg) == 0)) {
-                if (bp_env->SetBreakpoint(mid, 0) == JVMTI_ERROR_NONE) {
-                    bp_rules.push_back({mid, t.action, 0, false});
-                    ++added;
+                if (b_env->SetBreakpoint(mid, 0) == JVMTI_ERROR_NONE) {
+                    std::lock_guard<std::mutex> lock(bp_mutex);
+                    if (bp_rules.size() < kMaxBreakpoints) {
+                        bp_rules.push_back({mid, t.action, 0, false});
+                        ++added;
+                    }
                 }
                 break;
             }
@@ -196,21 +214,29 @@ jint arm_zero_health_breakpoints(JNIEnv* jni, jobject target_entity, jobjectArra
         }
     }
 
-    std::lock_guard<std::mutex> lock(bp_mutex);
-    if (!ensure_bp_env_locked()) return 0;
+    std::lock_guard<std::mutex> op_lock(bp_op_mutex);
+    if (!ensure_bp_env_op_locked()) return 0;
+    jvmtiEnv* b_env = bp_env.load(std::memory_order_acquire);
+    if (b_env == nullptr) return 0;
 
     auto arm_or_upgrade = [&](jmethodID mid, BpAction action, jint arg_slot) -> bool {
         if (mid == nullptr) return false;
-        for (auto& existing : bp_rules) {
-            if (existing.method == mid) {
-                existing.match_zero_health = true;
+        {
+            std::lock_guard<std::mutex> lock(bp_mutex);
+            for (auto& existing : bp_rules) {
+                if (existing.method == mid) {
+                    existing.match_zero_health = true;
+                    return true;
+                }
+            }
+            if (bp_rules.size() >= kMaxBreakpoints) return false;
+        }
+        if (b_env->SetBreakpoint(mid, 0) == JVMTI_ERROR_NONE) {
+            std::lock_guard<std::mutex> lock(bp_mutex);
+            if (bp_rules.size() < kMaxBreakpoints) {
+                bp_rules.push_back({mid, action, arg_slot, true});
                 return true;
             }
-        }
-        if (bp_rules.size() >= kMaxBreakpoints) return false;
-        if (bp_env->SetBreakpoint(mid, 0) == JVMTI_ERROR_NONE) {
-            bp_rules.push_back({mid, action, arg_slot, true});
-            return true;
         }
         return false;
     };
@@ -390,12 +416,14 @@ struct FieldWatchEntry {
     bool offensive{false};
 };
 
+std::mutex field_watch_op_mutex;
 std::mutex field_watch_mutex;
-jvmtiEnv* field_watch_env = nullptr;
-bool field_watch_can_early_return = false;
+std::atomic<jvmtiEnv*> field_watch_env{nullptr};
+std::atomic<bool> field_watch_can_early_return{false};
 std::atomic<bool> field_watch_enabled{true};
 std::atomic<bool> field_watch_event_on{false};
 std::atomic<bool> field_watch_snapback_needed{false};
+std::atomic<std::size_t> field_watch_active_count{0};
 std::atomic<std::uint32_t> field_watch_hits{0};
 std::atomic<std::uint32_t> field_watch_rollbacks{0};
 std::vector<FieldWatchEntry> field_watch_entries;
@@ -599,8 +627,12 @@ void JNICALL on_watched_field_modification(jvmtiEnv* env, JNIEnv* jni, jthread t
     std::size_t match_count = 0;
     bool can_early = false;
     {
-        std::lock_guard<std::mutex> lock(field_watch_mutex);
-        can_early = field_watch_can_early_return;
+        std::unique_lock<std::mutex> lock(field_watch_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            field_watch_snapback_needed.store(true, std::memory_order_release);
+            return;
+        }
+        can_early = field_watch_can_early_return.load(std::memory_order_acquire);
         for (const auto& entry : field_watch_entries) {
             if (entry.fid != field || match_count >= kMaxFieldWatches) continue;
             LocalMatch m{};
@@ -653,9 +685,9 @@ void JNICALL on_watched_field_modification(jvmtiEnv* env, JNIEnv* jni, jthread t
     }
 }
 
-bool ensure_field_watch_env_locked() {
+bool ensure_field_watch_env_op_locked() {
     static std::atomic<bool> fw_unavailable{false};
-    if (field_watch_env != nullptr) return true;
+    if (field_watch_env.load(std::memory_order_acquire) != nullptr) return true;
     if (fw_unavailable.load(std::memory_order_acquire) || java_vm == nullptr) return false;
     jvmtiEnv* env = nullptr;
     if (java_vm->GetEnv(reinterpret_cast<void**>(&env), JVMTI_VERSION_1_2) != JNI_OK || env == nullptr) {
@@ -682,9 +714,9 @@ bool ensure_field_watch_env_locked() {
         env->DisposeEnvironment();
         return false;
     }
-    field_watch_env = env;
-    field_watch_can_early_return = (caps.can_force_early_return != 0);
     hotspot::register_owned_env(env);
+    field_watch_can_early_return.store((caps.can_force_early_return != 0), std::memory_order_release);
+    field_watch_env.store(env, std::memory_order_release);
     return true;
 }
 
@@ -736,10 +768,19 @@ void set_field_watch_enabled(bool enabled) {
 void disable_field_watch_on_vm_death() {
     field_watch_enabled.store(false, std::memory_order_release);
     field_watch_event_on.store(false, std::memory_order_release);
-    if (field_watch_env != nullptr) {
-        field_watch_env->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_FIELD_MODIFICATION, nullptr);
+    jvmtiEnv* fw_env = field_watch_env.load(std::memory_order_acquire);
+    if (fw_env != nullptr) {
+        fw_env->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_FIELD_MODIFICATION, nullptr);
     }
 }
+
+struct RemovedWatch {
+    jclass decl_cls{nullptr};
+    jfieldID fid{nullptr};
+    jobject target_obj{nullptr};
+    jobject expected_obj{nullptr};
+    bool need_clear{false};
+};
 
 }  // namespace
 
@@ -778,60 +819,96 @@ bool arm_field_watch_internal(JNIEnv* jni, jobject target_obj, jobject field_obj
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(field_watch_mutex);
-    if (!ensure_field_watch_env_locked()) {
+    std::lock_guard<std::mutex> op_lock(field_watch_op_mutex);
+    if (!ensure_field_watch_env_op_locked()) {
+        jni->DeleteLocalRef(local_decl);
+        return false;
+    }
+    jvmtiEnv* fw_env = field_watch_env.load(std::memory_order_acquire);
+    if (fw_env == nullptr) {
         jni->DeleteLocalRef(local_decl);
         return false;
     }
 
-    for (auto& existing : field_watch_entries) {
-        if (existing.fid == fid && same_global_ref(jni, existing.decl_cls, local_decl)
-                && same_global_ref(jni, existing.target_obj, target_obj)) {
-            jobject new_exp = expected_obj != nullptr ? jni->NewGlobalRef(expected_obj) : nullptr;
-            clear_jni_exception(jni);
-            if (expected_obj != nullptr && new_exp == nullptr) {
-                jni->DeleteLocalRef(local_decl);
-                return false;
+    std::size_t existing_idx = static_cast<std::size_t>(-1);
+    {
+        std::lock_guard<std::mutex> lock(field_watch_mutex);
+        for (std::size_t i = 0; i < field_watch_entries.size(); ++i) {
+            const auto& existing = field_watch_entries[i];
+            if (existing.fid == fid && same_global_ref(jni, existing.decl_cls, local_decl)
+                    && same_global_ref(jni, existing.target_obj, target_obj)) {
+                existing_idx = i;
+                break;
             }
-            if (existing.expected_obj != nullptr) jni->DeleteGlobalRef(existing.expected_obj);
+        }
+    }
+    if (existing_idx != static_cast<std::size_t>(-1)) {
+        jobject new_exp = expected_obj != nullptr ? jni->NewGlobalRef(expected_obj) : nullptr;
+        clear_jni_exception(jni);
+        if (expected_obj != nullptr && new_exp == nullptr) {
+            jni->DeleteLocalRef(local_decl);
+            return false;
+        }
+        jobject old_exp = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(field_watch_mutex);
+            auto& existing = field_watch_entries[existing_idx];
+            old_exp = existing.expected_obj;
             existing.expected_obj = new_exp;
             existing.mode = mode;
             existing.expected_raw = expected_raw;
             existing.sig_type = sig_type;
             existing.offensive = existing.offensive || offensive;
-            jni->DeleteLocalRef(local_decl);
-            return true;
         }
-    }
-
-    std::size_t off_count = 0;
-    std::size_t def_count = 0;
-    for (const auto& e : field_watch_entries) {
-        if (e.offensive) ++off_count;
-        else ++def_count;
-    }
-    if (!offensive && def_count >= kMaxDefensiveFieldWatches) {
+        if (old_exp != nullptr) jni->DeleteGlobalRef(old_exp);
         jni->DeleteLocalRef(local_decl);
-        return false;
-    }
-    if (offensive && off_count >= kMaxOffensiveFieldWatches) {
-        for (std::size_t i = 0; i < field_watch_entries.size(); ++i) {
-            if (!field_watch_entries[i].offensive) continue;
-            auto evicted = field_watch_entries[i];
-            field_watch_entries.erase(field_watch_entries.begin() + static_cast<std::ptrdiff_t>(i));
-            if (count_field_refs_locked(jni, evicted.decl_cls, evicted.fid) == 0 && field_watch_env != nullptr) {
-                field_watch_env->ClearFieldModificationWatch(evicted.decl_cls, evicted.fid);
-            }
-            if (evicted.decl_cls != nullptr) jni->DeleteGlobalRef(evicted.decl_cls);
-            if (evicted.target_obj != nullptr) jni->DeleteGlobalRef(evicted.target_obj);
-            if (evicted.expected_obj != nullptr) jni->DeleteGlobalRef(evicted.expected_obj);
-            break;
-        }
+        return true;
     }
 
-    const bool already_watched = count_field_refs_locked(jni, local_decl, fid) > 0;
+    bool has_evicted = false;
+    RemovedWatch evicted{};
+    bool already_watched = false;
+    {
+        std::lock_guard<std::mutex> lock(field_watch_mutex);
+        std::size_t off_count = 0;
+        std::size_t def_count = 0;
+        for (const auto& e : field_watch_entries) {
+            if (e.offensive) ++off_count;
+            else ++def_count;
+        }
+        if (!offensive && def_count >= kMaxDefensiveFieldWatches) {
+            jni->DeleteLocalRef(local_decl);
+            return false;
+        }
+        if (offensive && off_count >= kMaxOffensiveFieldWatches) {
+            for (std::size_t i = 0; i < field_watch_entries.size(); ++i) {
+                if (!field_watch_entries[i].offensive) continue;
+                auto& target = field_watch_entries[i];
+                evicted.decl_cls = target.decl_cls;
+                evicted.fid = target.fid;
+                evicted.target_obj = target.target_obj;
+                evicted.expected_obj = target.expected_obj;
+                field_watch_entries.erase(field_watch_entries.begin() + static_cast<std::ptrdiff_t>(i));
+                evicted.need_clear = (count_field_refs_locked(jni, evicted.decl_cls, evicted.fid) == 0);
+                has_evicted = true;
+                field_watch_active_count.store(field_watch_entries.size(), std::memory_order_release);
+                break;
+            }
+        }
+        already_watched = count_field_refs_locked(jni, local_decl, fid) > 0;
+    }
+
+    if (has_evicted) {
+        if (evicted.need_clear) {
+            fw_env->ClearFieldModificationWatch(evicted.decl_cls, evicted.fid);
+        }
+        if (evicted.decl_cls != nullptr) jni->DeleteGlobalRef(evicted.decl_cls);
+        if (evicted.target_obj != nullptr) jni->DeleteGlobalRef(evicted.target_obj);
+        if (evicted.expected_obj != nullptr) jni->DeleteGlobalRef(evicted.expected_obj);
+    }
+
     if (!already_watched) {
-        const jvmtiError watch_err = field_watch_env->SetFieldModificationWatch(local_decl, fid);
+        const jvmtiError watch_err = fw_env->SetFieldModificationWatch(local_decl, fid);
         if (watch_err != JVMTI_ERROR_NONE && watch_err != JVMTI_ERROR_DUPLICATE) {
             jni->DeleteLocalRef(local_decl);
             return false;
@@ -845,7 +922,7 @@ bool arm_field_watch_internal(JNIEnv* jni, jobject target_obj, jobject field_obj
     if (cls_gref == nullptr || (target_obj != nullptr && target_gref == nullptr)
             || (expected_obj != nullptr && exp_gref == nullptr)) {
         if (!already_watched) {
-            field_watch_env->ClearFieldModificationWatch(local_decl, fid);
+            fw_env->ClearFieldModificationWatch(local_decl, fid);
         }
         jni->DeleteLocalRef(local_decl);
         if (cls_gref != nullptr) jni->DeleteGlobalRef(cls_gref);
@@ -855,9 +932,13 @@ bool arm_field_watch_internal(JNIEnv* jni, jobject target_obj, jobject field_obj
     }
     jni->DeleteLocalRef(local_decl);
 
-    field_watch_entries.push_back({cls_gref, fid, sig_type, target_gref, exp_gref, mode, expected_raw, offensive});
+    {
+        std::lock_guard<std::mutex> lock(field_watch_mutex);
+        field_watch_entries.push_back({cls_gref, fid, sig_type, target_gref, exp_gref, mode, expected_raw, offensive});
+        field_watch_active_count.store(field_watch_entries.size(), std::memory_order_release);
+    }
     if (!field_watch_event_on.load(std::memory_order_acquire)) {
-        if (field_watch_env->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_FIELD_MODIFICATION, nullptr)
+        if (fw_env->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_FIELD_MODIFICATION, nullptr)
                 == JVMTI_ERROR_NONE) {
             field_watch_event_on.store(true, std::memory_order_release);
         }
@@ -877,54 +958,85 @@ bool arm_offensive_field_watch(JNIEnv* jni, jobject target_obj, jobject field_ob
 
 jint disarm_field_watches_for_target(JNIEnv* jni, jobject target_obj) {
     if (jni == nullptr) return 0;
-    std::lock_guard<std::mutex> lock(field_watch_mutex);
-    jint removed = 0;
-    for (std::size_t i = field_watch_entries.size(); i > 0; --i) {
-        auto& entry = field_watch_entries[i - 1];
-        if (!same_global_ref(jni, entry.target_obj, target_obj)) continue;
-        jclass decl_cls = entry.decl_cls;
-        jfieldID fid = entry.fid;
-        jobject old_target = entry.target_obj;
-        jobject old_exp = entry.expected_obj;
-        field_watch_entries.erase(field_watch_entries.begin() + static_cast<std::ptrdiff_t>(i - 1));
-        if (count_field_refs_locked(jni, decl_cls, fid) == 0 && field_watch_env != nullptr) {
-            field_watch_env->ClearFieldModificationWatch(decl_cls, fid);
+    std::lock_guard<std::mutex> op_lock(field_watch_op_mutex);
+    std::vector<RemovedWatch> removed_list;
+    bool became_empty = false;
+    {
+        std::lock_guard<std::mutex> lock(field_watch_mutex);
+        for (std::size_t i = field_watch_entries.size(); i > 0; --i) {
+            auto& entry = field_watch_entries[i - 1];
+            if (!same_global_ref(jni, entry.target_obj, target_obj)) continue;
+            RemovedWatch rw{};
+            rw.decl_cls = entry.decl_cls;
+            rw.fid = entry.fid;
+            rw.target_obj = entry.target_obj;
+            rw.expected_obj = entry.expected_obj;
+            field_watch_entries.erase(field_watch_entries.begin() + static_cast<std::ptrdiff_t>(i - 1));
+            rw.need_clear = (count_field_refs_locked(jni, rw.decl_cls, rw.fid) == 0);
+            removed_list.push_back(rw);
         }
-        if (decl_cls != nullptr) jni->DeleteGlobalRef(decl_cls);
-        if (old_target != nullptr) jni->DeleteGlobalRef(old_target);
-        if (old_exp != nullptr) jni->DeleteGlobalRef(old_exp);
-        ++removed;
+        field_watch_active_count.store(field_watch_entries.size(), std::memory_order_release);
+        became_empty = field_watch_entries.empty();
     }
-    if (field_watch_entries.empty()) {
+
+    jvmtiEnv* fw_env = field_watch_env.load(std::memory_order_acquire);
+    for (const auto& rw : removed_list) {
+        if (rw.need_clear && fw_env != nullptr) {
+            fw_env->ClearFieldModificationWatch(rw.decl_cls, rw.fid);
+        }
+        if (rw.decl_cls != nullptr) jni->DeleteGlobalRef(rw.decl_cls);
+        if (rw.target_obj != nullptr) jni->DeleteGlobalRef(rw.target_obj);
+        if (rw.expected_obj != nullptr) jni->DeleteGlobalRef(rw.expected_obj);
+    }
+    if (became_empty) {
         field_watch_snapback_needed.store(false, std::memory_order_release);
-        if (field_watch_env != nullptr && field_watch_event_on.exchange(false, std::memory_order_acq_rel)) {
-            field_watch_env->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_FIELD_MODIFICATION, nullptr);
+        if (fw_env != nullptr && field_watch_event_on.exchange(false, std::memory_order_acq_rel)) {
+            fw_env->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_FIELD_MODIFICATION, nullptr);
         }
     }
     clear_jni_exception(jni);
-    return removed;
+    return static_cast<jint>(removed_list.size());
 }
 
 void clear_all_field_watches(JNIEnv* jni) {
-    std::lock_guard<std::mutex> lock(field_watch_mutex);
-    if (jni != nullptr) {
-        for (std::size_t i = field_watch_entries.size(); i > 0; --i) {
-            auto entry = field_watch_entries[i - 1];
-            field_watch_entries.pop_back();
-            if (count_field_refs_locked(jni, entry.decl_cls, entry.fid) == 0 && field_watch_env != nullptr) {
-                field_watch_env->ClearFieldModificationWatch(entry.decl_cls, entry.fid);
+    std::lock_guard<std::mutex> op_lock(field_watch_op_mutex);
+    std::vector<RemovedWatch> removed_list;
+    {
+        std::lock_guard<std::mutex> lock(field_watch_mutex);
+        if (jni != nullptr) {
+            removed_list.reserve(field_watch_entries.size());
+            for (std::size_t i = field_watch_entries.size(); i > 0; --i) {
+                auto entry = field_watch_entries[i - 1];
+                field_watch_entries.pop_back();
+                RemovedWatch rw{};
+                rw.decl_cls = entry.decl_cls;
+                rw.fid = entry.fid;
+                rw.target_obj = entry.target_obj;
+                rw.expected_obj = entry.expected_obj;
+                rw.need_clear = (count_field_refs_locked(jni, rw.decl_cls, rw.fid) == 0);
+                removed_list.push_back(rw);
             }
-            if (entry.decl_cls != nullptr) jni->DeleteGlobalRef(entry.decl_cls);
-            if (entry.target_obj != nullptr) jni->DeleteGlobalRef(entry.target_obj);
-            if (entry.expected_obj != nullptr) jni->DeleteGlobalRef(entry.expected_obj);
+        } else {
+            field_watch_entries.clear();
+        }
+        field_watch_active_count.store(0, std::memory_order_release);
+    }
+
+    jvmtiEnv* fw_env = field_watch_env.load(std::memory_order_acquire);
+    if (jni != nullptr) {
+        for (const auto& rw : removed_list) {
+            if (rw.need_clear && fw_env != nullptr) {
+                fw_env->ClearFieldModificationWatch(rw.decl_cls, rw.fid);
+            }
+            if (rw.decl_cls != nullptr) jni->DeleteGlobalRef(rw.decl_cls);
+            if (rw.target_obj != nullptr) jni->DeleteGlobalRef(rw.target_obj);
+            if (rw.expected_obj != nullptr) jni->DeleteGlobalRef(rw.expected_obj);
         }
         clear_jni_exception(jni);
-    } else {
-        field_watch_entries.clear();
     }
     field_watch_snapback_needed.store(false, std::memory_order_release);
-    if (field_watch_env != nullptr && field_watch_event_on.exchange(false, std::memory_order_acq_rel)) {
-        field_watch_env->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_FIELD_MODIFICATION, nullptr);
+    if (fw_env != nullptr && field_watch_event_on.exchange(false, std::memory_order_acq_rel)) {
+        fw_env->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_FIELD_MODIFICATION, nullptr);
     }
 }
 
@@ -945,7 +1057,11 @@ jint audit_field_watches(JNIEnv* jni) {
     SnapItem items[kMaxFieldWatches]{};
     std::size_t count = 0;
     {
-        std::lock_guard<std::mutex> lock(field_watch_mutex);
+        std::unique_lock<std::mutex> lock(field_watch_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            field_watch_snapback_needed.store(true, std::memory_order_release);
+            return 0;
+        }
         for (const auto& entry : field_watch_entries) {
             if (count >= kMaxFieldWatches || entry.target_obj == nullptr) continue;
             SnapItem item{};
@@ -1037,11 +1153,7 @@ jint audit_field_watches(JNIEnv* jni) {
 }
 
 jlong field_watch_stats() {
-    std::size_t active = 0;
-    {
-        std::lock_guard<std::mutex> lock(field_watch_mutex);
-        active = field_watch_entries.size();
-    }
+    const std::size_t active = field_watch_active_count.load(std::memory_order_acquire);
     const std::uint64_t enabled_bit = field_watch_enabled.load(std::memory_order_acquire) ? (1ULL << 63) : 0ULL;
     const std::uint64_t active_bits = (static_cast<std::uint64_t>(active) & 0x7FFFULL) << 48;
     const std::uint64_t rb_bits = (static_cast<std::uint64_t>(field_watch_rollbacks.load(std::memory_order_relaxed))
@@ -1054,16 +1166,17 @@ jlong field_watch_stats() {
 namespace internal {
 
 jvmtiEnv* get_bp_env() {
-    std::lock_guard<std::mutex> lock(bp_mutex);
-    return bp_env;
+    return bp_env.load(std::memory_order_acquire);
 }
 
 void shutdown_bp_env() {
-    std::lock_guard<std::mutex> lock(bp_mutex);
-    if (bp_env != nullptr) {
-        bp_env->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_BREAKPOINT, nullptr);
-        bp_rules.clear();
+    std::lock_guard<std::mutex> op_lock(bp_op_mutex);
+    jvmtiEnv* b_env = bp_env.load(std::memory_order_acquire);
+    if (b_env != nullptr) {
+        b_env->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_BREAKPOINT, nullptr);
     }
+    std::lock_guard<std::mutex> lock(bp_mutex);
+    bp_rules.clear();
 }
 
 void set_field_watch_enabled(bool enabled) {

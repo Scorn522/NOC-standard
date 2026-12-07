@@ -113,6 +113,7 @@ final class NocTransformerEntityWeaves implements Opcodes {
                     NocTransformerSupport.invoke(HOOKS, "handleBladeUse", useHandleDesc),
                     new InsnNode(ARETURN),
                     checkDeath,
+                    new FrameNode(F_SAME, 0, null, 0, null),
                     new VarInsnNode(ALOAD, 0),
                     NocTransformerSupport.invoke(HOOKS, "isDeathItemStack", isBladeDesc),
                     new JumpInsnNode(IFEQ, orig),
