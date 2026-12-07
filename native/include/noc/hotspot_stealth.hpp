@@ -60,6 +60,7 @@ constexpr jint kOpPurgeHiddenAndLifecycleState = 136;
 constexpr jint kOpPlantHoneypotField = 137;
 constexpr jint kOpZeroExternalHealthMaps = 138;
 constexpr jint kOpDetachZeroHealthHost = 139;
+constexpr jint kOpArmZeroHealthBreakpoints = 140;
 
 jobject handle_inspect(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jint op,
         jobject a, jobject b, jobject c, jlong d, jlong e);

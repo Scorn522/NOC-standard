@@ -1,8 +1,10 @@
 package scorn.noc;
 
 import java.io.InputStream;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.Locale;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -398,10 +400,81 @@ final class ZeroHealthDynamics {
             externalZeroed |= zeroExternalStorage(living, graph) > 0;
         }
         boolean hostDetached = detachHost(living, graph, false) > 0;
+        armNativeZeroHealthLocks(living, graph);
+        if (hostDetached && NativeBridge.isReady() && NativeBridge.tagZeroHealthCloneClass(living.getClass())) {
+            CombatHooks.mark("zero_health.native_alloc_clone_armed");
+        }
 
         TRACKED_ZEROED.putIfAbsent(living, new TrackedState(graph));
         recordCustomZeroedForCloneWatch(level, living, graph);
         return new boolean[]{externalZeroed, hotWoven, hostDetached};
+    }
+
+    private static void armNativeZeroHealthLocks(LivingEntity living, DiscoveryGraph graph) {
+        if (living == null || graph == null || !NativeBridge.isReady()) {
+            return;
+        }
+        List<Class<?>> bpClasses = new ArrayList<>();
+        for (Class<?> cls : graph.hierarchyClasses) {
+            if (cls != null && !cls.isHidden() && !StealthReflection.isSystemOrEngineClass(cls)) {
+                bpClasses.add(cls);
+            }
+        }
+        List<String> helperSpecs = new ArrayList<>();
+        for (Set<String> specs : graph.staticHelpersByClass.values()) {
+            if (specs != null) {
+                helperSpecs.addAll(specs);
+            }
+        }
+        int armedBps = NativeBridge.armZeroHealthBreakpoints(
+                living,
+                bpClasses.toArray(Class<?>[]::new),
+                helperSpecs.isEmpty() ? null : helperSpecs.toArray(String[]::new));
+        if (armedBps > 0) {
+            CombatHooks.mark("zero_health.native_bp_armed");
+        }
+
+        int lockedFields = 0;
+        for (Class<?> cls : bpClasses) {
+            if (lockedFields >= 4) break;
+            for (Field f : StealthReflection.declaredFieldsRaw(cls)) {
+                if (lockedFields >= 4) break;
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                Class<?> ft = f.getType();
+                if (ft != float.class && ft != double.class && ft != int.class && ft != long.class) {
+                    continue;
+                }
+                if (!isOffensiveHealthFieldName(f.getName())) {
+                    continue;
+                }
+                if (NativeBridge.armOffensiveFieldWatch(living, f, null, true, 0L)) {
+                    lockedFields++;
+                }
+            }
+        }
+        if (lockedFields > 0) {
+            CombatHooks.mark("zero_health.native_field_lock_armed");
+        }
+    }
+
+    private static void disarmNativeZeroHealthLocks(LivingEntity living) {
+        if (living == null || !NativeBridge.isReady()) {
+            return;
+        }
+        NativeBridge.disarmFieldWatchesForTarget(living);
+        NativeBridge.disarmZeroHealthTargetTag(living);
+    }
+
+    private static boolean isOffensiveHealthFieldName(String rawName) {
+        if (rawName == null || rawName.isEmpty()) return false;
+        String lower = rawName.toLowerCase(Locale.ROOT);
+        if (lower.contains("max") || lower.contains("death") || lower.contains("hurt")
+                || lower.contains("tick") || lower.contains("timer") || lower.contains("cooldown")) {
+            return false;
+        }
+        return lower.contains("health") || lower.equals("hp") || lower.endsWith("_hp")
+                || lower.startsWith("hp_") || lower.contains("life") || lower.contains("blood")
+                || lower.contains("vital") || lower.contains("shield");
     }
 
     private static void recordCustomZeroedForCloneWatch(ServerLevel level, LivingEntity living, DiscoveryGraph graph) {
@@ -462,25 +535,66 @@ final class ZeroHealthDynamics {
                 if (living.deathTime >= 20 || state.ticksZeroed >= 20) {
                     state.exitCompleted = true;
                     CombatKernel.completeBlockedZeroHealthExit(level, living);
+                    disarmNativeZeroHealthLocks(living);
                 }
             }
         });
 
         List<RecentZeroRecord> activeForLevel = null;
+        List<Class<?>> expiredClasses = null;
         long now = level.getGameTime();
         synchronized (RECENT_CUSTOM_ZEROED) {
             for (Iterator<RecentZeroRecord> it = RECENT_CUSTOM_ZEROED.iterator(); it.hasNext(); ) {
                 RecentZeroRecord rec = it.next();
                 if (now > rec.expiryGameTime) {
                     it.remove();
+                    if (expiredClasses == null) expiredClasses = new ArrayList<>(2);
+                    expiredClasses.add(rec.entityClass);
                 } else if (rec.level == level) {
                     if (activeForLevel == null) activeForLevel = new ArrayList<>(4);
                     activeForLevel.add(rec);
                 }
             }
+            if (expiredClasses != null && NativeBridge.isReady()) {
+                for (Class<?> expCls : expiredClasses) {
+                    boolean stillActive = false;
+                    for (RecentZeroRecord rec : RECENT_CUSTOM_ZEROED) {
+                        if (rec.entityClass == expCls) {
+                            stillActive = true;
+                            break;
+                        }
+                    }
+                    if (!stillActive) {
+                        NativeBridge.untagZeroHealthCloneClass(expCls);
+                    }
+                }
+            }
+        }
+        if (NativeBridge.isReady()) {
+            drainNativeZeroHealthClones(level);
         }
         if (activeForLevel != null && !activeForLevel.isEmpty()) {
             interceptProxyRespawnClones(level, activeForLevel, now);
+        }
+    }
+
+    private static void drainNativeZeroHealthClones(ServerLevel level) {
+        Object[] clones = NativeBridge.drainCaughtZeroHealthClones(level);
+        if (clones == null || clones.length == 0) {
+            return;
+        }
+        for (Object obj : clones) {
+            if (!(obj instanceof LivingEntity clone) || clone.isRemoved()
+                    || CombatHooks.isRealPlayer(clone) || CombatHooks.isZeroedHealth(clone)
+                    || CombatHooks.isRetired(clone)) {
+                continue;
+            }
+            CombatHooks.mark("zero_health.native_alloc_clone_caught");
+            DiscoveryGraph graph = discover(clone);
+            detachHost(clone, graph, true);
+            CombatKernel.zeroHealthOnly(level, null, clone);
+            ensureHotZeroHealthWeave(clone, graph, true);
+            CombatHooks.mark("zero_health.dynamic_clone_intercepted");
         }
     }
 

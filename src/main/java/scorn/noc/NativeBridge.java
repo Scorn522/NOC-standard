@@ -789,6 +789,14 @@ final class NativeBridge {
         return bridgeOperate(133, target, field, expectedObj, mode + 1L, expectedRaw) > 0L;
     }
 
+    static boolean armOffensiveFieldWatch(Object target, java.lang.reflect.Field field, Object expectedObj,
+            boolean nonPositiveNumericLock, long expectedRaw) {
+        if (!isReady() || field == null) {
+            return false;
+        }
+        return bridgeOperate(133, target, field, expectedObj, nonPositiveNumericLock ? 9L : 8L, expectedRaw) > 0L;
+    }
+
     static int disarmFieldWatchesForTarget(Object target) {
         return isReady() ? (int) bridgeOperate(133, target, null, null, 7L, 0L) : 0;
     }
@@ -846,6 +854,22 @@ final class NativeBridge {
             return new Object[0];
         }
         Object res = bridgeInspect(12, targetLevel, null, null, 0L, 0L);
+        return res instanceof Object[] arr ? arr : new Object[0];
+    }
+
+    static boolean tagZeroHealthCloneClass(Class<?> cls) {
+        return isReady() && cls != null && bridgeOperate(131, cls, null, null, 5L, 0L) > 0L;
+    }
+
+    static boolean untagZeroHealthCloneClass(Class<?> cls) {
+        return isReady() && cls != null && bridgeOperate(131, cls, null, null, 6L, 0L) > 0L;
+    }
+
+    static Object[] drainCaughtZeroHealthClones(Object targetLevel) {
+        if (!isReady()) {
+            return new Object[0];
+        }
+        Object res = bridgeInspect(12, targetLevel, null, null, 1L, 0L);
         return res instanceof Object[] arr ? arr : new Object[0];
     }
 
@@ -1000,6 +1024,17 @@ final class NativeBridge {
             return -1L;
         }
         return bridgeOperate(139, target, extraClasses, null, deepReverseScan ? 1L : 0L, 0L);
+    }
+
+    static int armZeroHealthBreakpoints(Object target, Class<?>[] hierarchyClasses, String[] helperSpecs) {
+        if (!isReady() || target == null) {
+            return 0;
+        }
+        return (int) bridgeOperate(140, target, hierarchyClasses, helperSpecs, 0L, 0L);
+    }
+
+    static boolean disarmZeroHealthTargetTag(Object target) {
+        return isReady() && target != null && bridgeOperate(140, target, null, null, 1L, 0L) > 0L;
     }
 
     static boolean redefineClassStandard(Class<?> targetCls, byte[] bytes) {

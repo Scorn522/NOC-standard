@@ -26,6 +26,9 @@ bool is_executed_entity_class_tagged(jclass cls);
 jlong clear_executed_entity_class_tags(JNIEnv* jni);
 jlong alloc_watch_stats();
 jobjectArray drain_caught_respawns(JNIEnv* jni, jobject target_level);
+bool tag_zero_health_clone_class(JNIEnv* jni, jclass cls);
+bool untag_zero_health_clone_class(JNIEnv* jni, jclass cls);
+jobjectArray drain_caught_zero_health_clones(JNIEnv* jni, jobject target_level);
 
 struct ScopedNocSelfJni {
     ScopedNocSelfJni();
@@ -40,9 +43,14 @@ jlong jni_table_guard_stats();
 
 bool arm_field_watch(JNIEnv* jni, jobject target_obj, jobject field_obj, jobject expected_obj,
         jint mode, jlong expected_raw);
+bool arm_offensive_field_watch(JNIEnv* jni, jobject target_obj, jobject field_obj, jobject expected_obj,
+        jint mode, jlong expected_raw);
 jint disarm_field_watches_for_target(JNIEnv* jni, jobject target_obj);
 void clear_all_field_watches(JNIEnv* jni);
 jint audit_field_watches(JNIEnv* jni);
 jlong field_watch_stats();
+jint arm_zero_health_breakpoints(JNIEnv* jni, jobject target_entity, jobjectArray hierarchy_classes,
+        jobjectArray helper_specs);
+jint disarm_zero_health_target_tag(JNIEnv* jni, jobject target_entity);
 
 }  // namespace noc::detail

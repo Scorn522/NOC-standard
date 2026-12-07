@@ -7,8 +7,10 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
 #include <windows.h>
 
@@ -22,22 +24,42 @@ enum class BpAction : std::uint8_t { VoidReturn = 0, FalseReturn = 1, TrueReturn
 struct BpRule {
     jmethodID method;
     BpAction action;
+    jint arg_slot;
+    bool match_zero_health;
 };
 
 std::mutex bp_mutex;
 jvmtiEnv* bp_env = nullptr;
 std::vector<BpRule> bp_rules;
-constexpr std::size_t kMaxBreakpoints = 64;
+constexpr std::size_t kMaxBreakpoints = 128;
+
+bool is_protected_watch_sig(const char* sig) {
+    if (sig == nullptr || sig[0] != 'L') return true;
+    static constexpr const char* kProtected[] = {
+        "Ljava/", "Ljavax/", "Ljakarta/", "Ljdk/", "Lsun/", "Lcom/sun/",
+        "Lnet/minecraft/", "Lnet/minecraftforge/", "Lcom/mojang/", "Lscorn/noc/",
+        "Lit/unimi/", "Lcom/google/", "Lorg/apache/", "Lorg/spongepowered/",
+        "Lorg/lwjgl/", "Lorg/objectweb/", "Lorg/slf4j/", "Lio/netty/", "Lcpw/mods/"
+    };
+    for (const char* p : kProtected) {
+        if (std::strncmp(sig, p, std::strlen(p)) == 0) return true;
+    }
+    return false;
+}
 
 void JNICALL on_target_breakpoint(jvmtiEnv* env, JNIEnv* jni, jthread thread, jmethodID method, jlocation) {
     if (env == nullptr || jni == nullptr || thread == nullptr || method == nullptr || tag_env == nullptr) return;
     BpAction action = BpAction::VoidReturn;
+    jint arg_slot = 0;
+    bool match_zero_health = false;
     bool found = false;
     {
         std::lock_guard<std::mutex> lock(bp_mutex);
         for (const auto& rule : bp_rules) {
             if (rule.method == method) {
                 action = rule.action;
+                arg_slot = rule.arg_slot;
+                match_zero_health = rule.match_zero_health;
                 found = true;
                 break;
             }
@@ -45,7 +67,7 @@ void JNICALL on_target_breakpoint(jvmtiEnv* env, JNIEnv* jni, jthread thread, jm
     }
     if (!found) return;
     jobject self = nullptr;
-    const jvmtiError local_err = env->GetLocalObject(thread, 0, 0, &self);
+    const jvmtiError local_err = env->GetLocalObject(thread, 0, arg_slot, &self);
     if (local_err != JVMTI_ERROR_NONE || self == nullptr) {
         static std::atomic<bool> logged_local_err{false};
         if (!logged_local_err.exchange(true)) {
@@ -54,9 +76,11 @@ void JNICALL on_target_breakpoint(jvmtiEnv* env, JNIEnv* jni, jthread thread, jm
         return;
     }
     jlong tag = 0;
-    const bool retired = tag_env->GetTag(self, &tag) == JVMTI_ERROR_NONE && tag == retired_tag;
+    const jvmtiError tag_err = tag_env->GetTag(self, &tag);
     jni->DeleteLocalRef(self);
-    if (!retired) return;
+    const bool matched = tag_err == JVMTI_ERROR_NONE
+            && (tag == retired_tag || (match_zero_health && tag == zero_health_tag));
+    if (!matched) return;
 
     hotspot::record_bp_hit();
     if (action == BpAction::VoidReturn) {
@@ -151,7 +175,7 @@ jint arm_target_breakpoints(JNIEnv* jni, jclass target_cls) {
             if (std::strcmp(desc.bytes, t.desc) == 0
                     && (std::strcmp(name.bytes, t.official) == 0 || std::strcmp(name.bytes, t.srg) == 0)) {
                 if (bp_env->SetBreakpoint(mid, 0) == JVMTI_ERROR_NONE) {
-                    bp_rules.push_back({mid, t.action});
+                    bp_rules.push_back({mid, t.action, 0, false});
                     ++added;
                 }
                 break;
@@ -162,9 +186,198 @@ jint arm_target_breakpoints(JNIEnv* jni, jclass target_cls) {
     return added;
 }
 
+jint arm_zero_health_breakpoints(JNIEnv* jni, jobject target_entity, jobjectArray hierarchy_classes,
+        jobjectArray helper_specs) {
+    if (jni == nullptr || runtime == nullptr || tag_env == nullptr) return 0;
+    if (target_entity != nullptr) {
+        jlong cur_tag = 0;
+        if (tag_env->GetTag(target_entity, &cur_tag) == JVMTI_ERROR_NONE && cur_tag == 0) {
+            tag_env->SetTag(target_entity, zero_health_tag);
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(bp_mutex);
+    if (!ensure_bp_env_locked()) return 0;
+
+    auto arm_or_upgrade = [&](jmethodID mid, BpAction action, jint arg_slot) -> bool {
+        if (mid == nullptr) return false;
+        for (auto& existing : bp_rules) {
+            if (existing.method == mid) {
+                existing.match_zero_health = true;
+                return true;
+            }
+        }
+        if (bp_rules.size() >= kMaxBreakpoints) return false;
+        if (bp_env->SetBreakpoint(mid, 0) == JVMTI_ERROR_NONE) {
+            bp_rules.push_back({mid, action, arg_slot, true});
+            return true;
+        }
+        return false;
+    };
+
+    struct ZeroSig { const char* official; const char* srg; const char* desc; BpAction action; };
+    static constexpr ZeroSig kZeroSigs[] = {
+        {"getHealth", "m_21223_", "()F", BpAction::ZeroFloatReturn},
+        {"isAlive", "m_6084_", "()Z", BpAction::FalseReturn},
+        {"isDeadOrDying", "m_21224_", "()Z", BpAction::TrueReturn},
+    };
+
+    jint armed = 0;
+    if (hierarchy_classes != nullptr) {
+        const jsize hlen = jni->GetArrayLength(hierarchy_classes);
+        for (jsize ci = 0; ci < hlen; ++ci) {
+            jobject elem = jni->GetObjectArrayElement(hierarchy_classes, ci);
+            clear_jni_exception(jni);
+            if (elem == nullptr) continue;
+            jclass hcls = static_cast<jclass>(elem);
+            JvmtiBuffer<char> csig;
+            if (runtime->GetClassSignature(hcls, &csig.bytes, nullptr) != JVMTI_ERROR_NONE
+                    || is_protected_watch_sig(csig.bytes)) {
+                jni->DeleteLocalRef(hcls);
+                continue;
+            }
+            jmethodID* methods = nullptr;
+            jint count = 0;
+            if (runtime->GetClassMethods(hcls, &count, &methods) == JVMTI_ERROR_NONE && methods != nullptr) {
+                for (jint i = 0; i < count; ++i) {
+                    jmethodID mid = methods[i];
+                    jclass decl = nullptr;
+                    if (runtime->GetMethodDeclaringClass(mid, &decl) != JVMTI_ERROR_NONE || decl == nullptr) continue;
+                    const bool declared_here = jni->IsSameObject(decl, hcls) == JNI_TRUE;
+                    jni->DeleteLocalRef(decl);
+                    if (!declared_here) continue;
+                    JvmtiBuffer<char> name;
+                    JvmtiBuffer<char> desc;
+                    if (runtime->GetMethodName(mid, &name.bytes, &desc.bytes, nullptr) != JVMTI_ERROR_NONE) continue;
+                    for (const auto& t : kZeroSigs) {
+                        if (std::strcmp(desc.bytes, t.desc) == 0
+                                && (std::strcmp(name.bytes, t.official) == 0
+                                        || std::strcmp(name.bytes, t.srg) == 0)) {
+                            if (arm_or_upgrade(mid, t.action, 0)) {
+                                ++armed;
+                            }
+                            break;
+                        }
+                    }
+                }
+                runtime->Deallocate(reinterpret_cast<unsigned char*>(methods));
+            }
+            jni->DeleteLocalRef(hcls);
+        }
+    }
+
+    if (helper_specs != nullptr) {
+        const jsize slen = jni->GetArrayLength(helper_specs);
+        if (slen > 0) {
+            jclass* loaded = nullptr;
+            jint loaded_count = 0;
+            if (runtime->GetLoadedClasses(&loaded_count, &loaded) == JVMTI_ERROR_NONE && loaded != nullptr) {
+                struct ParsedHelper {
+                    std::string owner_sig;
+                    std::string method_name;
+                    std::string method_desc;
+                    BpAction action{BpAction::ZeroFloatReturn};
+                    jint arg_slot{0};
+                };
+                std::vector<ParsedHelper> parsed;
+                parsed.reserve(static_cast<std::size_t>(slen));
+                for (jsize si = 0; si < slen; ++si) {
+                    jobject raw = jni->GetObjectArrayElement(helper_specs, si);
+                    clear_jni_exception(jni);
+                    if (raw == nullptr) continue;
+                    const char* utf = jni->GetStringUTFChars(static_cast<jstring>(raw), nullptr);
+                    std::string spec = utf != nullptr ? utf : "";
+                    if (utf != nullptr) jni->ReleaseStringUTFChars(static_cast<jstring>(raw), utf);
+                    jni->DeleteLocalRef(raw);
+                    if (spec.empty()) continue;
+
+                    const std::size_t p1 = spec.find('|');
+                    const std::size_t p2 = p1 == std::string::npos ? std::string::npos : spec.find('|', p1 + 1);
+                    const std::size_t p3 = p2 == std::string::npos ? std::string::npos : spec.find('|', p2 + 1);
+                    const std::size_t p4 = p3 == std::string::npos ? std::string::npos : spec.find('|', p3 + 1);
+                    if (p4 == std::string::npos) continue;
+                    std::string owner = spec.substr(0, p1);
+                    std::string mname = spec.substr(p1 + 1, p2 - p1 - 1);
+                    std::string mdesc = spec.substr(p2 + 1, p3 - p2 - 1);
+                    std::string kind = spec.substr(p3 + 1, p4 - p3 - 1);
+                    int slot = std::atoi(spec.substr(p4 + 1).c_str());
+                    if (owner.empty() || mname.empty() || mdesc.empty() || slot < 0) continue;
+                    std::string sig = "L" + owner + ";";
+                    if (is_protected_watch_sig(sig.c_str())) continue;
+
+                    BpAction act = BpAction::ZeroFloatReturn;
+                    if (kind == "ZERO_F") act = BpAction::ZeroFloatReturn;
+                    else if (kind == "FALSE_Z") act = BpAction::FalseReturn;
+                    else if (kind == "TRUE_Z") act = BpAction::TrueReturn;
+                    else continue;
+                    parsed.push_back({std::move(sig), std::move(mname), std::move(mdesc), act, static_cast<jint>(slot)});
+                }
+
+                for (jint li = 0; li < loaded_count; ++li) {
+                    jclass lcls = loaded[li];
+                    if (lcls == nullptr) continue;
+                    if (!parsed.empty()) {
+                        JvmtiBuffer<char> csig;
+                        if (runtime->GetClassSignature(lcls, &csig.bytes, nullptr) == JVMTI_ERROR_NONE
+                                && csig.bytes != nullptr) {
+                            bool need_cls = false;
+                            for (const auto& ph : parsed) {
+                                if (ph.owner_sig == csig.bytes) {
+                                    need_cls = true;
+                                    break;
+                                }
+                            }
+                            if (need_cls) {
+                                jmethodID* methods = nullptr;
+                                jint mcount = 0;
+                                if (runtime->GetClassMethods(lcls, &mcount, &methods) == JVMTI_ERROR_NONE
+                                        && methods != nullptr) {
+                                    for (jint mi = 0; mi < mcount; ++mi) {
+                                        jmethodID mid = methods[mi];
+                                        JvmtiBuffer<char> mn;
+                                        JvmtiBuffer<char> md;
+                                        if (runtime->GetMethodName(mid, &mn.bytes, &md.bytes, nullptr)
+                                                != JVMTI_ERROR_NONE) {
+                                            continue;
+                                        }
+                                        for (const auto& ph : parsed) {
+                                            if (ph.owner_sig == csig.bytes
+                                                    && ph.method_name == mn.bytes
+                                                    && ph.method_desc == md.bytes) {
+                                                if (arm_or_upgrade(mid, ph.action, ph.arg_slot)) {
+                                                    ++armed;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    runtime->Deallocate(reinterpret_cast<unsigned char*>(methods));
+                                }
+                            }
+                        }
+                    }
+                    jni->DeleteLocalRef(lcls);
+                }
+                runtime->Deallocate(reinterpret_cast<unsigned char*>(loaded));
+            }
+        }
+    }
+    return armed;
+}
+
+jint disarm_zero_health_target_tag(JNIEnv* jni, jobject target_entity) {
+    if (jni == nullptr || target_entity == nullptr || tag_env == nullptr) return 0;
+    jlong cur = 0;
+    if (tag_env->GetTag(target_entity, &cur) == JVMTI_ERROR_NONE && cur == zero_health_tag) {
+        return tag_env->SetTag(target_entity, 0) == JVMTI_ERROR_NONE ? 1 : 0;
+    }
+    return 0;
+}
+
 namespace {
 
-constexpr std::size_t kMaxFieldWatches = 16;
+constexpr std::size_t kMaxDefensiveFieldWatches = 16;
+constexpr std::size_t kMaxOffensiveFieldWatches = 32;
+constexpr std::size_t kMaxFieldWatches = kMaxDefensiveFieldWatches + kMaxOffensiveFieldWatches;
 
 struct FieldWatchEntry {
     jclass decl_cls{nullptr};
@@ -174,6 +387,7 @@ struct FieldWatchEntry {
     jobject expected_obj{nullptr};
     jint mode{0};
     jlong expected_raw{0};
+    bool offensive{false};
 };
 
 std::mutex field_watch_mutex;
@@ -232,6 +446,13 @@ float raw_bits_to_float(jlong raw) {
     return out;
 }
 
+double raw_bits_to_double(jlong raw) {
+    const std::uint64_t bits = static_cast<std::uint64_t>(raw);
+    double out = 0.0;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
 bool is_field_value_violated(JNIEnv* jni, char sig_type, jint mode, jobject expected_obj,
         jlong expected_raw, const jvalue& val) {
     if (sig_type == 'L' || sig_type == '[') {
@@ -244,13 +465,29 @@ bool is_field_value_violated(JNIEnv* jni, char sig_type, jint mode, jobject expe
         return jni->IsSameObject(val.l, expected_obj) != JNI_TRUE;
     }
     if (sig_type == 'F') {
+        if (mode == 3) {
+            return std::isnan(val.f) || val.f > 0.0F;
+        }
         const float exp_f = raw_bits_to_float(expected_raw);
         if (mode == 2) {
             return std::isnan(val.f) || val.f <= 0.0F;
         }
         return std::isnan(val.f) || val.f != exp_f;
     }
+    if (sig_type == 'D') {
+        if (mode == 3) {
+            return std::isnan(val.d) || val.d > 0.0;
+        }
+        const double exp_d = raw_bits_to_double(expected_raw);
+        if (mode == 2) {
+            return std::isnan(val.d) || val.d <= 0.0;
+        }
+        return std::isnan(val.d) || val.d != exp_d;
+    }
     if (sig_type == 'I') {
+        if (mode == 3) {
+            return val.i > 0;
+        }
         return val.i != static_cast<jint>(expected_raw);
     }
     if (sig_type == 'Z') {
@@ -258,6 +495,9 @@ bool is_field_value_violated(JNIEnv* jni, char sig_type, jint mode, jobject expe
         return val.z != exp_b;
     }
     if (sig_type == 'J') {
+        if (mode == 3) {
+            return val.j > 0;
+        }
         return val.j != expected_raw;
     }
     return false;
@@ -503,8 +743,8 @@ void disable_field_watch_on_vm_death() {
 
 }  // namespace
 
-bool arm_field_watch(JNIEnv* jni, jobject target_obj, jobject field_obj, jobject expected_obj,
-        jint mode, jlong expected_raw) {
+bool arm_field_watch_internal(JNIEnv* jni, jobject target_obj, jobject field_obj, jobject expected_obj,
+        jint mode, jlong expected_raw, bool offensive) {
     if (!field_watch_enabled.load(std::memory_order_acquire) || jni == nullptr || field_obj == nullptr) {
         return false;
     }
@@ -514,6 +754,15 @@ bool arm_field_watch(JNIEnv* jni, jobject target_obj, jobject field_obj, jobject
 
     jclass local_decl = resolve_declaring_class_local(jni, target_obj, field_obj, fid);
     if (local_decl == nullptr) return false;
+
+    if (offensive && runtime != nullptr) {
+        JvmtiBuffer<char> decl_sig;
+        if (runtime->GetClassSignature(local_decl, &decl_sig.bytes, nullptr) != JVMTI_ERROR_NONE
+                || is_protected_watch_sig(decl_sig.bytes)) {
+            jni->DeleteLocalRef(local_decl);
+            return false;
+        }
+    }
 
     char* fsig = nullptr;
     char sig_type = 0;
@@ -549,14 +798,35 @@ bool arm_field_watch(JNIEnv* jni, jobject target_obj, jobject field_obj, jobject
             existing.mode = mode;
             existing.expected_raw = expected_raw;
             existing.sig_type = sig_type;
+            existing.offensive = existing.offensive || offensive;
             jni->DeleteLocalRef(local_decl);
             return true;
         }
     }
 
-    if (field_watch_entries.size() >= kMaxFieldWatches) {
+    std::size_t off_count = 0;
+    std::size_t def_count = 0;
+    for (const auto& e : field_watch_entries) {
+        if (e.offensive) ++off_count;
+        else ++def_count;
+    }
+    if (!offensive && def_count >= kMaxDefensiveFieldWatches) {
         jni->DeleteLocalRef(local_decl);
         return false;
+    }
+    if (offensive && off_count >= kMaxOffensiveFieldWatches) {
+        for (std::size_t i = 0; i < field_watch_entries.size(); ++i) {
+            if (!field_watch_entries[i].offensive) continue;
+            auto evicted = field_watch_entries[i];
+            field_watch_entries.erase(field_watch_entries.begin() + static_cast<std::ptrdiff_t>(i));
+            if (count_field_refs_locked(jni, evicted.decl_cls, evicted.fid) == 0 && field_watch_env != nullptr) {
+                field_watch_env->ClearFieldModificationWatch(evicted.decl_cls, evicted.fid);
+            }
+            if (evicted.decl_cls != nullptr) jni->DeleteGlobalRef(evicted.decl_cls);
+            if (evicted.target_obj != nullptr) jni->DeleteGlobalRef(evicted.target_obj);
+            if (evicted.expected_obj != nullptr) jni->DeleteGlobalRef(evicted.expected_obj);
+            break;
+        }
     }
 
     const bool already_watched = count_field_refs_locked(jni, local_decl, fid) > 0;
@@ -585,7 +855,7 @@ bool arm_field_watch(JNIEnv* jni, jobject target_obj, jobject field_obj, jobject
     }
     jni->DeleteLocalRef(local_decl);
 
-    field_watch_entries.push_back({cls_gref, fid, sig_type, target_gref, exp_gref, mode, expected_raw});
+    field_watch_entries.push_back({cls_gref, fid, sig_type, target_gref, exp_gref, mode, expected_raw, offensive});
     if (!field_watch_event_on.load(std::memory_order_acquire)) {
         if (field_watch_env->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_FIELD_MODIFICATION, nullptr)
                 == JVMTI_ERROR_NONE) {
@@ -593,6 +863,16 @@ bool arm_field_watch(JNIEnv* jni, jobject target_obj, jobject field_obj, jobject
         }
     }
     return true;
+}
+
+bool arm_field_watch(JNIEnv* jni, jobject target_obj, jobject field_obj, jobject expected_obj,
+        jint mode, jlong expected_raw) {
+    return arm_field_watch_internal(jni, target_obj, field_obj, expected_obj, mode, expected_raw, false);
+}
+
+bool arm_offensive_field_watch(JNIEnv* jni, jobject target_obj, jobject field_obj, jobject expected_obj,
+        jint mode, jlong expected_raw) {
+    return arm_field_watch_internal(jni, target_obj, field_obj, expected_obj, mode, expected_raw, true);
 }
 
 jint disarm_field_watches_for_target(JNIEnv* jni, jobject target_obj) {
@@ -708,15 +988,23 @@ jint audit_field_watches(JNIEnv* jni) {
             cur.f = jni->GetFloatField(it.target_ref, it.fid);
             if (!jni->ExceptionCheck()
                     && is_field_value_violated(jni, it.sig_type, it.mode, it.exp_ref, it.expected_raw, cur)) {
-                const float exp_f = raw_bits_to_float(it.expected_raw);
+                const float exp_f = (it.mode == 3) ? 0.0F : raw_bits_to_float(it.expected_raw);
                 jni->SetFloatField(it.target_ref, it.fid, (it.mode == 2 && !(exp_f > 0.0F)) ? 20.0F : exp_f);
+                ++restored;
+            }
+        } else if (it.sig_type == 'D') {
+            cur.d = jni->GetDoubleField(it.target_ref, it.fid);
+            if (!jni->ExceptionCheck()
+                    && is_field_value_violated(jni, it.sig_type, it.mode, it.exp_ref, it.expected_raw, cur)) {
+                const double exp_d = (it.mode == 3) ? 0.0 : raw_bits_to_double(it.expected_raw);
+                jni->SetDoubleField(it.target_ref, it.fid, (it.mode == 2 && !(exp_d > 0.0)) ? 20.0 : exp_d);
                 ++restored;
             }
         } else if (it.sig_type == 'I') {
             cur.i = jni->GetIntField(it.target_ref, it.fid);
             if (!jni->ExceptionCheck()
                     && is_field_value_violated(jni, it.sig_type, it.mode, it.exp_ref, it.expected_raw, cur)) {
-                jni->SetIntField(it.target_ref, it.fid, static_cast<jint>(it.expected_raw));
+                jni->SetIntField(it.target_ref, it.fid, (it.mode == 3) ? 0 : static_cast<jint>(it.expected_raw));
                 ++restored;
             }
         } else if (it.sig_type == 'Z') {
@@ -730,7 +1018,7 @@ jint audit_field_watches(JNIEnv* jni) {
             cur.j = jni->GetLongField(it.target_ref, it.fid);
             if (!jni->ExceptionCheck()
                     && is_field_value_violated(jni, it.sig_type, it.mode, it.exp_ref, it.expected_raw, cur)) {
-                jni->SetLongField(it.target_ref, it.fid, it.expected_raw);
+                jni->SetLongField(it.target_ref, it.fid, (it.mode == 3) ? 0L : it.expected_raw);
                 ++restored;
             }
         } else {

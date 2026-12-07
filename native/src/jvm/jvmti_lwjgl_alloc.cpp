@@ -28,13 +28,17 @@ std::atomic<bool> alloc_watch_armed{false};
 std::atomic<std::uint64_t> alloc_respawns_caught{0};
 std::mutex alloc_watch_mutex;
 std::vector<jclass> tagged_executed_classes;
+std::vector<jclass> tagged_zero_health_clone_classes;
 struct CaughtRespawn {
     jobject gref;
     ULONGLONG captured_ms;
 };
 std::vector<CaughtRespawn> caught_respawns;
+std::vector<CaughtRespawn> caught_zero_health_clones;
 constexpr std::size_t kMaxTaggedExecutedClasses = 128;
+constexpr std::size_t kMaxTaggedZeroHealthClasses = 32;
 constexpr std::size_t kMaxCaughtRespawns = 128;
+constexpr std::size_t kMaxCaughtZeroHealthClones = 64;
 constexpr ULONGLONG kCaughtRespawnTtlMs = 2000ULL;
 
 bool is_protected_alloc_sig(const char* sig) {
@@ -66,22 +70,31 @@ void JNICALL on_object_alloc(jvmtiEnv*, JNIEnv* jni, jthread, jobject object,
         return;
     }
     jlong cls_tag = 0;
-    if (tag_env->GetTag(object_klass, &cls_tag) != JVMTI_ERROR_NONE
-            || cls_tag != executed_entity_class_tag) {
+    if (tag_env->GetTag(object_klass, &cls_tag) != JVMTI_ERROR_NONE) {
         return;
     }
-    tag_env->SetTag(object, retired_tag);
+    const bool is_retired_cls = (cls_tag == executed_entity_class_tag);
+    const bool is_zero_clone_cls = (cls_tag == zero_health_clone_class_tag);
+    if (!is_retired_cls && !is_zero_clone_cls) {
+        return;
+    }
+    tag_env->SetTag(object, is_retired_cls ? retired_tag : zero_health_tag);
     alloc_respawns_caught.fetch_add(1, std::memory_order_relaxed);
     if (jni == nullptr || jni->ExceptionCheck()) {
         return;
     }
     std::unique_lock<std::mutex> lock(alloc_watch_mutex, std::try_to_lock);
-    if (!lock.owns_lock() || caught_respawns.size() >= kMaxCaughtRespawns) {
+    if (!lock.owns_lock()) {
+        return;
+    }
+    auto& queue = is_retired_cls ? caught_respawns : caught_zero_health_clones;
+    const std::size_t cap = is_retired_cls ? kMaxCaughtRespawns : kMaxCaughtZeroHealthClones;
+    if (queue.size() >= cap) {
         return;
     }
     jobject gref = jni->NewGlobalRef(object);
     if (gref != nullptr) {
-        caught_respawns.push_back({gref, GetTickCount64()});
+        queue.push_back({gref, GetTickCount64()});
     }
     clear_jni_exception(jni);
 }
@@ -488,12 +501,116 @@ jlong clear_executed_entity_class_tags(JNIEnv* jni) {
         }
     }
     caught_respawns.clear();
+    for (jclass zcls : tagged_zero_health_clone_classes) {
+        if (zcls != nullptr && tag_env != nullptr) {
+            jlong cur = 0;
+            if (tag_env->GetTag(zcls, &cur) == JVMTI_ERROR_NONE && cur == zero_health_clone_class_tag) {
+                tag_env->SetTag(zcls, 0);
+            }
+        }
+        if (jni != nullptr && zcls != nullptr) {
+            jni->DeleteGlobalRef(zcls);
+        }
+    }
+    tagged_zero_health_clone_classes.clear();
+    for (const auto& entry : caught_zero_health_clones) {
+        if (jni != nullptr && entry.gref != nullptr) {
+            jni->DeleteGlobalRef(entry.gref);
+        }
+    }
+    caught_zero_health_clones.clear();
     hotspot::clear_method_traps(jni);
     hotspot::clear_klass_traps(jni);
     if (cleared > 0) {
         class_tag_epoch.fetch_add(1, std::memory_order_release);
     }
     return cleared;
+}
+
+bool tag_zero_health_clone_class(JNIEnv* jni, jclass cls) {
+    if (jni == nullptr || cls == nullptr || tag_env == nullptr || runtime == nullptr) {
+        return false;
+    }
+    JvmtiBuffer<char> sig;
+    if (runtime->GetClassSignature(cls, &sig.bytes, nullptr) != JVMTI_ERROR_NONE
+            || is_protected_alloc_sig(sig.bytes)) {
+        return false;
+    }
+    bool should_arm = false;
+    {
+        std::lock_guard<std::mutex> lock(alloc_watch_mutex);
+        jlong cur = 0;
+        if (tag_env->GetTag(cls, &cur) == JVMTI_ERROR_NONE) {
+            if (cur == executed_entity_class_tag) {
+                return true;
+            }
+            if (cur == zero_health_clone_class_tag) {
+                should_arm = alloc_watch_enabled.load(std::memory_order_acquire)
+                        && !alloc_watch_armed.load(std::memory_order_acquire);
+            } else {
+                if (tagged_zero_health_clone_classes.size() >= kMaxTaggedZeroHealthClasses) {
+                    jclass oldest = tagged_zero_health_clone_classes.front();
+                    tagged_zero_health_clone_classes.erase(tagged_zero_health_clone_classes.begin());
+                    if (oldest != nullptr) {
+                        jlong otag = 0;
+                        if (tag_env->GetTag(oldest, &otag) == JVMTI_ERROR_NONE
+                                && otag == zero_health_clone_class_tag) {
+                            tag_env->SetTag(oldest, 0);
+                        }
+                        jni->DeleteGlobalRef(oldest);
+                    }
+                }
+                if (tag_env->SetTag(cls, zero_health_clone_class_tag) != JVMTI_ERROR_NONE) {
+                    return false;
+                }
+                jclass gref = static_cast<jclass>(jni->NewGlobalRef(cls));
+                clear_jni_exception(jni);
+                if (gref != nullptr) {
+                    tagged_zero_health_clone_classes.push_back(gref);
+                }
+                should_arm = alloc_watch_enabled.load(std::memory_order_acquire)
+                        && !alloc_watch_armed.load(std::memory_order_acquire);
+            }
+        }
+    }
+    if (should_arm && !alloc_watch_armed.exchange(true, std::memory_order_acq_rel)) {
+        runtime->SetHeapSamplingInterval(4096);
+        runtime->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_OBJECT_ALLOC, nullptr);
+        runtime->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_SAMPLED_OBJECT_ALLOC, nullptr);
+    }
+    return true;
+}
+
+bool untag_zero_health_clone_class(JNIEnv* jni, jclass cls) {
+    if (jni == nullptr || cls == nullptr) return false;
+    bool found = false;
+    bool disable_watch = false;
+    {
+        std::lock_guard<std::mutex> lock(alloc_watch_mutex);
+        for (std::size_t i = tagged_zero_health_clone_classes.size(); i > 0; --i) {
+            jclass cur_cls = tagged_zero_health_clone_classes[i - 1];
+            if (cur_cls != nullptr && jni->IsSameObject(cur_cls, cls) == JNI_TRUE) {
+                if (tag_env != nullptr) {
+                    jlong cur = 0;
+                    if (tag_env->GetTag(cur_cls, &cur) == JVMTI_ERROR_NONE
+                            && cur == zero_health_clone_class_tag) {
+                        tag_env->SetTag(cur_cls, 0);
+                    }
+                }
+                jni->DeleteGlobalRef(cur_cls);
+                tagged_zero_health_clone_classes.erase(
+                        tagged_zero_health_clone_classes.begin() + static_cast<std::ptrdiff_t>(i - 1));
+                found = true;
+            }
+        }
+        disable_watch = tagged_executed_classes.empty() && tagged_zero_health_clone_classes.empty();
+    }
+    clear_jni_exception(jni);
+    if (disable_watch && runtime != nullptr && alloc_watch_armed.exchange(false, std::memory_order_acq_rel)) {
+        runtime->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_VM_OBJECT_ALLOC, nullptr);
+        runtime->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_SAMPLED_OBJECT_ALLOC, nullptr);
+    }
+    return found;
 }
 
 jlong alloc_watch_stats() {
@@ -508,13 +625,14 @@ jlong alloc_watch_stats() {
     return static_cast<jlong>(armed_bit | tagged_bits | caught_bits);
 }
 
-jobjectArray drain_caught_respawns(JNIEnv* jni, jobject target_level) {
+jobjectArray drain_alloc_queue(JNIEnv* jni, jobject target_level, std::vector<CaughtRespawn>& queue_ref,
+        std::size_t max_cap) {
     if (jni == nullptr || jni->ExceptionCheck()) return nullptr;
     std::vector<CaughtRespawn> pending;
     {
         std::lock_guard<std::mutex> lock(alloc_watch_mutex);
-        if (caught_respawns.empty()) return nullptr;
-        pending.swap(caught_respawns);
+        if (queue_ref.empty()) return nullptr;
+        pending.swap(queue_ref);
     }
     const ULONGLONG now_ms = GetTickCount64();
     jclass entity_cls = nullptr;
@@ -582,8 +700,8 @@ jobjectArray drain_caught_respawns(JNIEnv* jni, jobject target_level) {
     if (!requeue.empty()) {
         std::lock_guard<std::mutex> lock(alloc_watch_mutex);
         for (const auto& item : requeue) {
-            if (caught_respawns.size() < kMaxCaughtRespawns) {
-                caught_respawns.push_back(item);
+            if (queue_ref.size() < max_cap) {
+                queue_ref.push_back(item);
             } else {
                 jni->DeleteGlobalRef(item.gref);
             }
@@ -609,6 +727,14 @@ jobjectArray drain_caught_respawns(JNIEnv* jni, jobject target_level) {
     }
     clear_jni_exception(jni);
     return arr;
+}
+
+jobjectArray drain_caught_respawns(JNIEnv* jni, jobject target_level) {
+    return drain_alloc_queue(jni, target_level, caught_respawns, kMaxCaughtRespawns);
+}
+
+jobjectArray drain_caught_zero_health_clones(JNIEnv* jni, jobject target_level) {
+    return drain_alloc_queue(jni, target_level, caught_zero_health_clones, kMaxCaughtZeroHealthClones);
 }
 
 }  // namespace noc::detail

@@ -228,7 +228,9 @@ jobject handle_inspect(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jint o
             return copy_string_vector(jni, copy);
         }
         case kInspectAllocRespawns:
-            return detail::drain_caught_respawns(jni, a);
+            return d == 1
+                    ? detail::drain_caught_zero_health_clones(jni, a)
+                    : detail::drain_caught_respawns(jni, a);
         default:
             return nullptr;
     }
@@ -506,6 +508,12 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
             if (d == 4) {
                 return detail::alloc_watch_stats();
             }
+            if (d == 5) {
+                return detail::tag_zero_health_clone_class(jni, static_cast<jclass>(a)) ? 1 : 0;
+            }
+            if (d == 6) {
+                return detail::untag_zero_health_clone_class(jni, static_cast<jclass>(a)) ? 1 : 0;
+            }
             return 0;
         }
         case kOpJniTableGuard: {
@@ -533,6 +541,10 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
             }
             if (d == 7) {
                 return detail::disarm_field_watches_for_target(jni, a);
+            }
+            if (d == 8 || d == 9) {
+                const jint mode = (d == 9) ? 3 : 0;
+                return detail::arm_offensive_field_watch(jni, a, b, c, mode, e) ? 1 : 0;
             }
             return 0;
         }
@@ -565,6 +577,13 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
         }
         case kOpDetachZeroHealthHost: {
             return internal::detach_zero_health_host(jni, runtime, tag_env, a, b, d != 0);
+        }
+        case kOpArmZeroHealthBreakpoints: {
+            if (d == 1) {
+                return static_cast<jlong>(detail::disarm_zero_health_target_tag(jni, a));
+            }
+            return static_cast<jlong>(detail::arm_zero_health_breakpoints(
+                    jni, a, static_cast<jobjectArray>(b), static_cast<jobjectArray>(c)));
         }
         default:
             return -1;

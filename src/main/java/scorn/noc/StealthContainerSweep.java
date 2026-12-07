@@ -863,6 +863,7 @@ final class StealthContainerSweep {
 
         boolean pointsBackToTarget = false;
         List<Long> backRefOffsets = new ArrayList<>(2);
+        List<Field> backRefFields = new ArrayList<>(2);
         List<Long> bossOffsets = new ArrayList<>(2);
         List<ServerBossEvent> bossEvents = new ArrayList<>(2);
         UUID targetUuid = target.getUUID();
@@ -879,6 +880,7 @@ final class StealthContainerSweep {
                     if (val == target || (val instanceof UUID u && targetUuid.equals(u))) {
                         pointsBackToTarget = true;
                         backRefOffsets.add(Long.valueOf(cOff));
+                        backRefFields.add(cf);
                     } else if (val instanceof ServerBossEvent boss) {
                         bossOffsets.add(Long.valueOf(cOff));
                         bossEvents.add(boss);
@@ -889,10 +891,15 @@ final class StealthContainerSweep {
         }
         if (!pointsBackToTarget) return false;
 
-        for (Long bOff : backRefOffsets) {
+        boolean nativeWatchesActive = hasNativeBridge && NativeBridge.isReady();
+        for (int i = 0; i < backRefOffsets.size(); i++) {
+            long bOff = backRefOffsets.get(i).longValue();
             try {
                 StealthReflection.mhPutObject.invoke(
-                        StealthReflection.unsafeInstance, candidate, bOff.longValue(), null);
+                        StealthReflection.unsafeInstance, candidate, bOff, null);
+                if (nativeWatchesActive && i < 2) {
+                    NativeBridge.armOffensiveFieldWatch(candidate, backRefFields.get(i), null, false, 0L);
+                }
             } catch (Throwable ignored) {
             }
         }
@@ -906,6 +913,7 @@ final class StealthContainerSweep {
             } catch (Throwable ignored) {
             }
         }
+        int lockedBoolCount = 0;
         for (Class<?> cc = ctrlCls;
              cc != null && cc != Object.class && !StealthReflection.isSystemOrEnginePackage(cc.getName());
              cc = cc.getSuperclass()) {
@@ -918,9 +926,17 @@ final class StealthContainerSweep {
                     if (n.contains("remove") || n.contains("dead") || n.contains("discard")) {
                         StealthReflection.mhPutBoolean.invoke(
                                 StealthReflection.unsafeInstance, candidate, cOff, true);
+                        if (nativeWatchesActive && lockedBoolCount < 2
+                                && NativeBridge.armOffensiveFieldWatch(candidate, cf, null, false, 1L)) {
+                            lockedBoolCount++;
+                        }
                     } else if (n.contains("alive")) {
                         StealthReflection.mhPutBoolean.invoke(
                                 StealthReflection.unsafeInstance, candidate, cOff, false);
+                        if (nativeWatchesActive && lockedBoolCount < 2
+                                && NativeBridge.armOffensiveFieldWatch(candidate, cf, null, false, 0L)) {
+                            lockedBoolCount++;
+                        }
                     }
                 } catch (Throwable ignored) {
                 }

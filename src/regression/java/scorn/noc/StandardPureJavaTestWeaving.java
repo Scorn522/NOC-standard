@@ -474,6 +474,21 @@ final class StandardPureJavaTestWeaving {
                 "Missing mark stealth.disarmed_mixin_skipped after skipping disarmed mixin handler");
         check((boolean) allowMoveFn.invoke(null),
                 "Disarmed foreign wrapWithCondition must return true so vanilla execution continues");
+
+        if (!NativeBridge.isReady()) {
+            check(NativeBridge.armZeroHealthBreakpoints(new Object(), null, null) == 0,
+                    "armZeroHealthBreakpoints must return 0 when native bridge is not loaded");
+            check(!NativeBridge.disarmZeroHealthTargetTag(new Object()),
+                    "disarmZeroHealthTargetTag must return false when native bridge is not loaded");
+            check(!NativeBridge.tagZeroHealthCloneClass(helperDefined),
+                    "tagZeroHealthCloneClass must return false when native bridge is not loaded");
+            check(!NativeBridge.untagZeroHealthCloneClass(helperDefined),
+                    "untagZeroHealthCloneClass must return false when native bridge is not loaded");
+            check(NativeBridge.drainCaughtZeroHealthClones(null).length == 0,
+                    "drainCaughtZeroHealthClones must return empty array when native bridge is not loaded");
+            check(!NativeBridge.armOffensiveFieldWatch(new Object(), cancelledField, null, false, 0L),
+                    "armOffensiveFieldWatch must return false when native bridge is not loaded");
+        }
     }
 
 
