@@ -30,6 +30,79 @@ using noc::hotspot::internal::resolve_instance_klass_from_method;
 using noc::hotspot::internal::resolve_method_ptr;
 using noc::hotspot::internal::state_mutex;
 
+std::vector<jobject> retained_donor_classes;
+std::vector<std::uintptr_t> consumed_donor_cps;
+
+void retain_donor_class_locked(JNIEnv* jni, jclass cls) {
+    if (jni == nullptr || cls == nullptr || retained_donor_classes.size() >= 128) return;
+    for (jobject existing : retained_donor_classes) {
+        if (existing != nullptr && jni->IsSameObject(existing, cls) == JNI_TRUE) {
+            return;
+        }
+    }
+    jobject global = jni->NewGlobalRef(cls);
+    if (global != nullptr) {
+        retained_donor_classes.push_back(global);
+    }
+    if (jni->ExceptionCheck()) jni->ExceptionClear();
+}
+
+int return_type_family(const char* sig) {
+    if (sig == nullptr) return 0;
+    const char* rp = std::strchr(sig, ')');
+    if (rp == nullptr || rp[1] == '\0') return 0;
+    switch (rp[1]) {
+        case 'V': return 1;
+        case 'J': return 2;
+        case 'F': return 3;
+        case 'D': return 4;
+        case 'L':
+        case '[': return 5;
+        case 'Z':
+        case 'B':
+        case 'C':
+        case 'S':
+        case 'I': return 6;
+        default: return 0;
+    }
+}
+
+bool is_isolated_donor_class(JNIEnv* jni, jvmtiEnv* env, jclass donor_cls, std::uintptr_t donor_ik) {
+    if (jni == nullptr || env == nullptr || donor_cls == nullptr || donor_ik < 0x10000) return false;
+    if (metrics.klass_access_flags_offset >= 0) {
+        const std::uintptr_t af_addr = donor_ik
+                + static_cast<std::uintptr_t>(metrics.klass_access_flags_offset)
+                + static_cast<std::uintptr_t>(metrics.af_flags_offset >= 0 ? metrics.af_flags_offset : 0);
+        std::uint32_t kflags = 0;
+        if (read_safe(af_addr, &kflags) && (kflags & 0x04000000u) != 0u) {
+            return true;
+        }
+    }
+    jmethodID* mids = nullptr;
+    jint cnt = 0;
+    if (env->GetClassMethods(donor_cls, &cnt, &mids) != JVMTI_ERROR_NONE || mids == nullptr) {
+        return false;
+    }
+    int declared_non_ctor = 0;
+    for (jint i = 0; i < cnt; ++i) {
+        jclass decl = nullptr;
+        if (env->GetMethodDeclaringClass(mids[i], &decl) != JVMTI_ERROR_NONE || decl == nullptr) continue;
+        const bool same = jni->IsSameObject(decl, donor_cls) == JNI_TRUE;
+        jni->DeleteLocalRef(decl);
+        if (!same) continue;
+        char* mname = nullptr;
+        if (env->GetMethodName(mids[i], &mname, nullptr, nullptr) == JVMTI_ERROR_NONE && mname != nullptr) {
+            if (std::strcmp(mname, "<init>") != 0 && std::strcmp(mname, "<clinit>") != 0) {
+                ++declared_non_ctor;
+            }
+            env->Deallocate(reinterpret_cast<unsigned char*>(mname));
+        }
+    }
+    env->Deallocate(reinterpret_cast<unsigned char*>(mids));
+    if (jni->ExceptionCheck()) jni->ExceptionClear();
+    return declared_non_ctor <= 1;
+}
+
 int cascade_vtable_slot_replace(std::uintptr_t root_ik, std::int32_t vtable_idx,
         std::uintptr_t target_m, std::uintptr_t stub_m, bool overwrite_overrides) {
     if (root_ik < 0x10000 || vtable_idx < 0 || stub_m < 0x10000
@@ -238,6 +311,9 @@ int redirect_target_methods(JNIEnv* jni, jvmtiEnv* env, jclass target_cls, jclas
             ++metrics.method_entry_redirects;
             ++patched;
         }
+    }
+    if (patched > 0) {
+        retain_donor_class_locked(jni, template_cls);
     }
     env->Deallocate(reinterpret_cast<unsigned char*>(raw_methods));
     return patched;
@@ -1005,12 +1081,40 @@ bool swap_method_with_stub(JNIEnv* jni, jvmtiEnv* env, jobject target_method, jo
     if (target_m == 0 || stub_m == 0) return false;
     std::string resolved_sig;
     if (env != nullptr) {
+        jint target_mod = 0;
+        jint stub_mod = 0;
+        if (env->GetMethodModifiers(target_mid, &target_mod) == JVMTI_ERROR_NONE
+                && env->GetMethodModifiers(stub_mid, &stub_mod) == JVMTI_ERROR_NONE
+                && ((target_mod & 0x0008) != 0) != ((stub_mod & 0x0008) != 0)) {
+            return false;
+        }
         char* mname = nullptr;
         char* msig = nullptr;
         if (env->GetMethodName(target_mid, &mname, &msig, nullptr) == JVMTI_ERROR_NONE) {
             if (msig != nullptr) resolved_sig = msig;
             if (mname != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(mname));
             if (msig != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(msig));
+        }
+        std::string stub_sig;
+        char* sname = nullptr;
+        char* ssig = nullptr;
+        if (env->GetMethodName(stub_mid, &sname, &ssig, nullptr) == JVMTI_ERROR_NONE) {
+            if (ssig != nullptr) stub_sig = ssig;
+            if (sname != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(sname));
+            if (ssig != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(ssig));
+        }
+        const int rf_target = return_type_family(resolved_sig.c_str());
+        const int rf_stub = return_type_family(stub_sig.c_str());
+        if (rf_target == 0 || rf_target != rf_stub) {
+            return false;
+        }
+        jclass stub_cls = nullptr;
+        if (env->GetMethodDeclaringClass(stub_mid, &stub_cls) == JVMTI_ERROR_NONE && stub_cls != nullptr) {
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                retain_donor_class_locked(jni, stub_cls);
+            }
+            jni->DeleteLocalRef(stub_cls);
         }
     }
     const bool ok = swap_method_entries_safe(target_m, stub_m,
@@ -1021,7 +1125,9 @@ bool swap_method_with_stub(JNIEnv* jni, jvmtiEnv* env, jobject target_method, jo
 
 bool replace_method_with_isolated_donor(JNIEnv* jni, jvmtiEnv* env,
         jobject target_method, jobject isolated_donor_method) {
-    if (jni == nullptr || target_method == nullptr || isolated_donor_method == nullptr) return false;
+    if (jni == nullptr || env == nullptr || target_method == nullptr || isolated_donor_method == nullptr) {
+        return false;
+    }
     if (metrics.method_const_offset < 0 || metrics.const_constants_offset < 0
             || metrics.cp_pool_holder_offset < 0) {
         return false;
@@ -1034,9 +1140,41 @@ bool replace_method_with_isolated_donor(JNIEnv* jni, jvmtiEnv* env,
     if (target_m == 0 || donor_m == 0 || target_m == donor_m) return false;
     if (!is_readable_range(target_m, 88) || !is_readable_range(donor_m, 88)) return false;
 
+    jint target_mod = 0;
+    jint donor_mod = 0;
+    if (env->GetMethodModifiers(target_mid, &target_mod) != JVMTI_ERROR_NONE
+            || env->GetMethodModifiers(donor_mid, &donor_mod) != JVMTI_ERROR_NONE
+            || ((target_mod & 0x0008) != 0) != ((donor_mod & 0x0008) != 0)) {
+        return false;
+    }
+
     const std::uint16_t p_target = read_param_size(target_m);
     const std::uint16_t p_donor = read_param_size(donor_m);
     if (p_target == 0xffff || p_target != p_donor) return false;
+
+    std::string resolved_sig;
+    std::string donor_sig;
+    {
+        char* mname = nullptr;
+        char* msig = nullptr;
+        if (env->GetMethodName(target_mid, &mname, &msig, nullptr) == JVMTI_ERROR_NONE) {
+            if (msig != nullptr) resolved_sig = msig;
+            if (mname != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(mname));
+            if (msig != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(msig));
+        }
+        char* dname = nullptr;
+        char* dsig = nullptr;
+        if (env->GetMethodName(donor_mid, &dname, &dsig, nullptr) == JVMTI_ERROR_NONE) {
+            if (dsig != nullptr) donor_sig = dsig;
+            if (dname != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(dname));
+            if (dsig != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(dsig));
+        }
+    }
+    const int rf_target = return_type_family(resolved_sig.c_str());
+    const int rf_donor = return_type_family(donor_sig.c_str());
+    if (rf_target == 0 || rf_target != rf_donor) {
+        return false;
+    }
 
     const std::uintptr_t target_cm = read_method_const_ptr(target_m);
     const std::uintptr_t donor_cm = read_method_const_ptr(donor_m);
@@ -1046,26 +1184,50 @@ bool replace_method_with_isolated_donor(JNIEnv* jni, jvmtiEnv* env,
     const std::uintptr_t donor_ik = read_const_holder_ptr(donor_cm);
     if (target_ik == 0 || donor_ik == 0 || target_ik == donor_ik) return false;
 
+    jclass donor_cls = nullptr;
+    if (env->GetMethodDeclaringClass(donor_mid, &donor_cls) != JVMTI_ERROR_NONE || donor_cls == nullptr) {
+        return false;
+    }
+    const bool isolated = is_isolated_donor_class(jni, env, donor_cls, donor_ik);
+    if (!isolated) {
+        jni->DeleteLocalRef(donor_cls);
+        return false;
+    }
+
     std::uintptr_t donor_cp = 0;
     if (!read_safe(donor_cm + static_cast<std::uintptr_t>(metrics.const_constants_offset), &donor_cp)
             || donor_cp < 0x10000) {
+        jni->DeleteLocalRef(donor_cls);
         return false;
     }
     const std::uintptr_t holder_slot = donor_cp + static_cast<std::uintptr_t>(metrics.cp_pool_holder_offset);
     const std::uintptr_t cm_slot = target_m + static_cast<std::uintptr_t>(metrics.method_const_offset);
     if (!is_writable_range(holder_slot, sizeof(target_ik)) || !is_writable_range(cm_slot, sizeof(donor_cm))) {
+        jni->DeleteLocalRef(donor_cls);
         return false;
     }
 
-    std::string resolved_sig;
-    if (env != nullptr) {
-        char* mname = nullptr;
-        char* msig = nullptr;
-        if (env->GetMethodName(target_mid, &mname, &msig, nullptr) == JVMTI_ERROR_NONE) {
-            if (msig != nullptr) resolved_sig = msig;
-            if (mname != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(mname));
-            if (msig != nullptr) env->Deallocate(reinterpret_cast<unsigned char*>(msig));
+    bool cp_claimed = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        if (consumed_donor_cps.size() < 256) {
+            bool already = false;
+            for (std::uintptr_t cp : consumed_donor_cps) {
+                if (cp == donor_cp) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) {
+                consumed_donor_cps.push_back(donor_cp);
+                retain_donor_class_locked(jni, donor_cls);
+                cp_claimed = true;
+            }
         }
+    }
+    jni->DeleteLocalRef(donor_cls);
+    if (!cp_claimed) {
+        return false;
     }
 
     if (metrics.const_method_idnum_offset >= 0) {
@@ -1080,8 +1242,7 @@ bool replace_method_with_isolated_donor(JNIEnv* jni, jvmtiEnv* env,
     InterlockedExchangePointer(
             reinterpret_cast<PVOID volatile*>(cm_slot), reinterpret_cast<PVOID>(donor_cm));
 
-    const bool ok = swap_method_entries_safe(target_m, donor_m,
-            resolved_sig.empty() ? nullptr : resolved_sig.c_str());
+    const bool ok = swap_method_entries_safe(target_m, donor_m, resolved_sig.c_str());
     if (ok) {
         hidden_method_sweeps.fetch_add(1, std::memory_order_relaxed);
     }
