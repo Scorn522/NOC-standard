@@ -62,6 +62,13 @@ std::atomic<bool> atomic_self_archive_locked{false};
 std::atomic<std::uint32_t> atomic_self_archive_restores{0};
 MetaspaceLockSlot metaspace_slots[kMaxMetaspaceLocks]{};
 PendingMsRestore pending_ms_restores[kMaxStepRestores]{};
+PageGuardWatchSlot page_guard_slots[kMaxPageGuardWatches]{};
+PendingPageGuardRearm pending_pg_rearms[kMaxPendingPageGuardRearms]{};
+std::atomic<std::uint32_t> atomic_veh_reasserts{0};
+std::atomic<std::uint32_t> atomic_vch_recoveries{0};
+std::atomic<std::uint64_t> atomic_tp_heartbeat_ticks{0};
+std::atomic<std::uint32_t> atomic_page_guard_slots_active{0};
+std::atomic<std::uint64_t> atomic_page_guard_hits{0};
 jvmtiEnv* saved_runtime_env = nullptr;
 std::atomic<bool> deferred_win_guard_override{false};
 
@@ -101,11 +108,19 @@ using noc::platform::internal::install_java_iat_guards_locked;
 using noc::platform::internal::install_loadlib_iat_guards_locked;
 using noc::platform::internal::scan_and_install_file_process_iat_guards;
 using noc::platform::internal::ip_in_foreign_mod;
+using noc::platform::internal::atomic_page_guard_hits;
+using noc::platform::internal::atomic_page_guard_slots_active;
+using noc::platform::internal::atomic_tp_heartbeat_ticks;
+using noc::platform::internal::atomic_vch_recoveries;
+using noc::platform::internal::atomic_veh_reasserts;
 using noc::platform::internal::kMaxMetaspaceLocks;
+using noc::platform::internal::kMaxPageGuardWatches;
 using noc::platform::internal::kMaxStepRestores;
 using noc::platform::internal::metaspace_slots;
 using noc::platform::internal::metrics;
+using noc::platform::internal::page_guard_slots;
 using noc::platform::internal::pending_ms_restores;
+using noc::platform::internal::portal_vch_handler;
 using noc::platform::internal::portal_veh_handler;
 using noc::platform::internal::register_ldr_dll_notification;
 using noc::platform::internal::reset_loadlib_iat_installed;
@@ -151,8 +166,11 @@ std::atomic<std::uint32_t> atomic_guarded_region_count{0};
 std::atomic<std::uint32_t> atomic_guarded_region_heals{0};
 
 PVOID veh_handle = nullptr;
+PVOID vch_handle = nullptr;
 HANDLE watchdog_thread = nullptr;
 HANDLE watchdog_stop_event = nullptr;
+PTP_TIMER tp_heartbeat_timer = nullptr;
+std::atomic<ULONGLONG> last_watchdog_alive_ms{0};
 BackgroundAuditCallback registered_bg_cb = nullptr;
 
 using JvmtiFnTablePtr = decltype(static_cast<jvmtiEnv*>(nullptr)->functions);
@@ -854,6 +872,7 @@ void audit_locked() {
             if (fresh_veh != nullptr) {
                 PVOID old_veh = veh_handle;
                 veh_handle = fresh_veh;
+                atomic_veh_reasserts.fetch_add(1U, std::memory_order_relaxed);
                 if (old_veh != nullptr) {
                     RemoveVectoredExceptionHandler(old_veh);
                 }
@@ -880,12 +899,14 @@ DWORD arm_tls_slot() {
 
 DWORD WINAPI watchdog_proc(LPVOID stop_param) {
     watchdog_tid.store(GetCurrentThreadId(), std::memory_order_release);
+    last_watchdog_alive_ms.store(GetTickCount64(), std::memory_order_release);
     arm_current_thread();
     HANDLE stop_event = reinterpret_cast<HANDLE>(stop_param);
     DWORD tick = 0;
     while (stop_event != nullptr
             && WaitForSingleObject(stop_event, 500) == WAIT_TIMEOUT) {
         ++tick;
+        last_watchdog_alive_ms.store(GetTickCount64(), std::memory_order_release);
         atomic_watchdog_ticks.fetch_add(1, std::memory_order_relaxed);
         BackgroundAuditCallback cb = nullptr;
         bool expired_tactical = false;
@@ -923,8 +944,48 @@ DWORD WINAPI watchdog_proc(LPVOID stop_param) {
             arm_epoch.fetch_add(1, std::memory_order_release);
         }
         arm_current_thread();
+        last_watchdog_alive_ms.store(GetTickCount64(), std::memory_order_release);
     }
     return 0;
+}
+
+VOID CALLBACK tp_heartbeat_callback(PTP_CALLBACK_INSTANCE, PVOID, PTP_TIMER) {
+    atomic_tp_heartbeat_ticks.fetch_add(1ULL, std::memory_order_relaxed);
+    if (guard_shutting_down.load(std::memory_order_acquire)
+            || !guard_active.load(std::memory_order_acquire)) {
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG last = last_watchdog_alive_ms.load(std::memory_order_acquire);
+    if (last != 0 && (now - last) > 4500ULL) {
+        bool need_audit = false;
+        {
+            std::lock_guard<std::mutex> lock(guard_mutex);
+            if (!guard_shutting_down.load(std::memory_order_acquire)
+                    && guard_active.load(std::memory_order_acquire)
+                    && watchdog_thread != nullptr
+                    && (GetTickCount64() - last_watchdog_alive_ms.load(std::memory_order_acquire)) > 4500ULL) {
+                need_audit = true;
+                if (WaitForSingleObject(watchdog_thread, 0) == WAIT_OBJECT_0) {
+                    CloseHandle(watchdog_thread);
+                    DWORD respawned_tid = 0;
+                    watchdog_thread = CreateThread(nullptr, 0, watchdog_proc,
+                            watchdog_stop_event, 0, &respawned_tid);
+                    if (respawned_tid != 0) {
+                        watchdog_tid.store(respawned_tid, std::memory_order_release);
+                    }
+                    last_watchdog_alive_ms.store(GetTickCount64(), std::memory_order_release);
+                    metrics.watchdog_active = (watchdog_thread != nullptr);
+                } else {
+                    ULONG prev_suspend = 0;
+                    direct_syscall::nt_resume_thread(watchdog_thread, &prev_suspend);
+                }
+            }
+        }
+        if (need_audit) {
+            audit_win_guard();
+        }
+    }
 }
 
 bool has_cmdline_prop_override(const char* key, bool wanted_value) {
@@ -1179,12 +1240,16 @@ void init_win_guard(jvmtiEnv* runtime_env, void* anchor_fn, std::uintptr_t jvm_b
         if (veh_handle == nullptr) {
             veh_handle = AddVectoredExceptionHandler(1, portal_veh_handler);
         }
+        if (vch_handle == nullptr) {
+            vch_handle = AddVectoredContinueHandler(1, portal_vch_handler);
+        }
         if (veh_handle != nullptr) {
             record_protected_tid(GetCurrentThreadId());
             guard_shutting_down.store(false, std::memory_order_release);
             guard_active.store(true, std::memory_order_release);
             need_initial_arm = true;
             metrics.veh_armed = true;
+            metrics.vch_armed = (vch_handle != nullptr);
         }
     }
 
@@ -1197,12 +1262,24 @@ void init_win_guard(jvmtiEnv* runtime_env, void* anchor_fn, std::uintptr_t jvm_b
     if (extreme_enabled && !deferred && watchdog_enabled && watchdog_thread == nullptr) {
         watchdog_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (watchdog_stop_event != nullptr) {
+            last_watchdog_alive_ms.store(GetTickCount64(), std::memory_order_release);
             DWORD created_tid = 0;
             watchdog_thread = CreateThread(nullptr, 0, watchdog_proc, watchdog_stop_event, 0, &created_tid);
             if (created_tid != 0) {
                 watchdog_tid.store(created_tid, std::memory_order_release);
             }
             metrics.watchdog_active = (watchdog_thread != nullptr);
+            if (tp_heartbeat_timer == nullptr) {
+                tp_heartbeat_timer = CreateThreadpoolTimer(tp_heartbeat_callback, nullptr, nullptr);
+                if (tp_heartbeat_timer != nullptr) {
+                    FILETIME due{};
+                    const LONGLONG rel_100ns = -3000LL * 10000LL;
+                    due.dwLowDateTime = static_cast<DWORD>(static_cast<ULONGLONG>(rel_100ns));
+                    due.dwHighDateTime = static_cast<DWORD>(static_cast<ULONGLONG>(rel_100ns) >> 32);
+                    SetThreadpoolTimer(tp_heartbeat_timer, &due, 3000, 500);
+                    metrics.tp_heartbeat_active = true;
+                }
+            }
         }
     }
     }
@@ -1267,9 +1344,25 @@ void shutdown_win_guard() {
     }
     HANDLE thread_to_join = nullptr;
     HANDLE event_to_close = nullptr;
+    PTP_TIMER timer_to_close = nullptr;
     {
         std::lock_guard<std::mutex> lock(guard_mutex);
         guard_shutting_down.store(true, std::memory_order_release);
+        timer_to_close = tp_heartbeat_timer;
+        tp_heartbeat_timer = nullptr;
+        metrics.tp_heartbeat_active = false;
+        for (auto& pg : page_guard_slots) {
+            const auto pb = pg.page_base.exchange(0, std::memory_order_acq_rel);
+            pg.watch_addr.store(0, std::memory_order_release);
+            if (pb != 0) {
+                PVOID prot_base = reinterpret_cast<PVOID>(pb);
+                SIZE_T prot_sz = 0x1000;
+                ULONG old_prot = 0;
+                direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz,
+                        PAGE_READWRITE, &old_prot);
+            }
+        }
+        atomic_page_guard_slots_active.store(0, std::memory_order_release);
         dr0_protect_addr.store(0, std::memory_order_release);
         dr1_write_addr.store(0, std::memory_order_release);
         dr2_setctx_addr.store(0, std::memory_order_release);
@@ -1295,6 +1388,12 @@ void shutdown_win_guard() {
         metrics.watchdog_active = false;
         metrics.veh_armed = false;
     }
+    if (timer_to_close != nullptr) {
+        SetThreadpoolTimer(timer_to_close, nullptr, 0, 0);
+        WaitForThreadpoolTimerCallbacks(timer_to_close, TRUE);
+        CloseThreadpoolTimer(timer_to_close);
+        timer_to_close = nullptr;
+    }
     bool thread_exited = true;
     if (thread_to_join != nullptr) {
         thread_exited = (WaitForSingleObject(thread_to_join, 2000) == WAIT_OBJECT_0);
@@ -1314,6 +1413,11 @@ void shutdown_win_guard() {
         if (watchdog_thread == nullptr) watchdog_thread = thread_to_join;
         if (watchdog_stop_event == nullptr) watchdog_stop_event = event_to_close;
     }
+    if (vch_handle != nullptr) {
+        RemoveVectoredContinueHandler(vch_handle);
+        vch_handle = nullptr;
+    }
+    metrics.vch_armed = false;
     if (veh_handle != nullptr) {
         RemoveVectoredExceptionHandler(veh_handle);
         veh_handle = nullptr;
@@ -1591,7 +1695,118 @@ WinGuardMetrics snapshot_metrics() {
     copy.self_archive_restores = internal::atomic_self_archive_restores.load(std::memory_order_relaxed);
     copy.phantom_hollows = internal::atomic_phantom_hollows.load(std::memory_order_relaxed);
     copy.phantom_natives_stubbed = internal::atomic_phantom_natives_stubbed.load(std::memory_order_relaxed);
+    copy.veh_reasserts = atomic_veh_reasserts.load(std::memory_order_relaxed);
+    copy.vch_recoveries = atomic_vch_recoveries.load(std::memory_order_relaxed);
+    copy.tp_heartbeat_ticks = atomic_tp_heartbeat_ticks.load(std::memory_order_relaxed);
+    copy.page_guard_slots_active = atomic_page_guard_slots_active.load(std::memory_order_acquire);
+    copy.page_guard_hits = atomic_page_guard_hits.load(std::memory_order_relaxed);
     return copy;
+}
+
+std::int32_t arm_page_guard_watch(std::uintptr_t address, std::uint64_t expected_value,
+        std::uint8_t width_bytes, bool enforce_snapback) {
+    if (!guard_active.load(std::memory_order_acquire)
+            || guard_shutting_down.load(std::memory_order_acquire)
+            || address < 0x10000) {
+        return -1;
+    }
+    const std::uint8_t w = (width_bytes == 8) ? 8 : 4;
+    const std::uintptr_t page_base = address & ~0xFFFULL;
+    if ((address + w) > (page_base + 0x1000)) {
+        return -2;
+    }
+    if (!is_writable_ptr(address, w)) {
+        return -3;
+    }
+    std::lock_guard<std::mutex> lock(guard_mutex);
+    std::int32_t target_idx = -1;
+    for (std::size_t i = 0; i < kMaxPageGuardWatches; ++i) {
+        const auto cur_addr = page_guard_slots[i].watch_addr.load(std::memory_order_acquire);
+        if (cur_addr == address) {
+            target_idx = static_cast<std::int32_t>(i);
+            break;
+        }
+        if (cur_addr == 0 && target_idx < 0) {
+            target_idx = static_cast<std::int32_t>(i);
+        }
+    }
+    if (target_idx < 0) {
+        return -4;
+    }
+    ScopedSelfProtect auth;
+    if (w == 8) {
+        std::memcpy(reinterpret_cast<void*>(address), &expected_value, sizeof(expected_value));
+    } else {
+        const auto v32 = static_cast<std::uint32_t>(expected_value);
+        std::memcpy(reinterpret_cast<void*>(address), &v32, sizeof(v32));
+    }
+    auto& slot = page_guard_slots[target_idx];
+    slot.watch_addr.store(address, std::memory_order_release);
+    slot.expected_val.store(expected_value, std::memory_order_release);
+    slot.width.store(w, std::memory_order_release);
+    slot.enforce_snapback.store(enforce_snapback, std::memory_order_release);
+    slot.last_rip.store(0, std::memory_order_release);
+    slot.hits.store(0, std::memory_order_release);
+    slot.page_base.store(page_base, std::memory_order_release);
+
+    PVOID prot_base = reinterpret_cast<PVOID>(page_base);
+    SIZE_T prot_sz = 0x1000;
+    ULONG old_prot = 0;
+    const LONG st = direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz,
+            PAGE_READWRITE | PAGE_GUARD, &old_prot);
+    if (st < 0) {
+        slot.page_base.store(0, std::memory_order_release);
+        slot.watch_addr.store(0, std::memory_order_release);
+        return -5;
+    }
+    std::uint32_t active_cnt = 0;
+    for (std::size_t i = 0; i < kMaxPageGuardWatches; ++i) {
+        if (page_guard_slots[i].page_base.load(std::memory_order_acquire) != 0) ++active_cnt;
+    }
+    atomic_page_guard_slots_active.store(active_cnt, std::memory_order_release);
+    return target_idx;
+}
+
+bool disarm_page_guard_watch(std::int32_t slot_idx) {
+    if (slot_idx < 0 || static_cast<std::size_t>(slot_idx) >= kMaxPageGuardWatches) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(guard_mutex);
+    auto& slot = page_guard_slots[slot_idx];
+    const auto pb = slot.page_base.exchange(0, std::memory_order_acq_rel);
+    slot.watch_addr.store(0, std::memory_order_release);
+    if (pb == 0) {
+        return false;
+    }
+    bool page_still_used = false;
+    std::uint32_t active_cnt = 0;
+    for (std::size_t i = 0; i < kMaxPageGuardWatches; ++i) {
+        const auto cur_pb = page_guard_slots[i].page_base.load(std::memory_order_acquire);
+        if (cur_pb != 0) {
+            ++active_cnt;
+            if (cur_pb == pb) page_still_used = true;
+        }
+    }
+    atomic_page_guard_slots_active.store(active_cnt, std::memory_order_release);
+    if (!page_still_used) {
+        ScopedSelfProtect auth;
+        PVOID prot_base = reinterpret_cast<PVOID>(pb);
+        SIZE_T prot_sz = 0x1000;
+        ULONG old_prot = 0;
+        direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz,
+                PAGE_READWRITE, &old_prot);
+    }
+    return true;
+}
+
+bool read_page_guard_watch_event(std::int32_t slot_idx, std::uintptr_t* last_rip_out, std::uint32_t* hits_out) {
+    if (slot_idx < 0 || static_cast<std::size_t>(slot_idx) >= kMaxPageGuardWatches) {
+        return false;
+    }
+    const auto& slot = page_guard_slots[slot_idx];
+    if (last_rip_out != nullptr) *last_rip_out = slot.last_rip.load(std::memory_order_acquire);
+    if (hits_out != nullptr) *hits_out = slot.hits.load(std::memory_order_acquire);
+    return true;
 }
 
 void set_phantom_onload_callback(PhantomOnLoadCallback cb) {

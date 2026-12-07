@@ -37,6 +37,7 @@ public final class StandardPureJavaTest {
         StandardPureJavaTestHardening.testNoArgBatch2HoneypotBatchAndConfigHost();
         StandardPureJavaTestHardening.testNoArgBatch3DeathItemAndCoreHardening();
         StandardPureJavaTestStealth.testMonotonicHealthSlopeProbe();
+        StandardPureJavaTestStealth.testCallSiteSurgery();
         StandardPureJavaTestHardening.testRound28HiddenCarrierDefense();
         StandardPureJavaTestHardening.testRound29NoArgNativeKeyAndOverlayContract();
         System.out.println("verifyStandard: ALL PASSED");

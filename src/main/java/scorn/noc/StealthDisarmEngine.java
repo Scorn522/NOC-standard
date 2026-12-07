@@ -663,6 +663,7 @@ final class StealthDisarmEngine {
                 }
             }
         }
+        CallSiteSurgery.neuterClassCallSites(ctrlCls);
     }
 
     /** Binds JIT leaf stubs strictly on per-instance hidden shell classes, never on shared Entity classes. */

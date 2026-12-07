@@ -32,6 +32,7 @@ public final class HolderGuard {
     // Strict reference identity (`==`): ServerPlayer and LocalPlayer share Entity.id / UUID in SP.
     private static final HiddenStateCarrier<Map<Player, HolderBinding>> BINDINGS_CARRIER =
             HiddenStateCarrier.ofStrong(new IdentityHashMap<>());
+    private static volatile long lastMonitorAuditNanos = Long.MIN_VALUE;
 
     private HolderGuard() {}
 
@@ -325,11 +326,24 @@ public final class HolderGuard {
 
     static void pulseAllHolders(net.minecraft.server.MinecraftServer server) {
         if (server == null || !server.isSameThread() || !NativeBridge.kernelReady()) return;
+        long nowNanos = System.nanoTime();
+        boolean auditMonitors = lastMonitorAuditNanos == Long.MIN_VALUE
+                || (nowNanos - lastMonitorAuditNanos) >= 1_500_000_000L;
+        if (auditMonitors) {
+            lastMonitorAuditNanos = nowNanos;
+            NativeBridge.auditObjectMonitor(server, 1);
+        }
         java.util.Set<ServerPlayer> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         for (ServerPlayer player : new java.util.ArrayList<>(server.getPlayerList().getPlayers())) {
             if (player != null) {
                 seen.add(player);
                 maintainTrackedServerPlayer(player);
+                if (auditMonitors) {
+                    NativeBridge.auditObjectMonitor(player, 1);
+                    if (player.level() != null) {
+                        NativeBridge.auditObjectMonitor(player.level(), 1);
+                    }
+                }
             }
         }
         for (ServerPlayer tracked : HolderArmor.snapshotTrackedServerPlayers(server)) {

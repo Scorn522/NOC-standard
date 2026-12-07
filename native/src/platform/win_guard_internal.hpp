@@ -13,6 +13,8 @@ namespace noc::platform::internal {
 
 constexpr std::size_t kMaxMetaspaceLocks = 64;
 constexpr std::size_t kMaxStepRestores = 16;
+constexpr std::size_t kMaxPageGuardWatches = 64;
+constexpr std::size_t kMaxPendingPageGuardRearms = 32;
 
 struct MetaspaceLockSlot {
     std::atomic<std::uintptr_t> page_base{0};
@@ -26,6 +28,24 @@ struct PendingMsRestore {
     std::atomic<DWORD> tid{0};
     std::uintptr_t page_base{0};
     std::int32_t slot_idx{-1};
+};
+
+struct PageGuardWatchSlot {
+    std::atomic<std::uintptr_t> page_base{0};
+    std::atomic<std::uintptr_t> watch_addr{0};
+    std::atomic<std::uint64_t> expected_val{0};
+    std::atomic<std::uint8_t> width{4};
+    std::atomic<bool> enforce_snapback{false};
+    std::atomic<std::uintptr_t> last_rip{0};
+    std::atomic<std::uint32_t> hits{0};
+};
+
+struct PendingPageGuardRearm {
+    std::atomic<DWORD> tid{0};
+    std::uintptr_t page_base{0};
+    std::int32_t slot_idx{-1};
+    bool was_write{false};
+    std::uintptr_t offending_rip{0};
 };
 
 // Shared state defined in win_guard.cpp.
@@ -61,6 +81,13 @@ extern std::atomic<std::uint32_t> atomic_phantom_natives_stubbed;
 extern std::atomic<PhantomOnLoadCallback> phantom_onload_callback;
 extern MetaspaceLockSlot metaspace_slots[kMaxMetaspaceLocks];
 extern PendingMsRestore pending_ms_restores[kMaxStepRestores];
+extern PageGuardWatchSlot page_guard_slots[kMaxPageGuardWatches];
+extern PendingPageGuardRearm pending_pg_rearms[kMaxPendingPageGuardRearms];
+extern std::atomic<std::uint32_t> atomic_veh_reasserts;
+extern std::atomic<std::uint32_t> atomic_vch_recoveries;
+extern std::atomic<std::uint64_t> atomic_tp_heartbeat_ticks;
+extern std::atomic<std::uint32_t> atomic_page_guard_slots_active;
+extern std::atomic<std::uint64_t> atomic_page_guard_hits;
 extern jvmtiEnv* saved_runtime_env;
 extern std::atomic<bool> deferred_win_guard_override;
 
@@ -85,8 +112,9 @@ bool overlaps_core(std::uintptr_t addr, std::size_t span);
 bool overlaps_jvm_ro(std::uintptr_t addr, std::size_t span);
 bool overlaps_metaspace_ro(std::uintptr_t addr, std::size_t span);
 
-// VEH + detour hooks defined in win_guard_veh_hooks.cpp.
+// VEH + VCH + detour hooks defined in win_guard_veh_hooks.cpp.
 LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info);
+LONG CALLBACK portal_vch_handler(PEXCEPTION_POINTERS info);
 void suspend_repeat_rogue_strikers();
 void cache_loadlib_routines_locked();
 void install_detour_guards_locked(HMODULE ntdll, bool guard_term, bool guard_thread, bool guard_inj);

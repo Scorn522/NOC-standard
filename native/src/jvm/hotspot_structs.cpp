@@ -275,6 +275,8 @@ void resolve_vm_structs(HMODULE jvm) {
         {"ThreadShadow", "_pending_exception", &metrics.ts_pending_exc_offset},
         {"OSThread", "_thread_id", &metrics.os_thread_id_offset},
         {"CompiledMethod", "_verified_entry_point", &metrics.cm_verified_entry_offset},
+        {"CompiledMethod", "_method", &metrics.cm_method_offset},
+        {"nmethod", "_method", &metrics.cm_method_offset},
         {"CompiledMethod", "_state", &metrics.nm_state_offset},
         {"nmethod", "_state", &metrics.nm_state_offset},
         {"CodeBlob", "_code_begin", &metrics.cb_code_begin_offset},
@@ -1758,6 +1760,97 @@ std::size_t snapshot_smr_java_threads(SmrJavaThreadEntry* out, std::size_t max_c
         out[emitted++] = entry;
     }
     return emitted;
+}
+
+bool resolve_method_at_pc(JNIEnv* jni, jvmtiEnv* runtime, std::uintptr_t pc,
+        std::string* owner_class_out, std::string* method_name_out, std::uintptr_t* method_ptr_out) {
+    if (pc < 0x10000 || jni == nullptr || runtime == nullptr) {
+        return false;
+    }
+    const auto hs = snapshot_metrics();
+    if (hs.method_code_offset < 0 || hs.cb_code_begin_offset < 0 || hs.cb_code_end_offset < 0) {
+        return false;
+    }
+    jint cls_count = 0;
+    jclass* classes = nullptr;
+    if (runtime->GetLoadedClasses(&cls_count, &classes) != JVMTI_ERROR_NONE || classes == nullptr) {
+        return false;
+    }
+    bool found = false;
+    for (int pass = 0; pass < 2 && !found; ++pass) {
+        for (jint i = 0; i < cls_count && !found; ++i) {
+            jclass cls = classes[i];
+            if (cls == nullptr) continue;
+            char* sig = nullptr;
+            if (runtime->GetClassSignature(cls, &sig, nullptr) != JVMTI_ERROR_NONE || sig == nullptr) {
+                continue;
+            }
+            const bool is_sys = (std::strncmp(sig, "Ljava/", 6) == 0
+                    || std::strncmp(sig, "Ljdk/", 5) == 0
+                    || std::strncmp(sig, "Lsun/", 5) == 0
+                    || std::strncmp(sig, "Lscorn/noc/", 11) == 0);
+            std::string cls_sig(sig);
+            runtime->Deallocate(reinterpret_cast<unsigned char*>(sig));
+            if (pass == 0 && is_sys) continue;
+            if (pass == 1 && !is_sys) continue;
+
+            jint m_count = 0;
+            jmethodID* mids = nullptr;
+            if (runtime->GetClassMethods(cls, &m_count, &mids) != JVMTI_ERROR_NONE || mids == nullptr) {
+                continue;
+            }
+            for (jint j = 0; j < m_count; ++j) {
+                const std::uintptr_t m_ptr = resolve_method_ptr_from_id(mids[j]);
+                if (m_ptr == 0) continue;
+                std::uintptr_t code = 0;
+                if (!read_safe(m_ptr + static_cast<std::uintptr_t>(hs.method_code_offset), &code)
+                        || code < 0x10000) {
+                    continue;
+                }
+                std::uintptr_t cb_begin = 0;
+                std::uintptr_t cb_end = 0;
+                if (!read_safe(code + static_cast<std::uintptr_t>(hs.cb_code_begin_offset), &cb_begin)
+                        || !read_safe(code + static_cast<std::uintptr_t>(hs.cb_code_end_offset), &cb_end)) {
+                    continue;
+                }
+                if (cb_begin >= 0x10000 && cb_end > cb_begin && pc >= cb_begin && pc < cb_end) {
+                    char* mname = nullptr;
+                    char* msig = nullptr;
+                    std::string m_out = "?";
+                    if (runtime->GetMethodName(mids[j], &mname, &msig, nullptr) == JVMTI_ERROR_NONE) {
+                        if (mname != nullptr) {
+                            m_out = mname;
+                            runtime->Deallocate(reinterpret_cast<unsigned char*>(mname));
+                        }
+                        if (msig != nullptr) {
+                            runtime->Deallocate(reinterpret_cast<unsigned char*>(msig));
+                        }
+                    }
+                    if (owner_class_out != nullptr) {
+                        if (cls_sig.size() >= 2 && cls_sig.front() == 'L' && cls_sig.back() == ';') {
+                            std::string clean = cls_sig.substr(1, cls_sig.size() - 2);
+                            for (char& ch : clean) {
+                                if (ch == '/') ch = '.';
+                            }
+                            *owner_class_out = std::move(clean);
+                        } else {
+                            *owner_class_out = std::move(cls_sig);
+                        }
+                    }
+                    if (method_name_out != nullptr) *method_name_out = std::move(m_out);
+                    if (method_ptr_out != nullptr) *method_ptr_out = m_ptr;
+                    found = true;
+                    break;
+                }
+            }
+            runtime->Deallocate(reinterpret_cast<unsigned char*>(mids));
+        }
+    }
+    for (jint i = 0; i < cls_count; ++i) {
+        if (classes[i] != nullptr) jni->DeleteLocalRef(classes[i]);
+    }
+    runtime->Deallocate(reinterpret_cast<unsigned char*>(classes));
+    return found;
 }
 
 }  // namespace noc::hotspot

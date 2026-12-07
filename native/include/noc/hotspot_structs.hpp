@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <jni.h>
 #include <jvmti.h>
 
@@ -71,6 +72,7 @@ struct HotSpotMetrics {
     std::int64_t ts_pending_exc_offset{-1};
     std::int64_t os_thread_id_offset{-1};
     std::int64_t cm_verified_entry_offset{-1};
+    std::int64_t cm_method_offset{-1};
     std::int64_t nm_state_offset{-1};
     std::int64_t cb_code_begin_offset{-1};
     std::int64_t cb_code_end_offset{-1};
@@ -266,5 +268,9 @@ struct SmrJavaThreadEntry {
     std::int32_t terminated{0};
 };
 std::size_t snapshot_smr_java_threads(SmrJavaThreadEntry* out, std::size_t max_count);
+
+// Resolves a JIT/CodeCache RIP back to its owning Java class, method name, and HotSpot Method*.
+bool resolve_method_at_pc(JNIEnv* jni, jvmtiEnv* runtime, std::uintptr_t pc,
+        std::string* owner_class_out, std::string* method_name_out, std::uintptr_t* method_ptr_out);
 
 }  // namespace noc::hotspot

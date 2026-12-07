@@ -266,6 +266,9 @@ jint init_noc_core(JavaVM* vm, JNIEnv* jni, jclass early_bridge) {
     if (avail.can_generate_vm_object_alloc_events) {
         requested.can_generate_vm_object_alloc_events = 1;
     }
+    if (avail.can_get_monitor_info) {
+        requested.can_get_monitor_info = 1;
+    }
     if (avail.can_generate_sampled_object_alloc_events) {
         requested.can_generate_sampled_object_alloc_events = 1;
     }

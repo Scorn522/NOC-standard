@@ -945,6 +945,7 @@ final class StealthContainerSweep {
         StealthFieldScrub.applyFieldScrub(candidate, StealthFieldScrub.FIELD_SCRUB_CACHE.get(ctrlCls));
         sterilizeWrapperSnapshot(candidate, ctrlCls);
         purgeControllerFromRegistries(ctrlCls, candidate, target, null);
+        CallSiteSurgery.neuterObjectCallSites(candidate);
         if (hasNativeBridge && shadowOrNeutralize) {
             if (!Modifier.isFinal(ctrlCls.getModifiers()) && !ctrlCls.isHidden()) {
                 KlassShadow.shadowInstance(candidate);

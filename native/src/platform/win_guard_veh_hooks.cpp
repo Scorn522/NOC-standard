@@ -38,12 +38,53 @@ using noc::platform::internal::is_readable_ptr;
 using noc::platform::internal::is_self_tid_authorized;
 using noc::platform::internal::is_writable_ptr;
 using noc::platform::internal::kMaxMetaspaceLocks;
+using noc::platform::internal::kMaxPageGuardWatches;
+using noc::platform::internal::kMaxPendingPageGuardRearms;
 using noc::platform::internal::metaspace_slots;
 using noc::platform::internal::metrics;
 using noc::platform::internal::overlaps_core;
 using noc::platform::internal::overlaps_jvm_ro;
 using noc::platform::internal::overlaps_metaspace_ro;
+using noc::platform::internal::page_guard_slots;
 using noc::platform::internal::pending_ms_restores;
+using noc::platform::internal::pending_pg_rearms;
+using noc::platform::internal::atomic_page_guard_hits;
+using noc::platform::internal::atomic_vch_recoveries;
+
+DWORD veh_handled_tls_slot() {
+    static std::atomic<DWORD> slot{TLS_OUT_OF_INDEXES};
+    DWORD cur = slot.load(std::memory_order_acquire);
+    if (cur != TLS_OUT_OF_INDEXES) return cur;
+    DWORD alloc = TlsAlloc();
+    if (alloc == TLS_OUT_OF_INDEXES) return TLS_OUT_OF_INDEXES;
+    DWORD exp = TLS_OUT_OF_INDEXES;
+    if (!slot.compare_exchange_strong(exp, alloc, std::memory_order_acq_rel)) {
+        TlsFree(alloc);
+        return exp;
+    }
+    return alloc;
+}
+
+void mark_veh_handled_code(DWORD code) {
+    const DWORD slot = veh_handled_tls_slot();
+    if (slot != TLS_OUT_OF_INDEXES) {
+        TlsSetValue(slot, reinterpret_cast<LPVOID>(static_cast<std::uintptr_t>(code)));
+    }
+}
+
+bool consume_veh_handled_code(DWORD code) {
+    const DWORD slot = veh_handled_tls_slot();
+    if (slot == TLS_OUT_OF_INDEXES) return false;
+    const auto prev = static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(TlsGetValue(slot)));
+    if (prev == code) {
+        TlsSetValue(slot, nullptr);
+        return true;
+    }
+    if (prev != 0) {
+        TlsSetValue(slot, nullptr);
+    }
+    return false;
+}
 using noc::platform::internal::quarantine_module_sha256_by_ip;
 using noc::platform::internal::snap_back_watched_word;
 using noc::platform::internal::tactical_addr;
@@ -434,6 +475,50 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
     CONTEXT* ctx = info->ContextRecord;
     const DWORD cur_tid = GetCurrentThreadId();
 
+    if (exc_code == STATUS_GUARD_PAGE_VIOLATION
+            && info->ExceptionRecord->NumberParameters >= 2) {
+        const auto fault_addr = static_cast<std::uintptr_t>(info->ExceptionRecord->ExceptionInformation[1]);
+        const auto page_base = fault_addr & ~0xFFFULL;
+        const bool is_write = (info->ExceptionRecord->ExceptionInformation[0] == 1);
+        std::uintptr_t matched_page = 0;
+        std::int32_t hit_slot = -1;
+        for (std::size_t i = 0; i < kMaxPageGuardWatches; ++i) {
+            const auto pb = page_guard_slots[i].page_base.load(std::memory_order_acquire);
+            if (pb == 0 || pb != page_base) continue;
+            matched_page = pb;
+            const auto wa = page_guard_slots[i].watch_addr.load(std::memory_order_acquire);
+            const auto w = static_cast<std::size_t>(page_guard_slots[i].width.load(std::memory_order_acquire));
+            if (wa != 0 && w > 0 && fault_addr >= wa && fault_addr < wa + w) {
+                hit_slot = static_cast<std::int32_t>(i);
+                break;
+            }
+        }
+        if (matched_page == 0) {
+            // Leave JVM stack guard pages untouched.
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        const auto rip_now = static_cast<std::uintptr_t>(ctx->Rip);
+        for (auto& pending : pending_pg_rearms) {
+            DWORD exp_tid = 0;
+            if (pending.tid.compare_exchange_strong(exp_tid, cur_tid, std::memory_order_acq_rel)) {
+                pending.page_base = matched_page;
+                pending.slot_idx = hit_slot;
+                pending.was_write = is_write;
+                pending.offending_rip = rip_now;
+                ctx->EFlags |= 0x100U;
+                mark_veh_handled_code(exc_code);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
+        if (is_write && hit_slot >= 0 && !is_self_tid_authorized(cur_tid)) {
+            page_guard_slots[hit_slot].last_rip.store(rip_now, std::memory_order_release);
+            page_guard_slots[hit_slot].hits.fetch_add(1U, std::memory_order_relaxed);
+            atomic_page_guard_hits.fetch_add(1ULL, std::memory_order_relaxed);
+        }
+        mark_veh_handled_code(exc_code);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
     if (exc_code == EXCEPTION_ACCESS_VIOLATION
             && info->ExceptionRecord->NumberParameters >= 2
             && info->ExceptionRecord->ExceptionInformation[0] == 1) {
@@ -454,7 +539,61 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
         if (matched_page == 0) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        for (auto& pending : pending_ms_restores) {
+        for (auto& pending : pending_pg_rearms) {
+        if (pending.tid.load(std::memory_order_acquire) == cur_tid) {
+            const std::uintptr_t pb = pending.page_base;
+            const std::int32_t sidx = pending.slot_idx;
+            const bool was_write = pending.was_write;
+            const std::uintptr_t offending_rip = pending.offending_rip;
+            pending.page_base = 0;
+            pending.slot_idx = -1;
+            pending.was_write = false;
+            pending.offending_rip = 0;
+            pending.tid.store(0, std::memory_order_release);
+            if (was_write && sidx >= 0 && static_cast<std::size_t>(sidx) < kMaxPageGuardWatches
+                    && !is_self_tid_authorized(cur_tid)) {
+                auto& slot = page_guard_slots[sidx];
+                const auto wa = slot.watch_addr.load(std::memory_order_acquire);
+                const auto exp = slot.expected_val.load(std::memory_order_acquire);
+                const auto w = slot.width.load(std::memory_order_acquire);
+                const bool snap = slot.enforce_snapback.load(std::memory_order_acquire);
+                slot.last_rip.store(offending_rip, std::memory_order_release);
+                slot.hits.fetch_add(1U, std::memory_order_relaxed);
+                atomic_page_guard_hits.fetch_add(1ULL, std::memory_order_relaxed);
+                if (snap && wa != 0 && is_writable_ptr(wa, w == 8 ? 8 : 4)) {
+                    if (w == 8) {
+                        std::memcpy(reinterpret_cast<void*>(wa), &exp, sizeof(exp));
+                    } else {
+                        const auto v32 = static_cast<std::uint32_t>(exp);
+                        std::memcpy(reinterpret_cast<void*>(wa), &v32, sizeof(v32));
+                    }
+                    atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (pb != 0) {
+                bool still_armed = false;
+                for (std::size_t i = 0; i < kMaxPageGuardWatches; ++i) {
+                    if (page_guard_slots[i].page_base.load(std::memory_order_acquire) == pb) {
+                        still_armed = true;
+                        break;
+                    }
+                }
+                if (still_armed) {
+                    PVOID prot_base = reinterpret_cast<PVOID>(pb);
+                    SIZE_T prot_sz = 0x1000;
+                    ULONG old_prot = 0;
+                    direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz,
+                            PAGE_READWRITE | PAGE_GUARD, &old_prot);
+                }
+            }
+            ctx->EFlags &= ~0x100U;
+            ctx->Dr6 &= ~0x4000ULL;
+            mark_veh_handled_code(exc_code);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+
+    for (auto& pending : pending_ms_restores) {
             DWORD exp_tid = 0;
             if (pending.tid.compare_exchange_strong(exp_tid, cur_tid, std::memory_order_acq_rel)) {
                 pending.page_base = matched_page;
@@ -482,6 +621,60 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
 
     if (exc_code != EXCEPTION_SINGLE_STEP) {
         return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    for (auto& pending : pending_pg_rearms) {
+        if (pending.tid.load(std::memory_order_acquire) == cur_tid) {
+            const std::uintptr_t pb = pending.page_base;
+            const std::int32_t sidx = pending.slot_idx;
+            const bool was_write = pending.was_write;
+            const std::uintptr_t offending_rip = pending.offending_rip;
+            pending.page_base = 0;
+            pending.slot_idx = -1;
+            pending.was_write = false;
+            pending.offending_rip = 0;
+            pending.tid.store(0, std::memory_order_release);
+            if (was_write && sidx >= 0 && static_cast<std::size_t>(sidx) < kMaxPageGuardWatches
+                    && !is_self_tid_authorized(cur_tid)) {
+                auto& slot = page_guard_slots[sidx];
+                const auto wa = slot.watch_addr.load(std::memory_order_acquire);
+                const auto exp = slot.expected_val.load(std::memory_order_acquire);
+                const auto w = slot.width.load(std::memory_order_acquire);
+                const bool snap = slot.enforce_snapback.load(std::memory_order_acquire);
+                slot.last_rip.store(offending_rip, std::memory_order_release);
+                slot.hits.fetch_add(1U, std::memory_order_relaxed);
+                atomic_page_guard_hits.fetch_add(1ULL, std::memory_order_relaxed);
+                if (snap && wa != 0 && is_writable_ptr(wa, w == 8 ? 8 : 4)) {
+                    if (w == 8) {
+                        std::memcpy(reinterpret_cast<void*>(wa), &exp, sizeof(exp));
+                    } else {
+                        const auto v32 = static_cast<std::uint32_t>(exp);
+                        std::memcpy(reinterpret_cast<void*>(wa), &v32, sizeof(v32));
+                    }
+                    atomic_blocked_tamper.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (pb != 0) {
+                bool still_armed = false;
+                for (std::size_t i = 0; i < kMaxPageGuardWatches; ++i) {
+                    if (page_guard_slots[i].page_base.load(std::memory_order_acquire) == pb) {
+                        still_armed = true;
+                        break;
+                    }
+                }
+                if (still_armed) {
+                    PVOID prot_base = reinterpret_cast<PVOID>(pb);
+                    SIZE_T prot_sz = 0x1000;
+                    ULONG old_prot = 0;
+                    direct_syscall::nt_protect_virtual_memory(GetCurrentProcess(), &prot_base, &prot_sz,
+                            PAGE_READWRITE | PAGE_GUARD, &old_prot);
+                }
+            }
+            ctx->EFlags &= ~0x100U;
+            ctx->Dr6 &= ~0x4000ULL;
+            mark_veh_handled_code(exc_code);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
     }
 
     for (auto& pending : pending_ms_restores) {
@@ -714,7 +907,69 @@ LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
     }
 
     ctx->EFlags |= 0x10000U;  // Resume Flag skips cleanly past the hardware breakpoint.
+    mark_veh_handled_code(exc_code);
     return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+LONG CALLBACK portal_vch_handler_impl(PEXCEPTION_POINTERS info) {
+    if (info == nullptr || info->ExceptionRecord == nullptr || info->ContextRecord == nullptr) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const DWORD exc_code = info->ExceptionRecord->ExceptionCode;
+    if (consume_veh_handled_code(exc_code)) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (guard_shutting_down.load(std::memory_order_acquire)
+            || !guard_active.load(std::memory_order_acquire)) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const DWORD cur_tid = GetCurrentThreadId();
+    CONTEXT* ctx = info->ContextRecord;
+    bool needs_recovery = false;
+    if (exc_code == EXCEPTION_SINGLE_STEP) {
+        for (const auto& pending : pending_pg_rearms) {
+            if (pending.tid.load(std::memory_order_acquire) == cur_tid) {
+                needs_recovery = true;
+                break;
+            }
+        }
+        if (!needs_recovery) {
+            for (const auto& pending : pending_ms_restores) {
+                if (pending.tid.load(std::memory_order_acquire) == cur_tid) {
+                    needs_recovery = true;
+                    break;
+                }
+            }
+        }
+        if (!needs_recovery && (ctx->Dr6 & 0xFULL) != 0) {
+            const auto rip = static_cast<std::uintptr_t>(ctx->Rip);
+            if ((ctx->Dr6 & 0x8ULL) != 0 && tactical_mode.load(std::memory_order_acquire) != 0) {
+                needs_recovery = true;
+            } else if (rip == dr0_protect_addr.load(std::memory_order_acquire)
+                    || rip == dr1_write_addr.load(std::memory_order_acquire)
+                    || rip == dr2_setctx_addr.load(std::memory_order_acquire)) {
+                needs_recovery = true;
+            }
+        }
+    } else if (exc_code == STATUS_GUARD_PAGE_VIOLATION
+            && info->ExceptionRecord->NumberParameters >= 2) {
+        const auto page_base = static_cast<std::uintptr_t>(info->ExceptionRecord->ExceptionInformation[1]) & ~0xFFFULL;
+        for (const auto& slot : page_guard_slots) {
+            if (slot.page_base.load(std::memory_order_acquire) == page_base) {
+                needs_recovery = true;
+                break;
+            }
+        }
+    }
+    if (!needs_recovery) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const LONG rc = portal_veh_handler(info);
+    if (rc == EXCEPTION_CONTINUE_EXECUTION) {
+        consume_veh_handled_code(exc_code);
+        atomic_vch_recoveries.fetch_add(1U, std::memory_order_relaxed);
+    }
+    return rc;
 }
 
 }  // namespace
@@ -723,6 +978,10 @@ namespace internal {
 
 LONG CALLBACK portal_veh_handler(PEXCEPTION_POINTERS info) {
     return noc::platform::portal_veh_handler(info);
+}
+
+LONG CALLBACK portal_vch_handler(PEXCEPTION_POINTERS info) {
+    return noc::platform::portal_vch_handler_impl(info);
 }
 
 void suspend_repeat_rogue_strikers() {

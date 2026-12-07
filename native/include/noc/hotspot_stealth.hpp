@@ -19,6 +19,7 @@ constexpr jint kInspectAllocWatchCell = 9;
 constexpr jint kInspectFindHeapEntities = 10;
 constexpr jint kInspectStateMirror = 11;
 constexpr jint kInspectAllocRespawns = 12;
+constexpr jint kInspectPageGuardAttribution = 13;
 
 // Operate ops (port 11 -> returns jlong)
 constexpr jint kOpRedefineClassBytes = 101;
@@ -62,6 +63,8 @@ constexpr jint kOpZeroExternalHealthMaps = 138;
 constexpr jint kOpDetachZeroHealthHost = 139;
 constexpr jint kOpArmZeroHealthBreakpoints = 140;
 constexpr jint kOpPatchCpCacheField = 141;
+constexpr jint kOpAuditObjectMonitor = 142;
+constexpr jint kOpPageGuardWatch = 143;
 
 jobject handle_inspect(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jint op,
         jobject a, jobject b, jobject c, jlong d, jlong e);
@@ -73,6 +76,6 @@ void sync_shared_telemetry_snapshot();
 void refresh_holder_watch_if_needed(JNIEnv* jni);
 void audit_ghost_eetop_threads_periodic(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, bool intervene);
 void snapshot_stealth_counters(std::uint32_t* cp_patches_out, std::uint32_t* ghosts_detected_out,
-        std::uint32_t* ghosts_reaped_out);
+        std::uint32_t* ghosts_reaped_out, std::uint32_t* monitor_unlocks_out = nullptr);
 
 }  // namespace noc::stealth

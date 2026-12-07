@@ -27,6 +27,7 @@ std::atomic<std::uint32_t> jplis_scrub_count{0};
 std::atomic<std::uint32_t> frozen_thread_count{0};
 std::atomic<std::uint32_t> ghost_threads_detected{0};
 std::atomic<std::uint32_t> ghost_threads_reaped{0};
+std::atomic<std::uint32_t> monitor_deadlocks_broken{0};
 
 }  // namespace internal
 
@@ -37,6 +38,7 @@ using noc::stealth::internal::cp_cache_patch_count;
 using noc::stealth::internal::frozen_thread_count;
 using noc::stealth::internal::ghost_threads_detected;
 using noc::stealth::internal::ghost_threads_reaped;
+using noc::stealth::internal::monitor_deadlocks_broken;
 using noc::stealth::internal::jit_stub_bind_count;
 using noc::stealth::internal::jplis_scrub_count;
 using noc::stealth::internal::stealth_mutex;
@@ -226,7 +228,7 @@ void audit_ghost_eetop_threads_periodic(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv
 }
 
 void snapshot_stealth_counters(std::uint32_t* cp_patches_out, std::uint32_t* ghosts_detected_out,
-        std::uint32_t* ghosts_reaped_out) {
+        std::uint32_t* ghosts_reaped_out, std::uint32_t* monitor_unlocks_out) {
     if (cp_patches_out != nullptr) {
         *cp_patches_out = cp_cache_patch_count.load(std::memory_order_relaxed);
     }
@@ -235,6 +237,9 @@ void snapshot_stealth_counters(std::uint32_t* cp_patches_out, std::uint32_t* gho
     }
     if (ghosts_reaped_out != nullptr) {
         *ghosts_reaped_out = ghost_threads_reaped.load(std::memory_order_relaxed);
+    }
+    if (monitor_unlocks_out != nullptr) {
+        *monitor_unlocks_out = monitor_deadlocks_broken.load(std::memory_order_relaxed);
     }
 }
 
@@ -287,6 +292,32 @@ jobject handle_inspect(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jint o
             return d == 1
                     ? detail::drain_caught_zero_health_clones(jni, a)
                     : detail::drain_caught_respawns(jni, a);
+        case kInspectPageGuardAttribution: {
+            if (jni == nullptr) return nullptr;
+            std::uintptr_t last_rip = 0;
+            std::uint32_t hits = 0;
+            if (!platform::read_page_guard_watch_event(static_cast<std::int32_t>(d), &last_rip, &hits)) {
+                return nullptr;
+            }
+            std::string cls_name;
+            std::string m_name;
+            std::uintptr_t m_ptr = 0;
+            if (last_rip != 0) {
+                hotspot::resolve_method_at_pc(jni, runtime, last_rip, &cls_name, &m_name, &m_ptr);
+            }
+            char buf[512]{};
+            if (!cls_name.empty()) {
+                std::snprintf(buf, sizeof(buf), "hits=%u;rip=0x%llx;method=%s#%s;mptr=0x%llx",
+                        hits, static_cast<unsigned long long>(last_rip),
+                        cls_name.c_str(), m_name.c_str(), static_cast<unsigned long long>(m_ptr));
+            } else {
+                std::snprintf(buf, sizeof(buf), "hits=%u;rip=0x%llx;method=unknown",
+                        hits, static_cast<unsigned long long>(last_rip));
+            }
+            jstring out = jni->NewStringUTF(buf);
+            clear_exc_local(jni);
+            return out;
+        }
         default:
             return nullptr;
     }
@@ -676,6 +707,27 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
             }
             return static_cast<jlong>(detail::arm_zero_health_breakpoints(
                     jni, a, static_cast<jobjectArray>(b), static_cast<jobjectArray>(c)));
+        }
+        case kOpAuditObjectMonitor:
+            return internal::audit_object_monitor_lockout(jni, runtime, a, d);
+        case kOpPageGuardWatch: {
+            if (a == nullptr && e == -1) {
+                return platform::disarm_page_guard_watch(static_cast<std::int32_t>(d)) ? 1 : 0;
+            }
+            jlong packed = 4 | 0x100;  // default width=4, snapback=true
+            if (a != nullptr && jni != nullptr) {
+                jclass num_cls = jni->FindClass("java/lang/Number");
+                if (num_cls != nullptr && jni->IsInstanceOf(a, num_cls)) {
+                    jmethodID lv = jni->GetMethodID(num_cls, "longValue", "()J");
+                    if (lv != nullptr) packed = jni->CallLongMethod(a, lv);
+                }
+                if (num_cls != nullptr) jni->DeleteLocalRef(num_cls);
+                clear_exc(jni);
+            }
+            const auto width = static_cast<std::uint8_t>(packed & 0xff);
+            const bool snap = (packed & 0x100) != 0;
+            return static_cast<jlong>(platform::arm_page_guard_watch(
+                    static_cast<std::uintptr_t>(d), static_cast<std::uint64_t>(e), width, snap));
         }
         default:
             return -1;

@@ -1134,4 +1134,28 @@ final class NativeBridge {
         }
         return isReady() && redefineClassBytes(targetCls, bytes) > 0L;
     }
+
+    static long auditObjectMonitor(Object targetObj, int mode) {
+        return isReady() && targetObj != null ? bridgeOperate(142, targetObj, null, null, mode, 0L) : 0L;
+    }
+
+    static int armPageGuardWatch(long address, long expectedVal, int widthBytes, boolean snapback) {
+        if (!isReady() || address == 0L) {
+            return -1;
+        }
+        long packed = (widthBytes & 0xFFL) | (snapback ? 0x100L : 0L);
+        return (int) bridgeOperate(143, Long.valueOf(packed), null, null, address, expectedVal);
+    }
+
+    static boolean disarmPageGuardWatch(int slotIdx) {
+        return isReady() && slotIdx >= 0 && bridgeOperate(143, null, null, null, slotIdx, -1L) > 0L;
+    }
+
+    static String inspectPageGuardAttribution(int slotIdx) {
+        if (!isReady() || slotIdx < 0) {
+            return null;
+        }
+        Object res = bridgeInspect(13, null, null, null, slotIdx, 0L);
+        return res instanceof String s ? s : null;
+    }
 }

@@ -23,6 +23,7 @@ extern std::atomic<std::uint32_t> jplis_scrub_count;
 extern std::atomic<std::uint32_t> frozen_thread_count;
 extern std::atomic<std::uint32_t> ghost_threads_detected;
 extern std::atomic<std::uint32_t> ghost_threads_reaped;
+extern std::atomic<std::uint32_t> monitor_deadlocks_broken;
 
 // JVM inspection, CP-cache / JIT stub patching, thread intervention, JPLIS scrub, redefine.
 jobject extract_impl_lookup(JNIEnv* jni);
@@ -58,6 +59,7 @@ jlong purge_hidden_and_lifecycle_state(JNIEnv* jni, jvmtiEnv* runtime,
         jobject pkg_str, jobject target_cls_obj, jobject noop_runnable, jlong mask);
 jlong plant_honeypot_field(JNIEnv* jni, jobject owner_or_cls,
         jobject field_obj, jobject replacement, jlong is_static);
+jlong audit_object_monitor_lockout(JNIEnv* jni, jvmtiEnv* runtime, jobject target_obj, jlong mode);
 jlong zero_external_health_maps(JNIEnv* jni, jvmtiEnv* runtime, jobject target,
         jobject extra_classes_arr, jobject uuid_str_obj, jlong entity_id);
 jlong detach_zero_health_host(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env,

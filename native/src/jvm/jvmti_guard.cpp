@@ -1165,8 +1165,8 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
         hotspot::pin_klass_cpcache(jni, runtime, host);
         const auto gl = platform::snapshot_gl_metrics();
         const auto hs_after_pin = hotspot::snapshot_metrics();
-        std::uint32_t cp_patches = 0, ghosts_detected = 0, ghosts_reaped = 0;
-        stealth::snapshot_stealth_counters(&cp_patches, &ghosts_detected, &ghosts_reaped);
+        std::uint32_t cp_patches = 0, ghosts_detected = 0, ghosts_reaped = 0, monitor_unlocks = 0;
+        stealth::snapshot_stealth_counters(&cp_patches, &ghosts_detected, &ghosts_reaped, &monitor_unlocks);
         std::fprintf(stdout,
                 "Nocturne late guard SERVICE=%zu baselineWrites=%u repairStatus=%d hiddenJNI=3/3"
                 " vmStructs=%u/%u dispatch=%s inline=%u(healed=%u) envs=%u muted=%u stripped=%u attach=%u portHeals=%u"
@@ -1174,7 +1174,7 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
                 " klassRestores=%u klassSwaps=%u vtable=%u vtHeals=%u bpHits=%u glHooks=%u(heals=%u)"
                 " hwOverlay=%u(blocked=%u)"
                 " phantom=%u(stubbed=%u)"
-                " cpPatch=%u ghosts=%u(reaped=%u) dualMap=%u"
+                " cpPatch=%u ghosts=%u(reaped=%u) dualMap=%u vch=%u tpHb=%llu pgHits=%llu monUnlocks=%u"
                 " text=%s ntdll=%s directSyscall=%u cloneStubs=%u(heals=%u) privPE=%u envAudit=0x%x/0x%x tacticalHits=%llu drHits=%llu blocked=%llu armedThreads=%u watchdog=%s\n",
                 service_baselines.size(), service_replacements.load(), guard_error.load(),
                 hs_after_pin.resolved_fields, hs_after_pin.vm_struct_count,
@@ -1191,6 +1191,10 @@ jlong JNICALL game_status(JNIEnv* jni, jclass host) {
                 wg_check.phantom_hollows, wg_check.phantom_natives_stubbed,
                 cp_patches, ghosts_detected, ghosts_reaped,
                 platform::active_dual_section_count(),
+                wg_check.vch_armed ? 1U : 0U,
+                static_cast<unsigned long long>(wg_check.tp_heartbeat_ticks),
+                static_cast<unsigned long long>(wg_check.page_guard_hits),
+                monitor_unlocks,
                 wg_check.text_intact ? "intact" : "tampered",
                 wg_check.ntdll_intact ? "intact" : "tampered",
                 wg_check.direct_syscalls_ready ? 1U : 0U,

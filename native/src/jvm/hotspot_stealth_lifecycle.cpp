@@ -7,6 +7,7 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+#include <windows.h>
 
 namespace noc::stealth::internal {
 namespace {
@@ -660,6 +661,177 @@ jlong plant_honeypot_field(JNIEnv* jni, jobject owner_or_cls,
         return 0;
     }
     return 1;
+}
+
+namespace {
+
+bool is_protected_engine_thread_name(const char* name) {
+    if (name == nullptr || name[0] == '\0') return false;
+    static constexpr const char* kKeepPrefixes[] = {
+            "Render thread",
+            "Server thread",
+            "main",
+            "Reference Handler",
+            "Finalizer",
+            "Signal Dispatcher",
+            "Common-Cleaner",
+            "Attach Listener",
+            "Notification Thread",
+            "Netty",
+            "Worker-Main",
+            "IO-Worker",
+            "Sound engine",
+            "Chunk",
+    };
+    for (const char* p : kKeepPrefixes) {
+        if (std::strncmp(name, p, std::strlen(p)) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_critical_waiter_name(const char* name) {
+    if (name == nullptr) return false;
+    return std::strncmp(name, "Render thread", 13) == 0
+            || std::strncmp(name, "Server thread", 13) == 0;
+}
+
+struct MonitorHoldRecord {
+    jlong thread_hash{0};
+    ULONGLONG first_seen_ms{0};
+};
+
+std::mutex monitor_hold_mutex;
+std::vector<MonitorHoldRecord> monitor_holds;
+
+}  // namespace
+
+jlong audit_object_monitor_lockout(JNIEnv* jni, jvmtiEnv* runtime, jobject target_obj, jlong mode) {
+    if (jni == nullptr || runtime == nullptr || target_obj == nullptr) {
+        return 0;
+    }
+    jvmtiMonitorUsage usage{};
+    if (runtime->GetObjectMonitorUsage(target_obj, &usage) != JVMTI_ERROR_NONE) {
+        clear_exc(jni);
+        return 0;
+    }
+
+    auto cleanup_usage = [&]() {
+        if (usage.owner != nullptr) {
+            jni->DeleteLocalRef(usage.owner);
+            usage.owner = nullptr;
+        }
+        if (usage.waiters != nullptr) {
+            for (jint i = 0; i < usage.waiter_count; ++i) {
+                if (usage.waiters[i] != nullptr) jni->DeleteLocalRef(usage.waiters[i]);
+            }
+            runtime->Deallocate(reinterpret_cast<unsigned char*>(usage.waiters));
+            usage.waiters = nullptr;
+        }
+        if (usage.notify_waiters != nullptr) {
+            for (jint i = 0; i < usage.notify_waiter_count; ++i) {
+                if (usage.notify_waiters[i] != nullptr) jni->DeleteLocalRef(usage.notify_waiters[i]);
+            }
+            runtime->Deallocate(reinterpret_cast<unsigned char*>(usage.notify_waiters));
+            usage.notify_waiters = nullptr;
+        }
+    };
+
+    if (mode == 0) {
+        const jlong packed = (static_cast<jlong>(usage.waiter_count) << 16)
+                | (usage.owner != nullptr ? 1LL : 0LL);
+        cleanup_usage();
+        return packed;
+    }
+
+    if (usage.owner == nullptr || usage.waiter_count <= 0) {
+        cleanup_usage();
+        return 0;
+    }
+
+    jthread self_thr = nullptr;
+    if (runtime->GetCurrentThread(&self_thr) == JVMTI_ERROR_NONE && self_thr != nullptr) {
+        const bool same_as_self = (jni->IsSameObject(usage.owner, self_thr) == JNI_TRUE);
+        jni->DeleteLocalRef(self_thr);
+        if (same_as_self) {
+            cleanup_usage();
+            return 0;
+        }
+    }
+
+    jvmtiThreadInfo owner_info{};
+    bool protected_owner = false;
+    std::string owner_name;
+    if (runtime->GetThreadInfo(usage.owner, &owner_info) == JVMTI_ERROR_NONE) {
+        if (owner_info.name != nullptr) {
+            owner_name = owner_info.name;
+            protected_owner = is_protected_engine_thread_name(owner_info.name);
+            runtime->Deallocate(reinterpret_cast<unsigned char*>(owner_info.name));
+        }
+        if (owner_info.thread_group != nullptr) jni->DeleteLocalRef(owner_info.thread_group);
+        if (owner_info.context_class_loader != nullptr) jni->DeleteLocalRef(owner_info.context_class_loader);
+    }
+    if (protected_owner) {
+        cleanup_usage();
+        return 0;
+    }
+
+    bool blocks_critical_waiter = false;
+    for (jint i = 0; i < usage.waiter_count && usage.waiters != nullptr; ++i) {
+        if (usage.waiters[i] == nullptr) continue;
+        jvmtiThreadInfo winfo{};
+        if (runtime->GetThreadInfo(usage.waiters[i], &winfo) == JVMTI_ERROR_NONE) {
+            if (winfo.name != nullptr) {
+                if (is_critical_waiter_name(winfo.name)) {
+                    blocks_critical_waiter = true;
+                }
+                runtime->Deallocate(reinterpret_cast<unsigned char*>(winfo.name));
+            }
+            if (winfo.thread_group != nullptr) jni->DeleteLocalRef(winfo.thread_group);
+            if (winfo.context_class_loader != nullptr) jni->DeleteLocalRef(winfo.context_class_loader);
+        }
+        if (blocks_critical_waiter) break;
+    }
+
+    bool should_intervene = (mode == 2);
+    if (!should_intervene && mode == 1) {
+        jlong key_hash = 0;
+        if (!owner_name.empty()) {
+            for (unsigned char c : owner_name) {
+                key_hash = key_hash * 131LL + static_cast<jlong>(c);
+            }
+        }
+        const ULONGLONG now = GetTickCount64();
+        std::lock_guard<std::mutex> lock(monitor_hold_mutex);
+        MonitorHoldRecord* rec = nullptr;
+        for (auto& e : monitor_holds) {
+            if (e.thread_hash == key_hash) {
+                rec = &e;
+                break;
+            }
+        }
+        if (rec == nullptr) {
+            if (monitor_holds.size() >= 64) {
+                monitor_holds.erase(monitor_holds.begin());
+            }
+            monitor_holds.push_back(MonitorHoldRecord{key_hash, now});
+        } else if ((now - rec->first_seen_ms) >= (blocks_critical_waiter ? 400ULL : 1500ULL)) {
+            should_intervene = true;
+            rec->first_seen_ms = now;
+        }
+    }
+
+    jlong result = 0;
+    if (should_intervene) {
+        const jlong res = intervene_java_thread(jni, runtime, usage.owner, 1);
+        if (res > 0) {
+            monitor_deadlocks_broken.fetch_add(1U, std::memory_order_relaxed);
+            result = 1;
+        }
+    }
+    cleanup_usage();
+    return result;
 }
 
 }  // namespace noc::stealth::internal

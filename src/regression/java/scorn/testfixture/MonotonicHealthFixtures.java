@@ -251,4 +251,91 @@ public final class MonotonicHealthFixtures {
             return Math.max(0.0D, raw / 100.0D);
         }
     }
+
+    /** Health stored externally in a static WeakHashMap keyed by entity/holder identity. */
+    public static final class StaticMapHealthFixture {
+        private static final java.util.Map<Object, Float> MAP = new java.util.WeakHashMap<>();
+
+        public StaticMapHealthFixture() {
+            MAP.put(this, 64.0F);
+        }
+
+        public double getHealth() {
+            Float v = MAP.get(this);
+            return v != null ? Math.max(0.0D, v.doubleValue()) : 0.0D;
+        }
+    }
+
+    /** Mirrored dual-field lock that snaps back to 50.0 whenever hp != mirror after any single-slot edit. */
+    public static final class MirroredPairAntiTamperFixture {
+        private double hp = 50.0D;
+        private double mirror = 50.0D;
+
+        public double getHealth() {
+            if (Math.abs(hp - mirror) > 1.0e-5D) {
+                hp = 50.0D;
+                mirror = 50.0D;
+                return 50.0D;
+            }
+            return Math.max(0.0D, hp);
+        }
+    }
+
+    /** Dual-slot XOR checksum lock where mutating hp alone breaks the invariant (hp ^ checksum == SALT). */
+    public static final class XorChecksumPairFixture {
+        private static final int SALT = 0x5A3C19E7;
+        private int hp = 40;
+        private int checksum = 40 ^ SALT;
+
+        public double getHealth() {
+            if ((hp ^ checksum) != SALT) {
+                return 40.0D;
+            }
+            return Math.max(0.0D, hp);
+        }
+    }
+
+    /** External package CallSite holder fixture for testing CallSiteSurgery. */
+    public static final class CallSiteHolderFixture {
+        private static int mutableHook() { return 42; }
+        private static int volatileHook() { return 77; }
+        private static int constantHook() { return 99; }
+
+        public static final java.lang.invoke.MutableCallSite MCS;
+        public static final java.lang.invoke.VolatileCallSite VCS;
+        public static final java.lang.invoke.ConstantCallSite CCS;
+
+        static {
+            try {
+                var lk = java.lang.invoke.MethodHandles.lookup();
+                var sig = java.lang.invoke.MethodType.methodType(int.class);
+                MCS = new java.lang.invoke.MutableCallSite(
+                        lk.findStatic(CallSiteHolderFixture.class, "mutableHook", sig));
+                VCS = new java.lang.invoke.VolatileCallSite(
+                        lk.findStatic(CallSiteHolderFixture.class, "volatileHook", sig));
+                CCS = new java.lang.invoke.ConstantCallSite(
+                        lk.findStatic(CallSiteHolderFixture.class, "constantHook", sig));
+            } catch (Throwable t) {
+                throw new AssertionError(t);
+            }
+        }
+    }
+
+    /** Dedicated invokedynamic MutableCallSite fixture for verifying JIT CallSite dependency deopt. */
+    public static final class IndyCallSiteFixture {
+        private static int indyMutableHook() { return 123; }
+
+        public static final java.lang.invoke.MutableCallSite INDY_MCS;
+
+        static {
+            try {
+                var lk = java.lang.invoke.MethodHandles.lookup();
+                var sig = java.lang.invoke.MethodType.methodType(int.class);
+                INDY_MCS = new java.lang.invoke.MutableCallSite(
+                        lk.findStatic(IndyCallSiteFixture.class, "indyMutableHook", sig));
+            } catch (Throwable t) {
+                throw new AssertionError(t);
+            }
+        }
+    }
 }

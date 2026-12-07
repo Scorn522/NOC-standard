@@ -47,6 +47,13 @@ struct WinGuardMetrics {
     std::uint32_t self_archive_restores{0};
     std::uint32_t phantom_hollows{0};
     std::uint32_t phantom_natives_stubbed{0};
+    bool vch_armed{false};
+    bool tp_heartbeat_active{false};
+    std::uint32_t veh_reasserts{0};
+    std::uint32_t vch_recoveries{0};
+    std::uint64_t tp_heartbeat_ticks{0};
+    std::uint32_t page_guard_slots_active{0};
+    std::uint64_t page_guard_hits{0};
 };
 
 // Marks the current thread as authorized for noc_core's own self-healing or DR arming syscalls.
@@ -118,5 +125,11 @@ bool audit_self_archive_now(bool force_full_hash = false);
 // Phantom DLL hollowing telemetry and JNI_OnLoad callback registration.
 void set_phantom_onload_callback(PhantomOnLoadCallback cb);
 void record_phantom_native_stubbed(std::uint32_t count);
+
+// PAGE_GUARD + EFLAGS.TF unlimited-slot write monitor & offending RIP attribution.
+std::int32_t arm_page_guard_watch(std::uintptr_t address, std::uint64_t expected_value,
+        std::uint8_t width_bytes, bool enforce_snapback);
+bool disarm_page_guard_watch(std::int32_t slot_idx);
+bool read_page_guard_watch_event(std::int32_t slot_idx, std::uintptr_t* last_rip_out, std::uint32_t* hits_out);
 
 }  // namespace noc::platform
