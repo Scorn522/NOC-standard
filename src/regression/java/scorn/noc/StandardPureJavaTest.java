@@ -58,6 +58,7 @@ public final class StandardPureJavaTest {
         StandardPureJavaTestMetaspace.testRound26Standard91PureJavaUpgrades();
         StandardPureJavaTestMetaspace.testRound27MetaspaceVtableCascadeDonorAndHidden();
         StandardPureJavaTestStealth.testMonotonicHealthSlopeProbe();
+        StandardPureJavaTestStealth.testCallSiteSurgery();
         StandardPureJavaTestHardening.testRound28HiddenCarrierDefense();
         StandardPureJavaTestHardening.testRound29BootstrapManifestOnlyAgentAttach();
         System.out.println("verifyStandard: ALL PASSED");

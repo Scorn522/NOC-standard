@@ -11,6 +11,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -32,10 +33,12 @@ import net.minecraft.world.level.Level;
  */
 final class MonotonicHealthProbe {
     private static final int MAX_CANDIDATES = 64;
+    private static final int MAX_PAIRWISE_SLOTS = 16;
+    private static final int MAX_MAP_PROBE_SIZE = 4096;
     private static final int MAX_SECANT_STEPS = 12;
     private static final int MAX_NAN_BISECTIONS = 4;
     private static final int MAX_ARRAY_PROBE_ELEMS = 8;
-    private static final int MAX_TOTAL_PROBES = 384;
+    private static final int MAX_TOTAL_PROBES = 512;
     private static final long MAX_PROBE_NANOS = 50_000_000L;
     private static final double MIN_DELTA_H = 1.0e-6D;
     private static final double MIN_SLOPE = 1.0e-12D;
@@ -183,6 +186,10 @@ final class MonotonicHealthProbe {
             ProbeBudget budget = new ProbeBudget();
             hCur = runTier(tier1, hCur, healthReader, budget, null);
 
+            if (hCur > 0.0D && !budget.exhausted() && tier1.size() >= 2) {
+                hCur = probePairwiseLinkedSlots(tier1, hCur, healthReader, budget, null);
+            }
+
             if (allowStaticTier && hCur > 0.0D && !budget.exhausted()) {
                 double hBeforeTier2 = hCur;
                 List<NumericSlot> tier2 = collectCandidates(root, true);
@@ -214,6 +221,229 @@ final class MonotonicHealthProbe {
             hCur = probeSlot(slots.get(i), hCur, reader, budget, committedSink);
         }
         return hCur;
+    }
+
+    private static double probePairwiseLinkedSlots(
+            List<NumericSlot> slots, double hCur, DoubleSupplier reader,
+            ProbeBudget budget, List<CommittedSlot> committedSink) {
+        int limit = Math.min(slots.size(), MAX_PAIRWISE_SLOTS);
+        for (int i = 0; i < limit && hCur > 0.0D && !budget.exhausted(); i++) {
+            NumericSlot a = slots.get(i);
+            for (int j = i + 1; j < limit && hCur > 0.0D && !budget.exhausted(); j++) {
+                hCur = probePair(a, slots.get(j), hCur, reader, budget, committedSink);
+            }
+        }
+        return hCur;
+    }
+
+    private static double probePair(
+            NumericSlot a, NumericSlot b, double h0, DoubleSupplier reader,
+            ProbeBudget budget, List<CommittedSlot> committedSink) {
+        if (budget.exhausted()) {
+            return h0;
+        }
+        Object origA;
+        Object origB;
+        double xa0;
+        double xb0;
+        try {
+            origA = a.snapshotRaw();
+            origB = b.snapshotRaw();
+            xa0 = a.readDouble();
+            xb0 = b.readDouble();
+        } catch (Throwable ignored) {
+            return h0;
+        }
+        if (!Double.isFinite(xa0) || !Double.isFinite(xb0)) {
+            return h0;
+        }
+
+        double bestH = h0;
+        boolean useBits = false;
+        double bestXa = xa0;
+        double bestXb = xb0;
+        long bestBitsA = 0L;
+        long bestBitsB = 0L;
+
+        // Pattern 1: Co-scaled mirror / coupled pairs (half -> zero -> coupled steps).
+        double[] scaleCandA = new double[]{xa0 * 0.5D, 0.0D};
+        double[] scaleCandB = new double[]{xb0 * 0.5D, 0.0D};
+        for (int k = 0; k < scaleCandA.length && bestH > 0.0D && !budget.exhausted(); k++) {
+            double ta = scaleCandA[k];
+            double tb = scaleCandB[k];
+            double hTry = writePairAndRead(a, ta, b, tb, reader, budget);
+            if (Double.isFinite(hTry) && (hTry < bestH - MIN_DELTA_H || (hTry <= 0.0D && bestH > 0.0D))) {
+                bestH = hTry;
+                bestXa = ta;
+                bestXb = tb;
+                useBits = false;
+                if (bestH <= 0.0D) {
+                    break;
+                }
+            }
+        }
+        if (bestH < h0 - MIN_DELTA_H && bestH > 0.0D && !budget.exhausted()) {
+            for (int step = 0; step < 4 && bestH > 0.0D && !budget.exhausted(); step++) {
+                double ta = bestXa * 0.5D;
+                double tb = bestXb * 0.5D;
+                if (Math.abs(ta) < 1.0e-3D) ta = 0.0D;
+                if (Math.abs(tb) < 1.0e-3D) tb = 0.0D;
+                double hTry = writePairAndRead(a, ta, b, tb, reader, budget);
+                if (!Double.isFinite(hTry) || !(hTry < bestH - MIN_DELTA_H || (hTry <= 0.0D && bestH > 0.0D))) {
+                    break;
+                }
+                bestH = hTry;
+                bestXa = ta;
+                bestXb = tb;
+                useBits = false;
+            }
+        }
+
+        // Pattern 2: Same-delta / opposite-delta offset pairs with exact affine jump.
+        if (bestH > 0.0D && !budget.exhausted()) {
+            double da = initialSmallStep(xa0, a.isIntegral());
+            double db = initialSmallStep(xb0, b.isIntegral());
+            double[][] deltaDirs = new double[][]{
+                {-da, -db}, {da, db}, {-da, db}, {da, -db}
+            };
+            for (double[] dir : deltaDirs) {
+                if (bestH <= 0.0D || budget.exhausted()) break;
+                double ta = xa0 + dir[0];
+                double tb = xb0 + dir[1];
+                double hStep = writePairAndRead(a, ta, b, tb, reader, budget);
+                if (!Double.isFinite(hStep)) continue;
+                if (hStep < bestH - MIN_DELTA_H || (hStep <= 0.0D && bestH > 0.0D)) {
+                    bestH = hStep;
+                    bestXa = ta;
+                    bestXb = tb;
+                    useBits = false;
+                    if (bestH <= 0.0D) break;
+                }
+                double dh = hStep - h0;
+                if (Math.abs(dh) > MIN_DELTA_H) {
+                    double t = -h0 / dh;
+                    double jA = xa0 + t * dir[0];
+                    double jB = xb0 + t * dir[1];
+                    double hJump = writePairAndRead(a, jA, b, jB, reader, budget);
+                    if (Double.isFinite(hJump)
+                            && (hJump < bestH - MIN_DELTA_H || (hJump <= 0.0D && bestH > 0.0D))) {
+                        bestH = hJump;
+                        bestXa = jA;
+                        bestXb = jB;
+                        useBits = false;
+                        if (bestH <= 0.0D) break;
+                    }
+                }
+            }
+        }
+
+        // Pattern 3: Bitwise XOR checksum pairs (slotA ^ slotB == checksumSalt).
+        int bwA = a.bitWidth();
+        int bwB = b.bitWidth();
+        if (bestH > 0.0D && bwA == bwB && (bwA == 32 || bwA == 64) && !budget.exhausted()) {
+            safeRestore(a, origA);
+            safeRestore(b, origB);
+            long bitsA0 = a.readRawBits();
+            long bitsB0 = b.readRawBits();
+            long salt = maskSlotBits(bwA, bitsA0 ^ bitsB0);
+            if (salt != 0L) {
+                long maxInt = bwA == 32 ? (long) Integer.MAX_VALUE : Long.MAX_VALUE / 2L;
+                if (Math.abs(h0 - Math.rint(h0)) <= 1.0e-4D && h0 >= 2.0D && h0 <= maxInt) {
+                    long halfInt = Math.max(1L, Math.round(h0) / 2L);
+                    long[] intCandsA = new long[]{maskSlotBits(bwA, halfInt), 0L};
+                    for (long ca : intCandsA) {
+                        if (bestH <= 0.0D || budget.exhausted()) break;
+                        long cb = maskSlotBits(bwA, ca ^ salt);
+                        double hXor = writePairBitsAndRead(a, ca, b, cb, reader, budget);
+                        if (Double.isFinite(hXor)
+                                && (hXor < bestH - MIN_DELTA_H || (hXor <= 0.0D && bestH > 0.0D))) {
+                            bestH = hXor;
+                            bestBitsA = ca;
+                            bestBitsB = cb;
+                            useBits = true;
+                        }
+                    }
+                }
+                if (bestH > 0.0D && !budget.exhausted()) {
+                    double halfF = h0 * 0.5D;
+                    long caHalf = bwA == 32
+                            ? Integer.toUnsignedLong(Float.floatToRawIntBits((float) halfF))
+                            : Double.doubleToRawLongBits(halfF);
+                    long cbHalf = maskSlotBits(bwA, caHalf ^ salt);
+                    double hHalfF = writePairBitsAndRead(a, caHalf, b, cbHalf, reader, budget);
+                    if (Double.isFinite(hHalfF)
+                            && (hHalfF < bestH - MIN_DELTA_H || (hHalfF <= 0.0D && bestH > 0.0D))) {
+                        bestH = hHalfF;
+                        bestBitsA = caHalf;
+                        bestBitsB = cbHalf;
+                        useBits = true;
+                    }
+                    if (bestH > 0.0D && bestH < h0 - MIN_DELTA_H && !budget.exhausted()) {
+                        long caZero = 0L;
+                        long cbZero = maskSlotBits(bwA, caZero ^ salt);
+                        double hZeroF = writePairBitsAndRead(a, caZero, b, cbZero, reader, budget);
+                        if (Double.isFinite(hZeroF)
+                                && (hZeroF < bestH - MIN_DELTA_H || (hZeroF <= 0.0D && bestH > 0.0D))) {
+                            bestH = hZeroF;
+                            bestBitsA = caZero;
+                            bestBitsB = cbZero;
+                            useBits = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (bestH < h0 - 1.0e-5D || (bestH <= 0.0D && h0 > 0.0D)) {
+            if (useBits) {
+                a.writeRawBits(bestBitsA);
+                b.writeRawBits(bestBitsB);
+            } else {
+                safeWriteOnly(a, bestXa);
+                safeWriteOnly(b, bestXb);
+            }
+            boolean zeroed = bestH <= 0.0D;
+            a.onCommitted(zeroed);
+            b.onCommitted(zeroed);
+            if (committedSink != null) {
+                committedSink.add(new CommittedSlot(a, origA));
+                committedSink.add(new CommittedSlot(b, origB));
+            }
+            return bestH;
+        }
+        safeRestore(a, origA);
+        safeRestore(b, origB);
+        return h0;
+    }
+
+    private static double writePairAndRead(
+            NumericSlot a, double va, NumericSlot b, double vb,
+            DoubleSupplier reader, ProbeBudget budget) {
+        if (!Double.isFinite(va) || !Double.isFinite(vb) || !budget.consume()) {
+            return Double.NaN;
+        }
+        try {
+            a.writeDouble(va);
+            b.writeDouble(vb);
+            return safeReadHealth(reader);
+        } catch (Throwable ignored) {
+            return Double.NaN;
+        }
+    }
+
+    private static double writePairBitsAndRead(
+            NumericSlot a, long bitsA, NumericSlot b, long bitsB,
+            DoubleSupplier reader, ProbeBudget budget) {
+        if (!budget.consume()) {
+            return Double.NaN;
+        }
+        try {
+            a.writeRawBits(bitsA);
+            b.writeRawBits(bitsB);
+            return safeReadHealth(reader);
+        } catch (Throwable ignored) {
+            return Double.NaN;
+        }
     }
 
     private static double probeSlot(
@@ -863,19 +1093,43 @@ final class MonotonicHealthProbe {
         List<NumericSlot> out = new ArrayList<>();
         Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         visited.add(root);
+        List<Object> lookupKeys = deriveLookupKeys(root);
+        Set<Map<?, ?>> seenMaps = Collections.newSetFromMap(new IdentityHashMap<>());
 
         if (!staticTier) {
-            scanObjectFields(root, out, visited, 0);
+            scanObjectFields(root, lookupKeys, seenMaps, out, visited, 0);
+            scanStaticEntityMapFields(root.getClass(), lookupKeys, seenMaps, out);
             if (root instanceof LivingEntity living && out.size() < MAX_CANDIDATES) {
                 scanSynchedDataItems(living, out);
             }
         } else {
-            scanStaticFields(root.getClass(), out);
+            scanStaticFields(root.getClass(), lookupKeys, seenMaps, out);
         }
         return out;
     }
 
-    private static void scanObjectFields(Object owner, List<NumericSlot> out, Set<Object> visited, int depth) {
+    private static List<Object> deriveLookupKeys(Object root) {
+        List<Object> keys = new ArrayList<>(3);
+        keys.add(root);
+        if (root instanceof Entity entity) {
+            try {
+                UUID uuid = entity.getUUID();
+                if (uuid != null) {
+                    keys.add(uuid);
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                keys.add(Integer.valueOf(entity.getId()));
+            } catch (Throwable ignored) {
+            }
+        }
+        return keys;
+    }
+
+    private static void scanObjectFields(
+            Object owner, List<Object> lookupKeys, Set<Map<?, ?>> seenMaps,
+            List<NumericSlot> out, Set<Object> visited, int depth) {
         if (owner == null || out.size() >= MAX_CANDIDATES) {
             return;
         }
@@ -907,12 +1161,44 @@ final class MonotonicHealthProbe {
                 if (val == null) {
                     continue;
                 }
-                addReferenceCandidate(owner, off, false, mod, val, out, visited, depth);
+                addReferenceCandidate(owner, off, false, mod, val, lookupKeys, seenMaps, out, visited, depth);
             }
         }
     }
 
-    private static void scanStaticFields(Class<?> rootCls, List<NumericSlot> out) {
+    private static void scanStaticEntityMapFields(
+            Class<?> rootCls, List<Object> lookupKeys, Set<Map<?, ?>> seenMaps, List<NumericSlot> out) {
+        if (rootCls == null || lookupKeys.isEmpty() || StealthReflection.mhStaticFieldBase == null
+                || StealthReflection.mhStaticFieldOffset == null) {
+            return;
+        }
+        for (Class<?> cur = rootCls; cur != null && cur != Object.class
+                && !StealthReflection.isSystemOrEnginePackage(cur.getName())
+                && out.size() < MAX_CANDIDATES; cur = cur.getSuperclass()) {
+            for (Field f : StealthReflection.declaredFieldsRaw(cur)) {
+                if (out.size() >= MAX_CANDIDATES) break;
+                int mod = f.getModifiers();
+                if (!Modifier.isStatic(mod) || f.isSynthetic() || f.getName().startsWith("$")
+                        || f.getType().isPrimitive()) {
+                    continue;
+                }
+                try {
+                    Object base = StealthReflection.mhStaticFieldBase.invoke(StealthReflection.unsafeInstance, f);
+                    long off = (long) StealthReflection.mhStaticFieldOffset.invoke(
+                            StealthReflection.unsafeInstance, f);
+                    if (base == null || off <= 0L) continue;
+                    Object val = readObjectUnsafe(base, off);
+                    if (val instanceof Map<?, ?> map) {
+                        collectMapEntrySlots(map, lookupKeys, seenMaps, out);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static void scanStaticFields(
+            Class<?> rootCls, List<Object> lookupKeys, Set<Map<?, ?>> seenMaps, List<NumericSlot> out) {
         if (rootCls == null || StealthReflection.mhStaticFieldBase == null
                 || StealthReflection.mhStaticFieldOffset == null) {
             return;
@@ -948,15 +1234,43 @@ final class MonotonicHealthProbe {
                     if (val == null) {
                         continue;
                     }
-                    addReferenceCandidate(base, off, true, mod, val, out, null, 1);
+                    addReferenceCandidate(base, off, true, mod, val, lookupKeys, seenMaps, out, null, 1);
                 } catch (Throwable ignored) {
                 }
             }
         }
     }
 
+    private static void collectMapEntrySlots(
+            Map<?, ?> map, List<Object> lookupKeys, Set<Map<?, ?>> seenMaps, List<NumericSlot> out) {
+        if (map == null || out.size() >= MAX_CANDIDATES || !seenMaps.add(map)) {
+            return;
+        }
+        int sz;
+        try {
+            sz = map.size();
+        } catch (Throwable ignored) {
+            return;
+        }
+        if (sz <= 0 || sz > MAX_MAP_PROBE_SIZE) {
+            return;
+        }
+        for (Object key : lookupKeys) {
+            if (out.size() >= MAX_CANDIDATES || key == null) break;
+            try {
+                if (!map.containsKey(key)) continue;
+                Object entryVal = map.get(key);
+                if (isBoxedOrBigNumber(entryVal)) {
+                    out.add(new MapEntrySlot(map, key, entryVal.getClass()));
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private static void addReferenceCandidate(
             Object owner, long off, boolean isStatic, int modifiers, Object val,
+            List<Object> lookupKeys, Set<Map<?, ?>> seenMaps,
             List<NumericSlot> out, Set<Object> visited, int depth) {
         if (out.size() >= MAX_CANDIDATES || val == null) {
             return;
@@ -971,6 +1285,10 @@ final class MonotonicHealthProbe {
         }
         if (val instanceof AtomicReference<?> ar && ar.get() instanceof Number) {
             out.add(new AtomicRefSlot(ar));
+            return;
+        }
+        if (val instanceof Map<?, ?> map) {
+            collectMapEntrySlots(map, lookupKeys, seenMaps, out);
             return;
         }
         if (val instanceof float[] fa && fa.length > 0 && fa.length <= MAX_ARRAY_PROBE_ELEMS) {
@@ -1004,7 +1322,7 @@ final class MonotonicHealthProbe {
             return;
         }
         if (!isStatic && depth == 0 && visited != null && shouldTraverseSubObject(val) && visited.add(val)) {
-            scanObjectFields(val, out, visited, 1);
+            scanObjectFields(val, lookupKeys, seenMaps, out, visited, 1);
         }
     }
 
@@ -1575,6 +1893,96 @@ final class MonotonicHealthProbe {
             CombatHooks.recordZeroedHealthItem(item);
             StealthReflection.writeBooleanField(item, "f_135392_", "dirty", true);
             StealthReflection.writeBooleanField(entityData, "f_135347_", "isDirty", true);
+        }
+    }
+
+    private static final class MapEntrySlot implements NumericSlot {
+        @SuppressWarnings("rawtypes")
+        private final Map map;
+        private final Object key;
+        private final Class<?> concreteType;
+
+        MapEntrySlot(Map<?, ?> map, Object key, Class<?> concreteType) {
+            this.map = map;
+            this.key = key;
+            this.concreteType = concreteType;
+        }
+
+        @Override
+        public boolean isIntegral() {
+            return concreteType == Integer.class || concreteType == Long.class || concreteType == BigInteger.class;
+        }
+
+        @Override
+        public int bitWidth() {
+            if (concreteType == Integer.class) return 32;
+            if (concreteType == Long.class) return 64;
+            return 0;
+        }
+
+        @Override
+        public long readRawBits() {
+            try {
+                Object v = map.get(key);
+                if (v instanceof Integer i) return Integer.toUnsignedLong(i.intValue());
+                if (v instanceof Long l) return l.longValue();
+            } catch (Throwable ignored) {
+            }
+            return 0L;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public void writeRawBits(long bits) {
+            try {
+                if (concreteType == Integer.class) {
+                    map.put(key, Integer.valueOf((int) bits));
+                } else if (concreteType == Long.class) {
+                    map.put(key, Long.valueOf(bits));
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @Override
+        public double readDouble() {
+            try {
+                Object v = map.get(key);
+                return v instanceof Number n ? n.doubleValue() : Double.NaN;
+            } catch (Throwable ignored) {
+                return Double.NaN;
+            }
+        }
+
+        @Override
+        public Object snapshotRaw() {
+            try {
+                return map.get(key);
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public void writeDouble(double value) {
+            Object next = coerceBoxedNumber(concreteType, value);
+            if (next != null) {
+                try {
+                    map.put(key, next);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public void restoreRaw(Object raw) {
+            if (raw == null) return;
+            try {
+                map.put(key, raw);
+            } catch (Throwable ignored) {
+            }
         }
     }
 }

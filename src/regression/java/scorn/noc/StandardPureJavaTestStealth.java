@@ -1,5 +1,6 @@
 package scorn.noc;
 
+import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Method;
 import java.util.HashSet;
@@ -897,5 +898,91 @@ final class StandardPureJavaTestStealth {
                 "Scaled XOR integer health fixture must be reduced to zero via bitwise descent");
         check(scaledXor.getHealth() <= 0.0D,
                 "Scaled XOR integer health must reach 0: hp=" + scaledXor.getHealth());
+
+        var mapHolder = new scorn.testfixture.MonotonicHealthFixtures.StaticMapHealthFixture();
+        check(MonotonicHealthProbe.probeAndZero(mapHolder, mapHolder::getHealth),
+                "Static WeakHashMap entry health fixture must be reduced to zero via MapEntrySlot");
+        check(mapHolder.getHealth() <= 0.0D,
+                "Static WeakHashMap entry health must reach 0: hp=" + mapHolder.getHealth());
+
+        var mirrorPair = new scorn.testfixture.MonotonicHealthFixtures.MirroredPairAntiTamperFixture();
+        check(MonotonicHealthProbe.probeAndZero(mirrorPair, mirrorPair::getHealth),
+                "Mirrored dual-field health fixture must be zeroed by coupled pairwise probe");
+        check(mirrorPair.getHealth() <= 0.0D,
+                "Mirrored dual-field health must reach 0: hp=" + mirrorPair.getHealth());
+
+        var xorPair = new scorn.testfixture.MonotonicHealthFixtures.XorChecksumPairFixture();
+        check(MonotonicHealthProbe.probeAndZero(xorPair, xorPair::getHealth),
+                "XOR checksum dual-field fixture must be zeroed while preserving checksum invariant");
+        check(xorPair.getHealth() <= 0.0D,
+                "XOR checksum pair health must reach 0: hp=" + xorPair.getHealth());
+    }
+
+    static void testCallSiteSurgery() throws Throwable {
+        MethodHandle mInv = scorn.testfixture.MonotonicHealthFixtures.CallSiteHolderFixture.MCS.dynamicInvoker();
+        MethodHandle vInv = scorn.testfixture.MonotonicHealthFixtures.CallSiteHolderFixture.VCS.dynamicInvoker();
+        MethodHandle cInv = scorn.testfixture.MonotonicHealthFixtures.CallSiteHolderFixture.CCS.dynamicInvoker();
+
+        // Warm up CallSite invokers so JIT sees compiled targets prior to neutering.
+        int sum = 0;
+        for (int i = 0; i < 12000; i++) {
+            sum += (int) mInv.invokeExact();
+            sum += (int) vInv.invokeExact();
+            sum += (int) cInv.invokeExact();
+        }
+        check(sum == 12000 * (42 + 77 + 99), "Warm-up CallSite baseline mismatch: " + sum);
+
+        int neutered = CallSiteSurgery.neuterClassCallSites(
+                scorn.testfixture.MonotonicHealthFixtures.CallSiteHolderFixture.class);
+        check(neutered == 3, "Expected all 3 CallSite static fields to be neutered, got=" + neutered);
+
+        int mAfter = (int) mInv.invokeExact();
+        int vAfter = (int) vInv.invokeExact();
+        int cAfter = (int) scorn.testfixture.MonotonicHealthFixtures.CallSiteHolderFixture.CCS
+                .getTarget().invokeExact();
+        check(mAfter == 0 && vAfter == 0 && cAfter == 0,
+                "All neutered CallSites (including ConstantCallSite) must return 0, got="
+                        + mAfter + "/" + vAfter + "/" + cAfter);
+
+        // Also test a real ASM-emitted invokedynamic (0xBA) bound to a JIT-inlined MutableCallSite.
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL,
+                "scorn/testfixture/IndyProbeCaller", null, "java/lang/Object", null);
+        MethodVisitor bsm = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "bsm",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)"
+                        + "Ljava/lang/invoke/CallSite;",
+                null, new String[]{"java/lang/Throwable"});
+        bsm.visitCode();
+        bsm.visitFieldInsn(Opcodes.GETSTATIC,
+                "scorn/testfixture/MonotonicHealthFixtures$IndyCallSiteFixture",
+                "INDY_MCS", "Ljava/lang/invoke/MutableCallSite;");
+        bsm.visitInsn(Opcodes.ARETURN);
+        bsm.visitMaxs(0, 0);
+        bsm.visitEnd();
+
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "call", "()I", null, null);
+        mv.visitCode();
+        mv.visitInvokeDynamicInsn("tick", "()I",
+                new org.objectweb.asm.Handle(Opcodes.H_INVOKESTATIC, "scorn/testfixture/IndyProbeCaller", "bsm",
+                        "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)"
+                                + "Ljava/lang/invoke/CallSite;",
+                        false));
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+
+        Class<?> indyCls = defineBytes("scorn.testfixture.IndyProbeCaller", cw.toByteArray());
+        Method callM = indyCls.getMethod("call");
+        int indySum = 0;
+        for (int i = 0; i < 12000; i++) {
+            indySum += ((Integer) callM.invoke(null)).intValue();
+        }
+        check(indySum == 12000 * 123, "Warm-up real invokedynamic MutableCallSite mismatch: " + indySum);
+        check(CallSiteSurgery.neuterCallSite(
+                        scorn.testfixture.MonotonicHealthFixtures.IndyCallSiteFixture.INDY_MCS),
+                "neuterCallSite must succeed on MutableCallSite bound to invokedynamic");
+        int indyAfter = ((Integer) callM.invoke(null)).intValue();
+        check(indyAfter == 0, "Real invokedynamic CallSite must return 0 after neutering, got=" + indyAfter);
     }
 }

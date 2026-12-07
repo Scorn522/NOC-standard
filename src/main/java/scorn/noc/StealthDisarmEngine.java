@@ -603,6 +603,7 @@ final class StealthDisarmEngine {
                 && NativeBridge.neutralizeStandardMethods(ctrlCls) > 0) {
             CombatHooks.mark("stealth.standard_retransform_neutralized");
         }
+        CallSiteSurgery.neuterClassCallSites(ctrlCls);
     }
 
     static void neutralizeCompanionGettersAndRenderers(Class<?> targetCls) {
