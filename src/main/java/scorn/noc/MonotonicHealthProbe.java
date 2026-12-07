@@ -35,8 +35,11 @@ final class MonotonicHealthProbe {
     private static final int MAX_SECANT_STEPS = 12;
     private static final int MAX_NAN_BISECTIONS = 4;
     private static final int MAX_ARRAY_PROBE_ELEMS = 8;
+    private static final int MAX_TOTAL_PROBES = 256;
+    private static final long MAX_PROBE_NANOS = 50_000_000L;
     private static final double MIN_DELTA_H = 1.0e-6D;
     private static final double MIN_SLOPE = 1.0e-12D;
+    private static final ThreadLocal<Boolean> IN_PROBE = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
     private MonotonicHealthProbe() {}
 
@@ -56,15 +59,96 @@ final class MonotonicHealthProbe {
         if (StealthEscalation.isDisarmedClassFast(target.getClass())) {
             return false;
         }
-        return probeAndZeroInternal(target, () -> safeReadVirtualHealth(target));
+        boolean allowStaticTier = !hasOtherLivingSameClassSibling(target);
+        return probeAndZeroInternal(target, () -> safeReadVirtualHealth(target), allowStaticTier);
     }
 
     /** Package-private entrypoint for unit testing against synthetic health holders. */
     static boolean probeAndZero(Object root, DoubleSupplier healthReader) {
+        return probeAndZero(root, healthReader, true);
+    }
+
+    /** Package-private overload allowing unit tests to verify Tier-2 static-field gating. */
+    static boolean probeAndZero(Object root, DoubleSupplier healthReader, boolean allowStaticTier) {
         if (root == null || healthReader == null || !StealthReflection.ensureUnsafe()) {
             return false;
         }
-        return probeAndZeroInternal(root, healthReader);
+        return probeAndZeroInternal(root, healthReader, allowStaticTier);
+    }
+
+    /** Package-private test hook for exercising SynchedDataItemSlot directly without a LivingEntity. */
+    static boolean probeSynchedItemForTest(
+            SynchedEntityData entityData, SynchedEntityData.DataItem<?> item, int entryId, DoubleSupplier reader) {
+        if (entityData == null || item == null || reader == null || !StealthReflection.ensureUnsafe()) {
+            return false;
+        }
+        Object curVal = StealthReflection.readField(item, "f_135391_", "value");
+        if (!isBoxedOrBigNumber(curVal)) {
+            return false;
+        }
+        if (Boolean.TRUE.equals(IN_PROBE.get())) {
+            return false;
+        }
+        IN_PROBE.set(Boolean.TRUE);
+        try {
+            double hInitial = safeReadHealth(reader);
+            if (!Double.isFinite(hInitial) || hInitial <= 0.0D) {
+                return false;
+            }
+            ProbeBudget budget = new ProbeBudget();
+            SynchedDataItemSlot slot = new SynchedDataItemSlot(entityData, item, entryId, curVal.getClass());
+            double hAfter = probeSlot(slot, hInitial, reader, budget, null);
+            return Double.isFinite(hAfter)
+                    && (hAfter < hInitial - 1.0e-5D || (hAfter <= 0.0D && hInitial > 0.0D));
+        } finally {
+            IN_PROBE.set(Boolean.FALSE);
+        }
+    }
+
+    private static boolean hasOtherLivingSameClassSibling(LivingEntity target) {
+        try {
+            Level lvl = target.level();
+            if (!(lvl instanceof net.minecraft.server.level.ServerLevel serverLevel)) {
+                return true;
+            }
+            Class<?> targetCls = target.getClass();
+            for (Entity other : serverLevel.getAllEntities()) {
+                if (other != null && other != target && !other.isRemoved()
+                        && other.getClass() == targetCls && !CombatHooks.isZeroedHealth(other)) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private static final class ProbeBudget {
+        int remainingProbes = MAX_TOTAL_PROBES;
+        final long deadlineNanos = System.nanoTime() + MAX_PROBE_NANOS;
+
+        boolean exhausted() {
+            return remainingProbes <= 0 || System.nanoTime() >= deadlineNanos;
+        }
+
+        boolean consume() {
+            if (exhausted()) {
+                return false;
+            }
+            remainingProbes--;
+            return true;
+        }
+    }
+
+    private static final class CommittedSlot {
+        final NumericSlot slot;
+        final Object origRaw;
+
+        CommittedSlot(NumericSlot slot, Object origRaw) {
+            this.slot = slot;
+            this.origRaw = origRaw;
+        }
     }
 
     private static double safeReadVirtualHealth(LivingEntity target) {
@@ -83,36 +167,61 @@ final class MonotonicHealthProbe {
         }
     }
 
-    private static boolean probeAndZeroInternal(Object root, DoubleSupplier healthReader) {
-        double hCur = safeReadHealth(healthReader);
-        if (!Double.isFinite(hCur) || hCur <= 0.0D) {
+    private static boolean probeAndZeroInternal(
+            Object root, DoubleSupplier healthReader, boolean allowStaticTier) {
+        if (Boolean.TRUE.equals(IN_PROBE.get())) {
             return false;
         }
-        double hInitial = hCur;
+        IN_PROBE.set(Boolean.TRUE);
+        try {
+            double hCur = safeReadHealth(healthReader);
+            if (!Double.isFinite(hCur) || hCur <= 0.0D) {
+                return false;
+            }
+            double hInitial = hCur;
+            List<NumericSlot> tier1 = collectCandidates(root, false);
+            ProbeBudget budget = new ProbeBudget();
+            hCur = runTier(tier1, hCur, healthReader, budget, null);
 
-        List<NumericSlot> tier1 = collectCandidates(root, false);
-        hCur = runTier(tier1, hCur, healthReader);
+            if (allowStaticTier && hCur > 0.0D && !budget.exhausted()) {
+                double hBeforeTier2 = hCur;
+                List<NumericSlot> tier2 = collectCandidates(root, true);
+                List<CommittedSlot> staticMutations = new ArrayList<>();
+                hCur = runTier(tier2, hCur, healthReader, budget, staticMutations);
+                if (!Double.isFinite(hCur) || hCur > 0.0D) {
+                    for (int i = staticMutations.size() - 1; i >= 0; i--) {
+                        CommittedSlot m = staticMutations.get(i);
+                        safeRestore(m.slot, m.origRaw);
+                    }
+                    hCur = hBeforeTier2;
+                }
+            }
 
-        if (hCur > 0.0D) {
-            List<NumericSlot> tier2 = collectCandidates(root, true);
-            hCur = runTier(tier2, hCur, healthReader);
+            if (Double.isFinite(hCur) && (hCur < hInitial - 1.0e-5D || (hCur <= 0.0D && hInitial > 0.0D))) {
+                CombatHooks.mark("entity.monotonic_health_probed");
+                return true;
+            }
+            return false;
+        } finally {
+            IN_PROBE.set(Boolean.FALSE);
         }
-
-        if (Double.isFinite(hCur) && hCur < hInitial - 1.0e-5D) {
-            CombatHooks.mark("entity.monotonic_health_probed");
-            return true;
-        }
-        return false;
     }
 
-    private static double runTier(List<NumericSlot> slots, double hCur, DoubleSupplier reader) {
-        for (int i = 0; i < slots.size() && hCur > 0.0D; i++) {
-            hCur = probeSlot(slots.get(i), hCur, reader);
+    private static double runTier(
+            List<NumericSlot> slots, double hCur, DoubleSupplier reader,
+            ProbeBudget budget, List<CommittedSlot> committedSink) {
+        for (int i = 0; i < slots.size() && hCur > 0.0D && !budget.exhausted(); i++) {
+            hCur = probeSlot(slots.get(i), hCur, reader, budget, committedSink);
         }
         return hCur;
     }
 
-    private static double probeSlot(NumericSlot slot, double h0, DoubleSupplier reader) {
+    private static double probeSlot(
+            NumericSlot slot, double h0, DoubleSupplier reader,
+            ProbeBudget budget, List<CommittedSlot> committedSink) {
+        if (budget.exhausted()) {
+            return h0;
+        }
         Object origRaw;
         double x0;
         try {
@@ -132,7 +241,13 @@ final class MonotonicHealthProbe {
         double x1 = Double.NaN;
         double h1 = h0;
         for (double cand : probeCandidates) {
-            double hProbe = writeAndRead(slot, cand, reader);
+            if (budget.exhausted()) {
+                break;
+            }
+            if (!Double.isFinite(cand)) {
+                continue;
+            }
+            double hProbe = writeAndRead(slot, cand, reader, budget);
             if (Double.isFinite(hProbe) && Math.abs(hProbe - h0) > MIN_DELTA_H) {
                 x1 = cand;
                 h1 = hProbe;
@@ -147,8 +262,11 @@ final class MonotonicHealthProbe {
         double xBest = h1 < h0 ? x1 : x0;
         double hBest = h1 < h0 ? h1 : h0;
         if (hBest <= 0.0D) {
-            writeAndRead(slot, xBest, reader);
-            slot.onCommittedZero();
+            safeWriteOnly(slot, xBest);
+            slot.onCommitted(true);
+            if (committedSink != null) {
+                committedSink.add(new CommittedSlot(slot, origRaw));
+            }
             return hBest;
         }
 
@@ -164,7 +282,7 @@ final class MonotonicHealthProbe {
         boolean testedZero = (x0 == 0.0D || x1 == 0.0D);
         int stallCount = 0;
 
-        for (int iter = 0; iter < MAX_SECANT_STEPS && hBest > 0.0D; iter++) {
+        for (int iter = 0; iter < MAX_SECANT_STEPS && hBest > 0.0D && !budget.exhausted(); iter++) {
             double xNext = computeNextSecantOrFallback(
                     xPrev, hPrev, xCur, hCur, xBest, decreasingSign, delta, stallCount, slot.isIntegral());
 
@@ -172,23 +290,28 @@ final class MonotonicHealthProbe {
                     && ((xBest > 0.0D && xNext <= 0.0D) || (xBest < 0.0D && xNext >= 0.0D));
             if (crossesZero) {
                 testedZero = true;
-                double[] zeroSample = sampleWithNanBisection(slot, reader, 0.0D, xBest);
+                double[] zeroSample = sampleWithNanBisection(slot, reader, 0.0D, xBest, budget);
                 if (zeroSample != null) {
                     double zx = zeroSample[0];
                     double zh = zeroSample[1];
-                    if (zh < hBest) {
+                    if (zh < hBest - MIN_DELTA_H || (zh <= 0.0D && hBest > 0.0D)) {
                         xBest = zx;
                         hBest = zh;
+                        stallCount = 0;
+                    } else {
+                        stallCount++;
                     }
                     if (hBest <= 0.0D) {
                         break;
                     }
-                    xPrev = xCur;
-                    hPrev = hCur;
-                    xCur = zx;
-                    hCur = zh;
-                    if (xCur != xPrev && Double.isFinite(hCur - hPrev) && Math.abs(hCur - hPrev) > MIN_DELTA_H) {
-                        decreasingSign = ((hCur - hPrev) / (xCur - xPrev)) > 0.0D ? -1.0D : 1.0D;
+                    if (zx != xCur) {
+                        xPrev = xCur;
+                        hPrev = hCur;
+                        xCur = zx;
+                        hCur = zh;
+                        if (Double.isFinite(hCur - hPrev) && Math.abs(hCur - hPrev) > MIN_DELTA_H) {
+                            decreasingSign = ((hCur - hPrev) / (xCur - xPrev)) > 0.0D ? -1.0D : 1.0D;
+                        }
                     }
                     continue;
                 }
@@ -197,7 +320,7 @@ final class MonotonicHealthProbe {
             if (slot.isIntegral() && Math.round(xNext) == Math.round(xCur)) {
                 xNext = xCur + decreasingSign;
             }
-            double[] sample = sampleWithNanBisection(slot, reader, xNext, xBest);
+            double[] sample = sampleWithNanBisection(slot, reader, xNext, xBest, budget);
             if (sample == null) {
                 stallCount++;
                 continue;
@@ -231,9 +354,10 @@ final class MonotonicHealthProbe {
         }
 
         if (hBest < h0 - 1.0e-5D || (hBest <= 0.0D && h0 > 0.0D)) {
-            writeAndRead(slot, xBest, reader);
-            if (hBest <= 0.0D) {
-                slot.onCommittedZero();
+            safeWriteOnly(slot, xBest);
+            slot.onCommitted(hBest <= 0.0D);
+            if (committedSink != null) {
+                committedSink.add(new CommittedSlot(slot, origRaw));
             }
             return hBest;
         }
@@ -251,10 +375,17 @@ final class MonotonicHealthProbe {
                 double eps = integral ? 0.0D : 1.0e-3D;
                 double step = -(hCur * 1.001D + eps) / slope;
                 if (Double.isFinite(step) && Math.abs(step) > 0.0D) {
-                    if (Math.abs(step) > 1.0e9D) {
-                        step = Math.copySign(1.0e9D, step);
+                    double maxStep = Math.max(1.0e9D, Math.abs(xCur) * 16.0D);
+                    if (!Double.isFinite(maxStep)) {
+                        maxStep = 1.0e300D;
+                    }
+                    if (Math.abs(step) > maxStep) {
+                        step = Math.copySign(maxStep, step);
                     }
                     double target = xCur + step;
+                    if (!Double.isFinite(target)) {
+                        target = Math.copySign(1.0e300D, step);
+                    }
                     if (integral && Math.round(target) == Math.round(xCur)) {
                         return xCur + (slope > 0.0D ? -1.0D : 1.0D);
                     }
@@ -263,12 +394,16 @@ final class MonotonicHealthProbe {
             }
         }
         double geom = Math.max(1.0D, baseStep) * Math.pow(2.0D, Math.min(stallCount, 12));
-        return xBest + decreasingSign * geom;
+        double fallback = xBest + decreasingSign * geom;
+        return Double.isFinite(fallback) ? fallback : Math.copySign(1.0e300D, decreasingSign);
     }
 
     private static double[] sampleWithNanBisection(
-            NumericSlot slot, DoubleSupplier reader, double xTarget, double xFallbackBest) {
-        double h = writeAndRead(slot, xTarget, reader);
+            NumericSlot slot, DoubleSupplier reader, double xTarget, double xFallbackBest, ProbeBudget budget) {
+        if (!Double.isFinite(xTarget)) {
+            return null;
+        }
+        double h = writeAndRead(slot, xTarget, reader, budget);
         if (Double.isFinite(h)) {
             return new double[]{xTarget, h};
         }
@@ -276,12 +411,12 @@ final class MonotonicHealthProbe {
         double hi = xTarget;
         double bestFiniteX = Double.NaN;
         double bestFiniteH = Double.POSITIVE_INFINITY;
-        for (int b = 0; b < MAX_NAN_BISECTIONS; b++) {
+        for (int b = 0; b < MAX_NAN_BISECTIONS && !budget.exhausted(); b++) {
             double mid = lo + 0.5D * (hi - lo);
             if (!Double.isFinite(mid) || (slot.isIntegral() && Math.round(mid) == Math.round(lo))) {
                 break;
             }
-            double hm = writeAndRead(slot, mid, reader);
+            double hm = writeAndRead(slot, mid, reader, budget);
             if (Double.isFinite(hm)) {
                 bestFiniteX = mid;
                 bestFiniteH = hm;
@@ -304,12 +439,25 @@ final class MonotonicHealthProbe {
     private static double initialWideStep(double x0, boolean integral) {
         double ax = Math.abs(x0);
         if (integral) {
-            return Math.max(64.0D, Math.min(1048576.0D, Math.rint(ax * 0.5D)));
+            return Math.max(64.0D, Math.min(1.0e15D, Math.rint(ax * 0.5D)));
         }
         return Math.max(64.0D, ax * 0.5D);
     }
 
-    private static double writeAndRead(NumericSlot slot, double val, DoubleSupplier reader) {
+    private static void safeWriteOnly(NumericSlot slot, double val) {
+        if (!Double.isFinite(val)) {
+            return;
+        }
+        try {
+            slot.writeDouble(val);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static double writeAndRead(NumericSlot slot, double val, DoubleSupplier reader, ProbeBudget budget) {
+        if (!Double.isFinite(val) || !budget.consume()) {
+            return Double.NaN;
+        }
         try {
             slot.writeDouble(val);
             return safeReadHealth(reader);
@@ -527,6 +675,13 @@ final class MonotonicHealthProbe {
         }
     }
 
+    private static float clampToFloat(double v) {
+        if (Double.isNaN(v)) return 0.0F;
+        if (v >= Float.MAX_VALUE) return Float.MAX_VALUE;
+        if (v <= -Float.MAX_VALUE) return -Float.MAX_VALUE;
+        return (float) v;
+    }
+
     private static int clampToInt(double v) {
         if (v >= Integer.MAX_VALUE) return Integer.MAX_VALUE;
         if (v <= Integer.MIN_VALUE) return Integer.MIN_VALUE;
@@ -540,7 +695,7 @@ final class MonotonicHealthProbe {
     }
 
     private static Object coerceBoxedNumber(Class<?> numberClass, double val) {
-        if (numberClass == Float.class) return Float.valueOf((float) val);
+        if (numberClass == Float.class) return Float.valueOf(clampToFloat(val));
         if (numberClass == Double.class) return Double.valueOf(val);
         if (numberClass == Integer.class) return Integer.valueOf(clampToInt(val));
         if (numberClass == Long.class) return Long.valueOf(clampToLong(val));
@@ -559,7 +714,7 @@ final class MonotonicHealthProbe {
         Object snapshotRaw();
         void writeDouble(double value);
         void restoreRaw(Object raw);
-        default void onCommittedZero() {}
+        default void onCommitted(boolean reachedZero) {}
     }
 
     private static final class InstancePrimitiveSlot implements NumericSlot {
@@ -627,7 +782,7 @@ final class MonotonicHealthProbe {
             try {
                 if (type == float.class) {
                     StealthReflection.mhPutFloat.invoke(
-                            StealthReflection.unsafeInstance, owner, offset, (float) value);
+                            StealthReflection.unsafeInstance, owner, offset, clampToFloat(value));
                 } else if (type == double.class) {
                     StealthReflection.mhPutDouble.invoke(
                             StealthReflection.unsafeInstance, owner, offset, value);
@@ -797,7 +952,7 @@ final class MonotonicHealthProbe {
         @Override public boolean isIntegral() { return false; }
         @Override public double readDouble() { return arr[idx]; }
         @Override public Object snapshotRaw() { return Float.valueOf(arr[idx]); }
-        @Override public void writeDouble(double value) { arr[idx] = (float) value; }
+        @Override public void writeDouble(double value) { arr[idx] = clampToFloat(value); }
         @Override public void restoreRaw(Object raw) {
             if (raw instanceof Float f) arr[idx] = f.floatValue();
         }
@@ -903,7 +1058,7 @@ final class MonotonicHealthProbe {
         }
 
         @Override
-        public void onCommittedZero() {
+        public void onCommitted(boolean reachedZero) {
             CombatHooks.recordZeroedHealthAccessor(entityData, entryId);
             CombatHooks.recordZeroedHealthItem(item);
             StealthReflection.writeBooleanField(item, "f_135392_", "dirty", true);
