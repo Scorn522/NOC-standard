@@ -130,6 +130,16 @@ public final class EarlyBridge {
         return Boolean.parseBoolean(System.getProperty("noc.strictLayer1", "true"));
     }
 
+    static void protectArchivePath(Path archivePath) {
+        if (archivePath == null) return;
+        try {
+            if (java.nio.file.Files.isRegularFile(archivePath)) {
+                protectSelfArchive(archivePath.toAbsolutePath().normalize().toString());
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     static synchronized void initialize(Path gameDirectory, String source) {
         if (endpoint != null) return;
         if (initializationFailure != null) {
@@ -190,17 +200,28 @@ public final class EarlyBridge {
                     "NocMemoryFs$Provider", "NocMemoryFs$MemPath",
                     "NocMemoryFs$MemAttrs", "NocMemoryFs$MemChannel",
                     "NocMemoryFs$MemDirStream", "NocMemoryFs$MemAttrView",
-                    "cpw.mods.earlyext.EarlyWindowShell", "cpw.mods.earlyext.EarlyLocatorShell"};
-            byte[][] baselines = new byte[protectedNames.length][];
-            Class<?>[] protectedClasses = new Class<?>[protectedNames.length];
-            for (int index = 0; index < protectedNames.length; index++) {
-                String entry = protectedNames[index];
+                    "cpw.mods.earlyext.EarlyWindowShell", "cpw.mods.earlyext.EarlyServiceShell",
+                    "cpw.mods.earlyext.EarlyLocatorShell"};
+            List<byte[]> baselineList = new ArrayList<>(protectedNames.length);
+            List<Class<?>> classList = new ArrayList<>(protectedNames.length);
+            ClassLoader serviceLoader = EarlyBridge.class.getClassLoader();
+            for (String entry : protectedNames) {
                 boolean qualified = entry.indexOf('.') >= 0;
                 String resPath = qualified ? ("/" + entry.replace('.', '/') + ".class") : (entry + ".class");
                 String fqcn = qualified ? entry : ("scorn.noc.launch." + entry);
-                baselines[index] = NocModLocator.resource(EarlyBridge.class, resPath);
-                protectedClasses[index] = Class.forName(fqcn, false, EarlyBridge.class.getClassLoader());
+                try {
+                    byte[] raw = NocModLocator.resource(EarlyBridge.class, resPath);
+                    Class<?> cls = Class.forName(fqcn, false, serviceLoader);
+                    baselineList.add(raw);
+                    classList.add(cls);
+                } catch (Throwable ignored) {
+                }
             }
+            if (classList.isEmpty()) {
+                throw new IllegalStateException("No SERVICE baseline classes resolvable during bootstrap");
+            }
+            Class<?>[] protectedClasses = classList.toArray(Class<?>[]::new);
+            byte[][] baselines = baselineList.toArray(byte[][]::new);
             int status = installGuard(canonical, protectedClasses, baselines);
             if (status != 0) throw new IllegalStateException("JVMTI guard installation status " + status);
             try {
@@ -235,7 +256,7 @@ public final class EarlyBridge {
             LaunchPipelineGuard.protectServiceLayerCatalog();
             endpoint = candidate;
             logger().info("Nocturne hidden ASM/JNI cores installed; mode={} entry={} SERVICE baselines={} services=[{}]",
-                    "noarg", bootstrapEntry, protectedNames.length,
+                    "noarg", bootstrapEntry, protectedClasses.length,
                     observedServices == null ? "" : observedServices);
         } catch (Throwable error) {
             // Native registration may already be partially complete. Preserve the first failure for later callers.

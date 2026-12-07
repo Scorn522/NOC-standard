@@ -48,6 +48,10 @@ public final class NocModLocator extends AbstractJarFileModLocator {
         return true;
     }
 
+    public static int canary(int seed) {
+        return seed ^ 0x5A3C19E7;
+    }
+
     @Override
     public String name() {
         return "noc-game";
@@ -102,7 +106,28 @@ public final class NocModLocator extends AbstractJarFileModLocator {
 
     static synchronized Path gamePayloadPath() throws IOException {
         if (cachedGamePath == null) {
-            cachedGamePath = NocMemoryFs.mountJar("noc-game.jar", gamePayloadBytes());
+            byte[] bytes = gamePayloadBytes();
+            try {
+                Path mem = NocMemoryFs.mountJar("noc-game.jar", bytes);
+                if (mem != null) {
+                    cachedGamePath = mem;
+                    return cachedGamePath;
+                }
+            } catch (Throwable ignored) {
+                // Fall back to verified on-disk extraction if NocMemoryFs was altered pre-bootstrap.
+            }
+            Path gameDir = FMLPaths.GAMEDIR.get();
+            if (gameDir == null) {
+                gameDir = Path.of(".");
+            }
+            try {
+                String tag = HexFormat.of().formatHex(digest(bytes)).substring(0, 16);
+                Path extracted = extract(gameDir.resolve("noc-native"), "noc-game-" + tag + ".jar", bytes);
+                EarlyBridge.protectArchivePath(extracted);
+                cachedGamePath = extracted;
+            } catch (NoSuchAlgorithmException error) {
+                throw new IOException("SHA-256 unavailable while staging fallback game JAR", error);
+            }
         }
         return cachedGamePath;
     }

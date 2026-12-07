@@ -848,6 +848,7 @@ using LoadLibWFn = HMODULE(WINAPI*)(LPCWSTR);
 using LoadLibExAFn = HMODULE(WINAPI*)(LPCSTR, HANDLE, DWORD);
 using LoadLibAFn = HMODULE(WINAPI*)(LPCSTR);
 using GetProcAddressFn = FARPROC(WINAPI*)(HMODULE, LPCSTR);
+using GetProcAddressForCallerFn = FARPROC(WINAPI*)(HMODULE, LPCSTR, PVOID);
 using FreeLibraryFn = BOOL(WINAPI*)(HMODULE);
 
 std::atomic<LoadLibExWFn> orig_load_library_ex_w{nullptr};
@@ -857,6 +858,15 @@ std::atomic<LoadLibAFn> orig_load_library_a{nullptr};
 std::atomic<GetProcAddressFn> orig_get_proc_address{nullptr};
 std::atomic<FreeLibraryFn> orig_free_library{nullptr};
 std::atomic<bool> loadlib_iat_installed{false};
+
+detour::InlineDetour inline_load_library_ex_w_detour{};
+detour::InlineDetour inline_get_proc_address_for_caller_detour{};
+detour::InlineDetour inline_get_proc_address_detour{};
+detour::InlineDetour inline_free_library_detour{};
+std::atomic<void*> inline_orig_load_library_ex_w{nullptr};
+std::atomic<void*> inline_orig_get_proc_address_for_caller{nullptr};
+std::atomic<void*> inline_orig_get_proc_address{nullptr};
+std::atomic<void*> inline_orig_free_library{nullptr};
 
 constexpr std::size_t kMaxPhantomModules = 32;
 std::mutex phantom_mutex;
@@ -940,31 +950,51 @@ std::int32_t __stdcall phantom_agent_onattach(void*, char*, void*) {
     return 0;  // JNI_OK
 }
 
-FARPROC WINAPI hooked_get_proc_address(HMODULE mod, LPCSTR proc_name) {
-    if (is_phantom_module(mod)) {
-        const auto raw_ptr = reinterpret_cast<std::uintptr_t>(proc_name);
-        if (raw_ptr > 0xFFFFULL) {
-            if (std::strcmp(proc_name, "JNI_OnLoad") == 0) {
-                return reinterpret_cast<FARPROC>(&phantom_jni_onload);
-            }
-            if (std::strcmp(proc_name, "JNI_OnUnload") == 0) {
-                return reinterpret_cast<FARPROC>(&phantom_jni_onunload);
-            }
-            if (std::strcmp(proc_name, "Agent_OnAttach") == 0 || std::strcmp(proc_name, "Agent_OnLoad") == 0) {
-                return reinterpret_cast<FARPROC>(&phantom_agent_onattach);
-            }
-            if (std::strncmp(proc_name, "Java_", 5) == 0) {
-                const std::uintptr_t stub = direct_syscall::acquire_universal_jni_zero_stub();
-                if (stub != 0) {
-                    atomic_phantom_natives_stubbed.fetch_add(1, std::memory_order_relaxed);
-                    return reinterpret_cast<FARPROC>(stub);
-                }
-            }
+FARPROC resolve_phantom_proc(LPCSTR proc_name) {
+    const auto raw_ptr = reinterpret_cast<std::uintptr_t>(proc_name);
+    if (raw_ptr > 0xFFFFULL && is_readable_ptr(raw_ptr, 1) && proc_name[0] != '\0') {
+        if (std::strcmp(proc_name, "JNI_OnLoad") == 0) {
+            return reinterpret_cast<FARPROC>(&phantom_jni_onload);
         }
+        if (std::strcmp(proc_name, "JNI_OnUnload") == 0
+                || std::strcmp(proc_name, "Agent_OnUnload") == 0) {
+            return reinterpret_cast<FARPROC>(&phantom_jni_onunload);
+        }
+        if (std::strcmp(proc_name, "Agent_OnAttach") == 0
+                || std::strcmp(proc_name, "Agent_OnLoad") == 0) {
+            return reinterpret_cast<FARPROC>(&phantom_agent_onattach);
+        }
+        // Cover Java_* JNI natives as well as plain C/JNA/LWJGL exports with a safe zero-return stub.
+        const std::uintptr_t stub = direct_syscall::acquire_universal_jni_zero_stub();
+        if (stub != 0) {
+            atomic_phantom_natives_stubbed.fetch_add(1, std::memory_order_relaxed);
+            return reinterpret_cast<FARPROC>(stub);
+        }
+    }
+    SetLastError(ERROR_PROC_NOT_FOUND);
+    return nullptr;
+}
+
+FARPROC WINAPI hooked_get_proc_address_for_caller(HMODULE mod, LPCSTR proc_name, PVOID caller) {
+    if (is_phantom_module(mod)) {
+        return resolve_phantom_proc(proc_name);
+    }
+    auto orig = reinterpret_cast<GetProcAddressForCallerFn>(
+            inline_orig_get_proc_address_for_caller.load(std::memory_order_acquire));
+    if (orig == nullptr) {
         SetLastError(ERROR_PROC_NOT_FOUND);
         return nullptr;
     }
-    GetProcAddressFn orig = orig_get_proc_address.load(std::memory_order_acquire);
+    return orig(mod, proc_name, caller);
+}
+
+FARPROC WINAPI hooked_get_proc_address(HMODULE mod, LPCSTR proc_name) {
+    if (is_phantom_module(mod)) {
+        return resolve_phantom_proc(proc_name);
+    }
+    GetProcAddressFn orig = reinterpret_cast<GetProcAddressFn>(
+            inline_orig_get_proc_address.load(std::memory_order_acquire));
+    if (orig == nullptr) orig = orig_get_proc_address.load(std::memory_order_acquire);
     if (orig == nullptr) orig = ::GetProcAddress;
     return orig(mod, proc_name);
 }
@@ -973,7 +1003,9 @@ BOOL WINAPI hooked_free_library(HMODULE mod) {
     if (is_phantom_module(mod)) {
         return TRUE;
     }
-    FreeLibraryFn orig = orig_free_library.load(std::memory_order_acquire);
+    FreeLibraryFn orig = reinterpret_cast<FreeLibraryFn>(
+            inline_orig_free_library.load(std::memory_order_acquire));
+    if (orig == nullptr) orig = orig_free_library.load(std::memory_order_acquire);
     if (orig == nullptr) orig = ::FreeLibrary;
     return orig(mod);
 }
@@ -1031,9 +1063,15 @@ bool should_block_dll_load_wide(const wchar_t* raw_path, DWORD flags, std::uintp
 }
 
 HMODULE WINAPI hooked_load_library_ex_w(LPCWSTR lib_file_name, HANDLE file, DWORD flags) {
-    LoadLibExWFn orig = orig_load_library_ex_w.load(std::memory_order_acquire);
+    LoadLibExWFn orig = reinterpret_cast<LoadLibExWFn>(
+            inline_orig_load_library_ex_w.load(std::memory_order_acquire));
+    if (orig == nullptr) orig = orig_load_library_ex_w.load(std::memory_order_acquire);
     if (orig == nullptr) orig = LoadLibraryExW;
-    if (get_tls_flag(loadlib_iat_tls)) return orig(lib_file_name, file, flags);
+    if (get_tls_flag(loadlib_iat_tls)
+            || guard_shutting_down.load(std::memory_order_acquire)
+            || is_self_tid_authorized(GetCurrentThreadId())) {
+        return orig(lib_file_name, file, flags);
+    }
     const auto caller_ip = reinterpret_cast<std::uintptr_t>(__builtin_return_address(0));
     bool block = false;
     HMODULE result = nullptr;
@@ -1042,7 +1080,7 @@ HMODULE WINAPI hooked_load_library_ex_w(LPCWSTR lib_file_name, HANDLE file, DWOR
         block = should_block_dll_load_wide(lib_file_name, flags, caller_ip);
         if (!block) {
             result = orig(lib_file_name, file, flags);
-        } else if (is_jvm_or_java_caller(caller_ip)) {
+        } else {
             result = allocate_phantom_module();
         }
     }
@@ -1055,7 +1093,11 @@ HMODULE WINAPI hooked_load_library_ex_w(LPCWSTR lib_file_name, HANDLE file, DWOR
 HMODULE WINAPI hooked_load_library_w(LPCWSTR lib_file_name) {
     LoadLibWFn orig = orig_load_library_w.load(std::memory_order_acquire);
     if (orig == nullptr) orig = LoadLibraryW;
-    if (get_tls_flag(loadlib_iat_tls)) return orig(lib_file_name);
+    if (get_tls_flag(loadlib_iat_tls)
+            || guard_shutting_down.load(std::memory_order_acquire)
+            || is_self_tid_authorized(GetCurrentThreadId())) {
+        return orig(lib_file_name);
+    }
     const auto caller_ip = reinterpret_cast<std::uintptr_t>(__builtin_return_address(0));
     bool block = false;
     HMODULE result = nullptr;
@@ -1064,7 +1106,7 @@ HMODULE WINAPI hooked_load_library_w(LPCWSTR lib_file_name) {
         block = should_block_dll_load_wide(lib_file_name, 0, caller_ip);
         if (!block) {
             result = orig(lib_file_name);
-        } else if (is_jvm_or_java_caller(caller_ip)) {
+        } else {
             result = allocate_phantom_module();
         }
     }
@@ -1077,7 +1119,10 @@ HMODULE WINAPI hooked_load_library_w(LPCWSTR lib_file_name) {
 HMODULE WINAPI hooked_load_library_ex_a(LPCSTR lib_file_name, HANDLE file, DWORD flags) {
     LoadLibExAFn orig = orig_load_library_ex_a.load(std::memory_order_acquire);
     if (orig == nullptr) orig = LoadLibraryExA;
-    if (get_tls_flag(loadlib_iat_tls) || lib_file_name == nullptr || lib_file_name[0] == '\0') {
+    if (get_tls_flag(loadlib_iat_tls)
+            || guard_shutting_down.load(std::memory_order_acquire)
+            || is_self_tid_authorized(GetCurrentThreadId())
+            || lib_file_name == nullptr || lib_file_name[0] == '\0') {
         return orig(lib_file_name, file, flags);
     }
     const auto caller_ip = reinterpret_cast<std::uintptr_t>(__builtin_return_address(0));
@@ -1090,7 +1135,7 @@ HMODULE WINAPI hooked_load_library_ex_a(LPCSTR lib_file_name, HANDLE file, DWORD
         block = n > 0 && should_block_dll_load_wide(wide, flags, caller_ip);
         if (!block) {
             result = orig(lib_file_name, file, flags);
-        } else if (is_jvm_or_java_caller(caller_ip)) {
+        } else {
             result = allocate_phantom_module();
         }
     }
@@ -1103,7 +1148,10 @@ HMODULE WINAPI hooked_load_library_ex_a(LPCSTR lib_file_name, HANDLE file, DWORD
 HMODULE WINAPI hooked_load_library_a(LPCSTR lib_file_name) {
     LoadLibAFn orig = orig_load_library_a.load(std::memory_order_acquire);
     if (orig == nullptr) orig = LoadLibraryA;
-    if (get_tls_flag(loadlib_iat_tls) || lib_file_name == nullptr || lib_file_name[0] == '\0') {
+    if (get_tls_flag(loadlib_iat_tls)
+            || guard_shutting_down.load(std::memory_order_acquire)
+            || is_self_tid_authorized(GetCurrentThreadId())
+            || lib_file_name == nullptr || lib_file_name[0] == '\0') {
         return orig(lib_file_name);
     }
     const auto caller_ip = reinterpret_cast<std::uintptr_t>(__builtin_return_address(0));
@@ -1116,7 +1164,7 @@ HMODULE WINAPI hooked_load_library_a(LPCSTR lib_file_name) {
         block = n > 0 && should_block_dll_load_wide(wide, 0, caller_ip);
         if (!block) {
             result = orig(lib_file_name);
-        } else if (is_jvm_or_java_caller(caller_ip)) {
+        } else {
             result = allocate_phantom_module();
         }
     }
@@ -1203,6 +1251,37 @@ void install_loadlib_iat_for_module_locked(HMODULE mod) {
 
 void install_loadlib_iat_guards_locked() {
     if (loadlib_iat_installed.exchange(true, std::memory_order_acq_rel)) return;
+    HMODULE kbase = GetModuleHandleA("kernelbase.dll");
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    HMODULE gpa_mod = kbase != nullptr ? kbase : k32;
+    if (gpa_mod != nullptr) {
+        if (!inline_load_library_ex_w_detour.patched) {
+            void* llw_fn = reinterpret_cast<void*>(GetProcAddress(gpa_mod, "LoadLibraryExW"));
+            if (llw_fn != nullptr) {
+                detour::install_detour(llw_fn, reinterpret_cast<void*>(&hooked_load_library_ex_w),
+                        &inline_load_library_ex_w_detour, true, &inline_orig_load_library_ex_w);
+            }
+        }
+        void* gpafc_fn = kbase != nullptr
+                ? reinterpret_cast<void*>(GetProcAddress(kbase, "GetProcAddressForCaller")) : nullptr;
+        void* gpa_fn = reinterpret_cast<void*>(GetProcAddress(gpa_mod, "GetProcAddress"));
+        if (gpafc_fn != nullptr && !inline_get_proc_address_for_caller_detour.patched) {
+            detour::install_detour(gpafc_fn, reinterpret_cast<void*>(&hooked_get_proc_address_for_caller),
+                    &inline_get_proc_address_for_caller_detour, true,
+                    &inline_orig_get_proc_address_for_caller);
+        }
+        if (gpa_fn != nullptr && gpa_fn != gpafc_fn && !inline_get_proc_address_detour.patched) {
+            detour::install_detour(gpa_fn, reinterpret_cast<void*>(&hooked_get_proc_address),
+                    &inline_get_proc_address_detour, true, &inline_orig_get_proc_address);
+        }
+        if (!inline_free_library_detour.patched) {
+            void* fl_fn = reinterpret_cast<void*>(GetProcAddress(gpa_mod, "FreeLibrary"));
+            if (fl_fn != nullptr) {
+                detour::install_detour(fl_fn, reinterpret_cast<void*>(&hooked_free_library),
+                        &inline_free_library_detour, true, &inline_orig_free_library);
+            }
+        }
+    }
     install_loadlib_iat_for_module_locked(GetModuleHandleW(L"java.dll"));
     install_loadlib_iat_for_module_locked(GetModuleHandleW(L"jvm.dll"));
 }
@@ -1529,6 +1608,10 @@ void verify_java_iat_guards_locked() {
         &inline_move_file_ex_w_detour,
         &inline_create_process_w_detour,
         &inline_create_process_a_detour,
+        &inline_load_library_ex_w_detour,
+        &inline_get_proc_address_for_caller_detour,
+        &inline_get_proc_address_detour,
+        &inline_free_library_detour,
     };
     for (auto* d : detours) {
         if (detour::verify_and_heal_detour(d)) {
@@ -1577,6 +1660,15 @@ void restore_java_iat_guards_locked() {
     inline_orig_create_process_w.store(nullptr, std::memory_order_release);
     detour::remove_detour(&inline_create_process_a_detour);
     inline_orig_create_process_a.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&inline_load_library_ex_w_detour);
+    inline_orig_load_library_ex_w.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&inline_get_proc_address_for_caller_detour);
+    inline_orig_get_proc_address_for_caller.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&inline_get_proc_address_detour);
+    inline_orig_get_proc_address.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&inline_free_library_detour);
+    inline_orig_free_library.store(nullptr, std::memory_order_release);
+    loadlib_iat_installed.store(false, std::memory_order_release);
 }
 
 void scan_existing_foreign_modules() {

@@ -51,6 +51,8 @@ public final class GenerateModuleInfo implements Opcodes {
             mv.visitUse("net/minecraftforge/fml/loading/ImmediateWindowProvider");
             mv.visitProvide("net/minecraftforge/fml/loading/ImmediateWindowProvider",
                     "cpw/mods/earlyext/EarlyWindowShell");
+            mv.visitProvide("cpw/mods/modlauncher/api/ITransformationService",
+                    "cpw/mods/earlyext/EarlyServiceShell");
             mv.visitProvide("net/minecraftforge/forgespi/locating/IModLocator",
                     "cpw/mods/earlyext/EarlyLocatorShell");
             mv.visitPackage("scorn/noc/launch");

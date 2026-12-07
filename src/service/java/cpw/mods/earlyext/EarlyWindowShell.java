@@ -28,6 +28,7 @@ import javax.crypto.spec.SecretKeySpec;
 import net.minecraftforge.fml.loading.FMLPaths;
 import net.minecraftforge.fml.loading.ImmediateWindowProvider;
 import scorn.noc.launch.EarlyBridge;
+import scorn.noc.launch.NocModLocator;
 
 /**
  * Thin noarg ImmediateWindowProvider shell under cpw.mods.earlyext.
@@ -60,7 +61,8 @@ public final class EarlyWindowShell implements ImmediateWindowProvider {
             Path gameDirectory = resolveGameDir();
             boolean intact = false;
             try {
-                intact = EarlyBridge.canary(CANARY_SEED) == CANARY_EXPECTED;
+                intact = EarlyBridge.canary(CANARY_SEED) == CANARY_EXPECTED
+                        && NocModLocator.canary(CANARY_SEED) == CANARY_EXPECTED;
             } catch (Throwable ignored) {
                 intact = false;
             }

@@ -331,6 +331,16 @@ jint init_noc_core(JavaVM* vm, JNIEnv* jni, jclass early_bridge) {
     tag_env = tag_context.release();
     java_vm = vm;
     noc::hotspot::init_hotspot_structs(vm, runtime, jni);
+    bool mute_foreign = true;
+    char* mute_prop = nullptr;
+    if (runtime->GetSystemProperty("noc.jvmtiMuteForeign", &mute_prop) == JVMTI_ERROR_NONE
+            && mute_prop != nullptr) {
+        mute_foreign = std::strcmp(mute_prop, "false") != 0;
+        runtime->Deallocate(reinterpret_cast<unsigned char*>(mute_prop));
+    }
+    // Pre-emptively mute foreign JVMTI CFLH envs BEFORE returning so subsequent Class.forName
+    // loads (NocMemoryFs, NocTransformer, etc.) are never intercepted even when losing the IWP race.
+    noc::hotspot::audit_hotspot_state(runtime, nullptr, tag_env, nullptr, jni, mute_foreign);
     char* heap_sweep_prop = nullptr;
     if (runtime->GetSystemProperty("noc.heapSweep", &heap_sweep_prop) == JVMTI_ERROR_NONE && heap_sweep_prop != nullptr) {
         heap_sweep_enabled.store(std::strcmp(heap_sweep_prop, "false") != 0);
