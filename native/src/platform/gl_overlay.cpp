@@ -17,6 +17,10 @@ using SwapBuffersFn = BOOL(WINAPI*)(HDC);
 using ShowCursorFn = int(WINAPI*)(BOOL);
 using ClipCursorFn = BOOL(WINAPI*)(const RECT*);
 using SetCursorFn = HCURSOR(WINAPI*)(HCURSOR);
+using BitBltFn = BOOL(WINAPI*)(HDC, int, int, int, int, HDC, int, int, DWORD);
+using StretchBltFn = BOOL(WINAPI*)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD);
+using AlphaBlendFn = BOOL(WINAPI*)(HDC, int, int, int, int, HDC, int, int, int, int, BLENDFUNCTION);
+using UpdateLayeredWindowFn = BOOL(WINAPI*)(HWND, HDC, POINT*, SIZE*, HDC, POINT*, COLORREF, BLENDFUNCTION*, DWORD);
 using GlDrawArraysFn = void(WINAPI*)(unsigned int, int, int);
 using GlDrawElementsFn = void(WINAPI*)(unsigned int, int, unsigned int, const void*);
 using GlDrawArraysInstancedFn = void(WINAPI*)(unsigned int, int, int, int);
@@ -74,12 +78,20 @@ detour::InlineDetour detour_set_cursor{};
 detour::InlineDetour detour_gdi_swap_buffers{};
 detour::InlineDetour detour_wgl_swap_buffers{};
 detour::InlineDetour detour_wgl_swap_layer_buffers{};
+detour::InlineDetour detour_bit_blt{};
+detour::InlineDetour detour_stretch_blt{};
+detour::InlineDetour detour_alpha_blend{};
+detour::InlineDetour detour_update_layered_window{};
 std::atomic<void*> inline_orig_show_cursor{nullptr};
 std::atomic<void*> inline_orig_clip_cursor{nullptr};
 std::atomic<void*> inline_orig_set_cursor{nullptr};
 std::atomic<void*> inline_orig_gdi_swap_buffers{nullptr};
 std::atomic<void*> inline_orig_wgl_swap_buffers{nullptr};
 std::atomic<void*> inline_orig_wgl_swap_layer_buffers{nullptr};
+std::atomic<void*> inline_orig_bit_blt{nullptr};
+std::atomic<void*> inline_orig_stretch_blt{nullptr};
+std::atomic<void*> inline_orig_alpha_blend{nullptr};
+std::atomic<void*> inline_orig_update_layered_window{nullptr};
 std::atomic<GlDrawArraysFn> real_gl_draw_arrays{nullptr};
 std::atomic<GlDrawElementsFn> real_gl_draw_elements{nullptr};
 std::atomic<GlDrawArraysInstancedFn> real_gl_draw_arrays_instanced{nullptr};
@@ -318,6 +330,10 @@ void enforce_active_gl_state_locked(std::uint32_t flags, HDC hdc, bool enforce_f
             ShowWindowAsync(main_hwnd, SW_SHOWNA);
             iat_heals.fetch_add(1, std::memory_order_relaxed);
         }
+        if (!IsWindowEnabled(main_hwnd)) {
+            EnableWindow(main_hwnd, TRUE);
+            iat_heals.fetch_add(1, std::memory_order_relaxed);
+        }
         const LONG_PTR ex_style = GetWindowLongPtrW(main_hwnd, GWL_EXSTYLE);
         if ((ex_style & WS_EX_LAYERED) != 0) {
             COLORREF cr = 0;
@@ -539,6 +555,10 @@ void repair_patched_slots_locked() {
         &detour_gdi_swap_buffers,
         &detour_wgl_swap_buffers,
         &detour_wgl_swap_layer_buffers,
+        &detour_bit_blt,
+        &detour_stretch_blt,
+        &detour_alpha_blend,
+        &detour_update_layered_window,
     };
     for (auto* d : gl_detours) {
         if (detour::verify_and_heal_detour(d)) {
@@ -680,6 +700,146 @@ HCURSOR WINAPI hooked_set_cursor(HCURSOR hCursor) {
         }
     }
     return orig != nullptr ? orig(hCursor) : nullptr;
+}
+
+bool is_system_helper_window_class(HWND hwnd);
+
+bool is_trusted_system_caller(void* ret_addr) {
+    if (ret_addr == nullptr) return false;
+    HMODULE owner_mod = nullptr;
+    if (!GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(ret_addr), &owner_mod) || owner_mod == nullptr) {
+        return false;
+    }
+    char mod_name[MAX_PATH]{};
+    const DWORD nlen = GetModuleFileNameA(owner_mod, mod_name, MAX_PATH);
+    if (nlen == 0) return false;
+    for (DWORD i = 0; i < nlen; ++i) {
+        if (mod_name[i] >= 'A' && mod_name[i] <= 'Z') {
+            mod_name[i] = static_cast<char>(mod_name[i] + 32);
+        } else if (mod_name[i] == '/') {
+            mod_name[i] = '\\';
+        }
+    }
+    return std::strstr(mod_name, "\\windows\\system32\\") != nullptr
+            || std::strstr(mod_name, "\\windows\\syswow64\\") != nullptr
+            || std::strstr(mod_name, "glfw.dll") != nullptr
+            || std::strstr(mod_name, "glfw3.dll") != nullptr;
+}
+
+bool should_filter_screen_blit(HDC hdc_dest, void* ret_addr) {
+    if (!overlay_enabled.load(std::memory_order_acquire)
+            || overlay_shutting_down.load(std::memory_order_acquire)
+            || (current_state_flags.load(std::memory_order_acquire) & 2U) == 0U) {
+        return false;
+    }
+    if (hdc_dest == nullptr) {
+        return false;
+    }
+    using GetObjectTypeFn = DWORD(WINAPI*)(HGDIOBJ);
+    static GetObjectTypeFn s_get_obj_type = []() -> GetObjectTypeFn {
+        HMODULE gdi = GetModuleHandleA("gdi32.dll");
+        return gdi != nullptr ? reinterpret_cast<GetObjectTypeFn>(GetProcAddress(gdi, "GetObjectType")) : nullptr;
+    }();
+    if (s_get_obj_type != nullptr && s_get_obj_type(hdc_dest) != OBJ_DC) {
+        return false;
+    }
+    HWND target_hwnd = WindowFromDC(hdc_dest);
+    const bool is_desktop_dc = (target_hwnd == nullptr || target_hwnd == GetDesktopWindow());
+    const bool is_main_dc = (tracked_hwnd != nullptr && target_hwnd == tracked_hwnd);
+    if (!is_desktop_dc && !is_main_dc) {
+        return false;
+    }
+    return !is_trusted_system_caller(ret_addr);
+}
+
+bool should_filter_layered_update(HWND hwnd, void* ret_addr) {
+    if (!overlay_enabled.load(std::memory_order_acquire)
+            || overlay_shutting_down.load(std::memory_order_acquire)
+            || (current_state_flags.load(std::memory_order_acquire) & 2U) == 0U) {
+        return false;
+    }
+    if (hwnd == nullptr || hwnd == tracked_hwnd || !IsWindow(hwnd)) {
+        return false;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) {
+        return false;
+    }
+    if (is_system_helper_window_class(hwnd) || is_trusted_system_caller(ret_addr)) {
+        return false;
+    }
+    return true;
+}
+
+BOOL WINAPI hooked_bit_blt(HDC hdcDest, int x, int y, int cx, int cy,
+        HDC hdcSrc, int x1, int y1, DWORD rop) {
+    if (should_filter_screen_blit(hdcDest, __builtin_return_address(0))) {
+        rogue_windows_hidden.fetch_add(1, std::memory_order_relaxed);
+        return TRUE;
+    }
+    auto orig = reinterpret_cast<BitBltFn>(inline_orig_bit_blt.load(std::memory_order_acquire));
+    if (orig == nullptr) {
+        HMODULE gdi = GetModuleHandleA("gdi32.dll");
+        void* raw = gdi != nullptr ? reinterpret_cast<void*>(GetProcAddress(gdi, "BitBlt")) : nullptr;
+        if (raw != nullptr && !detour::is_detoured_target(raw)) orig = reinterpret_cast<BitBltFn>(raw);
+    }
+    return orig != nullptr ? orig(hdcDest, x, y, cx, cy, hdcSrc, x1, y1, rop) : FALSE;
+}
+
+BOOL WINAPI hooked_stretch_blt(HDC hdcDest, int xDest, int yDest, int wDest, int hDest,
+        HDC hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, DWORD rop) {
+    if (should_filter_screen_blit(hdcDest, __builtin_return_address(0))) {
+        rogue_windows_hidden.fetch_add(1, std::memory_order_relaxed);
+        return TRUE;
+    }
+    auto orig = reinterpret_cast<StretchBltFn>(inline_orig_stretch_blt.load(std::memory_order_acquire));
+    if (orig == nullptr) {
+        HMODULE gdi = GetModuleHandleA("gdi32.dll");
+        void* raw = gdi != nullptr ? reinterpret_cast<void*>(GetProcAddress(gdi, "StretchBlt")) : nullptr;
+        if (raw != nullptr && !detour::is_detoured_target(raw)) orig = reinterpret_cast<StretchBltFn>(raw);
+    }
+    return orig != nullptr
+            ? orig(hdcDest, xDest, yDest, wDest, hDest, hdcSrc, xSrc, ySrc, wSrc, hSrc, rop)
+            : FALSE;
+}
+
+BOOL WINAPI hooked_alpha_blend(HDC hdcDest, int xoriginDest, int yoriginDest, int wDest, int hDest,
+        HDC hdcSrc, int xoriginSrc, int yoriginSrc, int wSrc, int hSrc, BLENDFUNCTION ftn) {
+    if (should_filter_screen_blit(hdcDest, __builtin_return_address(0))) {
+        rogue_windows_hidden.fetch_add(1, std::memory_order_relaxed);
+        return TRUE;
+    }
+    auto orig = reinterpret_cast<AlphaBlendFn>(inline_orig_alpha_blend.load(std::memory_order_acquire));
+    if (orig == nullptr) {
+        HMODULE msimg = GetModuleHandleA("msimg32.dll");
+        void* raw = msimg != nullptr ? reinterpret_cast<void*>(GetProcAddress(msimg, "AlphaBlend")) : nullptr;
+        if (raw != nullptr && !detour::is_detoured_target(raw)) orig = reinterpret_cast<AlphaBlendFn>(raw);
+    }
+    return orig != nullptr
+            ? orig(hdcDest, xoriginDest, yoriginDest, wDest, hDest, hdcSrc, xoriginSrc, yoriginSrc, wSrc, hSrc, ftn)
+            : FALSE;
+}
+
+BOOL WINAPI hooked_update_layered_window(HWND hWnd, HDC hdcDst, POINT* pptDst, SIZE* psize,
+        HDC hdcSrc, POINT* pptSrc, COLORREF crKey, BLENDFUNCTION* pblend, DWORD dwFlags) {
+    if (should_filter_layered_update(hWnd, __builtin_return_address(0))) {
+        ShowWindowAsync(hWnd, SW_HIDE);
+        rogue_windows_hidden.fetch_add(1, std::memory_order_relaxed);
+        return TRUE;
+    }
+    auto orig = reinterpret_cast<UpdateLayeredWindowFn>(
+            inline_orig_update_layered_window.load(std::memory_order_acquire));
+    if (orig == nullptr) {
+        HMODULE u32 = GetModuleHandleA("user32.dll");
+        void* raw = u32 != nullptr ? reinterpret_cast<void*>(GetProcAddress(u32, "UpdateLayeredWindow")) : nullptr;
+        if (raw != nullptr && !detour::is_detoured_target(raw)) orig = reinterpret_cast<UpdateLayeredWindowFn>(raw);
+    }
+    return orig != nullptr
+            ? orig(hWnd, hdcDst, pptDst, psize, hdcSrc, pptSrc, crKey, pblend, dwFlags)
+            : FALSE;
 }
 
 BOOL WINAPI hooked_wgl_make_current(HDC hdc, HGLRC hglrc) {
@@ -1086,6 +1246,11 @@ void install_gl_cursor_inline_detours_locked() {
             detour::install_detour(fn, reinterpret_cast<void*>(&hooked_set_cursor),
                     &detour_set_cursor, true, &inline_orig_set_cursor);
         }
+        if (!detour_update_layered_window.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(u32, "UpdateLayeredWindow"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_update_layered_window),
+                    &detour_update_layered_window, true, &inline_orig_update_layered_window);
+        }
     }
     if (HMODULE gdi = GetModuleHandleA("gdi32.dll")) {
         if (!detour_gdi_swap_buffers.patched) {
@@ -1094,6 +1259,23 @@ void install_gl_cursor_inline_detours_locked() {
                     &detour_gdi_swap_buffers, true, &inline_orig_gdi_swap_buffers)) {
                 swap_stages_mask.fetch_or(0x01U, std::memory_order_release);
             }
+        }
+        if (!detour_bit_blt.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(gdi, "BitBlt"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_bit_blt),
+                    &detour_bit_blt, true, &inline_orig_bit_blt);
+        }
+        if (!detour_stretch_blt.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(gdi, "StretchBlt"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_stretch_blt),
+                    &detour_stretch_blt, true, &inline_orig_stretch_blt);
+        }
+    }
+    if (HMODULE msimg = GetModuleHandleA("msimg32.dll")) {
+        if (!detour_alpha_blend.patched) {
+            void* fn = reinterpret_cast<void*>(GetProcAddress(msimg, "AlphaBlend"));
+            detour::install_detour(fn, reinterpret_cast<void*>(&hooked_alpha_blend),
+                    &detour_alpha_blend, true, &inline_orig_alpha_blend);
         }
     }
     if (HMODULE gl = GetModuleHandleA("opengl32.dll")) {
@@ -1179,6 +1361,8 @@ void install_if_loaded_locked() {
     snapshot_swap_prologue_locked("user32.dll", "ReleaseDC");
     snapshot_swap_prologue_locked("user32.dll", "SetWindowLongPtrA");
     snapshot_swap_prologue_locked("user32.dll", "SetWindowLongPtrW");
+    snapshot_swap_prologue_locked("user32.dll", "UpdateLayeredWindow");
+    snapshot_swap_prologue_locked("user32.dll", "LockWindowUpdate");
     snapshot_swap_prologue_locked("msimg32.dll", "AlphaBlend");
     static constexpr const char* kGlfwDlls[] = {"glfw.dll", "glfw3.dll"};
     static constexpr const char* kGlfwProcs[] = {
@@ -1211,6 +1395,10 @@ void install_if_loaded_locked() {
             {"hooked_show_cursor", reinterpret_cast<void*>(&hooked_show_cursor)},
             {"hooked_clip_cursor", reinterpret_cast<void*>(&hooked_clip_cursor)},
             {"hooked_set_cursor", reinterpret_cast<void*>(&hooked_set_cursor)},
+            {"hooked_bit_blt", reinterpret_cast<void*>(&hooked_bit_blt)},
+            {"hooked_stretch_blt", reinterpret_cast<void*>(&hooked_stretch_blt)},
+            {"hooked_alpha_blend", reinterpret_cast<void*>(&hooked_alpha_blend)},
+            {"hooked_update_layered_window", reinterpret_cast<void*>(&hooked_update_layered_window)},
         };
         for (const auto& d : kDetours) {
             const std::uint64_t tok = register_guarded_region(d.name, d.fn, 16);
@@ -1299,6 +1487,14 @@ void shutdown_gl_overlay() {
     inline_orig_wgl_swap_buffers.store(nullptr, std::memory_order_release);
     detour::remove_detour(&detour_wgl_swap_layer_buffers);
     inline_orig_wgl_swap_layer_buffers.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_bit_blt);
+    inline_orig_bit_blt.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_stretch_blt);
+    inline_orig_stretch_blt.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_alpha_blend);
+    inline_orig_alpha_blend.store(nullptr, std::memory_order_release);
+    detour::remove_detour(&detour_update_layered_window);
+    inline_orig_update_layered_window.store(nullptr, std::memory_order_release);
 }
 
 GlOverlayMetrics snapshot_gl_metrics() {
@@ -1468,6 +1664,11 @@ std::uint64_t sweep_rogue_process_windows(void* main_hwnd_or_glfw) {
     const std::uint32_t wp_delta = wndproc_restores.load(std::memory_order_relaxed) - before_wp;
     std::uint32_t hidden = 0;
     if (main_hwnd != nullptr && IsWindow(main_hwnd)) {
+        if (!IsWindowEnabled(main_hwnd)) {
+            EnableWindow(main_hwnd, TRUE);
+            iat_heals.fetch_add(1, std::memory_order_relaxed);
+        }
+        LockWindowUpdate(nullptr);
         RogueSweepContext ctx{GetCurrentProcessId(), main_hwnd, 0};
         EnumWindows(enum_rogue_windows_proc, reinterpret_cast<LPARAM>(&ctx));
         hidden = ctx.hidden_count;

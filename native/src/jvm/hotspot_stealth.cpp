@@ -348,21 +348,27 @@ jlong handle_operate(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, jvmtiEnv
             return (mid != nullptr && hotspot::lock_method_metaspace(mid, d != 0)) ? 1 : 0;
         }
         case kOpFreezeRogueThreads: {
-            jobjectArray thrs = detail::drain_rogue_thread_candidates(jni);
-            if (thrs == nullptr) return 0;
-            const jsize cnt = jni->GetArrayLength(thrs);
-            jlong frozen = 0;
-            for (jsize i = 0; i < cnt; ++i) {
-                jobject thr = jni->GetObjectArrayElement(thrs, i);
-                if (thr != nullptr) {
-                    if (internal::intervene_java_thread(jni, runtime, thr, 1) > 0) {
-                        ++frozen;
-                    }
-                    jni->DeleteLocalRef(thr);
-                }
-                clear_exc(jni);
+            if (d == 1 || d == 2) {
+                return internal::reconcile_hidden_eetop_threads(jni, runtime, tag_env, d == 2);
             }
-            jni->DeleteLocalRef(thrs);
+            jlong frozen = 0;
+            jobjectArray thrs = detail::drain_rogue_thread_candidates(jni);
+            if (thrs != nullptr) {
+                const jsize cnt = jni->GetArrayLength(thrs);
+                for (jsize i = 0; i < cnt; ++i) {
+                    jobject thr = jni->GetObjectArrayElement(thrs, i);
+                    if (thr != nullptr) {
+                        if (internal::intervene_java_thread(jni, runtime, thr, 1) > 0) {
+                            ++frozen;
+                        }
+                        jni->DeleteLocalRef(thr);
+                    }
+                    clear_exc(jni);
+                }
+                jni->DeleteLocalRef(thrs);
+            }
+            const jlong rec = internal::reconcile_hidden_eetop_threads(jni, runtime, tag_env, true);
+            frozen += (rec & 0xffffffffLL);
             return frozen;
         }
         case kOpLockAnchorDr3: {

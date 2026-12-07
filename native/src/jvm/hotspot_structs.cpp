@@ -264,6 +264,10 @@ void resolve_vm_structs(HMODULE jvm) {
         {"JavaThread", "_osthread", &metrics.jt_osthread_offset},
         {"JavaThread", "_threadObj", &metrics.jt_thread_obj_offset},
         {"JavaThread", "_thread_state", &metrics.jt_thread_state_offset},
+        {"JavaThread", "_terminated", &metrics.jt_terminated_offset},
+        {"ThreadsList", "_length", &metrics.tl_length_offset},
+        {"ThreadsList", "_threads", &metrics.tl_threads_offset},
+        {"OopHandle", "_obj", &metrics.oop_handle_obj_offset},
         {"ThreadShadow", "_pending_exception", &metrics.ts_pending_exc_offset},
         {"OSThread", "_thread_id", &metrics.os_thread_id_offset},
         {"CompiledMethod", "_verified_entry_point", &metrics.cm_verified_entry_offset},
@@ -296,6 +300,12 @@ void resolve_vm_structs(HMODULE jvm) {
                 std::int32_t koff = -1;
                 if (read_safe(entry + off_address, &koff) && koff >= 0) {
                     metrics.mirror_klass_offset = koff;
+                }
+            } else if (off_address != 0 && std::strcmp(type_buf.data(), "ThreadsSMRSupport") == 0
+                    && std::strcmp(field_buf.data(), "_java_thread_list") == 0) {
+                std::uintptr_t addr = 0;
+                if (read_safe(entry + off_address, &addr) && addr >= 0x10000) {
+                    metrics.smr_java_thread_list_addr = addr;
                 }
             }
             continue;
@@ -1670,6 +1680,72 @@ void refresh_jni_table_baseline(JNIEnv* jni, const jniNativeInterface* active_ta
         baseline_jni_table = reinterpret_cast<const void* const*>(jni->functions);
     }
     metrics.jni_table_hash = fnv1a_slots(baseline_jni_slots);
+}
+
+std::size_t snapshot_smr_java_threads(SmrJavaThreadEntry* out, std::size_t max_count) {
+    if (out == nullptr || max_count == 0) return 0;
+    const HotSpotMetrics hs = snapshot_metrics();
+    if (hs.smr_java_thread_list_addr < 0x10000
+            || hs.tl_length_offset < 0 || hs.tl_threads_offset < 0
+            || hs.jt_osthread_offset < 0 || hs.jt_thread_obj_offset < 0
+            || hs.os_thread_id_offset < 0) {
+        return 0;
+    }
+    std::uintptr_t list_ptr = 0;
+    if (!read_safe(hs.smr_java_thread_list_addr, &list_ptr) || list_ptr < 0x10000) {
+        return 0;
+    }
+    std::uint32_t len = 0;
+    std::uintptr_t arr = 0;
+    if (!read_safe(list_ptr + static_cast<std::uintptr_t>(hs.tl_length_offset), &len)
+            || !read_safe(list_ptr + static_cast<std::uintptr_t>(hs.tl_threads_offset), &arr)
+            || len == 0 || arr < 0x10000) {
+        return 0;
+    }
+    const std::uint32_t capped = len > 4096U ? 4096U : len;
+    const std::int64_t oop_obj_off = hs.oop_handle_obj_offset >= 0 ? hs.oop_handle_obj_offset : 0;
+    std::size_t emitted = 0;
+    for (std::uint32_t i = 0; i < capped && emitted < max_count; ++i) {
+        std::uintptr_t jt = 0;
+        if (!read_safe(arr + static_cast<std::uintptr_t>(i) * sizeof(void*), &jt) || jt < 0x10000) {
+            continue;
+        }
+        std::int32_t terminated = 0;
+        if (hs.jt_terminated_offset >= 0) {
+            if (!read_safe(jt + static_cast<std::uintptr_t>(hs.jt_terminated_offset), &terminated)) {
+                continue;
+            }
+            if (terminated != 0) {
+                continue;
+            }
+        }
+        std::uintptr_t osthread = 0;
+        std::uint32_t os_tid = 0;
+        if (!read_safe(jt + static_cast<std::uintptr_t>(hs.jt_osthread_offset), &osthread)
+                || osthread < 0x10000
+                || !read_safe(osthread + static_cast<std::uintptr_t>(hs.os_thread_id_offset), &os_tid)
+                || os_tid == 0) {
+            continue;
+        }
+        std::int32_t state = 0;
+        if (hs.jt_thread_state_offset >= 0) {
+            read_safe(jt + static_cast<std::uintptr_t>(hs.jt_thread_state_offset), &state);
+        }
+        const std::uintptr_t oop_slot = jt + static_cast<std::uintptr_t>(hs.jt_thread_obj_offset)
+                + static_cast<std::uintptr_t>(oop_obj_off);
+        std::uintptr_t oop_val = 0;
+        if (!read_safe(oop_slot, &oop_val) || oop_val < 0x10000) {
+            continue;
+        }
+        SmrJavaThreadEntry entry{};
+        entry.java_thread = jt;
+        entry.oop_slot = oop_slot;
+        entry.os_tid = os_tid;
+        entry.thread_state = state;
+        entry.terminated = terminated;
+        out[emitted++] = entry;
+    }
+    return emitted;
 }
 
 }  // namespace noc::hotspot

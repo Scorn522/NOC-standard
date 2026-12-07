@@ -85,6 +85,11 @@ struct HotSpotMetrics {
     std::uint32_t bp_hits{0};
     std::uintptr_t jvm_base{0};
     std::uint32_t jvm_size{0};
+    std::uintptr_t smr_java_thread_list_addr{0};
+    std::int64_t tl_length_offset{-1};
+    std::int64_t tl_threads_offset{-1};
+    std::int64_t jt_terminated_offset{-1};
+    std::int64_t oop_handle_obj_offset{-1};
     std::uint64_t heap_start{0};
     std::uint64_t heap_end{0};
     std::int32_t env_next_offset{-1};
@@ -243,5 +248,15 @@ private:
     std::int32_t original_flags_{0};
     bool restored_flag_{false};
 };
+
+// Snapshot of an active HotSpot JavaThread entry read directly from ThreadsSMRSupport::_java_thread_list.
+struct SmrJavaThreadEntry {
+    std::uintptr_t java_thread{0};
+    std::uintptr_t oop_slot{0};
+    std::uint32_t os_tid{0};
+    std::int32_t thread_state{0};
+    std::int32_t terminated{0};
+};
+std::size_t snapshot_smr_java_threads(SmrJavaThreadEntry* out, std::size_t max_count);
 
 }  // namespace noc::hotspot

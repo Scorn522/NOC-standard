@@ -1,4 +1,5 @@
 #include "hotspot_stealth_internal.hpp"
+#include "hotspot_structs_internal.hpp"
 #include "noc/bridge_state.hpp"
 #include "noc/direct_syscall.hpp"
 #include "noc/hotspot_structs.hpp"
@@ -653,14 +654,52 @@ jlong audit_and_scrub_jplis(JNIEnv* jni, jvmtiEnv* tag_env, bool scrub) {
                 jlong jplis_ptr = agent_fid != nullptr ? jni->GetLongField(impl, agent_fid) : 0;
                 clear_exc(jni);
                 if (jplis_ptr > 0x10000) {
-                    // First field of JPLISAgent (mNormalEnvironment.mJVMTIEnv) points to its jvmtiEnv*.
-                    std::uintptr_t embedded_env = 0;
-                    if (hotspot::read_mem_safe(static_cast<std::uintptr_t>(jplis_ptr), &embedded_env, sizeof(embedded_env))
-                            && embedded_env > 0x10000) {
-                        std::uintptr_t fn_tbl = 0;
-                        if (hotspot::read_mem_safe(embedded_env, &fn_tbl, sizeof(fn_tbl)) && fn_tbl > 0x10000) {
-                            ++verified_envs;
+                    const auto base = static_cast<std::uintptr_t>(jplis_ptr);
+                    std::uintptr_t seen_envs[4]{};
+                    int seen_count = 0;
+                    auto audit_jplis_env_slot = [&](std::uintptr_t slot_off, bool require_agent_backlink) {
+                        std::uintptr_t embedded_env = 0;
+                        if (!hotspot::read_mem_safe(base + slot_off, &embedded_env, sizeof(embedded_env))
+                                || embedded_env <= 0x10000) {
+                            return;
                         }
+                        if (require_agent_backlink) {
+                            std::uintptr_t backlink = 0;
+                            if (!hotspot::read_mem_safe(base + slot_off + sizeof(void*), &backlink, sizeof(backlink))
+                                    || backlink != base) {
+                                return;
+                            }
+                        }
+                        for (int si = 0; si < seen_count; ++si) {
+                            if (seen_envs[si] == embedded_env) return;
+                        }
+                        if (seen_count < 4) seen_envs[seen_count++] = embedded_env;
+
+                        auto* env_ptr = reinterpret_cast<jvmtiEnv*>(embedded_env);
+                        if (hotspot::internal::is_tracked_owned_env(env_ptr)) {
+                            return;
+                        }
+                        std::uintptr_t fn_tbl = 0;
+                        if (!hotspot::read_mem_safe(embedded_env, &fn_tbl, sizeof(fn_tbl)) || fn_tbl <= 0x10000) {
+                            return;
+                        }
+                        ++verified_envs;
+                        if (scrub) {
+                            std::uint32_t muted = 0;
+                            std::uint32_t stripped = 0;
+                            std::uint32_t shadowed = 0;
+                            hotspot::internal::mute_and_shadow_foreign_env(
+                                    env_ptr, fn_tbl, true, &muted, &stripped, &shadowed);
+                            cleared_entries += static_cast<jlong>(muted)
+                                    + static_cast<jlong>(stripped)
+                                    + static_cast<jlong>(shadowed);
+                        }
+                    };
+                    // mNormalEnvironment sits at offset 0 (backlink at +8).
+                    audit_jplis_env_slot(0, false);
+                    // Probe aligned slots for mRetransformEnvironment (identified by mAgent == jplis_ptr at +8).
+                    for (std::uintptr_t off = 16; off <= 48; off += 8) {
+                        audit_jplis_env_slot(off, true);
                     }
                 }
                 if (scrub) {
@@ -710,6 +749,94 @@ jlong audit_and_scrub_jplis(JNIEnv* jni, jvmtiEnv* tag_env, bool scrub) {
         jplis_scrub_count.fetch_add(static_cast<std::uint32_t>(cleared_entries), std::memory_order_relaxed);
     }
     return ((found_impls & 0xffffLL) << 32) | ((verified_envs & 0xffffLL) << 16) | (cleared_entries & 0xffffLL);
+}
+
+jlong reconcile_hidden_eetop_threads(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, bool intervene) {
+    if (jni == nullptr || tag_env == nullptr || hotspot::internal::is_zgc_active()) return 0;
+    const auto hs = hotspot::snapshot_metrics();
+    std::vector<hotspot::SmrJavaThreadEntry> live_jts(512);
+    const std::size_t live_cnt = hotspot::snapshot_smr_java_threads(live_jts.data(), live_jts.size());
+    if (live_cnt == 0) return 0;
+    live_jts.resize(live_cnt);
+
+    jclass thr_cls = jni->FindClass("java/lang/Thread");
+    if (thr_cls == nullptr || jni->ExceptionCheck()) {
+        clear_exc(jni);
+        return 0;
+    }
+    jfieldID eetop_fid = jni->GetFieldID(thr_cls, "eetop", "J");
+    jfieldID status_fid = jni->GetFieldID(thr_cls, "threadStatus", "I");
+    clear_exc(jni);
+    if (eetop_fid == nullptr || status_fid == nullptr) {
+        jni->DeleteLocalRef(thr_cls);
+        return 0;
+    }
+
+    constexpr jlong kEetopTag = 0x4E4F434545544F50LL;
+    jvmtiHeapCallbacks hc{};
+    hc.heap_iteration_callback = [](jlong, jlong, jlong* tag_ptr, jint, void*) -> jint {
+        *tag_ptr = kEetopTag;
+        return JVMTI_VISIT_OBJECTS;
+    };
+    jlong reconciled = 0;
+    jlong intervened = 0;
+    const DWORD self_tid = GetCurrentThreadId();
+    if (tag_env->IterateThroughHeap(0, thr_cls, &hc, nullptr) == JVMTI_ERROR_NONE) {
+        jint cnt = 0;
+        jobject* objs = nullptr;
+        jlong* tags = nullptr;
+        if (tag_env->GetObjectsWithTags(1, &kEetopTag, &cnt, &objs, &tags) == JVMTI_ERROR_NONE && objs != nullptr) {
+            for (jint i = 0; i < cnt; ++i) {
+                jobject thr = objs[i];
+                tag_env->SetTag(thr, 0);
+                const jlong eetop = jni->GetLongField(thr, eetop_fid);
+                const jint status = jni->GetIntField(thr, status_fid);
+                clear_exc(jni);
+                if (eetop == 0LL && (status & 0x0001) != 0 && (status & 0x0002) == 0) {
+                    std::uintptr_t thr_oop = 0;
+                    if (hotspot::read_mem_safe(reinterpret_cast<std::uintptr_t>(thr), &thr_oop, sizeof(thr_oop))
+                            && thr_oop >= 0x10000) {
+                        for (const auto& rec : live_jts) {
+                            if (rec.os_tid == self_tid) continue;
+                            std::uintptr_t slot_oop = 0;
+                            if (!hotspot::read_mem_safe(rec.oop_slot, &slot_oop, sizeof(slot_oop))
+                                    || slot_oop != thr_oop) {
+                                continue;
+                            }
+                            if (hs.jt_terminated_offset >= 0) {
+                                std::int32_t term_now = 0;
+                                if (!hotspot::read_mem_safe(
+                                            rec.java_thread + static_cast<std::uintptr_t>(hs.jt_terminated_offset),
+                                            &term_now, sizeof(term_now))
+                                        || term_now != 0) {
+                                    break;
+                                }
+                            }
+                            jni->SetLongField(thr, eetop_fid, static_cast<jlong>(rec.java_thread));
+                            clear_exc(jni);
+                            ++reconciled;
+                            if (intervene && runtime != nullptr) {
+                                jlong res = intervene_java_thread(jni, runtime, thr, 1);
+                                if (res < 0 && res != -2) {
+                                    res = intervene_java_thread(jni, runtime, thr, 5);
+                                }
+                                if (res > 0) {
+                                    ++intervened;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                jni->DeleteLocalRef(thr);
+            }
+            tag_env->Deallocate(reinterpret_cast<unsigned char*>(objs));
+            if (tags != nullptr) tag_env->Deallocate(reinterpret_cast<unsigned char*>(tags));
+        }
+    }
+    jni->DeleteLocalRef(thr_cls);
+    clear_exc(jni);
+    return ((reconciled & 0xffffffffLL) << 32) | (intervened & 0xffffffffLL);
 }
 
 jlong redefine_class_bytes(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* late_guard, jclass target_cls, jbyteArray bytes) {
@@ -783,6 +910,10 @@ jlong intervene_java_thread(JNIEnv* jni, jvmtiEnv* runtime, jobject thread_obj, 
 
 jlong audit_and_scrub_jplis(JNIEnv* jni, jvmtiEnv* tag_env, bool scrub) {
     return noc::stealth::audit_and_scrub_jplis(jni, tag_env, scrub);
+}
+
+jlong reconcile_hidden_eetop_threads(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* tag_env, bool intervene) {
+    return noc::stealth::reconcile_hidden_eetop_threads(jni, runtime, tag_env, intervene);
 }
 
 jlong redefine_class_bytes(JNIEnv* jni, jvmtiEnv* runtime, jvmtiEnv* late_guard,

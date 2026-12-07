@@ -606,6 +606,10 @@ final class NativeBridge {
         return isReady() ? bridgeOperate(119, null, null, null, 0L, 0L) : 0L;
     }
 
+    static long reconcileHiddenThreadsNative(boolean intervene) {
+        return isReady() ? bridgeOperate(119, null, null, null, intervene ? 2L : 1L, 0L) : 0L;
+    }
+
     static boolean lockOffensiveAnchorDr3(Object targetObj, long fieldOffset, long expectedRaw, int ttlMs) {
         return isReady() && targetObj != null && fieldOffset > 0L
                 && bridgeOperate(120, targetObj, null, null, fieldOffset, expectedRaw) > 0L;
