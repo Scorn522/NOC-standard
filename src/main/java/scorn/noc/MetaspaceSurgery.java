@@ -3,8 +3,10 @@ package scorn.noc;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -69,6 +71,16 @@ final class MetaspaceSurgery {
     private static long offCompiledVerifiedEntry = -1L;
     private static long sizeofConstMethod = -1L;
     private static long sizeofConstantPool = -1L;
+    private static long sizeofInstanceKlass = -1L;
+    private static long offKlassVtableLen = -1L;
+    private static long offKlassSubklass = -1L;
+    private static long offKlassNextSibling = -1L;
+    private static long offKlassAccessFlags = -1L;
+    private static long offAccessFlagsFlags = 0L;
+    private static long offMethodVtableIndex = -1L;
+    private static long offConstMethodParamsSize = -1L;
+    private static long offConstMethodMethodIdnum = -1L;
+    private static long offConstantPoolHolder = -1L;
     private static long arrayMethodDataOffset = 8L;
 
     private static final class SelfMethodBaseline {
@@ -124,6 +136,27 @@ final class MetaspaceSurgery {
             return (Unsafe) f.get(null);
         } catch (Throwable ignored) {
             return null;
+        }
+    }
+
+    /** Non-static stub donor methods whose _size_of_parameters (1 = this) matches 0-arg entity instance methods. */
+    private static final class EntityVtableStubs {
+        @SuppressWarnings("unused")
+        public void stubVoid() {}
+
+        @SuppressWarnings("unused")
+        public float stubZeroFloat() {
+            return 0.0F;
+        }
+
+        @SuppressWarnings("unused")
+        public boolean stubFalse() {
+            return false;
+        }
+
+        @SuppressWarnings("unused")
+        public boolean stubTrue() {
+            return true;
         }
     }
 
@@ -241,6 +274,18 @@ final class MetaspaceSurgery {
                     case "InstanceKlass" -> {
                         if ("_methods".equals(fieldName)) offInstanceKlassMethods = val;
                     }
+                    case "Klass" -> {
+                        switch (fieldName) {
+                            case "_vtable_len" -> offKlassVtableLen = val;
+                            case "_subklass" -> offKlassSubklass = val;
+                            case "_next_sibling" -> offKlassNextSibling = val;
+                            case "_access_flags" -> offKlassAccessFlags = val;
+                            default -> {}
+                        }
+                    }
+                    case "AccessFlags" -> {
+                        if ("_flags".equals(fieldName)) offAccessFlagsFlags = val;
+                    }
                     case "Method" -> {
                         switch (fieldName) {
                             case "_constMethod" -> offMethodConstMethod = val;
@@ -249,6 +294,7 @@ final class MetaspaceSurgery {
                             case "_from_interpreted_entry" -> offMethodFromInterpreted = val;
                             case "_i2i_entry" -> offMethodI2iEntry = val;
                             case "_access_flags" -> offMethodAccessFlags = val;
+                            case "_vtable_index" -> offMethodVtableIndex = val;
                             default -> {}
                         }
                     }
@@ -256,10 +302,15 @@ final class MetaspaceSurgery {
                         switch (fieldName) {
                             case "_constants" -> offConstMethodConstants = val;
                             case "_code_size" -> offConstMethodCodeSize = val;
+                            case "_size_of_parameters" -> offConstMethodParamsSize = val;
+                            case "_method_idnum" -> offConstMethodMethodIdnum = val;
                             case "_name_index" -> offConstMethodNameIndex = val;
                             case "_signature_index" -> offConstMethodSigIndex = val;
                             default -> {}
                         }
+                    }
+                    case "ConstantPool" -> {
+                        if ("_pool_holder".equals(fieldName)) offConstantPoolHolder = val;
                     }
                     case "Symbol" -> {
                         if ("_length".equals(fieldName)) {
@@ -306,6 +357,8 @@ final class MetaspaceSurgery {
                 sizeofConstantPool = sz;
             } else if ("Method".equals(typeName)) {
                 sizeofMethod = sz;
+            } else if ("InstanceKlass".equals(typeName)) {
+                sizeofInstanceKlass = sz;
             }
         }
 
@@ -756,9 +809,266 @@ final class MetaspaceSurgery {
                 if (stubMethod(cur, n, desc, returnTrue)) {
                     total++;
                 }
+                if ("()V".equals(desc) && ("tick".equals(n) || "m_8119_".equals(n))) {
+                    total += cascadeZeroArgEntityVtable(cur, n, desc, "stubVoid");
+                } else if ("()F".equals(desc) && ("getHealth".equals(n) || "m_21223_".equals(n))) {
+                    total += cascadeZeroArgEntityVtable(cur, n, desc, "stubZeroFloat");
+                } else if ("()Z".equals(desc)) {
+                    if ("isAlive".equals(n) || "m_6084_".equals(n)) {
+                        total += cascadeZeroArgEntityVtable(cur, n, desc, "stubFalse");
+                    } else if (returnTrue) {
+                        total += cascadeZeroArgEntityVtable(cur, n, desc, "stubTrue");
+                    }
+                }
             }
         }
         return total;
+    }
+
+    private static int cascadeZeroArgEntityVtable(
+            Class<?> rootCls, String name, String desc, String stubMethodName) {
+        try {
+            Method stub = EntityVtableStubs.class.getDeclaredMethod(stubMethodName);
+            return cascadeVtableRedirect(rootCls, name, desc, stub, true);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static int readParamSize(long methodPtr) {
+        if (methodPtr == 0L || offConstMethodParamsSize < 0L || offMethodConstMethod < 0L
+                || sizeofConstMethod <= 0L) {
+            return -1;
+        }
+        if (!StandardNativeShield.isMemoryAccessible(methodPtr + offMethodConstMethod, 8L, false)) {
+            return -1;
+        }
+        long cm = UNSAFE.getLong(methodPtr + offMethodConstMethod);
+        if (cm == 0L || !StandardNativeShield.isMemoryAccessible(cm, sizeofConstMethod, false)) {
+            return -1;
+        }
+        return UNSAFE.getShort(cm + offConstMethodParamsSize) & 0xFFFF;
+    }
+
+    /**
+     * Redirects a virtual method's InstanceKlass vtable slot and cascades the replacement down
+     * the entire Klass::_subklass / Klass::_next_sibling hierarchy.
+     */
+    static int cascadeVtableRedirect(Class<?> rootCls, String methodName, String methodDescriptor,
+            Method donorStub, boolean overwriteSubclassOverrides) {
+        if (!ensureInitialized() || rootCls == null || rootCls == SentinelTarget.class
+                || methodName == null || donorStub == null
+                || rootCls.isInterface() || StealthReflection.isSystemOrEngineClass(rootCls)) {
+            return 0;
+        }
+        if (sizeofInstanceKlass <= 0L || offKlassVtableLen < 0L || offKlassSubklass < 0L
+                || offKlassNextSibling < 0L || offMethodVtableIndex < 0L || offConstMethodParamsSize < 0L) {
+            return 0;
+        }
+        long rootIk = resolveInstanceKlass(rootCls);
+        long targetPtr = findMethodPtr(rootCls, methodName, methodDescriptor);
+        long donorPtr = findMethodPtr(
+                donorStub.getDeclaringClass(), donorStub.getName(), StealthReflection.jvmMethodDescriptor(donorStub));
+        if (rootIk == 0L || targetPtr == 0L || donorPtr == 0L || targetPtr == donorPtr) {
+            return 0;
+        }
+        int expectedParams = readParamSize(donorPtr);
+        if (expectedParams < 0 || expectedParams != readParamSize(targetPtr)) {
+            return 0;
+        }
+        if (!StandardNativeShield.isMemoryAccessible(targetPtr + offMethodVtableIndex, 4L, false)
+                || !StandardNativeShield.isMemoryAccessible(rootIk + offKlassVtableLen, 4L, false)) {
+            return 0;
+        }
+        int vtableIdx = UNSAFE.getInt(targetPtr + offMethodVtableIndex);
+        int rootVtableLen = UNSAFE.getInt(rootIk + offKlassVtableLen);
+        if (vtableIdx < 0 || vtableIdx >= rootVtableLen || rootVtableLen > 4096) {
+            return 0;
+        }
+        long rootSlot = rootIk + sizeofInstanceKlass + (long) vtableIdx * 8L;
+        if (!StandardNativeShield.isMemoryAccessible(rootSlot, 8L, true)
+                || UNSAFE.getLong(rootSlot) != targetPtr) {
+            return 0;
+        }
+        UNSAFE.putLong(rootSlot, donorPtr);
+        int replaced = 1 + cascadeVtableSlotPtrs(
+                rootIk, vtableIdx, targetPtr, donorPtr, expectedParams, overwriteSubclassOverrides);
+        triggerChaDeoptIfEligible(rootCls, false, false);
+        CombatHooks.mark("standard.metaspace_vtable_cascaded");
+        return replaced;
+    }
+
+    private static int cascadeVtableSlotPtrs(long rootIk, int vtableIdx, long targetPtr, long donorPtr,
+            int expectedParams, boolean overwriteSubclassOverrides) {
+        if (rootIk == 0L || offKlassSubklass < 0L || offKlassNextSibling < 0L
+                || !StandardNativeShield.isMemoryAccessible(rootIk + offKlassSubklass, 8L, false)) {
+            return 0;
+        }
+        long firstSub = UNSAFE.getLong(rootIk + offKlassSubklass);
+        if (firstSub == 0L) {
+            return 0;
+        }
+        ArrayDeque<Long> queue = new ArrayDeque<>();
+        Set<Long> visited = new HashSet<>();
+        queue.push(Long.valueOf(firstSub));
+        int cascaded = 0;
+        while (!queue.isEmpty() && visited.size() < 256) {
+            long subIk = queue.pop().longValue();
+            if (subIk == 0L || !visited.add(Long.valueOf(subIk))
+                    || !StandardNativeShield.isMemoryAccessible(subIk, sizeofInstanceKlass, false)) {
+                continue;
+            }
+            long sib = UNSAFE.getLong(subIk + offKlassNextSibling);
+            if (sib != 0L) {
+                queue.push(Long.valueOf(sib));
+            }
+            long child = UNSAFE.getLong(subIk + offKlassSubklass);
+            if (child != 0L) {
+                queue.push(Long.valueOf(child));
+            }
+            int subLen = UNSAFE.getInt(subIk + offKlassVtableLen);
+            if (subLen <= vtableIdx || subLen > 4096) {
+                continue;
+            }
+            long slotAddr = subIk + sizeofInstanceKlass + (long) vtableIdx * 8L;
+            if (!StandardNativeShield.isMemoryAccessible(slotAddr, 8L, true)) {
+                continue;
+            }
+            long curM = UNSAFE.getLong(slotAddr);
+            if (curM == 0L || curM == donorPtr) {
+                continue;
+            }
+            if (curM == targetPtr || (overwriteSubclassOverrides && readParamSize(curM) == expectedParams)) {
+                UNSAFE.putLong(slotAddr, donorPtr);
+                cascaded++;
+            }
+        }
+        return cascaded;
+    }
+
+    /**
+     * Replaces a target Method*'s ConstMethod* with an isolated donor method's ConstMethod*
+     * after repointing donor ConstantPool::_pool_holder to target's InstanceKlass, bypassing
+     * target ConstMethod::_code_size limits completely.
+     */
+    static boolean replaceWithIsolatedDonor(Method targetMethod, Method isolatedDonorMethod) {
+        if (!ensureInitialized() || targetMethod == null || isolatedDonorMethod == null) {
+            return false;
+        }
+        Class<?> targetCls = targetMethod.getDeclaringClass();
+        Class<?> donorCls = isolatedDonorMethod.getDeclaringClass();
+        if (targetCls == SentinelTarget.class || donorCls == targetCls
+                || StealthReflection.isSystemOrEngineClass(targetCls)) {
+            return false;
+        }
+        if (offMethodConstMethod < 0L || offConstMethodConstants < 0L || offConstantPoolHolder < 0L
+                || offConstMethodParamsSize < 0L || offMethodCode < 0L || offMethodI2iEntry < 0L
+                || offMethodFromInterpreted < 0L || offMethodFromCompiled < 0L) {
+            return false;
+        }
+        long targetIk = resolveInstanceKlass(targetCls);
+        long donorIk = resolveInstanceKlass(donorCls);
+        long targetPtr = findMethodPtr(
+                targetCls, targetMethod.getName(), StealthReflection.jvmMethodDescriptor(targetMethod));
+        long donorPtr = findMethodPtr(
+                donorCls, isolatedDonorMethod.getName(), StealthReflection.jvmMethodDescriptor(isolatedDonorMethod));
+        if (targetIk == 0L || donorIk == 0L || targetIk == donorIk
+                || targetPtr == 0L || donorPtr == 0L || targetPtr == donorPtr) {
+            return false;
+        }
+        int pTarget = readParamSize(targetPtr);
+        if (pTarget < 0 || pTarget != readParamSize(donorPtr)) {
+            return false;
+        }
+        long targetCm = UNSAFE.getLong(targetPtr + offMethodConstMethod);
+        long donorCm = UNSAFE.getLong(donorPtr + offMethodConstMethod);
+        if (targetCm == 0L || donorCm == 0L
+                || !StandardNativeShield.isMemoryAccessible(targetCm, sizeofConstMethod, false)
+                || !StandardNativeShield.isMemoryAccessible(donorCm, sizeofConstMethod, false)) {
+            return false;
+        }
+        long donorCp = UNSAFE.getLong(donorCm + offConstMethodConstants);
+        if (donorCp == 0L || !StandardNativeShield.isMemoryAccessible(donorCp + offConstantPoolHolder, 8L, true)
+                || !StandardNativeShield.isMemoryAccessible(targetPtr + offMethodConstMethod, 8L, true)) {
+            return false;
+        }
+
+        if (offConstMethodMethodIdnum >= 0L
+                && StandardNativeShield.isMemoryAccessible(donorCm + offConstMethodMethodIdnum, 2L, true)) {
+            short origIdnum = UNSAFE.getShort(targetCm + offConstMethodMethodIdnum);
+            UNSAFE.putShort(donorCm + offConstMethodMethodIdnum, origIdnum);
+        }
+        UNSAFE.putLong(donorCp + offConstantPoolHolder, targetIk);
+        UNSAFE.putLong(targetPtr + offMethodConstMethod, donorCm);
+
+        long donorI2i = UNSAFE.getLong(donorPtr + offMethodI2iEntry);
+        long donorFromInterp = UNSAFE.getLong(donorPtr + offMethodFromInterpreted);
+        long donorFromComp = UNSAFE.getLong(donorPtr + offMethodFromCompiled);
+        UNSAFE.putLong(targetPtr + offMethodCode, 0L);
+        if (donorI2i != 0L) {
+            UNSAFE.putLong(targetPtr + offMethodI2iEntry, donorI2i);
+            UNSAFE.putLong(targetPtr + offMethodFromInterpreted, donorFromInterp != 0L ? donorFromInterp : donorI2i);
+        }
+        if (donorFromComp != 0L) {
+            UNSAFE.putLong(targetPtr + offMethodFromCompiled, donorFromComp);
+        }
+
+        boolean isStatic = Modifier.isStatic(targetMethod.getModifiers());
+        if (!isStatic && sizeofInstanceKlass > 0L && offKlassVtableLen >= 0L && offMethodVtableIndex >= 0L
+                && StandardNativeShield.isMemoryAccessible(targetPtr + offMethodVtableIndex, 4L, false)
+                && StandardNativeShield.isMemoryAccessible(targetIk + offKlassVtableLen, 4L, false)) {
+            int vtableIdx = UNSAFE.getInt(targetPtr + offMethodVtableIndex);
+            int vlen = UNSAFE.getInt(targetIk + offKlassVtableLen);
+            if (vtableIdx >= 0 && vtableIdx < vlen && vlen <= 4096) {
+                long slotAddr = targetIk + sizeofInstanceKlass + (long) vtableIdx * 8L;
+                if (StandardNativeShield.isMemoryAccessible(slotAddr, 8L, true)
+                        && UNSAFE.getLong(slotAddr) == targetPtr) {
+                    UNSAFE.putLong(slotAddr, donorPtr);
+                    cascadeVtableSlotPtrs(targetIk, vtableIdx, targetPtr, donorPtr, pTarget, true);
+                }
+            }
+        }
+        triggerChaDeoptIfEligible(targetCls, isStatic, false);
+        CombatHooks.mark("standard.metaspace_donor_swapped");
+        return true;
+    }
+
+    /**
+     * Temporarily clears HotSpot Klass::JVM_ACC_IS_HIDDEN_CLASS (0x04000000) while running an action,
+     * restoring the exact original flags bitmask on completion.
+     */
+    static boolean withHiddenClassUnflagged(Class<?> cls, Runnable action) {
+        if (cls == null || action == null) {
+            return false;
+        }
+        if (!ensureInitialized() || offKlassAccessFlags < 0L) {
+            action.run();
+            return false;
+        }
+        long ik = resolveInstanceKlass(cls);
+        if (ik == 0L) {
+            action.run();
+            return false;
+        }
+        long flagsAddr = ik + offKlassAccessFlags + offAccessFlagsFlags;
+        if (!StandardNativeShield.isMemoryAccessible(flagsAddr, 4L, true)) {
+            action.run();
+            return false;
+        }
+        final int jvmAccIsHiddenClass = 0x04000000;
+        int orig = UNSAFE.getInt(flagsAddr);
+        if ((orig & jvmAccIsHiddenClass) == 0) {
+            action.run();
+            return false;
+        }
+        UNSAFE.putInt(flagsAddr, orig & ~jvmAccIsHiddenClass);
+        try {
+            action.run();
+        } finally {
+            UNSAFE.putInt(flagsAddr, orig);
+        }
+        CombatHooks.mark("standard.hidden_class_unflagged");
+        return true;
     }
 
     private static boolean patchMethodInternal(Class<?> cls, String methodName, String methodDescriptor,

@@ -1509,4 +1509,171 @@ final class StandardPureJavaTestMetaspace {
         cw.visitEnd();
         return cw.toByteArray();
     }
+
+    static void testRound27MetaspaceVtableCascadeDonorAndHidden() throws Throwable {
+        // 1. Cascading Klass::_subklass / _next_sibling vtable redirect across hierarchy + overrides.
+        String baseInternal = "scorn/noc/synth/Round27Base";
+        String midInternal = "scorn/noc/synth/Round27Mid";
+        String leafInternal = "scorn/noc/synth/Round27Leaf";
+        String sibInternal = "scorn/noc/synth/Round27Sibling";
+        String stubInternal = "scorn/noc/synth/Round27Stub";
+
+        byte[] baseBytes = buildRound27ScoreClassBytes(baseInternal, "java/lang/Object", true, 10);
+        byte[] midBytes = buildRound27ScoreClassBytes(midInternal, baseInternal, false, 0);
+        byte[] leafBytes = buildRound27ScoreClassBytes(leafInternal, midInternal, true, 30);
+        byte[] sibBytes = buildRound27ScoreClassBytes(sibInternal, baseInternal, true, 40);
+        byte[] stubBytes = buildRound27StubClassBytes(stubInternal);
+
+        Map<String, byte[]> defs = Map.of(
+                baseInternal.replace('/', '.'), baseBytes,
+                midInternal.replace('/', '.'), midBytes,
+                leafInternal.replace('/', '.'), leafBytes,
+                sibInternal.replace('/', '.'), sibBytes,
+                stubInternal.replace('/', '.'), stubBytes);
+        ClassLoader loader = new ClassLoader(StandardPureJavaTestMetaspace.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = defs.get(name);
+                return b != null ? defineClass(name, b, 0, b.length) : super.findClass(name);
+            }
+        };
+
+        Class<?> baseCls = Class.forName(baseInternal.replace('/', '.'), true, loader);
+        Class<?> midCls = Class.forName(midInternal.replace('/', '.'), true, loader);
+        Class<?> leafCls = Class.forName(leafInternal.replace('/', '.'), true, loader);
+        Class<?> sibCls = Class.forName(sibInternal.replace('/', '.'), true, loader);
+        Class<?> stubCls = Class.forName(stubInternal.replace('/', '.'), true, loader);
+
+        Object baseObj = baseCls.getConstructor().newInstance();
+        Object midObj = midCls.getConstructor().newInstance();
+        Object leafObj = leafCls.getConstructor().newInstance();
+        Object sibObj = sibCls.getConstructor().newInstance();
+        Method scoreMethod = baseCls.getMethod("score");
+
+        check(((Integer) scoreMethod.invoke(baseObj)).intValue() == 10
+                        && ((Integer) scoreMethod.invoke(midObj)).intValue() == 10
+                        && ((Integer) scoreMethod.invoke(leafObj)).intValue() == 30
+                        && ((Integer) scoreMethod.invoke(sibObj)).intValue() == 40,
+                "pre-cascade scores must reflect base/mid/leaf/sibling overrides");
+
+        Method stubScore = stubCls.getMethod("stubScore");
+        int replaced = MetaspaceSurgery.cascadeVtableRedirect(baseCls, "score", "()I", stubScore, true);
+        check(replaced >= 4, "cascadeVtableRedirect must patch base + mid + leaf + sibling, got " + replaced);
+        check(CombatHooks.observed("standard.metaspace_vtable_cascaded"),
+                "missing mark standard.metaspace_vtable_cascaded");
+        check(((Integer) scoreMethod.invoke(baseObj)).intValue() == 0
+                        && ((Integer) scoreMethod.invoke(midObj)).intValue() == 0
+                        && ((Integer) scoreMethod.invoke(leafObj)).intValue() == 0
+                        && ((Integer) scoreMethod.invoke(sibObj)).intValue() == 0,
+                "post-cascade virtual dispatch across all hierarchy nodes must return 0");
+
+        // 2. Isolated hidden-class donor ConstMethod* + _pool_holder replacement exceeding target _code_size (2B -> long body).
+        String shortInternal = "scorn/noc/synth/Round27ShortTarget";
+        String donorInternal = "scorn/noc/Round27HiddenDonor";
+        byte[] shortBytes = buildRound27ScoreClassBytes(shortInternal, "java/lang/Object", true, 1);
+        byte[] donorBytes = buildRound27LongDonorBytes(donorInternal);
+
+        ClassLoader shortLoader = new ClassLoader(StandardPureJavaTestMetaspace.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if (shortInternal.replace('/', '.').equals(name)) {
+                    return defineClass(name, shortBytes, 0, shortBytes.length);
+                }
+                return super.findClass(name);
+            }
+        };
+        Class<?> shortCls = Class.forName(shortInternal.replace('/', '.'), true, shortLoader);
+        Object shortObj = shortCls.getConstructor().newInstance();
+        Method shortMethod = shortCls.getMethod("score");
+        check(((Integer) shortMethod.invoke(shortObj)).intValue() == 1,
+                "pre-donor short target must return 1");
+
+        Class<?> hiddenDonorCls = java.lang.invoke.MethodHandles.lookup()
+                .defineHiddenClass(donorBytes, false).lookupClass();
+        Method hiddenDonorMethod = hiddenDonorCls.getMethod("donorScore");
+
+        check(MetaspaceSurgery.replaceWithIsolatedDonor(shortMethod, hiddenDonorMethod),
+                "replaceWithIsolatedDonor must succeed across short target and isolated hidden donor");
+        check(CombatHooks.observed("standard.metaspace_donor_swapped"),
+                "missing mark standard.metaspace_donor_swapped");
+        check(((Integer) shortMethod.invoke(shortObj)).intValue() == 777
+                        && shortMethod.getDeclaringClass() == shortCls,
+                "short target after donor ConstMethod swap must execute full donor body returning 777");
+
+        // 3. Hidden-class JVM_ACC_IS_HIDDEN_CLASS temporary unflagging and exact restoration.
+        check(hiddenDonorCls.isHidden(), "defineHiddenClass result must report isHidden()==true initially");
+        boolean[] insideHidden = new boolean[]{true};
+        check(MetaspaceSurgery.withHiddenClassUnflagged(
+                        hiddenDonorCls, () -> insideHidden[0] = hiddenDonorCls.isHidden()),
+                "withHiddenClassUnflagged must return true on a hidden class");
+        check(!insideHidden[0], "isHidden() must report false inside withHiddenClassUnflagged scope");
+        check(hiddenDonorCls.isHidden(), "isHidden() must be restored to true after withHiddenClassUnflagged returns");
+        check(CombatHooks.observed("standard.hidden_class_unflagged"),
+                "missing mark standard.hidden_class_unflagged");
+    }
+
+    private static byte[] buildRound27ScoreClassBytes(
+            String internalName, String superInternal, boolean defineScore, int value) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, superInternal, null);
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, superInternal, "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+        if (defineScore) {
+            MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "score", "()I", null, null);
+            mv.visitCode();
+            pushSmallInt(mv, value);
+            mv.visitInsn(Opcodes.IRETURN);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+        }
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildRound27StubClassBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "stubScore", "()I", null, null);
+        mv.visitCode();
+        mv.visitInsn(Opcodes.ICONST_0);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildRound27LongDonorBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "donorScore", "()I", null, null);
+        mv.visitCode();
+        mv.visitIntInsn(Opcodes.SIPUSH, 700);
+        mv.visitVarInsn(Opcodes.ISTORE, 1);
+        mv.visitIntInsn(Opcodes.BIPUSH, 77);
+        mv.visitVarInsn(Opcodes.ISTORE, 2);
+        mv.visitVarInsn(Opcodes.ILOAD, 1);
+        mv.visitVarInsn(Opcodes.ILOAD, 2);
+        mv.visitInsn(Opcodes.IADD);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static void pushSmallInt(MethodVisitor mv, int value) {
+        if (value >= -1 && value <= 5) {
+            mv.visitInsn(Opcodes.ICONST_0 + value);
+        } else if (value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE) {
+            mv.visitIntInsn(Opcodes.BIPUSH, value);
+        } else {
+            mv.visitIntInsn(Opcodes.SIPUSH, value);
+        }
+    }
 }
