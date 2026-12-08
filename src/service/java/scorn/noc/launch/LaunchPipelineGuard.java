@@ -20,11 +20,13 @@ import java.nio.file.Paths;
 import java.security.CodeSource;
 import java.security.ProtectionDomain;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -35,6 +37,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -97,6 +100,9 @@ public final class LaunchPipelineGuard {
     private static volatile boolean unsafeInitDone;
     private static volatile boolean launchPluginsGuarded;
     private static volatile boolean serviceTracesConcealed;
+    private static volatile NamedPath ownDiscovererEntrySnapshot;
+    private static final Map<Configuration, OwnConfigModuleSnapshot> OWN_CONFIG_MODULE_SNAPSHOTS =
+            new ConcurrentHashMap<>();
     private static volatile boolean startupAudited;
     private static volatile boolean modsScanned;
     private static final Map<String, Object> OWN_PROVIDER_SNAPSHOTS = new ConcurrentHashMap<>();
@@ -105,6 +111,111 @@ public final class LaunchPipelineGuard {
     private static final Map<String, Object> ownTransformationServiceSnapshots = new ConcurrentHashMap<>();
     private static volatile Set<ILaunchPluginService> wrappedPluginsSet =
             java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
+
+    private record OwnConfigModuleSnapshot(String moduleName, ResolvedModule module) {}
+
+    private static final class ProtectedFoundList extends ArrayList<NamedPath> {
+        private final Path ownJar;
+        private final String ownFileName;
+
+        ProtectedFoundList(Collection<? extends NamedPath> initial, Path ownJar) {
+            super(initial != null ? initial : List.of());
+            this.ownJar = ownJar != null ? ownJar.toAbsolutePath().normalize() : null;
+            this.ownFileName = (this.ownJar != null && this.ownJar.getFileName() != null)
+                    ? this.ownJar.getFileName().toString()
+                    : null;
+        }
+
+        private boolean isOwnEntry(Object candidate) {
+            return candidate instanceof NamedPath np && matchesTargetJar(np, ownJar, ownFileName);
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            if (!serviceTracesConcealed && isOwnEntry(o)) {
+                return false;
+            }
+            return super.remove(o);
+        }
+
+        @Override
+        public NamedPath remove(int index) {
+            if (!serviceTracesConcealed && index >= 0 && index < size()) {
+                NamedPath current = get(index);
+                if (isOwnEntry(current)) {
+                    return current;
+                }
+            }
+            return super.remove(index);
+        }
+
+        @Override
+        public boolean removeIf(Predicate<? super NamedPath> filter) {
+            if (serviceTracesConcealed) {
+                return super.removeIf(filter);
+            }
+            return super.removeIf(np -> !isOwnEntry(np) && filter.test(np));
+        }
+
+        @Override
+        public boolean removeAll(Collection<?> c) {
+            if (serviceTracesConcealed) {
+                return super.removeAll(c);
+            }
+            if (c == null || c.isEmpty()) {
+                return false;
+            }
+            return super.removeIf(np -> !isOwnEntry(np) && c.contains(np));
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> c) {
+            if (serviceTracesConcealed) {
+                return super.retainAll(c);
+            }
+            if (c == null) {
+                clear();
+                return false;
+            }
+            return super.removeIf(np -> !isOwnEntry(np) && !c.contains(np));
+        }
+
+        @Override
+        public void clear() {
+            if (serviceTracesConcealed) {
+                super.clear();
+                return;
+            }
+            super.removeIf(np -> !isOwnEntry(np));
+        }
+
+        @Override
+        public Iterator<NamedPath> iterator() {
+            Iterator<NamedPath> delegate = super.iterator();
+            return new Iterator<>() {
+                private NamedPath lastReturned;
+
+                @Override
+                public boolean hasNext() {
+                    return delegate.hasNext();
+                }
+
+                @Override
+                public NamedPath next() {
+                    lastReturned = delegate.next();
+                    return lastReturned;
+                }
+
+                @Override
+                public void remove() {
+                    if (!serviceTracesConcealed && isOwnEntry(lastReturned)) {
+                        return;
+                    }
+                    delegate.remove();
+                }
+            };
+        }
+    }
 
     private LaunchPipelineGuard() {}
 
@@ -225,6 +336,8 @@ public final class LaunchPipelineGuard {
             return false;
         }
         protectServiceLayerCatalog();
+        ownDiscovererEntrySnapshot = null;
+        OWN_CONFIG_MODULE_SNAPSHOTS.clear();
         boolean changed = false;
         Path jarPath = resolveOwnLayerJarPath();
         if (jarPath != null) {
@@ -267,6 +380,17 @@ public final class LaunchPipelineGuard {
         }
     }
 
+    private static boolean matchesTargetJar(NamedPath np, Path normTarget, String targetName) {
+        if (np == null || normTarget == null || np.paths() == null || np.paths().length == 0
+                || np.paths()[0] == null) {
+            return false;
+        }
+        Path candidate = np.paths()[0].toAbsolutePath().normalize();
+        return normTarget.equals(candidate)
+                || (targetName != null && candidate.getFileName() != null
+                        && targetName.equalsIgnoreCase(candidate.getFileName().toString()));
+    }
+
     static List<NamedPath> scrubFoundList(List<NamedPath> current, Path targetJar) {
         if (current == null || current.isEmpty() || targetJar == null) return null;
         Path normTarget = targetJar.toAbsolutePath().normalize();
@@ -274,14 +398,7 @@ public final class LaunchPipelineGuard {
         List<NamedPath> filtered = new ArrayList<>(current.size());
         boolean removed = false;
         for (NamedPath np : current) {
-            boolean match = false;
-            if (np != null && np.paths() != null && np.paths().length > 0 && np.paths()[0] != null) {
-                Path candidate = np.paths()[0].toAbsolutePath().normalize();
-                match = normTarget.equals(candidate)
-                        || (targetName != null && candidate.getFileName() != null
-                                && targetName.equalsIgnoreCase(candidate.getFileName().toString()));
-            }
-            if (match) {
+            if (matchesTargetJar(np, normTarget, targetName)) {
                 removed = true;
             } else {
                 filtered.add(np);
@@ -383,6 +500,152 @@ public final class LaunchPipelineGuard {
         } catch (Throwable ignored) {
         }
         return modified;
+    }
+
+    @SuppressWarnings("unchecked")
+    static boolean restoreConfigurationModule(Configuration config, String moduleName, ResolvedModule module) {
+        sun.misc.Unsafe u = unsafe();
+        if (config == null || moduleName == null || moduleName.isEmpty() || module == null || u == null) {
+            return false;
+        }
+        boolean modified = false;
+        try {
+            Field modulesField = findDeclaredField(Configuration.class, "modules");
+            if (modulesField != null && !Modifier.isStatic(modulesField.getModifiers())) {
+                long off = u.objectFieldOffset(modulesField);
+                Object rawModules = u.getObject(config, off);
+                if (rawModules instanceof Set<?> currentModules && !currentModules.contains(module)) {
+                    Set<ResolvedModule> next = new HashSet<>(currentModules.size() + 1);
+                    for (Object item : currentModules) {
+                        if (item instanceof ResolvedModule rm) {
+                            next.add(rm);
+                        }
+                    }
+                    next.add(module);
+                    u.putObject(config, off, Collections.unmodifiableSet(next));
+                    modified = true;
+                }
+            }
+            Field nameField = findDeclaredField(Configuration.class, "nameToModule");
+            if (nameField != null && !Modifier.isStatic(nameField.getModifiers())) {
+                long off = u.objectFieldOffset(nameField);
+                Object rawMap = u.getObject(config, off);
+                if (rawMap instanceof Map<?, ?> currentMap && !currentMap.containsKey(moduleName)) {
+                    Map<String, ResolvedModule> nextMap = new HashMap<>(currentMap.size() + 1);
+                    for (Map.Entry<?, ?> entry : currentMap.entrySet()) {
+                        if (entry.getKey() instanceof String key && entry.getValue() instanceof ResolvedModule rm) {
+                            nextMap.put(key, rm);
+                        }
+                    }
+                    nextMap.put(moduleName, module);
+                    u.putObject(config, off, Collections.unmodifiableMap(nextMap));
+                    modified = true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return modified;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void protectPreGameDiscoveryState() {
+        if (serviceTracesConcealed) {
+            return;
+        }
+        sun.misc.Unsafe u = unsafe();
+        if (u == null) {
+            return;
+        }
+        Path ownJar = resolveOwnLayerJarPath();
+        if (ownJar != null) {
+            String ownName = ownJar.getFileName() != null ? ownJar.getFileName().toString() : null;
+            try {
+                Field foundField = findDeclaredField(ModDirTransformerDiscoverer.class, "found");
+                if (foundField != null) {
+                    Object base = u.staticFieldBase(foundField);
+                    long offset = u.staticFieldOffset(foundField);
+                    Object raw = u.getObject(base, offset);
+                    if (raw instanceof List<?> list) {
+                        List<NamedPath> typed = (List<NamedPath>) list;
+                        NamedPath foundOwn = null;
+                        for (NamedPath np : typed) {
+                            if (matchesTargetJar(np, ownJar, ownName)) {
+                                foundOwn = np;
+                                break;
+                            }
+                        }
+                        if (foundOwn != null) {
+                            ownDiscovererEntrySnapshot = foundOwn;
+                            if (!(list instanceof ProtectedFoundList)) {
+                                u.putObject(base, offset, new ProtectedFoundList(typed, ownJar));
+                            }
+                        } else if (ownDiscovererEntrySnapshot != null) {
+                            ProtectedFoundList restored = new ProtectedFoundList(typed, ownJar);
+                            restored.add(ownDiscovererEntrySnapshot);
+                            u.putObject(base, offset, restored);
+                            logger().info("Restored Nocturne pre-GAME ModDirTransformerDiscoverer exclusion entry");
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        try {
+            Launcher launcher = Launcher.INSTANCE;
+            if (launcher == null) {
+                return;
+            }
+            Object handler = readObjectField(launcher, "moduleLayerHandler");
+            Object rawCompleted = readObjectField(handler, "completedLayers");
+            if (!(rawCompleted instanceof EnumMap<?, ?> completed) || completed.isEmpty()) {
+                return;
+            }
+            String moduleName = LaunchPipelineGuard.class.getModule().getName();
+            if (moduleName == null || moduleName.isEmpty()) {
+                return;
+            }
+            Field nameField = findDeclaredField(Configuration.class, "nameToModule");
+            if (nameField == null || Modifier.isStatic(nameField.getModifiers())) {
+                return;
+            }
+            long nameOff = u.objectFieldOffset(nameField);
+            for (Object layerInfo : completed.values()) {
+                Object rawLayer = readObjectField(layerInfo, "layer");
+                if (!(rawLayer instanceof ModuleLayer layer)) {
+                    continue;
+                }
+                boolean present = layer.modules().stream()
+                        .anyMatch(m -> m != null && moduleName.equals(m.getName()));
+                if (!present) {
+                    continue;
+                }
+                Configuration config = layer.configuration();
+                if (config == null) {
+                    continue;
+                }
+                Object rawNameMap = u.getObject(config, nameOff);
+                if (rawNameMap instanceof Map<?, ?> nameMap) {
+                    Object rm = nameMap.get(moduleName);
+                    if (rm instanceof ResolvedModule resolved) {
+                        OWN_CONFIG_MODULE_SNAPSHOTS.putIfAbsent(
+                                config, new OwnConfigModuleSnapshot(moduleName, resolved));
+                        continue;
+                    }
+                }
+                OwnConfigModuleSnapshot snap = OWN_CONFIG_MODULE_SNAPSHOTS.get(config);
+                if (snap != null && snap.module() != null
+                        && restoreConfigurationModule(config, snap.moduleName(), snap.module())) {
+                    logger().info("Restored Nocturne pre-GAME SERVICE Configuration entry for module={}",
+                            snap.moduleName());
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static List<NamedPath> wrapProtectedFoundListForTest(List<NamedPath> initial, Path ownJar) {
+        return new ProtectedFoundList(initial, ownJar);
     }
 
     public static void installModLauncherGuards() {

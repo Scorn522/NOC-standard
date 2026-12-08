@@ -65,6 +65,10 @@ public final class NocModLocator implements IModLocator {
     @Override
     public List<ModFileOrException> scanMods() {
         try {
+            LaunchPipelineGuard.protectPreGameDiscoveryState();
+        } catch (Throwable ignored) {
+        }
+        try {
             Path path = gamePayloadPath();
             NocModJarMetadata metadata = new NocModJarMetadata();
             SecureJar secureJar = SecureJar.from(

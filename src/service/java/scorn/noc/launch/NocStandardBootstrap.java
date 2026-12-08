@@ -106,6 +106,7 @@ public final class NocStandardBootstrap {
             LaunchPipelineGuard.scanModsDirectoryHeaders();
             LaunchPipelineGuard.installModLauncherGuards();
             LaunchPipelineGuard.protectServiceLayerCatalog();
+            LaunchPipelineGuard.protectPreGameDiscoveryState();
             LaunchPipelineGuard.reassertLaunchOwnership();
             if (runtimeLoader != null) {
                 NocModLocator.gamePayloadPath();
