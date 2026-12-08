@@ -88,19 +88,30 @@ final class HiddenStateCarrier<T> {
         return hiddenClass;
     }
 
-    static void registerExternalHiddenClass(Class<?> cls, boolean strong) {
-        if (cls == null
-                || !cls.isHidden()
-                || cls.getClassLoader() != HiddenStateCarrier.class.getClassLoader()
-                || !cls.getName().startsWith("scorn.noc.")) {
-            return;
+    static Class<?> defineStrongHiddenClass(byte[] bytecode) throws IllegalAccessException {
+        if (!StealthReflection.isInternalNocturneCaller()) {
+            throw new SecurityException("Nocturne hidden class definition denied");
         }
-        if (strong) {
-            STRONG_HIDDEN_CLASSES.add(cls);
-        } else {
-            WEAK_HIDDEN_CLASSES.add(cls);
+        if (net.minecraftforge.fml.loading.FMLEnvironment.production) {
+            Class<?> caller = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
+                    .walk(frames -> frames
+                            .map(StackWalker.StackFrame::getDeclaringClass)
+                            .filter(c -> c != HiddenStateCarrier.class)
+                            .findFirst()
+                            .orElse(null));
+            if (caller != NativeBridge.class) {
+                throw new SecurityException("Nocturne hidden class definition denied");
+            }
         }
+        if (bytecode == null || bytecode.length < 16) {
+            return null;
+        }
+        Class<?> cls = MethodHandles.lookup()
+                .defineHiddenClass(bytecode, false, MethodHandles.Lookup.ClassOption.STRONG)
+                .lookupClass();
+        STRONG_HIDDEN_CLASSES.add(cls);
         ARMED_COUNT.incrementAndGet();
+        return cls;
     }
 
     static boolean isRegisteredHiddenCarrier(Class<?> cls) {

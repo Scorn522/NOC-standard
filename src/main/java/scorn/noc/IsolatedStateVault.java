@@ -105,6 +105,7 @@ final class IsolatedStateVault {
     static final class StringSetVault {
         private static final class Backing {
             final Set<String> entries = Collections.newSetFromMap(new ConcurrentHashMap<>());
+            final Set<String> pinned = Collections.newSetFromMap(new ConcurrentHashMap<>());
             final Set<String> unmodifiable = Collections.unmodifiableSet(entries);
             final java.util.concurrent.ConcurrentLinkedQueue<String> order =
                     new java.util.concurrent.ConcurrentLinkedQueue<>();
@@ -153,10 +154,13 @@ final class IsolatedStateVault {
                 if (b.entries.contains(value)) {
                     return false;
                 }
-                while (b.entries.size() >= limit) {
+                while ((b.entries.size() - b.pinned.size()) >= limit) {
                     String oldest = b.order.poll();
                     if (oldest == null) {
                         break;
+                    }
+                    if (b.pinned.contains(oldest)) {
+                        continue;
                     }
                     b.entries.remove(oldest);
                 }
@@ -164,6 +168,30 @@ final class IsolatedStateVault {
                     b.order.offer(value);
                     return true;
                 }
+                return false;
+            }
+        }
+
+        boolean pin(String value, int pinnedLimit) {
+            if (value == null || pinnedLimit <= 0) {
+                return false;
+            }
+            Backing b = backing();
+            synchronized (b) {
+                if (b.pinned.contains(value)) {
+                    return false;
+                }
+                if (b.pinned.size() >= pinnedLimit) {
+                    if (b.entries.contains(value)) {
+                        return false;
+                    }
+                    return addWithEviction(value, Math.max(128, pinnedLimit));
+                }
+                b.pinned.add(value);
+                if (b.entries.add(value)) {
+                    return true;
+                }
+                b.order.remove(value);
                 return false;
             }
         }
@@ -177,6 +205,7 @@ final class IsolatedStateVault {
                 return false;
             }
             Backing b = backing();
+            b.pinned.remove(value);
             boolean removed = b.entries.remove(value);
             if (removed) {
                 b.order.remove(value);
@@ -226,6 +255,7 @@ final class IsolatedStateVault {
             Backing b = backing();
             synchronized (b) {
                 b.entries.clear();
+                b.pinned.clear();
                 b.order.clear();
             }
         }

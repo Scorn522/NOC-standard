@@ -87,16 +87,18 @@ final class CallSiteSurgery {
             try {
                 mcs.setTarget(empty);
                 MutableCallSite.syncAll(new MutableCallSite[]{mcs});
-                CombatHooks.mark("stealth.callsite_neutered");
-                return true;
+                if (confirmNeutered(site, empty)) {
+                    return true;
+                }
             } catch (Throwable ignored) {
             }
         }
         if (site instanceof VolatileCallSite vcs) {
             try {
                 vcs.setTarget(empty);
-                CombatHooks.mark("stealth.callsite_neutered");
-                return true;
+                if (confirmNeutered(site, empty)) {
+                    return true;
+                }
             } catch (Throwable ignored) {
             }
         }
@@ -109,8 +111,9 @@ final class CallSiteSurgery {
             if (setter != null) {
                 try {
                     setter.invokeExact(site, empty);
-                    CombatHooks.mark("stealth.callsite_neutered");
-                    return true;
+                    if (confirmNeutered(site, empty)) {
+                        return true;
+                    }
                 } catch (Throwable ignored) {
                 }
             }
@@ -119,8 +122,36 @@ final class CallSiteSurgery {
             try {
                 StealthReflection.mhPutObject.invoke(
                         StealthReflection.unsafeInstance, site, callSiteTargetOffset, empty);
-                CombatHooks.mark("stealth.callsite_neutered");
-                return true;
+                if (confirmNeutered(site, empty)) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    private static boolean confirmNeutered(CallSite site, MethodHandle expected) {
+        if (verifyTargetReplaced(site, expected)) {
+            CombatHooks.mark("stealth.callsite_neutered");
+            return true;
+        }
+        return false;
+    }
+
+    static boolean verifyTargetReplaced(CallSite site, MethodHandle expected) {
+        if (site == null || expected == null) {
+            return false;
+        }
+        try {
+            return site.getTarget() == expected;
+        } catch (Throwable ignored) {
+        }
+        if (callSiteTargetOffset > 0L && StealthReflection.mhGetObject != null
+                && StealthReflection.unsafeInstance != null) {
+            try {
+                return StealthReflection.mhGetObject.invoke(
+                        StealthReflection.unsafeInstance, site, callSiteTargetOffset) == expected;
             } catch (Throwable ignored) {
             }
         }

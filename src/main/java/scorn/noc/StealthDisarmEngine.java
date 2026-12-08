@@ -342,9 +342,9 @@ final class StealthDisarmEngine {
         return DISARMED_PREFIX_EPOCH.get();
     }
 
-    static void mirrorDisarmedInternalPrefix(String pkgPrefix) {
+    private static String normalizeInternalPrefix(String pkgPrefix) {
         if (pkgPrefix == null || pkgPrefix.isEmpty()) {
-            return;
+            return null;
         }
         String internal = pkgPrefix.replace('.', '/');
         if (!internal.endsWith("/")) {
@@ -359,12 +359,41 @@ final class StealthDisarmEngine {
                 || internal.startsWith("javax/")
                 || internal.startsWith("jdk/")
                 || internal.startsWith("sun/")) {
+            return null;
+        }
+        return internal;
+    }
+
+    static void mirrorDisarmedInternalPrefix(String pkgPrefix) {
+        String internal = normalizeInternalPrefix(pkgPrefix);
+        if (internal == null) {
             return;
         }
         if (DISARMED_INTERNAL_PREFIXES.addWithEviction(internal, 256)) {
             DISARMED_PREFIX_EPOCH.incrementAndGet();
         }
         System.getProperties().put(PROP_DISARMED_INTERNAL_PREFIXES, DISARMED_INTERNAL_PREFIXES_VIEW);
+    }
+
+    private static void mirrorDisarmedInternalPrefixPinned(String pkgPrefix) {
+        String internal = normalizeInternalPrefix(pkgPrefix);
+        if (internal == null) {
+            return;
+        }
+        if (DISARMED_INTERNAL_PREFIXES.pin(internal, 256)) {
+            DISARMED_PREFIX_EPOCH.incrementAndGet();
+        }
+        System.getProperties().put(PROP_DISARMED_INTERNAL_PREFIXES, DISARMED_INTERNAL_PREFIXES_VIEW);
+    }
+
+    static void pinDisarmedPrefix(String pkgPrefix) {
+        if (pkgPrefix == null || pkgPrefix.isEmpty() || StealthReflection.isSystemOrEnginePackage(pkgPrefix)) {
+            return;
+        }
+        if (DISARMED_EVENT_PREFIXES.pin(pkgPrefix, 256)) {
+            DISARMED_PREFIX_EPOCH.incrementAndGet();
+        }
+        mirrorDisarmedInternalPrefixPinned(pkgPrefix);
     }
 
     static void disarmEventBusAndMutePrefix(Class<?> culpritCls) {
@@ -2163,10 +2192,7 @@ final class StealthDisarmEngine {
             actions++;
             disarmEventBusAndMutePrefix(foreignCls);
             if (modPkg != null && !StealthReflection.isSystemOrEnginePackage(modPkg)) {
-                if (DISARMED_EVENT_PREFIXES.addIfUnderLimit(modPkg, 128)) {
-                    DISARMED_PREFIX_EPOCH.incrementAndGet();
-                    mirrorDisarmedInternalPrefix(modPkg);
-                }
+                pinDisarmedPrefix(modPkg);
                 unregisterEventBusListenersForPrefix(modPkg);
                 resetDisarmedPackageLoadedClasses(foreignCls, modPkg, batch);
             }

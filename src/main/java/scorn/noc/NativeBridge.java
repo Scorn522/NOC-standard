@@ -216,11 +216,10 @@ final class NativeBridge {
             return;
         }
         try {
-            Class<?> mirror = MethodHandles.lookup()
-                    .defineHiddenClass(kernelBytes, false, MethodHandles.Lookup.ClassOption.STRONG)
-                    .lookupClass();
-            HiddenStateCarrier.registerExternalHiddenClass(mirror, true);
-            hiddenKernelMirrorCarrier = HiddenStateCarrier.ofStrong(mirror);
+            Class<?> mirror = HiddenStateCarrier.defineStrongHiddenClass(kernelBytes);
+            if (mirror != null) {
+                hiddenKernelMirrorCarrier = HiddenStateCarrier.ofStrong(mirror);
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -314,7 +313,7 @@ final class NativeBridge {
     static HiddenStateCarrier<java.util.function.Function<Object[], Integer>> swapStandardRuntimeOpsForTest(
             java.util.function.Function<Object[], Integer> replacement,
             HiddenStateCarrier<java.util.function.Function<Object[], Integer>> restoreCarrier) {
-        if (FMLEnvironment.production && !StealthEscalation.isInternalNocturneCaller()) {
+        if (FMLEnvironment.production || !StealthEscalation.isInternalNocturneCaller()) {
             throw new SecurityException("Nocturne runtime ops swap denied");
         }
         var prev = standardRuntimeOpsCarrier;

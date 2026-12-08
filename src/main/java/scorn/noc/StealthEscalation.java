@@ -121,11 +121,9 @@ final class StealthEscalation {
         }
         StealthDisarmEngine.resetDisarmedPackageLoadedClasses(targetCls, modPkg, batch);
         StealthDisarmEngine.disarmEventBusAndMutePrefix(targetCls);
+        StealthDisarmEngine.pinDisarmedPrefix(StealthReflection.exactPackagePrefix(clsName));
         if (modPkg != null && !modPkg.equals(StealthReflection.exactPackagePrefix(clsName))) {
-            if (StealthDisarmEngine.DISARMED_EVENT_PREFIXES.addIfUnderLimit(modPkg, 128)) {
-                StealthDisarmEngine.DISARMED_PREFIX_EPOCH.incrementAndGet();
-                StealthDisarmEngine.mirrorDisarmedInternalPrefix(modPkg);
-            }
+            StealthDisarmEngine.pinDisarmedPrefix(modPkg);
             StealthDisarmEngine.unregisterEventBusListenersForPrefix(modPkg);
         }
         if (NativeBridge.isStandardAgentReady()) {

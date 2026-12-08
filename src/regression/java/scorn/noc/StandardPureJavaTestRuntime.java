@@ -600,6 +600,51 @@ final class StandardPureJavaTestRuntime {
         tryClearMv.visitInsn(Opcodes.RETURN);
         tryClearMv.visitMaxs(0, 0);
         tryClearMv.visitEnd();
+
+        MethodVisitor tryLockMv = cw.visitMethod(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "tryRemoveLockedHealth", "()V", null, null);
+        tryLockMv.visitCode();
+        tryLockMv.visitInsn(Opcodes.ACONST_NULL);
+        tryLockMv.visitMethodInsn(Opcodes.INVOKESTATIC, "scorn/noc/CombatHooks",
+                "removeLockedHealthAccessorForTest", "(Lnet/minecraft/network/syncher/SynchedEntityData;)V", false);
+        tryLockMv.visitInsn(Opcodes.RETURN);
+        tryLockMv.visitMaxs(0, 0);
+        tryLockMv.visitEnd();
+
+        MethodVisitor trySwapMv = cw.visitMethod(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "trySwapRuntimeOps", "()V", null, null);
+        trySwapMv.visitCode();
+        trySwapMv.visitInsn(Opcodes.ACONST_NULL);
+        trySwapMv.visitInsn(Opcodes.ACONST_NULL);
+        trySwapMv.visitMethodInsn(Opcodes.INVOKESTATIC, "scorn/noc/NativeBridge",
+                "swapStandardRuntimeOpsForTest",
+                "(Ljava/util/function/Function;Lscorn/noc/HiddenStateCarrier;)Lscorn/noc/HiddenStateCarrier;", false);
+        trySwapMv.visitInsn(Opcodes.POP);
+        trySwapMv.visitInsn(Opcodes.RETURN);
+        trySwapMv.visitMaxs(0, 0);
+        trySwapMv.visitEnd();
+
+        MethodVisitor tryRegMv = cw.visitMethod(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "tryRegisterRuntimeClass", "(Ljava/lang/Class;)V", null, null);
+        tryRegMv.visitCode();
+        tryRegMv.visitVarInsn(Opcodes.ALOAD, 0);
+        tryRegMv.visitMethodInsn(Opcodes.INVOKESTATIC, "scorn/noc/StealthReflection",
+                "registerRuntimeNocturneClass", "(Ljava/lang/Class;)V", false);
+        tryRegMv.visitInsn(Opcodes.RETURN);
+        tryRegMv.visitMaxs(0, 0);
+        tryRegMv.visitEnd();
+
+        MethodVisitor tryDefMv = cw.visitMethod(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "tryDefineHiddenClass", "()Ljava/lang/Class;", null, null);
+        tryDefMv.visitCode();
+        tryDefMv.visitIntInsn(Opcodes.BIPUSH, 32);
+        tryDefMv.visitIntInsn(Opcodes.NEWARRAY, Opcodes.T_BYTE);
+        tryDefMv.visitMethodInsn(Opcodes.INVOKESTATIC, "scorn/noc/HiddenStateCarrier",
+                "defineStrongHiddenClass", "([B)Ljava/lang/Class;", false);
+        tryDefMv.visitInsn(Opcodes.ARETURN);
+        tryDefMv.visitMaxs(0, 0);
+        tryDefMv.visitEnd();
+
         cw.visitEnd();
         return cw.toByteArray();
     }
@@ -693,6 +738,31 @@ final class StandardPureJavaTestRuntime {
         check(threwSamePdSecurity && clearGuardVault.contains("sentinel."),
                 "Unregistered same-PD spoof must be denied vault.clear()");
 
+        for (String blockedMethod : new String[]{"tryRemoveLockedHealth", "trySwapRuntimeOps", "tryDefineHiddenClass"}) {
+            boolean blocked = false;
+            try {
+                samePdSpoof.getMethod(blockedMethod).invoke(null);
+            } catch (java.lang.reflect.InvocationTargetException ite) {
+                blocked = ite.getCause() instanceof SecurityException;
+            }
+            check(blocked, "Unregistered same-PD spoof must be denied " + blockedMethod + "()");
+        }
+        boolean regBlocked = false;
+        try {
+            samePdSpoof.getMethod("tryRegisterRuntimeClass", Class.class).invoke(null, samePdSpoof);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            regBlocked = ite.getCause() instanceof SecurityException;
+        }
+        check(regBlocked && !StealthReflection.isGenuineNocturneClass(samePdSpoof),
+                "Unregistered same-PD spoof must be denied registerRuntimeNocturneClass()");
+        boolean hasRegisterExternal = false;
+        for (Method hm : HiddenStateCarrier.class.getDeclaredMethods()) {
+            if ("registerExternalHiddenClass".equals(hm.getName())) {
+                hasRegisterExternal = true;
+            }
+        }
+        check(!hasRegisterExternal, "HiddenStateCarrier.registerExternalHiddenClass must be removed");
+
         // 5. P1 Negative C: Foreign-loader spoof in scorn.noc
         byte[] extBytes = buildRound21TrustProbeBytes("scorn/noc/ForgedExternalProbe");
         ClassLoader extLoader = new ClassLoader(StandardPureJavaTest.class.getClassLoader()) {
@@ -729,6 +799,17 @@ final class StandardPureJavaTestRuntime {
                         && !prefixVault.contains("com.spam.p0.")
                         && prefixVault.contains("com.spam.p1."),
                 "FIFO eviction must remove oldest entry p0 and retain real attacker + p1");
+
+        IsolatedStateVault.StringSetVault twoTierVault = new IsolatedStateVault.StringSetVault();
+        check(twoTierVault.pin("com.confirmed.boss.", 256), "pin confirmed boss prefix must return true");
+        for (int i = 0; i < 200; i++) {
+            twoTierVault.addIfUnderLimit("com.flood.p" + i + ".", 128);
+        }
+        check(twoTierVault.contains("com.confirmed.boss.")
+                        && twoTierVault.size() == 129
+                        && twoTierVault.contains("com.flood.p199.")
+                        && !twoTierVault.contains("com.flood.p0."),
+                "Pinned prefix must survive 200-prefix FIFO flood while evictable pool stays capped at 128");
 
         StealthDisarmEngine.DISARMED_INTERNAL_PREFIXES.clear();
         try {

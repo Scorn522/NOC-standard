@@ -1396,9 +1396,23 @@ final class StealthReflection {
     }
 
     static void registerRuntimeNocturneClass(Class<?> cls) {
-        if (cls != null) {
-            registerNocturneClassTree(DYNAMIC_NOC_CLASSES, cls);
+        if (!isInternalNocturneCaller()) {
+            throw new SecurityException("Nocturne runtime class registration denied");
         }
+        if (net.minecraftforge.fml.loading.FMLEnvironment.production) {
+            Class<?> caller = INTERNAL_CALLER_WALKER.walk(frames -> frames
+                    .map(StackWalker.StackFrame::getDeclaringClass)
+                    .filter(c -> c != StealthReflection.class)
+                    .findFirst()
+                    .orElse(null));
+            if (caller != NativeBridge.class) {
+                throw new SecurityException("Nocturne runtime class registration denied");
+            }
+        }
+        if (cls == null || cls.isHidden() || cls.getClassLoader() != StealthReflection.class.getClassLoader()) {
+            return;
+        }
+        registerNocturneClassTree(DYNAMIC_NOC_CLASSES, cls);
     }
 
     static boolean isGenuineNocturneClass(Class<?> cls) {
@@ -1428,6 +1442,8 @@ final class StealthReflection {
                         || cls == ExecutedTargets.class
                         || cls == IsolatedStateVault.class
                         || cls == HiddenStateCarrier.class
+                        || cls == CombatHooks.class
+                        || cls == NativeBridge.class
                         || cls.getEnclosingClass() == IsolatedStateVault.class) {
                     continue;
                 }

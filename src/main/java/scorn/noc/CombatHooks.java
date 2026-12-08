@@ -368,7 +368,7 @@ public final class CombatHooks {
     }
 
     static void removeLockedHealthAccessorForTest(net.minecraft.network.syncher.SynchedEntityData data) {
-        if (net.minecraftforge.fml.loading.FMLEnvironment.production && !StealthEscalation.isInternalNocturneCaller()) {
+        if (net.minecraftforge.fml.loading.FMLEnvironment.production || !StealthEscalation.isInternalNocturneCaller()) {
             throw new SecurityException("Nocturne locked health accessor cleanup denied");
         }
         if (data == null) {

@@ -1001,6 +1001,22 @@ final class StandardPureJavaTestStealth {
         int indyAfter = ((Integer) callM.invoke(null)).intValue();
         check(indyAfter == 0, "Real invokedynamic CallSite must return 0 after neutering, got=" + indyAfter);
 
+        // Verify CallSiteSurgery read-back verification detects un-updated targets and forces fallback
+        MethodHandle fixedTarget = MethodHandles.constant(int.class, 77);
+        check(!CallSiteSurgery.verifyTargetReplaced(
+                        scorn.testfixture.MonotonicHealthFixtures.IndyCallSiteFixture.INDY_MCS, fixedTarget),
+                "verifyTargetReplaced must return false when CallSite target differs");
+        java.lang.invoke.MutableCallSite stubbornSite = new java.lang.invoke.MutableCallSite(fixedTarget) {
+            @Override
+            public void setTarget(MethodHandle newTarget) {
+                // Intentionally ignore MutableCallSite.setTarget to prove read-back triggers fallback.
+            }
+        };
+        check(CallSiteSurgery.neuterCallSite(stubbornSite) && stubbornSite.getTarget() != fixedTarget,
+                "Read-back verification must detect ignored setTarget and force fallback replacement");
+        check(CallSiteSurgery.verifyTargetReplaced(stubbornSite, stubbornSite.getTarget()),
+                "verifyTargetReplaced must return true when target matches");
+
         // Verify same-mod isolation: a sub-object belonging to an unrelated package must NOT be recursed into.
         ClassWriter fw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
         fw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL,
