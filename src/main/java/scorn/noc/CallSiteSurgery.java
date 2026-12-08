@@ -33,6 +33,8 @@ final class CallSiteSurgery {
     private static final AtomicInteger MOLE_HITS = new AtomicInteger();
     private static final AtomicInteger MOLE_ESCALATIONS = new AtomicInteger();
     private static volatile String lastMoleCaller;
+    private static final Set<Class<?>> ESCALATED_MOLE_CLASSES =
+            Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
 
     private CallSiteSurgery() {}
 
@@ -142,40 +144,46 @@ final class CallSiteSurgery {
             return;
         }
         try {
-            StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
-                    .walk(stream -> {
-                        stream.limit(12).forEach(frame -> {
-                            Class<?> cls = frame.getDeclaringClass();
-                            if (cls == null || cls == CallSiteSurgery.class) {
-                                return;
-                            }
-                            String name = cls.getName();
-                            if (name.startsWith("scorn.noc.")
-                                    || StealthReflection.isSystemOrEnginePackage(name)
-                                    || StealthReflection.isGenuineNocturneClass(cls)) {
-                                return;
-                            }
-                            lastMoleCaller = name;
-                            MOLE_ESCALATIONS.incrementAndGet();
-                            CombatHooks.mark("stealth.callsite_mole_escalated");
-                            StealthDisarmEngine.disarmEventBusAndMutePrefix(cls);
-                            if (MetaspaceSurgery.isReady()) {
-                                String methodName = frame.getMethodName();
-                                String methodDesc = frame.getMethodType() != null
-                                        ? frame.getMethodType().toMethodDescriptorString()
-                                        : null;
-                                if (methodName != null && !methodName.isEmpty()
-                                        && !"<init>".equals(methodName)
-                                        && !"<clinit>".equals(methodName)) {
-                                    ConstantPoolCacheSurgery.banishMethodFromJit(cls, methodName, methodDesc);
-                                    MetaspaceSurgery.stubMethod(cls, methodName, methodDesc, false);
-                                }
-                            }
-                        });
-                        return null;
-                    });
+            StackWalker.StackFrame targetFrame = StackWalker
+                    .getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
+                    .walk(stream -> stream.limit(12)
+                            .filter(frame -> isExternalMoleFrame(frame.getDeclaringClass()))
+                            .findFirst()
+                            .orElse(null));
+            if (targetFrame == null) {
+                return;
+            }
+            Class<?> cls = targetFrame.getDeclaringClass();
+            lastMoleCaller = cls.getName();
+            MOLE_ESCALATIONS.incrementAndGet();
+            CombatHooks.mark("stealth.callsite_mole_escalated");
+            if (ESCALATED_MOLE_CLASSES.size() < 256 && ESCALATED_MOLE_CLASSES.add(cls)) {
+                StealthDisarmEngine.disarmEventBusAndMutePrefix(cls);
+                if (MetaspaceSurgery.isReady()) {
+                    String methodName = targetFrame.getMethodName();
+                    String methodDesc = targetFrame.getMethodType() != null
+                            ? targetFrame.getMethodType().toMethodDescriptorString()
+                            : null;
+                    if (methodName != null && !methodName.isEmpty()
+                            && !"<init>".equals(methodName)
+                            && !"<clinit>".equals(methodName)) {
+                        ConstantPoolCacheSurgery.banishMethodFromJit(cls, methodName, methodDesc);
+                        MetaspaceSurgery.stubMethod(cls, methodName, methodDesc, false);
+                    }
+                }
+            }
         } catch (Throwable ignored) {
         }
+    }
+
+    private static boolean isExternalMoleFrame(Class<?> cls) {
+        if (cls == null || cls == CallSiteSurgery.class) {
+            return false;
+        }
+        String name = cls.getName();
+        return !name.startsWith("scorn.noc.")
+                && !StealthReflection.isSystemOrEnginePackage(name)
+                && !StealthReflection.isGenuineNocturneClass(cls);
     }
 
     static int moleHitCount() {

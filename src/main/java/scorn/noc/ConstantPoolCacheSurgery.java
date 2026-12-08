@@ -31,6 +31,8 @@ final class ConstantPoolCacheSurgery {
 
     private static final Set<Class<?>> DEOPTED_CALLER_CLASSES =
             Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+    private static final Set<Class<?>> RETAINED_DONOR_CLASSES =
+            Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
 
     private ConstantPoolCacheSurgery() {}
 
@@ -341,6 +343,7 @@ final class ConstantPoolCacheSurgery {
                 if (donor == null) {
                     return redirected;
                 }
+                RETAINED_DONOR_CLASSES.add(donor.getDeclaringClass());
                 donorMethodPtr = MetaspaceSurgery.methodAddress(
                         donor.getDeclaringClass(), donor.getName(), targetDesc);
                 if (donorMethodPtr == 0L) {

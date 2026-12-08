@@ -110,6 +110,8 @@ final class StandardNativeShield {
     private static volatile byte[] expectedQueryStub;
     private static volatile byte[] expectedWriteStub;
     private static volatile byte[] expectedTransitionBytes;
+    private static final int MAX_SLAB_REBUILDS = 32;
+    private static int slabRebuildCount;
     private static final Object SLAB_LOCK = new Object();
     private static volatile long stubNtProtectVirtualMemory;
     private static volatile long stubNtQueryVirtualMemory;
@@ -550,6 +552,18 @@ final class StandardNativeShield {
         }
     }
 
+    private static void writeSlabContents(long slab, byte[] pStub, byte[] qStub, byte[] wStub) {
+        writeBytes(slab, pStub);
+        writeBytes(slab + 32L, qStub);
+        if (wStub != null) {
+            writeBytes(slab + 64L, wStub);
+        }
+        writeBytes(slab + 96L, new byte[]{(byte) 0xC3}); // ret
+        writeBytes(slab + 112L, new byte[]{0x48, 0x31, (byte) 0xC0, (byte) 0xC3}); // xor rax, rax; ret
+        writeBytes(slab + 128L, new byte[]{(byte) 0xB8, 0x01, 0x00, 0x00, 0x00, (byte) 0xC3}); // mov eax, 1; ret
+        writeBytes(slab + 144L, new byte[]{0x0F, 0x57, (byte) 0xC0, (byte) 0xC3}); // xorps xmm0, xmm0; ret
+    }
+
     private static boolean installVerifiedSlab(
             int protectSsn, int querySsn, int writeSsn, long transitionAddr) {
         if (!lwjglWinReady || fnVirtualAlloc == 0L || fnVirtualProtect == 0L || UNSAFE == null) {
@@ -564,15 +578,7 @@ final class StandardNativeShield {
         byte[] qStub = buildIndirectStub(querySsn, transitionAddr);
         byte[] wStub = writeSsn >= 0 ? buildIndirectStub(writeSsn, transitionAddr) : null;
 
-        writeBytes(slab, pStub);
-        writeBytes(slab + 32L, qStub);
-        if (wStub != null) {
-            writeBytes(slab + 64L, wStub);
-        }
-        writeBytes(slab + 96L, new byte[]{(byte) 0xC3}); // ret
-        writeBytes(slab + 112L, new byte[]{0x48, 0x31, (byte) 0xC0, (byte) 0xC3}); // xor rax, rax; ret
-        writeBytes(slab + 128L, new byte[]{(byte) 0xB8, 0x01, 0x00, 0x00, 0x00, (byte) 0xC3}); // mov eax, 1; ret
-        writeBytes(slab + 144L, new byte[]{0x0F, 0x57, (byte) 0xC0, (byte) 0xC3}); // xorps xmm0, xmm0; ret
+        writeSlabContents(slab, pStub, qStub, wStub);
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
             long oldProtPtr = stack.nmalloc(4, 4);
@@ -709,6 +715,14 @@ final class StandardNativeShield {
             if (slabIntact) {
                 return false;
             }
+            if (transitionOk && tryHealExistingSlabInPlace(slab)) {
+                CombatHooks.mark("standard.syscall_slab_healed");
+                return true;
+            }
+            if (slabRebuildCount >= MAX_SLAB_REBUILDS) {
+                return false;
+            }
+            slabRebuildCount++;
             long nextTransition = transitionOk ? syscallTransitionAddr : 0L;
             if (installVerifiedSlab(savedProtectSsn, savedQuerySsn, savedWriteSsn, nextTransition)
                     || (nextTransition != 0L
@@ -716,6 +730,31 @@ final class StandardNativeShield {
                 CombatHooks.mark("standard.syscall_slab_healed");
                 return true;
             }
+            return false;
+        }
+    }
+
+    private static boolean tryHealExistingSlabInPlace(long slab) {
+        if (slab == 0L || fnVirtualProtect == 0L || UNSAFE == null
+                || expectedProtectStub == null || expectedQueryStub == null) {
+            return false;
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            long oldProtPtr = stack.nmalloc(4, 4);
+            if (JNI.invokePPPI(slab, 4096L, PAGE_READWRITE, oldProtPtr, fnVirtualProtect) == 0) {
+                return false;
+            }
+            writeSlabContents(slab, expectedProtectStub, expectedQueryStub, expectedWriteStub);
+            if (JNI.invokePPPI(slab, 4096L, PAGE_EXECUTE_READ, oldProtPtr, fnVirtualProtect) == 0) {
+                return false;
+            }
+            JNI.invokePPPI(hCurrentProcess, slab, 4096L, fnFlushInstructionCache);
+            return isReadableExecViaApi(slab, 160L)
+                    && Arrays.equals(readBytes(slab, expectedProtectStub.length), expectedProtectStub)
+                    && Arrays.equals(readBytes(slab + 32L, expectedQueryStub.length), expectedQueryStub)
+                    && (expectedWriteStub == null
+                    || Arrays.equals(readBytes(slab + 64L, expectedWriteStub.length), expectedWriteStub));
+        } catch (Throwable ignored) {
             return false;
         }
     }
@@ -1136,6 +1175,12 @@ final class StandardNativeShield {
 
     private static void auditNativeSurfaceLocked(boolean allowHeal) {
         if (!lwjglWinReady || UNSAFE == null) return;
+        if (allowHeal && initialized) {
+            try {
+                verifyOrHealSyscallSlab();
+            } catch (Throwable ignored) {
+            }
+        }
         auditDirectEnvironmentStrings();
         for (NtStubBaseline entry : NT_STUB_BASELINES) {
             if (!isReadableRange(entry.address(), 24L, false)) continue;
@@ -1176,10 +1221,6 @@ final class StandardNativeShield {
         if (allowHeal) {
             clearCurrentThreadHardwareBreakpoints(true);
             if (initialized) {
-                try {
-                    verifyOrHealSyscallSlab();
-                } catch (Throwable ignored) {
-                }
                 try {
                     JvmtiEnvShield.auditAndHealOwnEnvs();
                 } catch (Throwable ignored) {
