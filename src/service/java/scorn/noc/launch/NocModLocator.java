@@ -43,6 +43,10 @@ public final class NocModLocator implements IModLocator {
     private static byte[] cachedLaunchDigest;
 
     static {
+        Class<?> preload = NocModJarMetadata.class;
+        if (preload == null) {
+            throw new AssertionError();
+        }
         NocStandardBootstrap.ensureBootstrapped();
     }
 

@@ -104,6 +104,14 @@ public final class LaunchPipelineGuard {
     private static final Map<Configuration, OwnConfigModuleSnapshot> OWN_CONFIG_MODULE_SNAPSHOTS =
             new ConcurrentHashMap<>();
     private static volatile boolean startupAudited;
+
+    static {
+        Class<?> preloadList = ProtectedFoundList.class;
+        Class<?> preloadSnap = OwnConfigModuleSnapshot.class;
+        if (preloadList == null || preloadSnap == null) {
+            throw new AssertionError();
+        }
+    }
     private static volatile boolean modsScanned;
     private static final Map<String, Object> OWN_PROVIDER_SNAPSHOTS = new ConcurrentHashMap<>();
     private static volatile ImmediateWindowProvider ownWindowProviderSnapshot;
@@ -547,6 +555,99 @@ public final class LaunchPipelineGuard {
         return modified;
     }
 
+    static ResolvedModule recoverResolvedModuleFromGraph(Configuration config, String moduleName) {
+        sun.misc.Unsafe u = unsafe();
+        if (config == null || moduleName == null || moduleName.isEmpty() || u == null) {
+            return null;
+        }
+        try {
+            Field graphField = findDeclaredField(Configuration.class, "graph");
+            if (graphField != null && !Modifier.isStatic(graphField.getModifiers())) {
+                Object rawGraph = u.getObject(config, u.objectFieldOffset(graphField));
+                if (rawGraph instanceof Map<?, ?> graphMap) {
+                    for (Object key : graphMap.keySet()) {
+                        if (key instanceof ResolvedModule rm && moduleName.equals(rm.name())) {
+                            return rm;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static ResolvedModule recoverResolvedModuleFromClassLoader(
+            String pkgName, String moduleName, sun.misc.Unsafe u) {
+        if (pkgName == null || u == null) {
+            return null;
+        }
+        try {
+            ClassLoader cl = LaunchPipelineGuard.class.getClassLoader();
+            if (cl == null) {
+                return null;
+            }
+            Field lookupField = findDeclaredField(cl.getClass(), "packageLookup");
+            if (lookupField != null && !Modifier.isStatic(lookupField.getModifiers())) {
+                Object rawLookup = u.getObject(cl, u.objectFieldOffset(lookupField));
+                if (rawLookup instanceof Map<?, ?> lookupMap) {
+                    Object rawModule = lookupMap.get(pkgName);
+                    if (rawModule instanceof ResolvedModule rm
+                            && (moduleName == null || moduleName.equals(rm.name()))) {
+                        return rm;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void protectOwnModuleInConfiguration(
+            Configuration config, String moduleName, sun.misc.Unsafe u) {
+        if (config == null || moduleName == null || moduleName.isEmpty() || u == null) {
+            return;
+        }
+        Field nameField = findDeclaredField(Configuration.class, "nameToModule");
+        if (nameField == null || Modifier.isStatic(nameField.getModifiers())) {
+            return;
+        }
+        long nameOff = u.objectFieldOffset(nameField);
+        Object rawNameMap = u.getObject(config, nameOff);
+        if (rawNameMap instanceof Map<?, ?> nameMap) {
+            Object rm = nameMap.get(moduleName);
+            if (rm instanceof ResolvedModule resolved) {
+                OWN_CONFIG_MODULE_SNAPSHOTS.putIfAbsent(
+                        config, new OwnConfigModuleSnapshot(moduleName, resolved));
+                Field modulesField = findDeclaredField(Configuration.class, "modules");
+                if (modulesField != null && !Modifier.isStatic(modulesField.getModifiers())) {
+                    Object rawModules = u.getObject(config, u.objectFieldOffset(modulesField));
+                    if (rawModules instanceof Set<?> modulesSet && !modulesSet.contains(resolved)
+                            && restoreConfigurationModule(config, moduleName, resolved)) {
+                        logger().info("Restored Nocturne pre-GAME SERVICE Configuration entry for module={}",
+                                moduleName);
+                    }
+                }
+                return;
+            }
+        }
+        OwnConfigModuleSnapshot snap = OWN_CONFIG_MODULE_SNAPSHOTS.get(config);
+        ResolvedModule recovered = (snap != null && snap.module() != null)
+                ? snap.module()
+                : recoverResolvedModuleFromGraph(config, moduleName);
+        if (recovered == null) {
+            recovered = recoverResolvedModuleFromClassLoader("scorn.noc.launch", moduleName, u);
+        }
+        if (recovered != null) {
+            OWN_CONFIG_MODULE_SNAPSHOTS.putIfAbsent(
+                    config, new OwnConfigModuleSnapshot(moduleName, recovered));
+            if (restoreConfigurationModule(config, moduleName, recovered)) {
+                logger().info("Restored Nocturne pre-GAME SERVICE Configuration entry for module={}",
+                        moduleName);
+            }
+        }
+    }
+
     @SuppressWarnings("unchecked")
     public static void protectPreGameDiscoveryState() {
         if (serviceTracesConcealed) {
@@ -592,6 +693,14 @@ public final class LaunchPipelineGuard {
         }
 
         try {
+            String moduleName = LaunchPipelineGuard.class.getModule().getName();
+            if (moduleName == null || moduleName.isEmpty()) {
+                return;
+            }
+            ModuleLayer ownLayer = LaunchPipelineGuard.class.getModule().getLayer();
+            if (ownLayer != null && ownLayer.configuration() != null) {
+                protectOwnModuleInConfiguration(ownLayer.configuration(), moduleName, u);
+            }
             Launcher launcher = Launcher.INSTANCE;
             if (launcher == null) {
                 return;
@@ -601,15 +710,6 @@ public final class LaunchPipelineGuard {
             if (!(rawCompleted instanceof EnumMap<?, ?> completed) || completed.isEmpty()) {
                 return;
             }
-            String moduleName = LaunchPipelineGuard.class.getModule().getName();
-            if (moduleName == null || moduleName.isEmpty()) {
-                return;
-            }
-            Field nameField = findDeclaredField(Configuration.class, "nameToModule");
-            if (nameField == null || Modifier.isStatic(nameField.getModifiers())) {
-                return;
-            }
-            long nameOff = u.objectFieldOffset(nameField);
             for (Object layerInfo : completed.values()) {
                 Object rawLayer = readObjectField(layerInfo, "layer");
                 if (!(rawLayer instanceof ModuleLayer layer)) {
@@ -621,23 +721,8 @@ public final class LaunchPipelineGuard {
                     continue;
                 }
                 Configuration config = layer.configuration();
-                if (config == null) {
-                    continue;
-                }
-                Object rawNameMap = u.getObject(config, nameOff);
-                if (rawNameMap instanceof Map<?, ?> nameMap) {
-                    Object rm = nameMap.get(moduleName);
-                    if (rm instanceof ResolvedModule resolved) {
-                        OWN_CONFIG_MODULE_SNAPSHOTS.putIfAbsent(
-                                config, new OwnConfigModuleSnapshot(moduleName, resolved));
-                        continue;
-                    }
-                }
-                OwnConfigModuleSnapshot snap = OWN_CONFIG_MODULE_SNAPSHOTS.get(config);
-                if (snap != null && snap.module() != null
-                        && restoreConfigurationModule(config, snap.moduleName(), snap.module())) {
-                    logger().info("Restored Nocturne pre-GAME SERVICE Configuration entry for module={}",
-                            snap.moduleName());
+                if (config != null) {
+                    protectOwnModuleInConfiguration(config, moduleName, u);
                 }
             }
         } catch (Throwable ignored) {

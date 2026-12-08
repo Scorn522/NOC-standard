@@ -645,6 +645,7 @@ final class NocTransformerGuards implements Opcodes {
         boolean hasServiceLookup = false;
         boolean hasLaunchPlugins = false;
         boolean hasPlugins = false;
+        boolean hasModsPath = false;
         for (AbstractInsnNode insn : m.instructions) {
             if (insn instanceof LdcInsnNode ldc && ldc.cst instanceof Type t
                     && "java/lang/module/Configuration".equals(t.getInternalName())) {
@@ -672,10 +673,13 @@ final class NocTransformerGuards implements Opcodes {
                     hasLaunchPlugins = true;
                 } else if ("plugins".equals(s)) {
                     hasPlugins = true;
+                } else if ("/mods/".equals(s)) {
+                    hasModsPath = true;
                 }
             }
         }
         return (hasInternalUnsafe && !hasModuleConfig && !hasCompletedLayers)
+                || (hasModuleConfig && hasNameToModule && hasModulesField && hasCompletedLayers && hasModsPath)
                 || (hasTransformationServicesHandler && hasServiceLookup)
                 || (hasLaunchPlugins && hasPlugins);
     }
