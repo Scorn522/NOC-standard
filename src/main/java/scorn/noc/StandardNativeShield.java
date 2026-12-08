@@ -1410,6 +1410,20 @@ final class StandardNativeShield {
         }
     }
 
+    static void updatePinnedObjectKlass(Object obj, long newKlass) {
+        if (obj == null || newKlass == 0L) return;
+        synchronized (PIN_LOCK) {
+            prunePinnedLocked();
+            for (int i = 0; i < PINNED_KLASSES.size(); i++) {
+                PinnedKlass entry = PINNED_KLASSES.get(i);
+                if (entry.get() == obj) {
+                    PINNED_KLASSES.set(i, new PinnedKlass(obj, newKlass, entry.label));
+                    return;
+                }
+            }
+        }
+    }
+
     static boolean verifyObjectKlass(Object obj, String label) {
         if (obj == null) return true;
         long current = StealthEscalation.readOopKlass(obj);

@@ -39,6 +39,7 @@ public final class EventRegistrationAudit {
     private static volatile long offBusExceptionHandler = -1L;
     private static volatile long cleanBusKlassWord;
     private static volatile boolean cleanBusProbeWarned;
+    private static volatile boolean allKnownBusesShielded;
     private static final java.util.concurrent.atomic.AtomicInteger EVENT_BUS_SHIELDS =
             new java.util.concurrent.atomic.AtomicInteger();
 
@@ -191,6 +192,62 @@ public final class EventRegistrationAudit {
         return false;
     }
 
+    static int shieldAllKnownEventBuses() {
+        int[] shielded = new int[]{0};
+        boolean mainOk = false;
+        try {
+            net.minecraftforge.eventbus.api.IEventBus liveBus = MinecraftForge.EVENT_BUS;
+            if (shieldEventBusInstance(liveBus)) {
+                shielded[0]++;
+            }
+            mainOk = liveBus instanceof CleanEventBus;
+        } catch (Throwable ignored) {
+        }
+        boolean[] anyUnshieldedModBus = new boolean[]{false};
+        boolean sawModList = false;
+        try {
+            var modList = net.minecraftforge.fml.ModList.get();
+            if (modList != null) {
+                sawModList = true;
+                modList.forEachModContainer((modId, container) -> {
+                    if (container instanceof net.minecraftforge.fml.javafmlmod.FMLModContainer fml) {
+                        var mb = fml.getEventBus();
+                        if (shieldEventBusInstance(mb)) {
+                            shielded[0]++;
+                        }
+                        if (mb != null && !(mb instanceof CleanEventBus)
+                                && mb.getClass() == net.minecraftforge.eventbus.EventBus.class) {
+                            anyUnshieldedModBus[0] = true;
+                        }
+                    }
+                });
+            }
+        } catch (Throwable ignored) {
+        }
+        if (mainOk && sawModList && !anyUnshieldedModBus[0]) {
+            allKnownBusesShielded = true;
+        }
+        return shielded[0];
+    }
+
+    static boolean areAllKnownEventBusesShielded() {
+        try {
+            if (!(MinecraftForge.EVENT_BUS instanceof CleanEventBus)) {
+                return false;
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+        if (allKnownBusesShielded) {
+            return true;
+        }
+        try {
+            return net.minecraftforge.fml.ModList.get() == null;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
     static {
         anchorForgeEventBus();
     }
@@ -291,7 +348,7 @@ public final class EventRegistrationAudit {
         MinecraftForge.EVENT_BUS.post(pulse);
         int seen = activePulseMask | pulse.seen;
         if (seen != 7) {
-            shieldEventBusInstance(MinecraftForge.EVENT_BUS);
+            shieldAllKnownEventBuses();
             // Forge 6.2 register(Class) is idempotent for already registered targets.
             if ((seen & 1) == 0) MinecraftForge.EVENT_BUS.register(Combat.class);
             if ((seen & 2) == 0) MinecraftForge.EVENT_BUS.register(HolderGuard.class);

@@ -92,6 +92,10 @@ final class LevelWriteGuards {
         var lookup = level.entityManager.visibleEntityStorage;
         NativeBridge.verifyStandardObjectKlass(lookup, "server_entity_lookup");
         var ticks = level.entityTickList;
+        if (!(ticks instanceof EntityTickListShield.CleanEntityTickList)
+                && MetaspaceSurgery.isEntityTickListTampered()) {
+            EntityTickListShield.shieldTickListInstance(ticks);
+        }
         NativeBridge.verifyStandardObjectKlass(ticks, "server_entity_tick_list");
         var chunkMap = level.getChunkSource().chunkMap;
         NativeBridge.verifyStandardObjectKlass(chunkMap, "server_chunk_map");

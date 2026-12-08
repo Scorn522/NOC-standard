@@ -1872,6 +1872,10 @@ final class StandardPureJavaTestRuntime {
         }
     }
 
+    public static final class DummyModBusEvent extends net.minecraftforge.eventbus.api.Event
+            implements net.minecraftforge.fml.event.IModBusEvent {
+    }
+
     static void testEventBusPostMetaspaceDonorHeal() throws Throwable {
         if (!NativeBridge.isStandardEdition() || !StandardNativeShield.isWindows64()) {
             return;
@@ -1930,6 +1934,32 @@ final class StandardPureJavaTestRuntime {
         check(!bus.post(new DummyBusEvent(true)),
                 "Shielded CleanEventBus.post must respect shutdown=true and return false");
 
+        net.minecraftforge.eventbus.api.IEventBus modBus =
+                net.minecraftforge.eventbus.api.BusBuilder.builder()
+                        .markerType(net.minecraftforge.fml.event.IModBusEvent.class)
+                        .checkTypesOnDispatch()
+                        .build();
+        java.util.concurrent.atomic.AtomicInteger modHits = new java.util.concurrent.atomic.AtomicInteger();
+        modBus.addListener(net.minecraftforge.eventbus.api.EventPriority.NORMAL, false, DummyModBusEvent.class,
+                e -> modHits.incrementAndGet());
+        check(EventRegistrationAudit.shieldEventBusInstance(modBus),
+                "shieldEventBusInstance must retype mod-style IModBusEvent bus to CleanEventBus");
+        check(modBus instanceof EventRegistrationAudit.CleanEventBus,
+                "Shielded modBus must be an instance of CleanEventBus");
+        check(!EventRegistrationAudit.hadCleanBusProbeFailureForTest(),
+                "CleanEventBus probe must pass even when checkTypesOnDispatch=true and baseType=IModBusEvent");
+        check(!modBus.post(new DummyModBusEvent()),
+                "Shielded modBus non-cancelable DummyModBusEvent post must return false");
+        check(modHits.get() == 1, "Expected 1 modBus listener hit, got " + modHits.get());
+        boolean rejectedIncompatible = false;
+        try {
+            modBus.post(new DummyBusEvent(false));
+        } catch (IllegalArgumentException expected) {
+            rejectedIncompatible = true;
+        }
+        check(rejectedIncompatible,
+                "Shielded modBus with checkTypesOnDispatch=true must reject non-IModBusEvent");
+
         check(scorn.testfixture.OffensiveFixtures.OverloadedStubProbe.overloadedProbe(5) == 12
                 && scorn.testfixture.OffensiveFixtures.OverloadedStubProbe.overloadedProbe(3, 3),
                 "OverloadedStubProbe baseline behavior mismatch");
@@ -1940,6 +1970,37 @@ final class StandardPureJavaTestRuntime {
                 "First overload must be stubbed to return 0");
         check(!scorn.testfixture.OffensiveFixtures.OverloadedStubProbe.overloadedProbe(3, 3),
                 "Second overload must also be stubbed to return false");
+
+        check(MetaspaceSurgery.armEntityTickListGuard() && MetaspaceSurgery.hasEntityTickListBaseline(),
+                "EntityTickList.forEach baseline must initialize cleanly");
+        check(!MetaspaceSurgery.isEntityTickListTampered(),
+                "isEntityTickListTampered must remain false when unpatched");
+
+        net.minecraft.world.level.entity.EntityTickList tickList =
+                new net.minecraft.world.level.entity.EntityTickList();
+        check(StandardNativeShield.verifyObjectKlass(tickList, "server_entity_tick_list"),
+                "Initial EntityTickList klass pinning must succeed");
+        check(EntityTickListShield.shieldTickListInstance(tickList),
+                "shieldTickListInstance must retype EntityTickList to CleanEntityTickList");
+        check(tickList instanceof EntityTickListShield.CleanEntityTickList,
+                "Shielded tickList must be an instance of CleanEntityTickList");
+        check(!EntityTickListShield.hadCleanTickListProbeFailureForTest(),
+                "CleanEntityTickList forEach probe must pass without failures");
+        check(!EntityTickListShield.shieldTickListInstance(tickList),
+                "shieldTickListInstance must be idempotent when already shielded");
+        check(StandardNativeShield.verifyObjectKlass(tickList, "server_entity_tick_list")
+                && tickList instanceof EntityTickListShield.CleanEntityTickList,
+                "verifyObjectKlass must preserve CleanEntityTickList klass after updatePinnedObjectKlass");
+
+        check(!tickList.contains(null), "Shielded CleanEntityTickList.contains(null) must return false");
+        tickList.add(null);
+        tickList.remove(null);
+        java.util.concurrent.atomic.AtomicInteger tickIterCount = new java.util.concurrent.atomic.AtomicInteger();
+        for (int i = 0; i < 10000; i++) {
+            tickList.forEach(e -> tickIterCount.incrementAndGet());
+        }
+        check(tickIterCount.get() == 0,
+                "Empty CleanEntityTickList.forEach across 10000 JIT iterations must invoke 0 times");
     }
 
     private static byte[] buildSchemaTestClass(String internalName, int access) {
