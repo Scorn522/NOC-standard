@@ -69,6 +69,7 @@ final class MetaspaceSurgery {
 
     private static long javaLangClassKlassOffset = -1L;
     private static long offInstanceKlassMethods = -1L;
+    private static long offInstanceKlassConstants = -1L;
     private static long offMethodConstMethod = -1L;
     private static long offMethodCode = -1L;
     private static long offMethodFromCompiled = -1L;
@@ -96,29 +97,57 @@ final class MetaspaceSurgery {
     private static long offConstMethodParamsSize = -1L;
     private static long offConstMethodMethodIdnum = -1L;
     private static long offConstantPoolHolder = -1L;
+    private static long offConstantPoolCache = -1L;
     private static long arrayMethodDataOffset = 8L;
+    private static volatile long lastRedefineReassertNanos;
+    private static volatile long offClassRedefinedCount = Long.MIN_VALUE;
+
+    private static int readClassRedefinedCount(Class<?> cls) {
+        if (cls == null || UNSAFE == null) {
+            return -1;
+        }
+        long off = offClassRedefinedCount;
+        if (off == Long.MIN_VALUE) {
+            long resolved = -1L;
+            try {
+                java.lang.reflect.Field f = StealthReflection.findDeclaredFieldDeep(
+                        Class.class, "classRedefinedCount");
+                if (f != null) {
+                    resolved = StealthReflection.objectFieldOffset(f);
+                }
+            } catch (Throwable ignored) {
+            }
+            offClassRedefinedCount = resolved;
+            off = resolved;
+        }
+        return off > 0L ? UNSAFE.getInt(cls, off) : -1;
+    }
 
     private static final class SelfMethodBaseline {
         final Class<?> ownerClass;
+        final String methodName;
         final String desc;
-        final long methodPtr;
+        volatile long methodPtr;
         volatile long origConstMethod;
         volatile long origConstantPool;
         volatile long codeAddr;
         volatile int codeSize;
-        final byte[] expectedHead;
+        volatile byte[] expectedHead;
         final long expectedI2i;
         final long initialC2i;
         volatile long lastCleanCode;
         volatile long lastCleanVep;
         volatile byte[] lastCleanVepHead;
+        volatile int redefinedCount;
 
-        SelfMethodBaseline(Class<?> ownerClass, String desc, long methodPtr,
+        SelfMethodBaseline(Class<?> ownerClass, String methodName, String desc, long methodPtr,
                            long origConstMethod, long origConstantPool,
                            long codeAddr, int codeSize, byte[] expectedHead,
                            long expectedI2i, long initialC2i,
-                           long lastCleanCode, long lastCleanVep, byte[] lastCleanVepHead) {
+                           long lastCleanCode, long lastCleanVep, byte[] lastCleanVepHead,
+                           int redefinedCount) {
             this.ownerClass = ownerClass;
+            this.methodName = methodName;
             this.desc = desc;
             this.methodPtr = methodPtr;
             this.origConstMethod = origConstMethod;
@@ -131,6 +160,7 @@ final class MetaspaceSurgery {
             this.lastCleanCode = lastCleanCode;
             this.lastCleanVep = lastCleanVep;
             this.lastCleanVepHead = lastCleanVepHead;
+            this.redefinedCount = redefinedCount;
         }
     }
 
@@ -405,7 +435,11 @@ final class MetaspaceSurgery {
             } else if (!isStatic) {
                 switch (typeName) {
                     case "InstanceKlass" -> {
-                        if ("_methods".equals(fieldName)) offInstanceKlassMethods = val;
+                        if ("_methods".equals(fieldName)) {
+                            offInstanceKlassMethods = val;
+                        } else if ("_constants".equals(fieldName)) {
+                            offInstanceKlassConstants = val;
+                        }
                     }
                     case "Klass" -> {
                         switch (fieldName) {
@@ -443,7 +477,11 @@ final class MetaspaceSurgery {
                         }
                     }
                     case "ConstantPool" -> {
-                        if ("_pool_holder".equals(fieldName)) offConstantPoolHolder = val;
+                        if ("_pool_holder".equals(fieldName)) {
+                            offConstantPoolHolder = val;
+                        } else if ("_cache".equals(fieldName)) {
+                            offConstantPoolCache = val;
+                        }
                     }
                     case "Symbol" -> {
                         if ("_length".equals(fieldName)) {
@@ -1638,9 +1676,11 @@ final class MetaspaceSurgery {
         }
         String resolvedDesc = resolveMethodDescriptor(methodPtr, methodDescriptor);
         long origCp = UNSAFE.getLong(cm + offConstMethodConstants);
+        int redefinedCount = readClassRedefinedCount(cls);
         SELF_METHOD_BASELINES.add(new SelfMethodBaseline(
-                cls, resolvedDesc, methodPtr, cm, origCp, codeAddr, codeSize, expectedHead, expectedI2i, initialC2i,
-                cleanCode, cleanVep, cleanVepHead));
+                cls, methodName, resolvedDesc, methodPtr, cm, origCp, codeAddr, codeSize,
+                expectedHead, expectedI2i, initialC2i, cleanCode, cleanVep, cleanVepHead,
+                redefinedCount));
         return true;
     }
 
@@ -1865,6 +1905,113 @@ final class MetaspaceSurgery {
                 Math.max(offMethodCode, Math.max(offMethodFromCompiled, offMethodFromInterpreted))) + 8L;
         for (SelfMethodBaseline b : SELF_METHOD_BASELINES) {
             try {
+                long liveIk = resolveInstanceKlass(b.ownerClass);
+                long liveIkCp = (liveIk != 0L && offInstanceKlassConstants >= 0L
+                        && StandardNativeShield.isMemoryAccessible(liveIk + offInstanceKlassConstants, 8L, false))
+                        ? UNSAFE.getLong(liveIk + offInstanceKlassConstants)
+                        : 0L;
+                int liveRedefinedCount = readClassRedefinedCount(b.ownerClass);
+                boolean countRedefined = liveRedefinedCount >= 0 && b.redefinedCount >= 0
+                        && liveRedefinedCount != b.redefinedCount;
+                boolean ikCpRedefined = liveIkCp != 0L && b.origConstantPool != 0L
+                        && liveIkCp != b.origConstantPool;
+                boolean origCpUnlinked = offConstantPoolCache >= 0L && b.origConstantPool != 0L
+                        && StandardNativeShield.isMemoryAccessible(
+                                b.origConstantPool + offConstantPoolCache, 8L, false)
+                        && UNSAFE.getLong(b.origConstantPool + offConstantPoolCache) == 0L;
+                boolean classRedefined = countRedefined || ikCpRedefined || origCpUnlinked;
+                if (classRedefined) {
+                    if (b.methodName != null && !b.methodName.isEmpty()) {
+                        long refreshedPtr = findMethodPtr(b.ownerClass, b.methodName, b.desc);
+                        if (refreshedPtr != 0L && refreshedPtr != b.methodPtr) {
+                            b.methodPtr = refreshedPtr;
+                            SELF_METHOD_PTRS.add(Long.valueOf(refreshedPtr));
+                        }
+                    }
+                    long liveCm = StandardNativeShield.isMemoryAccessible(b.methodPtr, methodSpan, false)
+                            ? UNSAFE.getLong(b.methodPtr + offMethodConstMethod)
+                            : 0L;
+                    int liveCodeSize = (liveCm != 0L
+                            && StandardNativeShield.isMemoryAccessible(liveCm, sizeofConstMethod + 4L, false))
+                            ? (UNSAFE.getShort(liveCm + offConstMethodCodeSize) & 0xFFFF)
+                            : 0;
+                    int h0 = liveCodeSize >= 1 ? (UNSAFE.getByte(liveCm + sizeofConstMethod) & 0xFF) : -1;
+                    int h1 = liveCodeSize >= 2 ? (UNSAFE.getByte(liveCm + sizeofConstMethod + 1L) & 0xFF) : 0;
+                    boolean stubbed = liveCm == 0L
+                            || !StandardNativeShield.isMemoryAccessible(liveCm, sizeofConstMethod + 4L, false)
+                            || liveCodeSize < Math.min(b.codeSize, 3)
+                            || isStubbedHeadBytes(h0, h1, liveCodeSize);
+                    if (stubbed) {
+                        count++;
+                        if (allowHeal) {
+                            try {
+                                JvmtiEnvShield.suppressForeignRedefineEnvs();
+                            } catch (Throwable ignored) {
+                            }
+                            long now = System.nanoTime();
+                            if (lastRedefineReassertNanos == 0L
+                                    || now - lastRedefineReassertNanos >= 2_000_000_000L) {
+                                lastRedefineReassertNanos = now;
+                                try {
+                                    NativeBridge.reassertStandardLaunchOwnership();
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                            liveIkCp = (liveIk != 0L && offInstanceKlassConstants >= 0L
+                                    && StandardNativeShield.isMemoryAccessible(
+                                            liveIk + offInstanceKlassConstants, 8L, false))
+                                    ? UNSAFE.getLong(liveIk + offInstanceKlassConstants)
+                                    : liveIkCp;
+                            if (b.methodName != null && !b.methodName.isEmpty()) {
+                                long refreshedPtr = findMethodPtr(b.ownerClass, b.methodName, b.desc);
+                                if (refreshedPtr != 0L && refreshedPtr != b.methodPtr) {
+                                    b.methodPtr = refreshedPtr;
+                                    SELF_METHOD_PTRS.add(Long.valueOf(refreshedPtr));
+                                }
+                            }
+                            liveCm = StandardNativeShield.isMemoryAccessible(b.methodPtr, methodSpan, false)
+                                    ? UNSAFE.getLong(b.methodPtr + offMethodConstMethod)
+                                    : 0L;
+                            liveCodeSize = (liveCm != 0L
+                                    && StandardNativeShield.isMemoryAccessible(
+                                            liveCm, sizeofConstMethod + 4L, false))
+                                    ? (UNSAFE.getShort(liveCm + offConstMethodCodeSize) & 0xFFFF)
+                                    : 0;
+                            h0 = liveCodeSize >= 1 ? (UNSAFE.getByte(liveCm + sizeofConstMethod) & 0xFF) : -1;
+                            h1 = liveCodeSize >= 2 ? (UNSAFE.getByte(liveCm + sizeofConstMethod + 1L) & 0xFF) : 0;
+                            stubbed = liveCm == 0L
+                                    || !StandardNativeShield.isMemoryAccessible(
+                                            liveCm, sizeofConstMethod + 4L, false)
+                                    || liveCodeSize < Math.min(b.codeSize, 3)
+                                    || isStubbedHeadBytes(h0, h1, liveCodeSize);
+                            liveRedefinedCount = readClassRedefinedCount(b.ownerClass);
+                        }
+                    }
+                    if (!stubbed && liveCm != 0L
+                            && StandardNativeShield.isMemoryAccessible(liveCm, sizeofConstMethod + 4L, false)) {
+                        long newCp = UNSAFE.getLong(liveCm + offConstMethodConstants);
+                        b.origConstMethod = liveCm;
+                        b.origConstantPool = liveIkCp != 0L ? liveIkCp : newCp;
+                        b.codeAddr = liveCm + sizeofConstMethod;
+                        b.codeSize = liveCodeSize;
+                        b.redefinedCount = liveRedefinedCount;
+                        if (liveCodeSize > 0) {
+                            int headLen = Math.min(liveCodeSize, 8);
+                            if (StandardNativeShield.isMemoryAccessible(b.codeAddr, headLen, false)) {
+                                byte[] refreshedHead = new byte[headLen];
+                                for (int i = 0; i < headLen; i++) {
+                                    refreshedHead[i] = UNSAFE.getByte(b.codeAddr + i);
+                                }
+                                b.expectedHead = refreshedHead;
+                            }
+                        }
+                        b.lastCleanCode = 0L;
+                        b.lastCleanVep = 0L;
+                        b.lastCleanVepHead = null;
+                        CombatHooks.mark("standard.self_redefine_baseline_refreshed");
+                    }
+                    continue;
+                }
                 boolean constMethodHealed = false;
                 if (b.origConstMethod != 0L
                         && StandardNativeShield.isMemoryAccessible(b.methodPtr, methodSpan, false)) {
@@ -1899,7 +2046,16 @@ final class MetaspaceSurgery {
                         }
                         if (liveTampered) {
                             count++;
-                            boolean origIntact = StandardNativeShield.isMemoryAccessible(b.origConstMethod, sizeofConstMethod, false)
+                            boolean cpStillLive = (liveRedefinedCount < 0 || b.redefinedCount < 0
+                                    || liveRedefinedCount == b.redefinedCount)
+                                    && (liveIkCp == 0L || b.origConstantPool == 0L
+                                    || liveIkCp == b.origConstantPool)
+                                    && (offConstantPoolCache < 0L || b.origConstantPool == 0L
+                                    || (StandardNativeShield.isMemoryAccessible(
+                                            b.origConstantPool + offConstantPoolCache, 8L, false)
+                                    && UNSAFE.getLong(b.origConstantPool + offConstantPoolCache) != 0L));
+                            boolean origIntact = cpStillLive
+                                    && StandardNativeShield.isMemoryAccessible(b.origConstMethod, sizeofConstMethod, false)
                                     && (b.origConstantPool == 0L
                                             || (UNSAFE.getLong(b.origConstMethod + offConstMethodConstants) == b.origConstantPool
                                                     && StandardNativeShield.isMemoryAccessible(b.origConstantPool, 16L, false)))
@@ -1935,12 +2091,14 @@ final class MetaspaceSurgery {
                     }
                 }
                 int len = b.expectedHead.length;
+                boolean headTampered = false;
                 if (len > 0 && StandardNativeShield.isMemoryAccessible(b.codeAddr, len, false)) {
                     int b0 = UNSAFE.getByte(b.codeAddr) & 0xFF;
                     int b1 = len >= 2 ? (UNSAFE.getByte(b.codeAddr + 1L) & 0xFF) : 0;
                     boolean headChanged = b0 != (b.expectedHead[0] & 0xFF)
                             || (len >= 2 && b1 != (b.expectedHead[1] & 0xFF));
                     if (headChanged && isStubbedHeadBytes(b0, b1, b.codeSize)) {
+                        headTampered = true;
                         count++;
                         if (allowHeal && StandardNativeShield.isMemoryAccessible(b.codeAddr, len, true)) {
                             for (int i = 0; i < len; i++) {
@@ -1972,10 +2130,12 @@ final class MetaspaceSurgery {
                                     CombatHooks.mark("standard.self_vep_healed");
                                 }
                             }
-                        } else if (!constMethodHealed && !isTamperedX64VepHead(liveVep)) {
-                            b.lastCleanCode = curCode;
-                            b.lastCleanVep = vep;
-                            b.lastCleanVepHead = liveVep;
+                        } else if (!headTampered && !constMethodHealed && !isTamperedX64VepHead(liveVep)) {
+                            if (allowHeal) {
+                                b.lastCleanCode = curCode;
+                                b.lastCleanVep = vep;
+                                b.lastCleanVepHead = liveVep;
+                            }
                         } else {
                             count++;
                             if (allowHeal && b.expectedI2i != 0L) {
