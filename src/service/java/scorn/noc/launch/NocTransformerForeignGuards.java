@@ -247,10 +247,19 @@ final class NocTransformerForeignGuards implements Opcodes {
                     m, call, false, false, "guardJnaSymbolLookup", "(Ljava/lang/String;)V");
         }
         if (call.getOpcode() == INVOKESTATIC && "com/sun/jna/Function".equals(call.owner)
-                && "getFunction".equals(call.name)
-                && "(Ljava/lang/String;Ljava/lang/String;)Lcom/sun/jna/Function;".equals(call.desc)) {
-            return NocTransformerSupport.insertStackArgGuard(
-                    m, call, false, false, "guardJnaSymbolLookup", "(Ljava/lang/String;)V");
+                && "getFunction".equals(call.name)) {
+            if ("(Ljava/lang/String;Ljava/lang/String;)Lcom/sun/jna/Function;".equals(call.desc)) {
+                return NocTransformerSupport.insertStackArgGuard(
+                        m, call, false, false, "guardJnaSymbolLookup", "(Ljava/lang/String;)V");
+            }
+            if ("(Lcom/sun/jna/Pointer;)Lcom/sun/jna/Function;".equals(call.desc)) {
+                return NocTransformerSupport.insertStackArgGuard(
+                        m, call, false, false, "guardJnaPointerFunction", "(Ljava/lang/Object;)V");
+            }
+            if ("(Lcom/sun/jna/Pointer;I)Lcom/sun/jna/Function;".equals(call.desc)) {
+                return NocTransformerSupport.insertStackArgGuard(
+                        m, call, true, true, "guardJnaPointerFunction", "(Ljava/lang/Object;)V");
+            }
         }
         if (call.getOpcode() == INVOKEVIRTUAL && "com/sun/jna/NativeLibrary".equals(call.owner)
                 && "dispose".equals(call.name) && "()V".equals(call.desc)) {

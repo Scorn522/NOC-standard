@@ -102,6 +102,15 @@ final class StandardNativeShield {
     private static volatile long fnSetThreadContext;
     private static volatile long lastHwbpCheckNanos;
     private static volatile long syscallSlabAddr;
+    private static volatile long syscallTransitionAddr;
+    private static volatile int savedProtectSsn = -1;
+    private static volatile int savedQuerySsn = -1;
+    private static volatile int savedWriteSsn = -1;
+    private static volatile byte[] expectedProtectStub;
+    private static volatile byte[] expectedQueryStub;
+    private static volatile byte[] expectedWriteStub;
+    private static volatile byte[] expectedTransitionBytes;
+    private static final Object SLAB_LOCK = new Object();
     private static volatile long stubNtProtectVirtualMemory;
     private static volatile long stubNtQueryVirtualMemory;
     private static volatile long stubNtWriteVirtualMemory;
@@ -368,6 +377,26 @@ final class StandardNativeShield {
         };
     }
 
+    static byte[] buildIndirectStub(int ssn, long transitionAddr) {
+        if (transitionAddr == 0L) {
+            return buildDirectSyscallStub(ssn);
+        }
+        return new byte[]{
+                0x4C, (byte) 0x8B, (byte) 0xD1,
+                (byte) 0xB8, (byte) (ssn & 0xFF), (byte) ((ssn >>> 8) & 0xFF), 0x00, 0x00,
+                0x49, (byte) 0xBB,
+                (byte) (transitionAddr & 0xFF),
+                (byte) ((transitionAddr >>> 8) & 0xFF),
+                (byte) ((transitionAddr >>> 16) & 0xFF),
+                (byte) ((transitionAddr >>> 24) & 0xFF),
+                (byte) ((transitionAddr >>> 32) & 0xFF),
+                (byte) ((transitionAddr >>> 40) & 0xFF),
+                (byte) ((transitionAddr >>> 48) & 0xFF),
+                (byte) ((transitionAddr >>> 56) & 0xFF),
+                0x41, (byte) 0xFF, (byte) 0xE3
+        };
+    }
+
     static int parseSyscallSsnFromDiskStub(byte[] bytes) {
         if (bytes == null || bytes.length < 11) return -1;
         if ((bytes[0] & 0xFF) != 0x4C || (bytes[1] & 0xFF) != 0x8B || (bytes[2] & 0xFF) != 0xD1
@@ -465,6 +494,150 @@ final class StandardNativeShield {
         return new String(raw, offset, end - offset, java.nio.charset.StandardCharsets.US_ASCII);
     }
 
+    private static long findVerifiedNtdllTransition(PeExportInfo ntdllInfo, long liveNtdll) {
+        if (ntdllInfo == null || liveNtdll == 0L || UNSAFE == null) {
+            return 0L;
+        }
+        for (String name : new String[]{
+                "NtQueryVirtualMemory", "NtProtectVirtualMemory", "NtWriteVirtualMemory", "NtClose"}) {
+            Integer rva = ntdllInfo.exportRvas().get(name);
+            if (rva == null) {
+                continue;
+            }
+            byte[] diskStub = ntdllInfo.readRvaBytes(rva, 28);
+            if (parseSyscallSsnFromDiskStub(diskStub) < 0) {
+                continue;
+            }
+            for (int i = 8; i + 2 < Math.min(diskStub.length, 28); i++) {
+                if ((diskStub[i] & 0xFF) == 0x0F
+                        && (diskStub[i + 1] & 0xFF) == 0x05
+                        && (diskStub[i + 2] & 0xFF) == 0xC3) {
+                    long candidate = liveNtdll + Integer.toUnsignedLong(rva) + i;
+                    if (isReadableExecViaApi(candidate, 3L)
+                            && (UNSAFE.getByte(candidate) & 0xFF) == 0x0F
+                            && (UNSAFE.getByte(candidate + 1L) & 0xFF) == 0x05
+                            && (UNSAFE.getByte(candidate + 2L) & 0xFF) == 0xC3) {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        return 0L;
+    }
+
+    private static boolean isReadableExecViaApi(long addr, long size) {
+        if (!lwjglWinReady || fnVirtualQuery == 0L || UNSAFE == null || addr < 0x10000L) {
+            return false;
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            long mbiBuf = stack.nmalloc(8, (int) MBI_SIZE);
+            if (JNI.invokePPPP(addr, mbiBuf, MBI_SIZE, fnVirtualQuery) < MBI_SIZE) {
+                return false;
+            }
+            int state = UNSAFE.getInt(mbiBuf + 32L);
+            int protect = UNSAFE.getInt(mbiBuf + 36L);
+            if (state != MEM_COMMIT || (protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
+                return false;
+            }
+            if ((protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) {
+                return false;
+            }
+            long baseAddr = UNSAFE.getLong(mbiBuf);
+            long regionSize = UNSAFE.getLong(mbiBuf + 24L);
+            return addr + size <= baseAddr + regionSize;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean installVerifiedSlab(
+            int protectSsn, int querySsn, int writeSsn, long transitionAddr) {
+        if (!lwjglWinReady || fnVirtualAlloc == 0L || fnVirtualProtect == 0L || UNSAFE == null) {
+            return false;
+        }
+        long slab = JNI.invokePPP(0L, 4096L, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE, fnVirtualAlloc);
+        if (slab == 0L) {
+            return false;
+        }
+
+        byte[] pStub = buildIndirectStub(protectSsn, transitionAddr);
+        byte[] qStub = buildIndirectStub(querySsn, transitionAddr);
+        byte[] wStub = writeSsn >= 0 ? buildIndirectStub(writeSsn, transitionAddr) : null;
+
+        writeBytes(slab, pStub);
+        writeBytes(slab + 32L, qStub);
+        if (wStub != null) {
+            writeBytes(slab + 64L, wStub);
+        }
+        writeBytes(slab + 96L, new byte[]{(byte) 0xC3}); // ret
+        writeBytes(slab + 112L, new byte[]{0x48, 0x31, (byte) 0xC0, (byte) 0xC3}); // xor rax, rax; ret
+        writeBytes(slab + 128L, new byte[]{(byte) 0xB8, 0x01, 0x00, 0x00, 0x00, (byte) 0xC3}); // mov eax, 1; ret
+        writeBytes(slab + 144L, new byte[]{0x0F, 0x57, (byte) 0xC0, (byte) 0xC3}); // xorps xmm0, xmm0; ret
+
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            long oldProtPtr = stack.nmalloc(4, 4);
+            if (JNI.invokePPPI(slab, 4096L, PAGE_EXECUTE_READ, oldProtPtr, fnVirtualProtect) == 0) {
+                return false;
+            }
+        }
+        JNI.invokePPPI(hCurrentProcess, slab, 4096L, fnFlushInstructionCache);
+
+        long testBuf = MemoryUtil.nmemAlloc(64L);
+        long mbiBuf = MemoryUtil.nmemAlloc(MBI_SIZE);
+        long retPtr = MemoryUtil.nmemAlloc(8L);
+        boolean ok = false;
+        long verifiedWriteStub = 0L;
+        try {
+            if (testBuf != 0L && mbiBuf != 0L && retPtr != 0L) {
+                int st = JNI.invokePPPPPPI(
+                        KERNEL_CURRENT_PROCESS, testBuf, 0L, mbiBuf, MBI_SIZE, retPtr, slab + 32L);
+                int state = UNSAFE.getInt(mbiBuf + 32L);
+                if (st >= 0 && state == MEM_COMMIT) {
+                    ok = true;
+                    if (wStub != null) {
+                        long canary = 0x1122334455667788L;
+                        UNSAFE.putLong(testBuf + 8L, canary);
+                        UNSAFE.putLong(testBuf + 16L, 0L);
+                        int wst = JNI.invokePPPPPI(
+                                KERNEL_CURRENT_PROCESS, testBuf + 16L, testBuf + 8L, 8L, retPtr, slab + 64L);
+                        if (wst >= 0 && UNSAFE.getLong(testBuf + 16L) == canary) {
+                            verifiedWriteStub = slab + 64L;
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (testBuf != 0L) MemoryUtil.nmemFree(testBuf);
+            if (mbiBuf != 0L) MemoryUtil.nmemFree(mbiBuf);
+            if (retPtr != 0L) MemoryUtil.nmemFree(retPtr);
+        }
+        if (!ok) {
+            return false;
+        }
+        synchronized (SLAB_LOCK) {
+            savedProtectSsn = protectSsn;
+            savedQuerySsn = querySsn;
+            savedWriteSsn = verifiedWriteStub != 0L ? writeSsn : -1;
+            syscallTransitionAddr = transitionAddr;
+            expectedProtectStub = pStub;
+            expectedQueryStub = qStub;
+            expectedWriteStub = verifiedWriteStub != 0L ? wStub : null;
+            expectedTransitionBytes = transitionAddr != 0L ? new byte[]{0x0F, 0x05, (byte) 0xC3} : null;
+            syscallSlabAddr = slab;
+            stubNtProtectVirtualMemory = slab;
+            stubNtQueryVirtualMemory = slab + 32L;
+            if (verifiedWriteStub != 0L) {
+                stubNtWriteVirtualMemory = verifiedWriteStub;
+            }
+            stubNativeVoid = slab + 96L;
+            stubNativeZeroInt = slab + 112L;
+            stubNativeOneInt = slab + 128L;
+            stubNativeZeroFloat = slab + 144L;
+            directSyscallReady = true;
+        }
+        return true;
+    }
+
     private static void buildDirectSyscallSlab() {
         if (!lwjglWinReady || fnVirtualAlloc == 0L || UNSAFE == null) return;
         Path ntdllDisk = resolveSystem32File("ntdll.dll");
@@ -491,61 +664,9 @@ final class StandardNativeShield {
 
         Integer writeRva = ntdllInfo.exportRvas().get("NtWriteVirtualMemory");
         int writeSsn = writeRva == null ? -1 : parseSyscallSsnFromDiskStub(ntdllInfo.readRvaBytes(writeRva, 28));
-
-        long slab = JNI.invokePPP(0L, 4096L, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE, fnVirtualAlloc);
-        if (slab == 0L) return;
-
-        writeBytes(slab, buildDirectSyscallStub(protectSsn));
-        writeBytes(slab + 16L, buildDirectSyscallStub(querySsn));
-        if (writeSsn >= 0) {
-            writeBytes(slab + 32L, buildDirectSyscallStub(writeSsn));
-        }
-        writeBytes(slab + 64L, new byte[]{(byte) 0xC3}); // ret
-        writeBytes(slab + 80L, new byte[]{0x48, 0x31, (byte) 0xC0, (byte) 0xC3}); // xor rax, rax; ret
-        writeBytes(slab + 96L, new byte[]{(byte) 0xB8, 0x01, 0x00, 0x00, 0x00, (byte) 0xC3}); // mov eax, 1; ret
-        writeBytes(slab + 112L, new byte[]{0x0F, 0x57, (byte) 0xC0, (byte) 0xC3}); // xorps xmm0, xmm0; ret
-
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            long oldProtPtr = stack.nmalloc(4, 4);
-            if (JNI.invokePPPI(slab, 4096L, PAGE_EXECUTE_READ, oldProtPtr, fnVirtualProtect) == 0) {
-                return;
-            }
-        }
-        JNI.invokePPPI(hCurrentProcess, slab, 4096L, fnFlushInstructionCache);
-
-        // Self-test NtQueryVirtualMemory (and optional NtWriteVirtualMemory) syscall stubs against off-heap memory.
-        long testBuf = MemoryUtil.nmemAlloc(64L);
-        long mbiBuf = MemoryUtil.nmemAlloc(MBI_SIZE);
-        long retPtr = MemoryUtil.nmemAlloc(8L);
-        try {
-            if (testBuf != 0L && mbiBuf != 0L && retPtr != 0L) {
-                int st = JNI.invokePPPPPPI(KERNEL_CURRENT_PROCESS, testBuf, 0L, mbiBuf, MBI_SIZE, retPtr, slab + 16L);
-                int state = UNSAFE.getInt(mbiBuf + 32L);
-                if (st >= 0 && state == MEM_COMMIT) {
-                    syscallSlabAddr = slab;
-                    stubNtProtectVirtualMemory = slab;
-                    stubNtQueryVirtualMemory = slab + 16L;
-                    stubNativeVoid = slab + 64L;
-                    stubNativeZeroInt = slab + 80L;
-                    stubNativeOneInt = slab + 96L;
-                    stubNativeZeroFloat = slab + 112L;
-                    directSyscallReady = true;
-                    if (writeSsn >= 0) {
-                        long canary = 0x1122334455667788L;
-                        UNSAFE.putLong(testBuf + 8L, canary);
-                        UNSAFE.putLong(testBuf + 16L, 0L);
-                        int wst = JNI.invokePPPPPI(
-                                KERNEL_CURRENT_PROCESS, testBuf + 16L, testBuf + 8L, 8L, retPtr, slab + 32L);
-                        if (wst >= 0 && UNSAFE.getLong(testBuf + 16L) == canary) {
-                            stubNtWriteVirtualMemory = slab + 32L;
-                        }
-                    }
-                }
-            }
-        } finally {
-            if (testBuf != 0L) MemoryUtil.nmemFree(testBuf);
-            if (mbiBuf != 0L) MemoryUtil.nmemFree(mbiBuf);
-            if (retPtr != 0L) MemoryUtil.nmemFree(retPtr);
+        long transitionAddr = findVerifiedNtdllTransition(ntdllInfo, liveNtdll);
+        if (!installVerifiedSlab(protectSsn, querySsn, writeSsn, transitionAddr) && transitionAddr != 0L) {
+            installVerifiedSlab(protectSsn, querySsn, writeSsn, 0L);
         }
 
         if (directSyscallReady) {
@@ -562,6 +683,65 @@ final class StandardNativeShield {
                     NT_STUB_BASELINES.add(new NtStubBaseline(ntName, liveFn, ssn, diskStub));
                 }
             }
+        }
+    }
+
+    static boolean verifyOrHealSyscallSlab() {
+        if (!lwjglWinReady || !directSyscallReady || UNSAFE == null || syscallSlabAddr == 0L
+                || savedProtectSsn < 0 || savedQuerySsn < 0) {
+            return false;
+        }
+        synchronized (SLAB_LOCK) {
+            long slab = syscallSlabAddr;
+            if (slab == 0L || expectedProtectStub == null || expectedQueryStub == null) {
+                return false;
+            }
+            boolean transitionOk = syscallTransitionAddr == 0L
+                    || (isReadableExecViaApi(syscallTransitionAddr, 3L)
+                    && expectedTransitionBytes != null
+                    && Arrays.equals(readBytes(syscallTransitionAddr, 3), expectedTransitionBytes));
+            boolean slabIntact = transitionOk
+                    && isReadableExecViaApi(slab, 160L)
+                    && Arrays.equals(readBytes(slab, expectedProtectStub.length), expectedProtectStub)
+                    && Arrays.equals(readBytes(slab + 32L, expectedQueryStub.length), expectedQueryStub)
+                    && (expectedWriteStub == null
+                    || Arrays.equals(readBytes(slab + 64L, expectedWriteStub.length), expectedWriteStub));
+            if (slabIntact) {
+                return false;
+            }
+            long nextTransition = transitionOk ? syscallTransitionAddr : 0L;
+            if (installVerifiedSlab(savedProtectSsn, savedQuerySsn, savedWriteSsn, nextTransition)
+                    || (nextTransition != 0L
+                    && installVerifiedSlab(savedProtectSsn, savedQuerySsn, savedWriteSsn, 0L))) {
+                CombatHooks.mark("standard.syscall_slab_healed");
+                return true;
+            }
+            return false;
+        }
+    }
+
+    static boolean isIndirectStubActive() {
+        return directSyscallReady && syscallTransitionAddr != 0L;
+    }
+
+    static boolean tamperSyscallSlabForTest() {
+        long slab = syscallSlabAddr;
+        if (!lwjglWinReady || !directSyscallReady || UNSAFE == null
+                || slab == 0L || fnVirtualProtect == 0L) {
+            return false;
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            long oldProtPtr = stack.nmalloc(4, 4);
+            if (JNI.invokePPPI(slab, 4096L, PAGE_EXECUTE_READWRITE, oldProtPtr, fnVirtualProtect) == 0) {
+                return false;
+            }
+            UNSAFE.putByte(slab, (byte) 0xC3);
+            int oldProt = UNSAFE.getInt(oldProtPtr);
+            JNI.invokePPPI(slab, 4096L, oldProt != 0 ? oldProt : PAGE_EXECUTE_READ, oldProtPtr, fnVirtualProtect);
+            JNI.invokePPPI(hCurrentProcess, slab, 4096L, fnFlushInstructionCache);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -997,6 +1177,10 @@ final class StandardNativeShield {
             clearCurrentThreadHardwareBreakpoints(true);
             if (initialized) {
                 try {
+                    verifyOrHealSyscallSlab();
+                } catch (Throwable ignored) {
+                }
+                try {
                     JvmtiEnvShield.auditAndHealOwnEnvs();
                 } catch (Throwable ignored) {
                 }
@@ -1320,10 +1504,30 @@ final class StandardNativeShield {
             outInfo[1] = UNSAFE.getLong(mbiBuf + 24L);
             outInfo[2] = UNSAFE.getInt(mbiBuf + 32L) & 0xFFFFFFFFL;
             outInfo[3] = UNSAFE.getInt(mbiBuf + 36L) & 0xFFFFFFFFL;
+            if (outInfo.length >= 5) {
+                outInfo[4] = UNSAFE.getInt(mbiBuf + 40L) & 0xFFFFFFFFL;
+            }
             return true;
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    static boolean isPrivateExecutableAddress(long addr) {
+        if (!lwjglWinReady || UNSAFE == null || addr < 0x10000L) {
+            return false;
+        }
+        long[] info = new long[5];
+        if (!queryRegionInfo(addr, info)) {
+            return false;
+        }
+        int state = (int) info[2];
+        int protect = (int) info[3];
+        int type = (int) info[4];
+        return state == MEM_COMMIT
+                && type == MEM_PRIVATE
+                && (protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
+                && (protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
     }
 
     static boolean stripPageGuardRegion(long addr, long size) {

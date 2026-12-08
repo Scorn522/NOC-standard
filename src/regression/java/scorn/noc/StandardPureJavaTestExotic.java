@@ -20,10 +20,15 @@ import org.lwjgl.system.JNI;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.system.windows.WinBase;
+import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.tree.AbstractInsnNode;
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.MethodInsnNode;
+import org.objectweb.asm.tree.MethodNode;
 
 /**
  * Pure-Java verification suite covering the 10 modular HotSpot/Windows exotic defense &amp;
@@ -43,6 +48,8 @@ final class StandardPureJavaTestExotic {
         testPageGuardStrip();
         testCryoThreadThrottle();
         testCallSiteMoleProbeEscalation();
+        testSyscallSlabIndirectAndSelfHeal();
+        testJnaPointerFunctionGuardWeaving();
     }
 
     private static final class MemClassLoader extends ClassLoader {
@@ -368,6 +375,115 @@ final class StandardPureJavaTestExotic {
         mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/invoke/MethodHandle", "invokeExact", "()I", false);
         mv.visitInsn(Opcodes.IRETURN);
         mv.visitMaxs(1, 1);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static final class DummyJnaPointer {
+        @SuppressWarnings("unused")
+        long peer;
+
+        DummyJnaPointer(long peer) {
+            this.peer = peer;
+        }
+    }
+
+    private static void testSyscallSlabIndirectAndSelfHeal() {
+        check(StandardNativeShield.isIndirectStubActive(),
+                "StandardNativeShield must locate verified ntdll transition and arm indirect stubs");
+        check(StandardNativeShield.tamperSyscallSlabForTest(),
+                "tamperSyscallSlabForTest must simulate external modification of slab header");
+        check(StandardNativeShield.verifyOrHealSyscallSlab(),
+                "verifyOrHealSyscallSlab must detect tampered slab and rebuild it atomically");
+        check(CombatHooks.observed("standard.syscall_slab_healed"),
+                "verifyOrHealSyscallSlab must mark standard.syscall_slab_healed");
+        check(StandardNativeShield.isIndirectStubActive(),
+                "healed syscall slab must remain in indirect transition mode");
+
+        long k32 = WinBase.GetModuleHandle("kernel32.dll");
+        long fnGetTickCount64 = WinBase.GetProcAddress(k32, "GetTickCount64");
+        check(fnGetTickCount64 != 0L && StandardNativeShield.isReadableRange(fnGetTickCount64, 4L, false),
+                "rebuilt syscall slab must continue answering memory queries");
+    }
+
+    private static void testJnaPointerFunctionGuardWeaving() throws Throwable {
+        byte[] raw = buildJnaPointerCallerBytes();
+        Class<?> transformerCls = Class.forName("scorn.noc.launch.NocTransformer");
+        Method sanitizeMethod = transformerCls.getDeclaredMethod("sanitizeLoadedBytes", byte[].class);
+        sanitizeMethod.setAccessible(true);
+        byte[] transformed = (byte[]) sanitizeMethod.invoke(null, (Object) raw);
+        check(transformed != null, "NocTransformer.sanitizeLoadedBytes must instrument JNA pointer callers");
+
+        ClassNode node = new ClassNode();
+        new ClassReader(transformed).accept(node, 0);
+        int guardCalls = 0;
+        for (MethodNode m : node.methods) {
+            for (AbstractInsnNode insn : m.instructions) {
+                if (insn instanceof MethodInsnNode call
+                        && call.getOpcode() == Opcodes.INVOKESTATIC
+                        && "scorn/noc/CombatHooks".equals(call.owner)
+                        && "guardJnaPointerFunction".equals(call.name)
+                        && "(Ljava/lang/Object;)V".equals(call.desc)) {
+                    guardCalls++;
+                }
+            }
+        }
+        check(guardCalls == 2,
+                "both Function.getFunction(Pointer) overloads must weave guardJnaPointerFunction, got=" + guardCalls);
+
+        long k32 = WinBase.GetModuleHandle("kernel32.dll");
+        long fnVirtualAlloc = WinBase.GetProcAddress(k32, "VirtualAlloc");
+        long fnVirtualProtect = WinBase.GetProcAddress(k32, "VirtualProtect");
+        long fnVirtualFree = WinBase.GetProcAddress(k32, "VirtualFree");
+        long fnGetTickCount64 = WinBase.GetProcAddress(k32, "GetTickCount64");
+        check(fnVirtualAlloc != 0L && fnVirtualProtect != 0L && fnVirtualFree != 0L && fnGetTickCount64 != 0L,
+                "kernel32 exports must resolve for JNA pointer guard test");
+
+        // Benign MEM_IMAGE address and zero pointer must remain permitted.
+        CombatHooks.guardJnaPointerFunction(new DummyJnaPointer(0L));
+        CombatHooks.guardJnaPointerFunction(new DummyJnaPointer(fnGetTickCount64));
+
+        long execPage = JNI.invokePPP(0L, 4096L, 0x3000 /* MEM_COMMIT|MEM_RESERVE */,
+                0x04 /* PAGE_READWRITE */, fnVirtualAlloc);
+        check(execPage != 0L, "VirtualAlloc must allocate private page for JNA pointer guard test");
+        try {
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                var oldProt = stack.mallocInt(1);
+                int ok = JNI.invokePPPI(execPage, 4096L, 0x20 /* PAGE_EXECUTE_READ */,
+                        MemoryUtil.memAddress(oldProt), fnVirtualProtect);
+                check(ok != 0, "VirtualProtect must mark private test page PAGE_EXECUTE_READ");
+            }
+            boolean blocked = false;
+            try {
+                CombatHooks.guardJnaPointerFunction(new DummyJnaPointer(execPage));
+            } catch (SecurityException expected) {
+                blocked = true;
+            }
+            check(blocked, "guardJnaPointerFunction must reject MEM_PRIVATE executable pointer");
+            check(CombatHooks.observed("stealth.jna_private_exec_blocked"),
+                    "guardJnaPointerFunction must mark stealth.jna_private_exec_blocked");
+        } finally {
+            JNI.invokePPI(execPage, 0L, 0x8000 /* MEM_RELEASE */, fnVirtualFree);
+        }
+    }
+
+    private static byte[] buildJnaPointerCallerBytes() {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "exotic/probe/JnaPtrCaller", null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "lookup", "(Lcom/sun/jna/Pointer;I)Ljava/lang/Object;", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "com/sun/jna/Function", "getFunction",
+                "(Lcom/sun/jna/Pointer;)Lcom/sun/jna/Function;", false);
+        mv.visitInsn(Opcodes.POP);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitVarInsn(Opcodes.ILOAD, 1);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "com/sun/jna/Function", "getFunction",
+                "(Lcom/sun/jna/Pointer;I)Lcom/sun/jna/Function;", false);
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitMaxs(2, 2);
         mv.visitEnd();
         cw.visitEnd();
         return cw.toByteArray();
