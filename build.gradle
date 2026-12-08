@@ -105,6 +105,7 @@ def gameJar = tasks.named('jar', Jar) {
 def packagedGameJar = layout.buildDirectory.file('intermediates/noc-game/noc-game-packaged.jar')
 def boundLaunchClassEntries = [
         'scorn/noc/launch/LaunchPipelineGuard.class',
+        'scorn/noc/launch/NocBootstrapCarrier.class',
         'scorn/noc/launch/NocModLocator.class',
         'scorn/noc/launch/NocStandardAgent.class',
         'scorn/noc/launch/NocStandardBootstrap.class',
@@ -181,16 +182,17 @@ tasks.register('generateStandardModuleInfo', JavaExec) {
 tasks.register('generateStandardServiceRtSources') {
     def transformerSrcs = fileTree('src/service/java/scorn/noc/launch') { include 'NocTransformer*.java' }
     def pluginSrc = file('src/service/java/scorn/noc/launch/NocStandardPlugin.java')
+    def loaderGuardSrc = file('src/service/java/scorn/noc/launch/EarlyNativeLoaderGuard.java')
     def replaySrc = file('src/service/java/scorn/noc/launch/LaunchPipelineReplay.java')
     def patchLedgerSrc = file('src/service/java/scorn/noc/launch/PatchLedger.java')
     def parasiticUpgradesSrc = file('src/service/java/scorn/noc/launch/ParasiticTransformUpgrades.java')
-    inputs.files(transformerSrcs, pluginSrc, replaySrc, patchLedgerSrc, parasiticUpgradesSrc)
+    inputs.files(transformerSrcs, pluginSrc, loaderGuardSrc, replaySrc, patchLedgerSrc, parasiticUpgradesSrc)
     def outRoot = layout.buildDirectory.dir('generated/service-rt/java')
     outputs.dir(outRoot)
     doLast {
         def pkgDir = new File(outRoot.get().asFile, 'scorn/noc/runtime')
         pkgDir.mkdirs()
-        (transformerSrcs.files.sort() + [pluginSrc, replaySrc, patchLedgerSrc, parasiticUpgradesSrc]).each { File srcFile ->
+        (transformerSrcs.files.sort() + [pluginSrc, loaderGuardSrc, replaySrc, patchLedgerSrc, parasiticUpgradesSrc]).each { File srcFile ->
             def relocated = srcFile.getText('UTF-8').replaceFirst(
                     '(?m)^package\\s+scorn\\.noc\\.launch;',
                     'package scorn.noc.runtime;')
@@ -282,6 +284,7 @@ tasks.register('serviceJar', Jar) {
     dependsOn 'packageGamePayload', 'packageServiceRtPayload', 'generateEditionProperties', 'generateStandardModuleInfo'
     from(sourceSets.service.output) {
         exclude 'scorn/noc/launch/NocStandardPlugin*.class',
+                'scorn/noc/launch/EarlyNativeLoaderGuard*.class',
                 'scorn/noc/launch/NocTransformer*.class',
                 'scorn/noc/launch/ParasiticTransformUpgrades*.class',
                 'META-INF/services/**'
@@ -313,7 +316,8 @@ tasks.register('verifyStandard', JavaExec) {
     mainClass = 'scorn.noc.StandardPureJavaTest'
     javaLauncher = javaToolchains.launcherFor(java.toolchain)
     jvmArgs '--add-opens', 'java.base/java.lang=ALL-UNNAMED',
-            '--add-opens', 'java.base/java.lang.invoke=ALL-UNNAMED'
+            '--add-opens', 'java.base/java.lang.invoke=ALL-UNNAMED',
+            '-Dnoc.standard.noAttach=true'
 }
 
 tasks.named('assemble') { dependsOn 'serviceJar' }

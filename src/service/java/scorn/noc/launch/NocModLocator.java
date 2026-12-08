@@ -32,6 +32,7 @@ public final class NocModLocator implements IModLocator {
     private static final String PAYLOAD = "/META-INF/noc/payload.dat";
     private static final String[] BOUND_LAUNCH_CLASSES = {
             "scorn/noc/launch/LaunchPipelineGuard.class",
+            "scorn/noc/launch/NocBootstrapCarrier.class",
             "scorn/noc/launch/NocModLocator.class",
             "scorn/noc/launch/NocStandardAgent.class",
             "scorn/noc/launch/NocStandardBootstrap.class",

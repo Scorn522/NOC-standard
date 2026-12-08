@@ -112,6 +112,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
         NocTransformer.enableStandardGuards();
         System.getProperties().put("scorn.noc.standard.sanitizer",
                 (Function<byte[], byte[]>) NocTransformer::sanitizeLoadedBytes);
+        EarlyNativeLoaderGuard.auditAndRestoreLoaderExports();
         return ensureRegistered(this);
     }
 
@@ -303,6 +304,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             primaryInst = inst;
         }
         applyInitialJdkGuards(inst, postPropKey);
+        purgeHostileTransformers(inst, null, null);
         Function<Object[], Integer> rtOps = args -> handleStandardRuntimeOp(inst, args);
         System.getProperties().put("scorn.noc.standard.rtBridge", rtOps);
         agentGuardsInstalled = true;
