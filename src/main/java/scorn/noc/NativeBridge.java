@@ -274,12 +274,21 @@ final class NativeBridge {
                 return true;
             }
             Integer res = ops.apply(new Object[]{5});
-            if (res == null || res.intValue() <= 0) {
-                CombatHooks.mark("stealth.retransform_canary_failed");
-                reassertStandardLaunchOwnership();
-                return false;
+            if (res != null && res.intValue() > 0) {
+                return true;
             }
-            return true;
+            try {
+                if (JvmtiEnvShield.reenableOwnClassFileLoadHook() > 0) {
+                    res = ops.apply(new Object[]{5});
+                    if (res != null && res.intValue() > 0) {
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            CombatHooks.mark("stealth.retransform_canary_failed");
+            reassertStandardLaunchOwnership();
+            return false;
         }
         return true;
     }
@@ -349,6 +358,15 @@ final class NativeBridge {
         var ops = claimStandardRuntimeOps();
         if (ops == null || targets == null || targets.length == 0) return 0;
         Integer res = ops.apply(new Object[]{2, targets});
+        return res != null ? res.intValue() : 0;
+    }
+
+    static int healStandardCoreClassesViaChannel4(Class<?>... targets) {
+        var ops = claimStandardRuntimeOps();
+        if (ops == null || targets == null || targets.length == 0) return 0;
+        var ch4 = StandardNativeShield.synthesizeInProcessInstrumentation();
+        if (ch4 == null || !ch4.isRedefineClassesSupported()) return 0;
+        Integer res = ops.apply(new Object[]{2, targets, ch4});
         return res != null ? res.intValue() : 0;
     }
 
@@ -426,7 +444,16 @@ final class NativeBridge {
         var ops = claimStandardRuntimeOps();
         if (ops == null) return 0;
         Integer res = ops.apply(new Object[]{7});
-        return res != null ? res.intValue() : 0;
+        int healed = res != null ? res.intValue() : 0;
+        if (healed > 0) {
+            return healed;
+        }
+        var ch4 = StandardNativeShield.synthesizeInProcessInstrumentation();
+        if (ch4 != null && ch4.isRedefineClassesSupported()) {
+            Integer ch4Res = ops.apply(new Object[]{7, ch4});
+            return ch4Res != null ? ch4Res.intValue() : 0;
+        }
+        return 0;
     }
 
     static int snapHealStandardJvm() {

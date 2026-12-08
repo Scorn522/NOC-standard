@@ -51,6 +51,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
     private static final java.util.concurrent.atomic.AtomicLong CANARY_HITS =
             new java.util.concurrent.atomic.AtomicLong();
     private static volatile ClassFileTransformer canaryTransformer;
+    private static volatile ClassFileTransformer retransformDispatcher;
     private static volatile Instrumentation primaryInst;
     private static volatile boolean retransformDispatcherInstalled;
     private static final ThreadLocal<ClassFileTransformer> ACTIVE_RETRANSFORM_TASK = new ThreadLocal<>();
@@ -280,7 +281,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
         if (inst.isRetransformClassesSupported()) {
             inst.addTransformer(canary, true);
             primaryInst = inst;
-            inst.addTransformer(new ClassFileTransformer() {
+            ClassFileTransformer dispatcher = new ClassFileTransformer() {
                 @Override
                 public byte[] transform(Module module, ClassLoader loader, String className,
                                         Class<?> cls, ProtectionDomain pd, byte[] bytes) {
@@ -294,7 +295,9 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                         return null;
                     }
                 }
-            }, true);
+            };
+            retransformDispatcher = dispatcher;
+            inst.addTransformer(dispatcher, true);
             retransformDispatcherInstalled = true;
         } else {
             primaryInst = inst;
@@ -595,17 +598,19 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             return 0;
         }
         if (op == 7) {
-            if (!inst.isRetransformClassesSupported()) {
-                return redefineFullRecovery(inst);
+            Instrumentation effectiveInst = (args.length >= 2 && args[1] instanceof Instrumentation alt) ? alt : inst;
+            if (!supportsRetransform(effectiveInst)) {
+                return redefineFullRecovery(effectiveInst);
             }
             jvmtiRecoveryActive = true;
             runSnapHeal();
             if (activePostPropKey != null) {
-                applyInitialJdkGuards(inst, activePostPropKey);
+                applyInitialJdkGuards(effectiveInst, activePostPropKey);
             }
-            if (!postHealTransformerRegistered && activePristineClasses != null) {
+            if (effectiveInst == inst && !postHealTransformerRegistered && activePristineClasses != null) {
                 postHealTransformerRegistered = true;
-                inst.addTransformer(new NocStandardClassFileTransformer(activePristineClasses, activePostPropKey), false);
+                effectiveInst.addTransformer(
+                        new NocStandardClassFileTransformer(activePristineClasses, activePostPropKey), false);
             }
             Map<String, byte[]> pristineMap = activePristineClasses;
             int[] healed = {0};
@@ -646,10 +651,10 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                 }
             };
             runSnapHeal();
-            runWithRetransformTask(inst, oneShot, () -> {
+            runWithRetransformTask(effectiveInst, oneShot, () -> {
                 List<Class<?>> prioritized = new ArrayList<>();
                 List<Class<?>> others = new ArrayList<>();
-                for (Class<?> c : inst.getAllLoadedClasses()) {
+                for (Class<?> c : effectiveInst.getAllLoadedClasses()) {
                     if (c == null || c.isHidden() || c.isPrimitive() || c.isArray()) {
                         continue;
                     }
@@ -660,7 +665,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                     }
                     boolean isCoreTarget = CORE_TARGET_SET.contains(internalName);
                     boolean isPristineTarget = pristineMap != null && pristineMap.containsKey(internalName);
-                    if ((isCoreTarget || isPristineTarget) && inst.isModifiableClass(c)) {
+                    if ((isCoreTarget || isPristineTarget) && effectiveInst.isModifiableClass(c)) {
                         if ("scorn/noc/CoreIntegrity".equals(internalName)) {
                             prioritized.add(c);
                         } else {
@@ -673,14 +678,14 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                 boolean retriedFirst = false;
                 for (Class<?> c : prioritized) {
                     try {
-                        inst.retransformClasses(c);
+                        effectiveInst.retransformClasses(c);
                         consecutiveUnmodifiable = 0;
                     } catch (java.lang.instrument.UnmodifiableClassException uce) {
                         if (!retriedFirst) {
                             retriedFirst = true;
                             runSnapHeal();
                             try {
-                                inst.retransformClasses(c);
+                                effectiveInst.retransformClasses(c);
                                 consecutiveUnmodifiable = 0;
                                 continue;
                             } catch (java.lang.instrument.UnmodifiableClassException retryFail) {
@@ -700,6 +705,9 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                     System.setProperty("scorn.noc.standard.pluginReady", "true");
                 }
             });
+            if (healed[0] == 0 && supportsRedefine(effectiveInst)) {
+                return redefineFullRecovery(effectiveInst);
+            }
             return healed[0];
         }
         if (args.length < 2) {
@@ -717,13 +725,12 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             args[1] = result;
             return result.length;
         }
-        if (!inst.isRetransformClassesSupported() && !inst.isRedefineClassesSupported()) {
-            return 0;
-        }
         if (op == 1 && args[1] instanceof Class<?> targetCls) {
-            if (targetCls.isHidden() || targetCls.isInterface() || targetCls.isArray()
+            Instrumentation effectiveInst = (args.length >= 5 && args[4] instanceof Instrumentation alt) ? alt : inst;
+            if ((!supportsRetransform(effectiveInst) && !supportsRedefine(effectiveInst))
+                    || targetCls.isHidden() || targetCls.isInterface() || targetCls.isArray()
                     || targetCls.isPrimitive() || isProtectedRuntimeTarget(targetCls)
-                    || !inst.isModifiableClass(targetCls)) {
+                    || !effectiveInst.isModifiableClass(targetCls)) {
                 return 0;
             }
             String methodName = args.length > 2 && args[2] instanceof String s ? s : null;
@@ -732,20 +739,8 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             if (NEUTRALIZED_STANDARD_KEYS.contains(key)) {
                 return 0;
             }
-            if (!inst.isRetransformClassesSupported()) {
-                byte[] raw = readClassBytesFromLoader(targetCls);
-                byte[] out = raw == null ? null : NocTransformer.neutralizeLoadedClass(raw, methodName, methodDesc);
-                if (out == null) {
-                    return 0;
-                }
-                runSnapHeal(false);
-                if (redefineClassBytes(inst, targetCls, out)) {
-                    if (NEUTRALIZED_STANDARD_KEYS.size() < 2048) {
-                        NEUTRALIZED_STANDARD_KEYS.add(key);
-                    }
-                    return 1;
-                }
-                return 0;
+            if (!supportsRetransform(effectiveInst)) {
+                return redefineNeutralizeTarget(effectiveInst, targetCls, methodName, methodDesc, key);
             }
             int[] count = {0};
             ClassFileTransformer oneShot = new ClassFileTransformer() {
@@ -759,7 +754,7 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                     try {
                         byte[] out = NocTransformer.neutralizeLoadedClass(bytes, methodName, methodDesc);
                         if (out != null) {
-                            count[0] = methodName == null ? 1 : 1;
+                            count[0] = 1;
                             return out;
                         }
                         return null;
@@ -771,28 +766,35 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                 }
             };
             runSnapHeal(false);
-            runWithRetransformTask(inst, oneShot, () -> {
+            runWithRetransformTask(effectiveInst, oneShot, () -> {
                 try {
                     try {
-                        inst.retransformClasses(targetCls);
+                        effectiveInst.retransformClasses(targetCls);
                     } catch (java.lang.instrument.UnmodifiableClassException uce) {
                         runSnapHeal(true);
-                        inst.retransformClasses(targetCls);
+                        effectiveInst.retransformClasses(targetCls);
                     }
-                    if (NEUTRALIZED_STANDARD_KEYS.size() < 2048) {
+                    if (count[0] > 0 && NEUTRALIZED_STANDARD_KEYS.size() < 2048) {
                         NEUTRALIZED_STANDARD_KEYS.add(key);
                     }
                 } catch (Throwable ignored) {
                     count[0] = 0;
                 }
             });
+            if (count[0] == 0 && supportsRedefine(effectiveInst)) {
+                return redefineNeutralizeTarget(effectiveInst, targetCls, methodName, methodDesc, key);
+            }
             return count[0];
         }
         if (op == 2 && args[1] instanceof Class<?>[] candidates) {
+            Instrumentation effectiveInst = (args.length >= 3 && args[2] instanceof Instrumentation alt) ? alt : inst;
+            if (!supportsRetransform(effectiveInst) && !supportsRedefine(effectiveInst)) {
+                return 0;
+            }
             List<Class<?>> targets = new ArrayList<>();
             for (Class<?> c : candidates) {
                 if (c != null && !c.isHidden() && !c.isPrimitive() && !c.isArray()
-                        && inst.isModifiableClass(c)
+                        && effectiveInst.isModifiableClass(c)
                         && (!c.getName().startsWith("scorn.noc.") || "scorn.noc.CoreIntegrity".equals(c.getName()))) {
                     targets.add(c);
                 }
@@ -800,27 +802,8 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             if (targets.isEmpty()) {
                 return 0;
             }
-            if (!inst.isRetransformClassesSupported()) {
-                int healedCount = 0;
-                Map<String, byte[]> pristineMap = activePristineClasses;
-                runSnapHeal(false);
-                for (Class<?> c : targets) {
-                    String internalName = c.getName().replace('.', '/');
-                    byte[] out = pristineMap == null ? null : pristineMap.get(internalName);
-                    if (out == null) {
-                        byte[] raw = readClassBytesFromLoader(c);
-                        if (raw != null) {
-                            byte[] tx = NocTransformer.transform(internalName, raw, true, null);
-                            if (tx != null && !Arrays.equals(raw, tx)) {
-                                out = tx;
-                            }
-                        }
-                    }
-                    if (out != null && redefineClassBytes(inst, c, out)) {
-                        healedCount++;
-                    }
-                }
-                return healedCount;
+            if (!supportsRetransform(effectiveInst)) {
+                return redefineHealTargets(effectiveInst, targets);
             }
             int[] healed = {0};
             ClassFileTransformer oneShot = new ClassFileTransformer() {
@@ -846,27 +829,32 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                 }
             };
             runSnapHeal(false);
-            runWithRetransformTask(inst, oneShot, () -> {
+            runWithRetransformTask(effectiveInst, oneShot, () -> {
                 try {
                     Class<?>[] targetArr = targets.toArray(Class<?>[]::new);
                     try {
-                        inst.retransformClasses(targetArr);
+                        effectiveInst.retransformClasses(targetArr);
                     } catch (java.lang.instrument.UnmodifiableClassException uce) {
                         runSnapHeal(true);
-                        inst.retransformClasses(targetArr);
+                        effectiveInst.retransformClasses(targetArr);
                     }
                 } catch (Throwable ignored) {
                     healed[0] = 0;
                 }
             });
+            if (healed[0] == 0 && supportsRedefine(effectiveInst)) {
+                return redefineHealTargets(effectiveInst, targets);
+            }
             return healed[0];
         }
         if (op == 6 && args.length >= 4 && args[1] instanceof Class<?> callerCls
                 && args[2] instanceof String targetOwnerInternal && args[3] instanceof String targetName) {
+            Instrumentation effectiveInst = (args.length >= 6 && args[5] instanceof Instrumentation alt) ? alt : inst;
             String targetDesc = args.length > 4 && args[4] instanceof String s ? s : null;
-            if (callerCls.isHidden() || callerCls.isInterface() || callerCls.isArray()
+            if ((!supportsRetransform(effectiveInst) && !supportsRedefine(effectiveInst))
+                    || callerCls.isHidden() || callerCls.isInterface() || callerCls.isArray()
                     || callerCls.isPrimitive() || isProtectedRuntimeTarget(callerCls)
-                    || !inst.isModifiableClass(callerCls)) {
+                    || !effectiveInst.isModifiableClass(callerCls)) {
                 return 0;
             }
             String key = callerCls.getName() + "->" + targetOwnerInternal + "#" + targetName
@@ -874,21 +862,9 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             if (REWRITTEN_CALLSITE_KEYS.contains(key)) {
                 return 0;
             }
-            if (!inst.isRetransformClassesSupported()) {
-                byte[] raw = readClassBytesFromLoader(callerCls);
-                byte[] out = raw == null ? null : NocTransformer.rewriteCallerCallSites(
-                        raw, targetOwnerInternal, targetName, targetDesc);
-                if (out == null) {
-                    return 0;
-                }
-                runSnapHeal(false);
-                if (redefineClassBytes(inst, callerCls, out)) {
-                    if (REWRITTEN_CALLSITE_KEYS.size() < 2048) {
-                        REWRITTEN_CALLSITE_KEYS.add(key);
-                    }
-                    return 1;
-                }
-                return 0;
+            if (!supportsRetransform(effectiveInst)) {
+                return redefineRewriteCallSites(
+                        effectiveInst, callerCls, targetOwnerInternal, targetName, targetDesc, key);
             }
             int[] count = {0};
             ClassFileTransformer oneShot = new ClassFileTransformer() {
@@ -915,22 +891,116 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                 }
             };
             runSnapHeal(false);
-            runWithRetransformTask(inst, oneShot, () -> {
+            runWithRetransformTask(effectiveInst, oneShot, () -> {
                 try {
                     try {
-                        inst.retransformClasses(callerCls);
+                        effectiveInst.retransformClasses(callerCls);
                     } catch (java.lang.instrument.UnmodifiableClassException uce) {
                         runSnapHeal(true);
-                        inst.retransformClasses(callerCls);
+                        effectiveInst.retransformClasses(callerCls);
                     }
-                    if (REWRITTEN_CALLSITE_KEYS.size() < 2048) {
+                    if (count[0] > 0 && REWRITTEN_CALLSITE_KEYS.size() < 2048) {
                         REWRITTEN_CALLSITE_KEYS.add(key);
                     }
                 } catch (Throwable ignored) {
                     count[0] = 0;
                 }
             });
+            if (count[0] == 0 && supportsRedefine(effectiveInst)) {
+                return redefineRewriteCallSites(
+                        effectiveInst, callerCls, targetOwnerInternal, targetName, targetDesc, key);
+            }
             return count[0];
+        }
+        return 0;
+    }
+
+    private static boolean supportsRetransform(Instrumentation inst) {
+        if (inst == null) {
+            return false;
+        }
+        try {
+            return inst.isRetransformClassesSupported();
+        } catch (NullPointerException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean supportsRedefine(Instrumentation inst) {
+        if (inst == null) {
+            return false;
+        }
+        try {
+            return inst.isRedefineClassesSupported();
+        } catch (NullPointerException ignored) {
+            return false;
+        }
+    }
+
+    private static int redefineNeutralizeTarget(
+            Instrumentation inst, Class<?> targetCls, String methodName, String methodDesc, String key) {
+        if (!supportsRedefine(inst)) {
+            return 0;
+        }
+        byte[] raw = readClassBytesFromLoader(targetCls);
+        byte[] out = raw == null ? null : NocTransformer.neutralizeLoadedClass(raw, methodName, methodDesc);
+        if (out == null) {
+            return 0;
+        }
+        runSnapHeal(false);
+        if (redefineClassBytes(inst, targetCls, out)) {
+            if (NEUTRALIZED_STANDARD_KEYS.size() < 2048) {
+                NEUTRALIZED_STANDARD_KEYS.add(key);
+            }
+            return 1;
+        }
+        return 0;
+    }
+
+    private static int redefineHealTargets(Instrumentation inst, List<Class<?>> targets) {
+        if (!supportsRedefine(inst)) {
+            return 0;
+        }
+        int healedCount = 0;
+        Map<String, byte[]> pristineMap = activePristineClasses;
+        runSnapHeal(false);
+        for (Class<?> c : targets) {
+            String internalName = c.getName().replace('.', '/');
+            byte[] out = pristineMap == null ? null : pristineMap.get(internalName);
+            if (out == null) {
+                byte[] raw = readClassBytesFromLoader(c);
+                if (raw != null) {
+                    byte[] tx = NocTransformer.transform(internalName, raw, true, null);
+                    if (tx != null && !Arrays.equals(raw, tx)) {
+                        out = tx;
+                    }
+                }
+            }
+            if (out != null && redefineClassBytes(inst, c, out)) {
+                healedCount++;
+            }
+        }
+        return healedCount;
+    }
+
+    private static int redefineRewriteCallSites(
+            Instrumentation inst, Class<?> callerCls,
+            String targetOwnerInternal, String targetName, String targetDesc, String key) {
+        if (!supportsRedefine(inst)) {
+            return 0;
+        }
+        byte[] raw = readClassBytesFromLoader(callerCls);
+        byte[] out = raw == null ? null : NocTransformer.rewriteCallerCallSites(
+                raw, targetOwnerInternal, targetName, targetDesc);
+        if (out == null) {
+            return 0;
+        }
+        runSnapHeal(false);
+        if (redefineClassBytes(inst, callerCls, out)) {
+            if (REWRITTEN_CALLSITE_KEYS.size() < 2048) {
+                REWRITTEN_CALLSITE_KEYS.add(key);
+            }
+            return 1;
         }
         return 0;
     }
@@ -1017,7 +1087,19 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                 return true;
             }
             ClassFileTransformer canary = canaryTransformer;
+            ClassFileTransformer dispatcher = retransformDispatcher;
+            if (dispatcher != null) {
+                try {
+                    inst.removeTransformer(dispatcher);
+                } catch (Throwable ignored) {
+                }
+                inst.addTransformer(dispatcher, true);
+            }
             if (canary != null) {
+                try {
+                    inst.removeTransformer(canary);
+                } catch (Throwable ignored) {
+                }
                 inst.addTransformer(canary, true);
                 inst.retransformClasses(RetransformCanary.class);
                 return CANARY_HITS.get() > before;
