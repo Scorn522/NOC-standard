@@ -437,13 +437,17 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
         if (launcher == null) {
             return null;
         }
-        ModuleLayer resolved = launcher.findLayerManager()
-                .flatMap(m -> m.getLayer(cpw.mods.modlauncher.api.IModuleLayerManager.Layer.GAME))
-                .orElse(null);
-        if (resolved != null) {
-            cachedGameLayer = resolved;
+        try {
+            ModuleLayer resolved = launcher.findLayerManager()
+                    .flatMap(m -> m.getLayer(cpw.mods.modlauncher.api.IModuleLayerManager.Layer.GAME))
+                    .orElse(null);
+            if (resolved != null) {
+                cachedGameLayer = resolved;
+            }
+            return resolved;
+        } catch (Throwable ignored) {
+            return null;
         }
-        return resolved;
     }
 
     private static ClassLoader resolveGameLoader(ModuleLayer gameLayer) {

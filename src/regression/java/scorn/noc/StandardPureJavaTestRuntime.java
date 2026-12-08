@@ -2036,6 +2036,7 @@ final class StandardPureJavaTestRuntime {
 
         String customName = "com/example/busdrop/CustomBusListener";
         String subName = "com/example/busdrop/HostileSub";
+        String staticSubName = "com/example/busdrop/HostileStaticSub";
         String consumerName = "com/example/busdrop/HostileConsumer";
         String keepName = "com/example/buskeep/BenignConsumer";
         java.util.Map<String, byte[]> busClasses = java.util.Map.of(
@@ -2045,6 +2046,9 @@ final class StandardPureJavaTestRuntime {
                 subName.replace('/', '.'), buildBusCounterClass(
                         subName, null,
                         "onDummy", "(L" + DummyBusEvent.class.getName().replace('.', '/') + ";)V", true),
+                staticSubName.replace('/', '.'), buildBusCounterClass(
+                        staticSubName, null,
+                        "onDummyStatic", "(L" + DummyBusEvent.class.getName().replace('.', '/') + ";)V", true, true),
                 consumerName.replace('/', '.'), buildBusCounterClass(
                         consumerName, "java/util/function/Consumer",
                         "accept", "(Ljava/lang/Object;)V", false),
@@ -2060,6 +2064,7 @@ final class StandardPureJavaTestRuntime {
         };
         Class<?> customCls = Class.forName(customName.replace('/', '.'), true, dropLoader);
         Class<?> subCls = Class.forName(subName.replace('/', '.'), true, dropLoader);
+        Class<?> staticSubCls = Class.forName(staticSubName.replace('/', '.'), true, dropLoader);
         Class<?> consumerCls = Class.forName(consumerName.replace('/', '.'), true, dropLoader);
         Class<?> keepCls = Class.forName(keepName.replace('/', '.'), true, dropLoader);
 
@@ -2082,6 +2087,7 @@ final class StandardPureJavaTestRuntime {
         Thread.currentThread().setContextClassLoader(dropLoader);
         try {
             dropBus.register(hostileSub);
+            dropBus.register(staticSubCls);
             dropBus.addListener(net.minecraftforge.eventbus.api.EventPriority.NORMAL, false,
                     DummyBusEvent.class, hostileConsumer);
             dropBus.addListener(net.minecraftforge.eventbus.api.EventPriority.NORMAL, false,
@@ -2093,9 +2099,10 @@ final class StandardPureJavaTestRuntime {
         }
         check(customCls.getField("HITS").getInt(null) == 1
                         && subCls.getField("HITS").getInt(null) == 1
+                        && staticSubCls.getField("HITS").getInt(null) == 1
                         && consumerCls.getField("HITS").getInt(null) == 1
                         && keepCls.getField("HITS").getInt(null) == 1,
-                "All 4 listeners must fire once before disarm");
+                "All 5 listeners must fire once before disarm");
 
         StealthDisarmEngine.disarmEventBusAndMutePrefix(subCls);
         dropBus.post(new DummyBusEvent(false));
@@ -2103,6 +2110,8 @@ final class StandardPureJavaTestRuntime {
                 "Disarmed custom IEventListener must be dropped by CleanEventBus");
         check(subCls.getField("HITS").getInt(null) == 1,
                 "Disarmed ASMEventHandler @SubscribeEvent listener must be dropped by CleanEventBus");
+        check(staticSubCls.getField("HITS").getInt(null) == 1,
+                "Disarmed static ASMEventHandler @SubscribeEvent listener must be dropped by CleanEventBus");
         check(consumerCls.getField("HITS").getInt(null) == 1,
                 "Disarmed EventBus$$Lambda Consumer listener must be dropped by CleanEventBus");
         check(keepCls.getField("HITS").getInt(null) == 2,
@@ -2113,6 +2122,12 @@ final class StandardPureJavaTestRuntime {
 
     private static byte[] buildBusCounterClass(
             String internalName, String itfInternal, String methodName, String methodDesc, boolean subscribeAnn) {
+        return buildBusCounterClass(internalName, itfInternal, methodName, methodDesc, subscribeAnn, false);
+    }
+
+    private static byte[] buildBusCounterClass(
+            String internalName, String itfInternal, String methodName, String methodDesc,
+            boolean subscribeAnn, boolean isStatic) {
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
         String[] itfs = itfInternal == null ? null : new String[]{itfInternal};
         cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", itfs);
@@ -2126,7 +2141,8 @@ final class StandardPureJavaTestRuntime {
         init.visitMaxs(0, 0);
         init.visitEnd();
 
-        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, methodName, methodDesc, null, null);
+        int access = Opcodes.ACC_PUBLIC | (isStatic ? Opcodes.ACC_STATIC : 0);
+        MethodVisitor mv = cw.visitMethod(access, methodName, methodDesc, null, null);
         if (subscribeAnn) {
             mv.visitAnnotation("Lnet/minecraftforge/eventbus/api/SubscribeEvent;", true).visitEnd();
         }

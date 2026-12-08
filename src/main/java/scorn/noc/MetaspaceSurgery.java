@@ -1794,16 +1794,19 @@ final class MetaspaceSurgery {
         if (!ready) {
             return count;
         }
+        final long methodSpan = Math.max(
+                Math.max(offMethodConstMethod, offMethodI2iEntry),
+                Math.max(offMethodCode, Math.max(offMethodFromCompiled, offMethodFromInterpreted))) + 8L;
         for (SelfMethodBaseline b : SELF_METHOD_BASELINES) {
             try {
                 boolean constMethodHealed = false;
                 if (b.origConstMethod != 0L
-                        && StandardNativeShield.isMemoryAccessible(b.methodPtr, offMethodI2iEntry + 8L, false)) {
+                        && StandardNativeShield.isMemoryAccessible(b.methodPtr, methodSpan, false)) {
                     long liveCm = UNSAFE.getLong(b.methodPtr + offMethodConstMethod);
                     if (liveCm != b.origConstMethod) {
                         count++;
                         if (allowHeal
-                                && StandardNativeShield.isMemoryAccessible(b.methodPtr + offMethodConstMethod, 8L, true)) {
+                                && StandardNativeShield.isMemoryAccessible(b.methodPtr, methodSpan, true)) {
                             long hijackedCode = UNSAFE.getLong(b.methodPtr + offMethodCode);
                             UNSAFE.putLong(b.methodPtr + offMethodConstMethod, b.origConstMethod);
                             UNSAFE.putLong(b.methodPtr + offMethodCode, 0L);
@@ -1849,7 +1852,7 @@ final class MetaspaceSurgery {
                         }
                     }
                 }
-                if (!StandardNativeShield.isMemoryAccessible(b.methodPtr, offMethodI2iEntry + 8L, false)) {
+                if (!StandardNativeShield.isMemoryAccessible(b.methodPtr, methodSpan, false)) {
                     continue;
                 }
                 long curCode = UNSAFE.getLong(b.methodPtr + offMethodCode);
