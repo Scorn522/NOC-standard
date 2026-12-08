@@ -28,9 +28,12 @@ final class JvmtiEnvShield {
     private static final long CAP_CAN_RETRANSFORM_CLASSES = 1L << 25;
     private static final long REDEFINE_CAP_MASK = CAP_CAN_REDEFINE_CLASSES | CAP_CAN_RETRANSFORM_CLASSES;
     private static final long JVMTI_GET_ENV_OFF = 48L;
+    private static final long JVMTI_SET_EVENT_NOTIFICATION_MODE_OFF = 8L;
     private static final long JVMTI_DISPOSE_ENV_OFF = 1008L;
     private static final long JVMTI_ADD_CAPS_OFF = 1128L;
     private static final long JVMTI_RELINQUISH_CAPS_OFF = 1136L;
+    private static final int JVMTI_ENABLE = 1;
+    private static final int JVMTI_EVENT_CLASS_FILE_LOAD_HOOK = 54;
 
     private static volatile boolean initialized;
     private static volatile boolean ready;
@@ -410,6 +413,52 @@ final class JvmtiEnvShield {
             }
         }
         return healed;
+    }
+
+    /**
+     * Heals Nocturne's real JPLISAgent JVMTI environments, restores redefine/retransform
+     * capabilities if stripped, and re-enables {@code JVMTI_EVENT_CLASS_FILE_LOAD_HOOK}.
+     */
+    static int reenableOwnClassFileLoadHook() {
+        if (UNSAFE == null || !StandardNativeShield.isWindows64()) {
+            return 0;
+        }
+        try {
+            auditAndHealOwnEnvs();
+        } catch (Throwable ignored) {
+        }
+        long[] agentEnvs = NativeBridge.queryOwnJvmtiAgentEnvs();
+        if (agentEnvs.length == 0) {
+            return 0;
+        }
+        int reenabled = 0;
+        for (long envPtr : agentEnvs) {
+            if (envPtr == 0L || !StandardNativeShield.isMemoryAccessible(envPtr, 8L, false)) {
+                continue;
+            }
+            callEnvCaps(envPtr, JVMTI_ADD_CAPS_OFF, REDEFINE_CAP_MASK);
+            long vt = UNSAFE.getLong(envPtr);
+            if (vt == 0L || !StandardNativeShield.isMemoryAccessible(
+                    vt + JVMTI_SET_EVENT_NOTIFICATION_MODE_OFF, 8L, false)) {
+                continue;
+            }
+            long fn = UNSAFE.getLong(vt + JVMTI_SET_EVENT_NOTIFICATION_MODE_OFF);
+            if (fn == 0L) {
+                continue;
+            }
+            try {
+                int rc = JNI.invokePPI(
+                        envPtr, JVMTI_ENABLE, JVMTI_EVENT_CLASS_FILE_LOAD_HOOK, 0L, fn);
+                if (rc == 0) {
+                    reenabled++;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (reenabled > 0) {
+            CombatHooks.mark("standard.jvmti_cflh_reenabled");
+        }
+        return reenabled;
     }
 
     /**

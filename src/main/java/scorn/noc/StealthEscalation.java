@@ -707,13 +707,21 @@ final class StealthEscalation {
             }
             lastStandardCanaryProbeNanos = nowNanos;
             NativeBridge.snapHealStandardJvm();
-            if (!NativeBridge.verifyRetransformCanary()) {
-                standardCanaryBlocked = true;
-                return;
+            boolean canaryOk = NativeBridge.verifyRetransformCanary();
+            Class<?>[] damagedArr = damaged.toArray(new Class<?>[0]);
+            int healed = NativeBridge.healStandardCoreClasses(damagedArr);
+            if (healed <= 0 && !canaryOk) {
+                healed = NativeBridge.healStandardCoreClassesViaChannel4(damagedArr);
             }
-            standardCanaryBlocked = false;
-            if (NativeBridge.healStandardCoreClasses(damaged.toArray(new Class<?>[0])) > 0) {
-                CombatHooks.mark("stealth.standard_core_healed");
+            if (healed > 0) {
+                standardCanaryBlocked = false;
+                CombatHooks.mark(canaryOk
+                        ? "stealth.standard_core_healed"
+                        : "stealth.standard_core_healed_redefine");
+            } else if (!canaryOk) {
+                standardCanaryBlocked = true;
+            } else {
+                standardCanaryBlocked = false;
             }
         }
     }

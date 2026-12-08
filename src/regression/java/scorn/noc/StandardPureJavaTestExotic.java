@@ -53,6 +53,7 @@ final class StandardPureJavaTestExotic {
         testSyscallSlabIndirectAndSelfHeal();
         testJnaPointerFunctionGuardWeaving();
         testSelfMethodBaselineSurvivesJvmtiRetransform();
+        testRetransformSilentFailureFallsBackToRedefineAndChannel4();
     }
 
     private static final class MemClassLoader extends ClassLoader {
@@ -546,6 +547,111 @@ final class StandardPureJavaTestExotic {
         } finally {
             MetaspaceSurgery.removeProtectedMethodForTest(
                     probeCls, "checkProbe", "(Ljava/lang/Object;)Z");
+        }
+    }
+
+    private static byte[] buildSilentFallbackTargetBytes() {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "exotic/redefprobe/SilentFallbackTarget", null,
+                "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "work", "()V", null, null);
+        mv.visitCode();
+        mv.visitInsn(Opcodes.NOP);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "exotic/redefprobe/TargetCallee", "ping", "()V", false);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static void testRetransformSilentFailureFallsBackToRedefineAndChannel4() throws Throwable {
+        byte[] raw = buildSilentFallbackTargetBytes();
+        String resourceName = "exotic/redefprobe/SilentFallbackTarget.class";
+        ClassLoader backingCl = new ClassLoader(StandardPureJavaTestExotic.class.getClassLoader()) {
+            @Override
+            public java.io.InputStream getResourceAsStream(String name) {
+                if (resourceName.equals(name)) {
+                    return new java.io.ByteArrayInputStream(raw);
+                }
+                return super.getResourceAsStream(name);
+            }
+
+            Class<?> defineTarget() {
+                return defineClass("exotic.redefprobe.SilentFallbackTarget", raw, 0, raw.length);
+            }
+        };
+        Method defineTargetM = backingCl.getClass().getDeclaredMethod("defineTarget");
+        defineTargetM.setAccessible(true);
+        Class<?> targetCls = (Class<?>) defineTargetM.invoke(backingCl);
+
+        AtomicInteger redefineCalls = new AtomicInteger();
+        java.util.List<byte[]> redefinedBytes = new java.util.ArrayList<>();
+        Instrumentation silentRetransformProxy = (Instrumentation) java.lang.reflect.Proxy.newProxyInstance(
+                Instrumentation.class.getClassLoader(),
+                new Class<?>[]{Instrumentation.class},
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "isRetransformClassesSupported", "isRedefineClassesSupported",
+                                "isModifiableClass", "removeTransformer" -> {
+                            return Boolean.TRUE;
+                        }
+                        case "addTransformer", "retransformClasses" -> {
+                            return null;
+                        }
+                        case "redefineClasses" -> {
+                            redefineCalls.incrementAndGet();
+                            ClassDefinition[] defs = (ClassDefinition[]) args[0];
+                            for (ClassDefinition def : defs) {
+                                redefinedBytes.add(def.getDefinitionClassFile());
+                            }
+                            return null;
+                        }
+                        default -> {
+                            return null;
+                        }
+                    }
+                });
+
+        Class<?> pluginCls = Class.forName("scorn.noc.launch.NocStandardPlugin", false,
+                StandardPureJavaTestExotic.class.getClassLoader());
+        Method handleOp = pluginCls.getDeclaredMethod("handleStandardRuntimeOp",
+                Instrumentation.class, Object[].class);
+        check(StandardHotSpotProber.forceAccessible(handleOp),
+                "must open NocStandardPlugin.handleStandardRuntimeOp for fallback test");
+
+        int op1 = (int) handleOp.invoke(null, silentRetransformProxy,
+                new Object[]{1, targetCls, "work", "()V"});
+        check(op1 == 1 && redefineCalls.get() == 1 && redefinedBytes.size() == 1,
+                "silent retransform op=1 failure must fall back to redefineClasses");
+
+        int op6 = (int) handleOp.invoke(null, silentRetransformProxy,
+                new Object[]{6, targetCls, "exotic/redefprobe/TargetCallee", "ping", "()V"});
+        check(op6 == 1 && redefineCalls.get() == 2 && redefinedBytes.size() == 2,
+                "silent retransform op=6 failure must fall back to redefineClasses");
+
+        var prevCarrier = NativeBridge.swapStandardRuntimeOpsForTest(args -> {
+            int op = (Integer) args[0];
+            if (op == 5) {
+                return 0;
+            }
+            if (op == 2 && args.length >= 3 && args[2] instanceof Instrumentation ch4
+                    && ch4.isRedefineClassesSupported()) {
+                return 1;
+            }
+            return 0;
+        }, null);
+        try {
+            check(!NativeBridge.verifyRetransformCanary(),
+                    "verifyRetransformCanary must return false when mock op=5 stays 0");
+            check(CombatHooks.observed("stealth.retransform_canary_failed"),
+                    "failed canary mock must mark stealth.retransform_canary_failed");
+            int ch4Healed = NativeBridge.healStandardCoreClassesViaChannel4(targetCls);
+            check(ch4Healed == 1,
+                    "healStandardCoreClassesViaChannel4 must pass Channel 4 Instrumentation in op=2 args[2]");
+        } finally {
+            NativeBridge.swapStandardRuntimeOpsForTest(null, prevCarrier);
         }
     }
 }
