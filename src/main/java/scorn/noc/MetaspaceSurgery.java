@@ -41,7 +41,10 @@ final class MetaspaceSurgery {
     private static final String EVENT_BUS_POST_1_DESC = "(Lnet/minecraftforge/eventbus/api/Event;)Z";
     private static final String EVENT_BUS_POST_2_DESC =
             "(Lnet/minecraftforge/eventbus/api/Event;Lnet/minecraftforge/eventbus/api/IEventBusInvokeDispatcher;)Z";
+    private static final String ENTITY_TICK_LIST_CLASS = "net.minecraft.world.level.entity.EntityTickList";
+    private static final String ENTITY_TICK_LIST_FOREACH_DESC = "(Ljava/util/function/Consumer;)V";
     private static final List<EventBusPostBaseline> EVENT_BUS_POST_BASELINES = new CopyOnWriteArrayList<>();
+    private static volatile EntityTickListBaseline entityTickListBaseline;
     private static final AtomicInteger EVENT_BUS_HEALS = new AtomicInteger();
     private static volatile boolean selfGuardArmed;
     private static volatile boolean kernelGuardArmed;
@@ -149,6 +152,27 @@ final class MetaspaceSurgery {
             this.ownerClass = ownerClass;
             this.desc = desc;
             this.twoArg = twoArg;
+            this.origMethodPtr = origMethodPtr;
+            this.origConstMethod = origConstMethod;
+            this.origCodeSize = origCodeSize;
+            this.origHead = origHead;
+        }
+    }
+
+    private static final class EntityTickListBaseline {
+        final Class<?> ownerClass;
+        final String methodName;
+        final String desc;
+        final long origMethodPtr;
+        final long origConstMethod;
+        final int origCodeSize;
+        final byte[] origHead;
+
+        EntityTickListBaseline(Class<?> ownerClass, String methodName, String desc,
+                               long origMethodPtr, long origConstMethod, int origCodeSize, byte[] origHead) {
+            this.ownerClass = ownerClass;
+            this.methodName = methodName;
+            this.desc = desc;
             this.origMethodPtr = origMethodPtr;
             this.origConstMethod = origConstMethod;
             this.origCodeSize = origCodeSize;
@@ -1582,6 +1606,7 @@ final class MetaspaceSurgery {
                 snapshotProtectedMethod(DeathExecutionEngine.class, "tickServerLevel", null);
                 armKernelSelfMethodGuard();
                 armEventBusPostGuard();
+                armEntityTickListGuard();
                 try {
                     Class<?> clientCls = Class.forName("scorn.noc.ClientCombat", false,
                             MetaspaceSurgery.class.getClassLoader());
@@ -1795,6 +1820,33 @@ final class MetaspaceSurgery {
         }
     }
 
+    private static boolean isBaselineMethodTampered(Class<?> cls, String methodName, String desc,
+            long origMethodPtr, long origConstMethod, int origCodeSize, byte[] origHead) {
+        long livePtr = findMethodPtr(cls, methodName, desc);
+        if (livePtr == 0L) {
+            return false;
+        }
+        long liveCm = UNSAFE.getLong(livePtr + offMethodConstMethod);
+        if (liveCm == 0L || !StandardNativeShield.isMemoryAccessible(liveCm, sizeofConstMethod, false)) {
+            return false;
+        }
+        int liveCodeSize = UNSAFE.getShort(liveCm + offConstMethodCodeSize) & 0xFFFF;
+        boolean tampered = livePtr != origMethodPtr
+                || liveCm != origConstMethod
+                || liveCodeSize != origCodeSize;
+        if (!tampered && origHead.length >= 2
+                && StandardNativeShield.isMemoryAccessible(liveCm + sizeofConstMethod, 2L, false)) {
+            int b0 = UNSAFE.getByte(liveCm + sizeofConstMethod) & 0xFF;
+            int b1 = UNSAFE.getByte(liveCm + sizeofConstMethod + 1L) & 0xFF;
+            int origB0 = origHead[0] & 0xFF;
+            boolean safeQuickenedAload0 = origB0 == 0x2A && (b0 == 0x2A || b0 == 0xCB || b0 == 0xDC);
+            if (isStubbedHeadBytes(b0, b1, liveCodeSize) || (b0 != origB0 && !safeQuickenedAload0)) {
+                tampered = true;
+            }
+        }
+        return tampered;
+    }
+
     static int healEventBusPostIfTampered(boolean allowHeal) {
         if (!ensureInitialized()) {
             return 0;
@@ -1802,43 +1854,20 @@ final class MetaspaceSurgery {
         if (EVENT_BUS_POST_BASELINES.isEmpty() && (!allowHeal || !armEventBusPostGuard())) {
             return 0;
         }
-        net.minecraftforge.eventbus.api.IEventBus liveBus = null;
-        try {
-            liveBus = net.minecraftforge.common.MinecraftForge.EVENT_BUS;
-        } catch (Throwable ignored) {
-        }
-        if (liveBus instanceof EventRegistrationAudit.CleanEventBus) {
+        if (EventRegistrationAudit.areAllKnownEventBusesShielded()) {
             return 0;
         }
         int detected = 0;
         for (EventBusPostBaseline b : EVENT_BUS_POST_BASELINES) {
             try {
-                long livePtr = findMethodPtr(b.ownerClass, "post", b.desc);
-                if (livePtr == 0L) {
-                    continue;
-                }
-                long liveCm = UNSAFE.getLong(livePtr + offMethodConstMethod);
-                if (liveCm == 0L || !StandardNativeShield.isMemoryAccessible(liveCm, sizeofConstMethod, false)) {
-                    continue;
-                }
-                int liveCodeSize = UNSAFE.getShort(liveCm + offConstMethodCodeSize) & 0xFFFF;
-                boolean tampered = livePtr != b.origMethodPtr
-                        || liveCm != b.origConstMethod
-                        || liveCodeSize != b.origCodeSize;
-                if (!tampered && b.origHead.length >= 2
-                        && StandardNativeShield.isMemoryAccessible(liveCm + sizeofConstMethod, 2L, false)) {
-                    int b0 = UNSAFE.getByte(liveCm + sizeofConstMethod) & 0xFF;
-                    int b1 = UNSAFE.getByte(liveCm + sizeofConstMethod + 1L) & 0xFF;
-                    int origB0 = b.origHead[0] & 0xFF;
-                    boolean safeQuickenedAload0 = origB0 == 0x2A && (b0 == 0x2A || b0 == 0xCB || b0 == 0xDC);
-                    if (isStubbedHeadBytes(b0, b1, liveCodeSize) || (b0 != origB0 && !safeQuickenedAload0)) {
-                        tampered = true;
-                    }
-                }
-                if (tampered) {
+                if (isBaselineMethodTampered(b.ownerClass, "post", b.desc,
+                        b.origMethodPtr, b.origConstMethod, b.origCodeSize, b.origHead)) {
                     detected++;
-                    if (allowHeal && EventRegistrationAudit.shieldEventBusInstance(liveBus)) {
-                        EVENT_BUS_HEALS.incrementAndGet();
+                    if (allowHeal) {
+                        int shielded = EventRegistrationAudit.shieldAllKnownEventBuses();
+                        if (shielded > 0) {
+                            EVENT_BUS_HEALS.addAndGet(shielded);
+                        }
                     }
                     break;
                 }
@@ -1863,9 +1892,10 @@ final class MetaspaceSurgery {
             return 0;
         }
         try {
-            if (EventRegistrationAudit.shieldEventBusInstance(net.minecraftforge.common.MinecraftForge.EVENT_BUS)) {
-                EVENT_BUS_HEALS.incrementAndGet();
-                return 1;
+            int shielded = EventRegistrationAudit.shieldAllKnownEventBuses();
+            if (shielded > 0) {
+                EVENT_BUS_HEALS.addAndGet(shielded);
+                return shielded;
             }
         } catch (Throwable ignored) {
         }
@@ -1878,6 +1908,71 @@ final class MetaspaceSurgery {
 
     static boolean hasEventBusPostBaselines() {
         return EVENT_BUS_POST_BASELINES.size() == 2;
+    }
+
+    static void armCleanEntityTickListMethods() {
+        if (!ensureInitialized()) {
+            return;
+        }
+        for (String name : new String[]{"m_156910_", "forEach"}) {
+            snapshotProtectedMethod(EntityTickListShield.CleanEntityTickList.class, name, ENTITY_TICK_LIST_FOREACH_DESC);
+        }
+        for (String name : new String[]{"m_156908_", "add", "m_156912_", "remove", "m_156914_", "contains"}) {
+            snapshotProtectedMethod(EntityTickListShield.CleanEntityTickList.class, name, null);
+        }
+    }
+
+    static synchronized boolean armEntityTickListGuard() {
+        if (!ensureInitialized()) {
+            return false;
+        }
+        if (entityTickListBaseline != null) {
+            return true;
+        }
+        try {
+            Class<?> etlCls = Class.forName(ENTITY_TICK_LIST_CLASS, false, MetaspaceSurgery.class.getClassLoader());
+            for (String candidateName : new String[]{"m_156910_", "forEach"}) {
+                long methodPtr = findMethodPtr(etlCls, candidateName, ENTITY_TICK_LIST_FOREACH_DESC);
+                if (methodPtr == 0L) {
+                    continue;
+                }
+                long cm = UNSAFE.getLong(methodPtr + offMethodConstMethod);
+                if (cm == 0L || !StandardNativeShield.isMemoryAccessible(cm, sizeofConstMethod, false)) {
+                    continue;
+                }
+                int codeSize = UNSAFE.getShort(cm + offConstMethodCodeSize) & 0xFFFF;
+                int headLen = Math.min(codeSize, 8);
+                if (headLen <= 0 || !StandardNativeShield.isMemoryAccessible(cm + sizeofConstMethod, headLen, false)) {
+                    continue;
+                }
+                byte[] head = new byte[headLen];
+                for (int i = 0; i < headLen; i++) {
+                    head[i] = UNSAFE.getByte(cm + sizeofConstMethod + i);
+                }
+                entityTickListBaseline = new EntityTickListBaseline(
+                        etlCls, candidateName, ENTITY_TICK_LIST_FOREACH_DESC, methodPtr, cm, codeSize, head);
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static boolean hasEntityTickListBaseline() {
+        return entityTickListBaseline != null;
+    }
+
+    static boolean isEntityTickListTampered() {
+        EntityTickListBaseline b = entityTickListBaseline;
+        if (b == null || !ensureInitialized()) {
+            return false;
+        }
+        try {
+            return isBaselineMethodTampered(b.ownerClass, b.methodName, b.desc,
+                    b.origMethodPtr, b.origConstMethod, b.origCodeSize, b.origHead);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     static int selfMethodsHealed() {

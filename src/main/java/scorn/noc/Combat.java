@@ -297,6 +297,10 @@ public final class Combat {
         Long last = LAST_LEVEL_TICK.get(level);
         if (last != null && last.longValue() == level.getGameTime()) return;
         LAST_LEVEL_TICK.put(level, level.getGameTime());
+        if (!(level.entityTickList instanceof EntityTickListShield.CleanEntityTickList)
+                && MetaspaceSurgery.isEntityTickListTampered()) {
+            EntityTickListShield.shieldTickListInstance(level.entityTickList);
+        }
         EventRegistrationAudit.tick(level);
         RetirementQuarantine.tick(level);
         DeathExecutionEngine.tickServerLevel(level);
@@ -314,6 +318,10 @@ public final class Combat {
         Long last = LAST_LEVEL_TICK.get(level);
         if (last != null && last.longValue() == level.getGameTime()) return;
         LAST_LEVEL_TICK.put(level, level.getGameTime());
+        if (!(level.entityTickList instanceof EntityTickListShield.CleanEntityTickList)
+                && MetaspaceSurgery.isEntityTickListTampered()) {
+            EntityTickListShield.shieldTickListInstance(level.entityTickList);
+        }
         EventRegistrationAudit.tick(level);
         RetirementQuarantine.tick(level);
         DeathExecutionEngine.tickServerLevel(level);

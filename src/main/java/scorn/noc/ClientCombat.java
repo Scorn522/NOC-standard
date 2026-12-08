@@ -101,6 +101,8 @@ public final class ClientCombat {
     private static boolean allowUserHideGui;
     private static Screen lastLegitimateScreen;
     private static volatile int lastClientMixinHealEpoch = -1;
+    private static int lastObservedPlayerTickCount = Integer.MIN_VALUE;
+    private static int stalledPlayerTicks;
 
     private ClientCombat() {}
 
@@ -334,6 +336,8 @@ public final class ClientCombat {
             lastHousekeepingNanos = 0L;
             lastFrameInputNanos = 0L;
             lastVanillaBlockAttackTick = Long.MIN_VALUE;
+            lastObservedPlayerTickCount = Integer.MIN_VALUE;
+            stalledPlayerTicks = 0;
             long nowNanos = System.nanoTime();
             if (lastPreWorldBusAuditNanos == 0L || nowNanos - lastPreWorldBusAuditNanos >= 1_000_000_000L) {
                 lastPreWorldBusAuditNanos = nowNanos;
@@ -368,6 +372,12 @@ public final class ClientCombat {
             }
         }
         updateLevel(mc.level);
+        Object rawClientTicks = StealthEscalation.readField(mc.level, "f_171630_", "tickingEntities");
+        if (rawClientTicks instanceof net.minecraft.world.level.entity.EntityTickList clientTicks
+                && !(clientTicks instanceof EntityTickListShield.CleanEntityTickList)
+                && MetaspaceSurgery.isEntityTickListTampered()) {
+            EntityTickListShield.shieldTickListInstance(clientTicks);
+        }
         long nowNanos = System.nanoTime();
         if (!processInput && (lastFrameInputNanos == 0L || nowNanos - lastFrameInputNanos >= 25_000_000L)) {
             processInput = true;
@@ -420,6 +430,7 @@ public final class ClientCombat {
             boolean emergency = mc.player.dead || !mc.player.getClass().getName().startsWith("net.minecraft.")
                     || !Float.isFinite(mc.player.getHealth())
                     || mc.player.getHealth() < 20.0F || mc.player.removalReason != null
+                    || mc.player.isRemoved() || !mc.player.isAlive() || mc.player.isDeadOrDying()
                     || mc.player.deathTime > 0 || mc.player.hurtTime > 0
                     || mc.player.hurtDuration > 0 || mc.player.hurtMarked
                     || !Double.isFinite(mc.player.getX()) || !Double.isFinite(mc.player.getY())
@@ -427,6 +438,25 @@ public final class ClientCombat {
             if (emergency || lastNativeMaintainNanos == 0L || nowNanos - lastNativeMaintainNanos >= 16_000_000L) {
                 lastNativeMaintainNanos = nowNanos;
                 HolderGuard.maintainNative(mc.player);
+            }
+            if (processInput && mc.screen == null && !mc.isPaused()) {
+                int curTickCount = mc.player.tickCount;
+                if (curTickCount == lastObservedPlayerTickCount) {
+                    if (++stalledPlayerTicks >= 3) {
+                        stalledPlayerTicks = 0;
+                        if (rawClientTicks instanceof net.minecraft.world.level.entity.EntityTickList clientTicks) {
+                            EntityTickListShield.shieldTickListInstance(clientTicks);
+                        }
+                        ClientIsolation.ensureClientEntityAnchored(mc.level, mc.player);
+                        if (mc.player.isRemoved() || !mc.player.isAlive() || mc.player.isDeadOrDying()) {
+                            StealthEscalation.recoverHijackedHolderLifecycle(mc.player);
+                        }
+                        CombatHooks.mark("holder.client_tick_starvation_rescued");
+                    }
+                } else {
+                    lastObservedPlayerTickCount = curTickCount;
+                    stalledPlayerTicks = 0;
+                }
             }
             if (mc.screen == null) {
                 lastLegitimateScreen = null;

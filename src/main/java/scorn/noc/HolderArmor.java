@@ -961,7 +961,7 @@ final class HolderArmor {
         return false;
     }
 
-    private static boolean hasForeignMovementCaller() {
+    static boolean hasForeignMovementCaller() {
         return CALLER_WALKER.walk(frames -> frames.anyMatch(frame -> {
             String cls = frame.getClassName();
             return !(cls.startsWith("java.") || cls.startsWith("jdk.") || cls.startsWith("sun.")
