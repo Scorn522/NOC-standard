@@ -70,6 +70,8 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
     private static volatile int lastVerifiedPluginsSize = -1;
     private static volatile boolean loggedTailRepin;
     private static final Set<String> CORE_TARGET_SET = Set.of(NocTransformer.targets());
+    private static volatile ModuleLayer cachedGameLayer;
+    private static volatile ClassLoader cachedGameLoader;
 
     private static void runSnapHeal() {
         runSnapHeal(true);
@@ -421,7 +423,98 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                 || className.startsWith("cpw.mods.") || className.startsWith("org.objectweb.asm.")
                 || className.startsWith("org.spongepowered.") || className.startsWith("org.slf4j.")
                 || className.startsWith("org.apache.") || className.startsWith("com.google.")
-                || className.startsWith("io.netty.") || className.startsWith("org.lwjgl.");
+                || className.startsWith("io.netty.") || className.startsWith("org.lwjgl.")
+                || className.startsWith("com.electronwill.") || className.startsWith("net.minecrell.")
+                || className.startsWith("org.jline.") || className.startsWith("org.antlr.")
+                || className.startsWith("com.lmax.") || className.startsWith("org.openjdk.");
+    }
+
+    private static ModuleLayer resolveGameLayer(Launcher launcher) {
+        ModuleLayer cached = cachedGameLayer;
+        if (cached != null) {
+            return cached;
+        }
+        if (launcher == null) {
+            return null;
+        }
+        ModuleLayer resolved = launcher.findLayerManager()
+                .flatMap(m -> m.getLayer(cpw.mods.modlauncher.api.IModuleLayerManager.Layer.GAME))
+                .orElse(null);
+        if (resolved != null) {
+            cachedGameLayer = resolved;
+        }
+        return resolved;
+    }
+
+    private static ClassLoader resolveGameLoader(ModuleLayer gameLayer) {
+        ClassLoader cached = cachedGameLoader;
+        if (cached != null) {
+            return cached;
+        }
+        if (gameLayer == null) {
+            return null;
+        }
+        ClassLoader fallback = null;
+        for (Module mod : gameLayer.modules()) {
+            if (mod == null) {
+                continue;
+            }
+            ClassLoader cl = mod.getClassLoader();
+            if (cl == null) {
+                continue;
+            }
+            String name = mod.getName();
+            if ("noc".equals(name) || "minecraft".equals(name)) {
+                cachedGameLoader = cl;
+                return cl;
+            }
+            if (fallback == null) {
+                fallback = cl;
+            }
+        }
+        if (fallback != null) {
+            cachedGameLoader = fallback;
+        }
+        return fallback;
+    }
+
+    static boolean canResolveCombatHooks(ClassLoader loader, Module module, Class<?> cls) {
+        ClassLoader effectiveLoader = loader != null ? loader : (cls != null ? cls.getClassLoader() : null);
+        if (effectiveLoader == null || effectiveLoader == ClassLoader.getPlatformClassLoader()) {
+            return false;
+        }
+        Module effectiveModule = module != null ? module : (cls != null ? cls.getModule() : null);
+        Launcher launcher = Launcher.INSTANCE;
+        if (launcher != null) {
+            ModuleLayer gameLayer = resolveGameLayer(launcher);
+            if (gameLayer == null) {
+                return false;
+            }
+            if (effectiveModule != null) {
+                ModuleLayer modLayer = effectiveModule.getLayer();
+                if (modLayer == gameLayer) {
+                    return true;
+                }
+                if (modLayer != null) {
+                    return modLayer.parents().contains(gameLayer);
+                }
+            }
+            ClassLoader gameLoader = resolveGameLoader(gameLayer);
+            if (gameLoader == null) {
+                return false;
+            }
+            for (ClassLoader cur = effectiveLoader; cur != null; cur = cur.getParent()) {
+                if (cur == gameLoader) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        try {
+            return effectiveLoader.getResource("scorn/noc/CombatHooks.class") != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static int handleStandardRuntimeOp(Instrumentation inst, Object[] args) {
@@ -992,6 +1085,9 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             return null;
         }
         byte[] incoming = params[2] instanceof byte[] buf ? buf : null;
+        Class<?> cls = params.length > 3 && params[3] instanceof Class<?> c ? c : null;
+        ClassLoader loader = params.length > 4 && params[4] instanceof ClassLoader l ? l : null;
+        Module module = params.length > 5 && params[5] instanceof Module m ? m : null;
         if (className.startsWith("scorn/noc/launch/") || className.startsWith("scorn/noc/runtime/")) {
             return incoming;
         }
@@ -1000,6 +1096,9 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             return pristine;
         }
         if (!shouldInspect(className)) {
+            return null;
+        }
+        if (!canResolveCombatHooks(loader, module, cls)) {
             return null;
         }
         IN_TRANSFORM.set(Boolean.TRUE);
@@ -1076,6 +1175,17 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             if (!shouldInspect(className)) {
                 return null;
             }
+            boolean combatHooksVisible = canResolveCombatHooks(loader, module, classBeingRedefined);
+            if (!combatHooksVisible) {
+                IN_TRANSFORM.set(Boolean.TRUE);
+                try {
+                    return NocTransformer.guardEarlyClass(className, classfileBuffer);
+                } catch (Throwable ignored) {
+                    return null;
+                } finally {
+                    IN_TRANSFORM.set(Boolean.FALSE);
+                }
+            }
             if (classBeingRedefined == null && CORE_TARGET_SET.contains(className)) {
                 IN_TRANSFORM.set(Boolean.TRUE);
                 try {
@@ -1138,7 +1248,13 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
                 || internalName.startsWith("org/lwjgl/")
                 || internalName.startsWith("org/joml/")
                 || internalName.startsWith("oshi/")
-                || internalName.startsWith("it/unimi/")) {
+                || internalName.startsWith("it/unimi/")
+                || internalName.startsWith("com/electronwill/")
+                || internalName.startsWith("net/minecrell/")
+                || internalName.startsWith("org/jline/")
+                || internalName.startsWith("org/antlr/")
+                || internalName.startsWith("com/lmax/")
+                || internalName.startsWith("org/openjdk/")) {
             return false;
         }
         return (!internalName.startsWith("scorn/noc/") && !internalName.startsWith("scorn/noc/runtime/"))
