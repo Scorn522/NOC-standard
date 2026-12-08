@@ -72,10 +72,25 @@ final class StandardPureJavaTestStealth {
         check(filtered != null && filtered.size() == 1 && filtered.get(0) == keep,
                 "scrubFoundList should drop target jar and keep unrelated entries");
 
+        Method wrapProtected = guardCls.getDeclaredMethod(
+                "wrapProtectedFoundListForTest", List.class, java.nio.file.Path.class);
+        wrapProtected.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        List<Object> protectedList = (List<Object>) wrapProtected.invoke(null, List.of(keep, hide),
+                java.nio.file.Path.of("D:/game/mods/noc-0.1.4-standard.jar"));
+        protectedList.removeIf(x -> true);
+        check(protectedList.size() == 1 && protectedList.get(0) == hide,
+                "ProtectedFoundList.removeIf must keep own jar while dropping unrelated entries");
+        protectedList.remove(hide);
+        protectedList.clear();
+        check(protectedList.size() == 1 && protectedList.get(0) == hide,
+                "ProtectedFoundList.remove/clear must retain own jar pre-GAME");
+
         java.lang.module.Configuration cfg = java.lang.module.Configuration.empty().resolve(
                 java.lang.module.ModuleFinder.ofSystem(),
                 java.lang.module.ModuleFinder.of(),
                 Set.of("java.logging"));
+        java.lang.module.ResolvedModule loggingSnap = cfg.findModule("java.logging").orElseThrow();
         check(cfg.findModule("java.logging").isPresent(), "test Configuration should initially contain java.logging");
         Method scrubCfg = guardCls.getDeclaredMethod("scrubConfigurationModules",
                 java.lang.module.Configuration.class, String.class);
@@ -85,6 +100,14 @@ final class StandardPureJavaTestStealth {
         check(cfg.findModule("java.logging").isEmpty()
                         && cfg.modules().stream().noneMatch(m -> "java.logging".equals(m.name())),
                 "scrubConfigurationModules should remove module from both modules and nameToModule");
+        Method restoreCfg = guardCls.getDeclaredMethod("restoreConfigurationModule",
+                java.lang.module.Configuration.class, String.class, java.lang.module.ResolvedModule.class);
+        restoreCfg.setAccessible(true);
+        check(Boolean.TRUE.equals(restoreCfg.invoke(null, cfg, "java.logging", loggingSnap)),
+                "restoreConfigurationModule should reinsert scrubbed module");
+        check(cfg.findModule("java.logging").isPresent()
+                        && cfg.modules().stream().anyMatch(m -> "java.logging".equals(m.name())),
+                "restoreConfigurationModule should restore module in both modules and nameToModule");
     }
 
     static void testThirdPartyStaticAndBusSweep() throws Throwable {
