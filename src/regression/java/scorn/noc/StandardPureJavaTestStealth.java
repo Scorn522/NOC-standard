@@ -338,6 +338,9 @@ final class StandardPureJavaTestStealth {
         check(collectCalls(wovenLwjgl, "callJni", "()V")
                         .contains("scorn/noc/CombatHooks.guardLwjglNativeEscape(Ljava/lang/String;)V"),
                 "JNI call must weave guardLwjglNativeEscape");
+        check(collectCalls(wovenLwjgl, "callLibraryLoadNative", "()V")
+                        .contains("scorn/noc/CombatHooks.guardLwjglNativeEscape(Ljava/lang/String;)V"),
+                "LWJGL Library.loadNative call must weave guardLwjglNativeEscape");
         check(collectCalls(wovenLwjgl, "callMemoryWrite", "()V")
                         .contains("scorn/noc/CombatHooks.guardLwjglMemoryWrite()V"),
                 "MemoryUtil raw write must weave guardLwjglMemoryWrite");
@@ -360,6 +363,7 @@ final class StandardPureJavaTestStealth {
         Class<?> lwjglCls = defineBytes("com.example.hostile.LwjglEscapeRunner", wovenLwjgl);
         invokeStaticBlockCheck(lwjglCls, "callWinBase");
         invokeStaticBlockCheck(lwjglCls, "callJni");
+        invokeStaticBlockCheck(lwjglCls, "callLibraryLoadNative");
         invokeStaticBlockCheck(lwjglCls, "callGlfwTerminate");
 
         String disarmedInternal = "com/example/disarmedlwjgl/DisarmedRunner";

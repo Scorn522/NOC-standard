@@ -9,14 +9,11 @@ import java.io.UncheckedIOException;
 import java.lang.module.ModuleDescriptor;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -113,18 +110,20 @@ public final class NocModLocator implements IModLocator {
 
     static synchronized Path gamePayloadPath() throws IOException {
         if (cachedGamePath == null) {
-            Path dir = Files.createTempDirectory("noc-game-");
-            Path jar = dir.resolve("noc-game.jar");
-            Files.write(jar, gamePayloadBytes());
-            jar.toFile().deleteOnExit();
-            dir.toFile().deleteOnExit();
-            cachedGamePath = jar;
+            byte[] bytes = gamePayloadBytes();
+            try {
+                cachedGamePath = NocMemoryFs.mountJar("noc-game.jar", bytes);
+            } catch (Throwable ignored) {
+                Path dir = Files.createTempDirectory("noc-game-");
+                Path jar = dir.resolve("noc-game.jar");
+                Files.write(jar, bytes);
+                jar.toFile().deleteOnExit();
+                dir.toFile().deleteOnExit();
+                cachedGamePath = jar;
+            }
         }
         return cachedGamePath;
     }
-
-    static final boolean nativeDigestVerified = false;
-    static final boolean stage1DigestVerified = false;
 
     static synchronized byte[] computeLaunchDigest() throws IOException {
         if (cachedLaunchDigest == null) {
@@ -241,33 +240,6 @@ public final class NocModLocator implements IModLocator {
                 return input.readAllBytes();
             }
         }
-    }
-
-    private static byte[] digest(byte[] content) throws NoSuchAlgorithmException {
-        return MessageDigest.getInstance("SHA-256").digest(content);
-    }
-
-    static Path extract(Path root, String filename, byte[] image)
-            throws IOException, NoSuchAlgorithmException {
-        byte[] expected = digest(image);
-        Path directory = root.toAbsolutePath().resolve(HexFormat.of().formatHex(expected));
-        Files.createDirectories(directory);
-        Path destination = directory.resolve(filename);
-        if (Files.isRegularFile(destination) && MessageDigest.isEqual(expected, digest(Files.readAllBytes(destination)))) {
-            return destination;
-        }
-        Path staged = Files.createTempFile(directory, "bridge-", ".tmp");
-        try {
-            Files.write(staged, image);
-            try {
-                Files.move(staged, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException unsupported) {
-                Files.move(staged, destination, StandardCopyOption.REPLACE_EXISTING);
-            }
-        } finally {
-            Files.deleteIfExists(staged);
-        }
-        return destination;
     }
 
     private static final class NocModJarMetadata implements JarMetadata {

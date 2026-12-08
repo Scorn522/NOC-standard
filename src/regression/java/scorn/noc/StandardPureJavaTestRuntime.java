@@ -1814,5 +1814,41 @@ final class StandardPureJavaTestRuntime {
             rejectedCt = ite.getCause() instanceof java.io.IOException;
         }
         check(rejectedCt, "NOC3 decrypt must reject mutated ciphertext");
+
+        // 8. PatchLedger class-level access check & NocMemoryFs in-memory JAR mounting
+        Class<?> ledgerCls = Class.forName("scorn.noc.launch.PatchLedger");
+        Method validateSchemaM = ledgerCls.getDeclaredMethod(
+                "validateSchema", byte[].class, byte[].class, String.class);
+        validateSchemaM.setAccessible(true);
+        byte[] schemaPublic = buildSchemaTestClass("com/example/ledger/SchemaDummy", Opcodes.ACC_PUBLIC);
+        byte[] schemaFinal = buildSchemaTestClass(
+                "com/example/ledger/SchemaDummy", Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL);
+        check(Boolean.TRUE.equals(validateSchemaM.invoke(null, schemaPublic, schemaPublic.clone(),
+                        "com/example/ledger/SchemaDummy")),
+                "PatchLedger.validateSchema must accept identical class access flags");
+        check(Boolean.FALSE.equals(validateSchemaM.invoke(null, schemaPublic, schemaFinal,
+                        "com/example/ledger/SchemaDummy")),
+                "PatchLedger.validateSchema must reject altered class access flags");
+
+        Class<?> memFsCls = Class.forName("scorn.noc.launch.NocMemoryFs");
+        Method mountJarM = memFsCls.getDeclaredMethod("mountJar", String.class, byte[].class);
+        mountJarM.setAccessible(true);
+        java.nio.file.Path memPath = (java.nio.file.Path) mountJarM.invoke(null, "noc-game-test.jar", plainPayload);
+        check(memPath != null && memPath.getFileSystem() != java.nio.file.FileSystems.getDefault(),
+                "NocMemoryFs.mountJar must return an in-memory FileSystem Path");
+        check(java.util.Arrays.equals(plainPayload, java.nio.file.Files.readAllBytes(memPath)),
+                "NocMemoryFs mounted Path must return exact payload bytes");
+    }
+
+    private static byte[] buildSchemaTestClass(String internalName, int access) {
+        ClassWriter cw = new ClassWriter(0);
+        cw.visit(Opcodes.V17, access, internalName, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "ping", "()V", null, null);
+        mv.visitCode();
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
     }
 }

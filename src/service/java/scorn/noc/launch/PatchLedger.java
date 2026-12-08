@@ -74,6 +74,9 @@ public final class PatchLedger {
             if (!before.name.equals(after.name)) {
                 return false;
             }
+            if (before.access != after.access) {
+                return false;
+            }
             if (expectedInternalName != null && !before.name.equals(expectedInternalName.replace('.', '/'))) {
                 return false;
             }

@@ -160,6 +160,20 @@ final class NocTransformerForeignGuards implements Opcodes {
             }
             return false;
         }
+        if (call.getOpcode() == INVOKESTATIC && "org/lwjgl/system/Library".equals(call.owner)
+                && ("loadNative".equals(call.name) || "loadSystem".equals(call.name)
+                        || "loadSystemFromLibraryPath".equals(call.name))) {
+            AbstractInsnNode prev = NocTransformerSupport.previousOpcodeInsn(call);
+            if (prev == null || !NocTransformerSupport.calls(prev, HOOKS, "guardLwjglNativeEscape",
+                    "(Ljava/lang/String;)V")) {
+                InsnList pre = new InsnList();
+                pre.add(new LdcInsnNode("Library." + call.name));
+                pre.add(NocTransformerSupport.invoke(HOOKS, "guardLwjglNativeEscape", "(Ljava/lang/String;)V"));
+                m.instructions.insertBefore(call, pre);
+                return true;
+            }
+            return false;
+        }
         if (call.getOpcode() == INVOKESTATIC && "org/lwjgl/system/MemoryUtil".equals(call.owner)
                 && ("memPutByte".equals(call.name) || "memPutShort".equals(call.name)
                         || "memPutInt".equals(call.name) || "memPutLong".equals(call.name)

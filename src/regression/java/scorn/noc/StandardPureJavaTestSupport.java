@@ -483,6 +483,18 @@ final class StandardPureJavaTestSupport {
         mv8.visitMaxs(0, 0);
         mv8.visitEnd();
 
+        MethodVisitor mv9 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callLibraryLoadNative", "()V", null, null);
+        mv9.visitCode();
+        mv9.visitLdcInsn(Type.getObjectType(internalName));
+        mv9.visitLdcInsn("fake");
+        mv9.visitLdcInsn("fake.dll");
+        mv9.visitMethodInsn(Opcodes.INVOKESTATIC, "org/lwjgl/system/Library", "loadNative",
+                "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;)Lorg/lwjgl/system/SharedLibrary;", false);
+        mv9.visitInsn(Opcodes.POP);
+        mv9.visitInsn(Opcodes.RETURN);
+        mv9.visitMaxs(0, 0);
+        mv9.visitEnd();
+
         cw.visitEnd();
         return cw.toByteArray();
     }
