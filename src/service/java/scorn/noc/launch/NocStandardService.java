@@ -12,8 +12,9 @@ import java.util.Set;
  * Pure-Java ModLauncher transformation service for the Standard edition.
  * Delegates all runtime activation and self-attach logic to {@link NocStandardBootstrap}.
  */
-public final class NocStandardService implements ITransformationService {
+public final class NocStandardService extends NocBootstrapCarrier implements ITransformationService {
     public NocStandardService() {
+        super();
         ensureActivated();
     }
 

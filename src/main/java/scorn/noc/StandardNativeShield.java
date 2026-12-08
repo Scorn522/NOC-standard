@@ -679,7 +679,8 @@ final class StandardNativeShield {
             NT_STUB_BASELINES.clear();
             for (String ntName : new String[]{
                     "NtProtectVirtualMemory", "NtWriteVirtualMemory", "NtSetContextThread",
-                    "NtSuspendThread", "NtOpenThread", "NtTerminateThread", "NtTerminateProcess"}) {
+                    "NtSuspendThread", "NtOpenThread", "NtTerminateThread", "NtTerminateProcess",
+                    "NtCreateFile", "NtCreateSection", "NtMapViewOfSection", "NtOpenProcess"}) {
                 Integer rva = ntdllInfo.exportRvas().get(ntName);
                 if (rva == null) continue;
                 byte[] diskStub = ntdllInfo.readRvaBytes(rva, 24);
@@ -813,6 +814,8 @@ final class StandardNativeShield {
                     "glfwSetWindowPos", "glfwSetWindowSize", "glfwIconifyWindow");
             snapshotExports("kernel32.dll", resolveSystem32File("kernel32.dll"),
                     "ExitProcess", "TerminateProcess");
+            snapshotExports("ntdll.dll", resolveSystem32File("ntdll.dll"),
+                    "LdrLoadDll");
             Path jvmPath = Path.of(System.getProperty("java.home", ""), "bin", "server", "jvm.dll");
             if (Files.isRegularFile(jvmPath)) {
                 snapshotExports("jvm.dll", jvmPath,

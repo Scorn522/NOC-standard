@@ -297,6 +297,61 @@ public final class StandardPureJavaTest {
         } finally {
             envMaskField.setInt(null, prevEnvMask);
         }
+
+        // 6. Interface-free NocBootstrapCarrier inheritance and EarlyNativeLoaderGuard PE/prologue checks
+        Class<?> carrierCls = Class.forName("scorn.noc.launch.NocBootstrapCarrier");
+        Class<?> winProvCls = Class.forName("scorn.noc.launch.NocStandardWindowProvider");
+        check(carrierCls.getInterfaces().length == 0,
+                "NocBootstrapCarrier must declare zero interfaces");
+        check(winProvCls.getSuperclass() == carrierCls,
+                "NocStandardWindowProvider must extend NocBootstrapCarrier");
+        check(svcCls.getSuperclass() == carrierCls,
+                "NocStandardService must extend NocBootstrapCarrier");
+
+        if (StandardNativeShield.isWindows64()) {
+            String sysRoot = System.getenv("SystemRoot");
+            if (sysRoot == null || sysRoot.isBlank()) {
+                sysRoot = "C:\\Windows";
+            }
+            java.nio.file.Path ntdllPath = java.nio.file.Path.of(sysRoot, "System32", "ntdll.dll");
+            check(java.nio.file.Files.isRegularFile(ntdllPath), "System32/ntdll.dll must exist");
+            Class<?> guardCls = Class.forName("scorn.noc.launch.EarlyNativeLoaderGuard");
+            Method parsePe = guardCls.getDeclaredMethod("parsePeExports", byte[].class);
+            parsePe.setAccessible(true);
+            Method isExtJump = guardCls.getDeclaredMethod(
+                    "isExternalJumpPrologue", byte[].class, long.class, long.class, long.class);
+            isExtJump.setAccessible(true);
+            byte[] ntdllRaw = java.nio.file.Files.readAllBytes(ntdllPath);
+            Object peInfo = parsePe.invoke(null, (Object) ntdllRaw);
+            check(peInfo != null, "EarlyNativeLoaderGuard.parsePeExports must parse ntdll.dll");
+            Method exportRvasMethod = peInfo.getClass().getDeclaredMethod("exportRvas");
+            exportRvasMethod.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            java.util.Map<String, Integer> exportRvas =
+                    (java.util.Map<String, Integer>) exportRvasMethod.invoke(peInfo);
+            for (String requiredExport : new String[]{
+                    "LdrLoadDll", "NtCreateFile", "NtCreateSection",
+                    "NtMapViewOfSection", "NtOpenProcess", "NtTerminateProcess"}) {
+                check(exportRvas.containsKey(requiredExport),
+                        "ntdll export table must contain " + requiredExport);
+            }
+            Method readRvaBytes = peInfo.getClass().getDeclaredMethod("readRvaBytes", int.class, int.class);
+            readRvaBytes.setAccessible(true);
+            byte[] diskLdrLoadDll = (byte[]) readRvaBytes.invoke(peInfo, exportRvas.get("LdrLoadDll"), 16);
+            check(diskLdrLoadDll != null && diskLdrLoadDll.length == 16,
+                    "on-disk LdrLoadDll bytes must be readable");
+            boolean diskFlagged = (Boolean) isExtJump.invoke(null, diskLdrLoadDll, 0x2000L, 0x1000L, 0x5000L);
+            check(!diskFlagged, "clean on-disk LdrLoadDll bytes must not trigger isExternalJumpPrologue");
+
+            byte[] synE9 = prologue16(0xE9, 0x00, 0x40, 0x00, 0x00);
+            byte[] synFf25 = prologue16(
+                    0xFF, 0x25, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
+            check((Boolean) isExtJump.invoke(null, synE9, 0x2000L, 0x1000L, 0x5000L),
+                    "out-of-module E9 jump must trigger isExternalJumpPrologue");
+            check((Boolean) isExtJump.invoke(null, synFf25, 0x2000L, 0x1000L, 0x5000L),
+                    "out-of-module FF 25 detour must trigger isExternalJumpPrologue");
+        }
     }
 
     private static byte[] prologue16(int... prefix) {
