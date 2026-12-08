@@ -2154,4 +2154,115 @@ final class StandardPureJavaTestRuntime {
         cw.visitEnd();
         return cw.toByteArray();
     }
+
+    static void testZeroHealthModesAndNetwork() throws Throwable {
+        double prevRange = NocConfig.range();
+        double prevCone = NocConfig.coneReach();
+        NocConfig.ZeroHealthMode prevMode = NocConfig.zeroHealthMode();
+        boolean prevErase = NocConfig.eraseEnabled();
+        try {
+            // 1. Cycle, id mapping, and flags on NocConfig.ZeroHealthMode
+            NocConfig.ZeroHealthMode m = NocConfig.ZeroHealthMode.OFF;
+            check(!m.isEnabled() && !m.isDeep() && m.id() == 0, "OFF mode invariant mismatch");
+            m = m.next();
+            check(m == NocConfig.ZeroHealthMode.PURE && m.isEnabled() && !m.isDeep() && m.id() == 1,
+                    "OFF.next() must yield PURE");
+            m = m.next();
+            check(m == NocConfig.ZeroHealthMode.DEEP && m.isEnabled() && m.isDeep() && m.id() == 2,
+                    "PURE.next() must yield DEEP");
+            m = m.next();
+            check(m == NocConfig.ZeroHealthMode.OFF, "DEEP.next() must wrap back to OFF");
+
+            check(NocConfig.ZeroHealthMode.fromId(0) == NocConfig.ZeroHealthMode.OFF
+                            && NocConfig.ZeroHealthMode.fromId(1) == NocConfig.ZeroHealthMode.PURE
+                            && NocConfig.ZeroHealthMode.fromId(2) == NocConfig.ZeroHealthMode.DEEP
+                            && NocConfig.ZeroHealthMode.fromId(99) == NocConfig.ZeroHealthMode.OFF,
+                    "ZeroHealthMode.fromId mapping mismatch");
+
+            NocConfig.applyRuntimeOnly(16.0, 4.0, NocConfig.ZeroHealthMode.PURE, false);
+            check(NocConfig.zeroHealthMode() == NocConfig.ZeroHealthMode.PURE
+                            && NocConfig.zeroHealthEnabled() && !NocConfig.deepZeroHealthEnabled()
+                            && !NocConfig.eraseEnabled(),
+                    "applyRuntimeOnly(PURE) mismatch");
+            NocConfig.applyRuntimeOnly(16.0, 4.0, true, true);
+            check(NocConfig.zeroHealthMode() == NocConfig.ZeroHealthMode.DEEP
+                            && NocConfig.zeroHealthEnabled() && NocConfig.deepZeroHealthEnabled(),
+                    "legacy boolean applyRuntimeOnly(true) must map to DEEP");
+            NocConfig.applyRuntimeOnly(16.0, 4.0, false, true);
+            check(NocConfig.zeroHealthMode() == NocConfig.ZeroHealthMode.OFF
+                            && !NocConfig.zeroHealthEnabled() && !NocConfig.deepZeroHealthEnabled(),
+                    "legacy boolean applyRuntimeOnly(false) must map to OFF");
+
+            // 2. RangeUpdate and RangeSync encode/decode round-trip across all 3 modes x erase
+            for (NocConfig.ZeroHealthMode mode : NocConfig.ZeroHealthMode.values()) {
+                for (boolean erase : new boolean[]{false, true}) {
+                    net.minecraft.network.FriendlyByteBuf uBuf =
+                            new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+                    new BladeNetwork.RangeUpdate(24.5, 5.5, mode, erase).encode(uBuf);
+                    BladeNetwork.RangeUpdate uDecoded = BladeNetwork.RangeUpdate.decode(uBuf);
+                    check(uDecoded.range() == 24.5 && uDecoded.coneReach() == 5.5
+                                    && uDecoded.zeroHealthMode() == mode
+                                    && uDecoded.zeroHealth() == mode.isEnabled()
+                                    && uDecoded.erase() == erase,
+                            "RangeUpdate round-trip mismatch for mode=" + mode + " erase=" + erase);
+
+                    net.minecraft.network.FriendlyByteBuf sBuf =
+                            new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+                    new BladeNetwork.RangeSync(24.5, 5.5, mode, erase).encode(sBuf);
+                    BladeNetwork.RangeSync sDecoded = BladeNetwork.RangeSync.decode(sBuf);
+                    check(sDecoded.range() == 24.5 && sDecoded.coneReach() == 5.5
+                                    && sDecoded.zeroHealthMode() == mode
+                                    && sDecoded.zeroHealth() == mode.isEnabled()
+                                    && sDecoded.erase() == erase,
+                            "RangeSync round-trip mismatch for mode=" + mode + " erase=" + erase);
+                }
+            }
+
+            // 3. PURE mode vs DEEP mode hook gating on tickDeath / custom remove / health guard
+            byte[] dummyLivingBytes = buildDummyLivingBytes("com/example/puremode/DummyLiving");
+            Class<?> dummyLivingCls = defineBytes("com.example.puremode.DummyLiving", dummyLivingBytes);
+            java.lang.reflect.Field unsafeF = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+            unsafeF.setAccessible(true);
+            sun.misc.Unsafe unsafe = (sun.misc.Unsafe) unsafeF.get(null);
+            net.minecraft.world.entity.LivingEntity living =
+                    (net.minecraft.world.entity.LivingEntity) unsafe.allocateInstance(dummyLivingCls);
+            living.setUUID(java.util.UUID.randomUUID());
+            CombatHooks.markZeroedHealth(living);
+            check(CombatHooks.isZeroedHealth(living), "markZeroedHealth failed on DummyLiving");
+
+            NocConfig.applyRuntimeOnly(12.0, 6.0, NocConfig.ZeroHealthMode.OFF, false);
+            check(!CombatHooks.guardRetiredHealth(living)
+                            && !CombatHooks.interceptZeroHealthTickDeath(living)
+                            && !CombatHooks.shouldBypassCustomRemove(
+                                    living, net.minecraft.world.entity.Entity.RemovalReason.KILLED),
+                    "All health/death/remove zero-health hooks must be false under OFF");
+
+            NocConfig.applyRuntimeOnly(12.0, 6.0, NocConfig.ZeroHealthMode.PURE, false);
+            check(CombatHooks.guardRetiredHealth(living),
+                    "guardRetiredHealth must remain active under PURE");
+            check(!CombatHooks.interceptZeroHealthTickDeath(living)
+                            && !CombatHooks.shouldBypassCustomRemove(
+                                    living, net.minecraft.world.entity.Entity.RemovalReason.KILLED)
+                            && living.deathTime == 0,
+                    "PURE must not intercept tickDeath or bypass custom remove");
+
+            NocConfig.applyRuntimeOnly(12.0, 6.0, NocConfig.ZeroHealthMode.DEEP, false);
+            check(CombatHooks.guardRetiredHealth(living)
+                            && CombatHooks.interceptZeroHealthTickDeath(living)
+                            && living.deathTime == 1
+                            && CombatHooks.shouldBypassCustomRemove(
+                                    living, net.minecraft.world.entity.Entity.RemovalReason.KILLED),
+                    "DEEP must enable guardRetiredHealth, interceptZeroHealthTickDeath, and shouldBypassCustomRemove");
+        } finally {
+            NocConfig.applyRuntimeOnly(prevRange, prevCone, prevMode, prevErase);
+        }
+    }
+
+    private static byte[] buildDummyLivingBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(0);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null,
+                "net/minecraft/world/entity/LivingEntity", null);
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
 }

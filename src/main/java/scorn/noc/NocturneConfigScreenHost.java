@@ -117,9 +117,9 @@ final class NocturneConfigScreenHost {
 
         int toggleW = (rowWidth - 8) / 2;
         Button zeroHealthButton = Button.builder(
-                modeLabel("gui.noc.zero_health_toggle", state.draftZeroHealth), btn -> {
-                    state.draftZeroHealth = !state.draftZeroHealth;
-                    btn.setMessage(modeLabel("gui.noc.zero_health_toggle", state.draftZeroHealth));
+                zeroHealthModeLabel(state.draftZeroHealth), btn -> {
+                    state.draftZeroHealth = state.draftZeroHealth.next();
+                    btn.setMessage(zeroHealthModeLabel(state.draftZeroHealth));
                 }).bounds(leftX, modeY, toggleW, 20).build();
         state.zeroHealthButton = zeroHealthButton;
         event.addListener(zeroHealthButton);
@@ -202,7 +202,7 @@ final class NocturneConfigScreenHost {
     private static void resetDefaults(DraftState state) {
         state.draftRange = NocConfig.DEFAULT_RANGE;
         state.draftConeReach = NocConfig.DEFAULT_CONE_REACH;
-        state.draftZeroHealth = true;
+        state.draftZeroHealth = NocConfig.ZeroHealthMode.DEEP;
         state.draftErase = true;
         state.syncing = true;
         if (state.rangeBox != null) {
@@ -212,7 +212,7 @@ final class NocturneConfigScreenHost {
             state.coneBox.setValue(formatNumber(state.draftConeReach));
         }
         if (state.zeroHealthButton != null) {
-            state.zeroHealthButton.setMessage(modeLabel("gui.noc.zero_health_toggle", true));
+            state.zeroHealthButton.setMessage(zeroHealthModeLabel(state.draftZeroHealth));
         }
         if (state.eraseButton != null) {
             state.eraseButton.setMessage(modeLabel("gui.noc.erase_toggle", true));
@@ -241,6 +241,11 @@ final class NocturneConfigScreenHost {
     private static void close(Screen screen) {
         Screen parent = PARENTS.get(screen);
         Minecraft.getInstance().setScreen(parent);
+    }
+
+    private static Component zeroHealthModeLabel(NocConfig.ZeroHealthMode mode) {
+        NocConfig.ZeroHealthMode safe = mode != null ? mode : NocConfig.ZeroHealthMode.OFF;
+        return Component.translatable("gui.noc.zero_health_toggle", Component.translatable(safe.translationKey()));
     }
 
     private static Component modeLabel(String key, boolean enabled) {
@@ -285,7 +290,7 @@ final class NocturneConfigScreenHost {
     private static final class DraftState {
         double draftRange = NocConfig.range();
         double draftConeReach = NocConfig.coneReach();
-        boolean draftZeroHealth = NocConfig.zeroHealthEnabled();
+        NocConfig.ZeroHealthMode draftZeroHealth = NocConfig.zeroHealthMode();
         boolean draftErase = NocConfig.eraseEnabled();
         EditBox rangeBox;
         EditBox coneBox;

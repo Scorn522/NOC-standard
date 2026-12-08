@@ -156,7 +156,7 @@ public final class Combat {
         CombatHooks.mark("attack.execute_returned");
         NocturneMod.LOGGER.debug("noc attack result dimension={} uuid={} id={} executed={} zeroHealth={} erase={}",
                 level.dimension().location(), request.uuid(), request.id(), executed,
-                NocConfig.zeroHealthEnabled(), NocConfig.eraseEnabled());
+                NocConfig.zeroHealthMode(), NocConfig.eraseEnabled());
     }
 
     static boolean dispatchActionForTest(ServerLevel level, ServerPlayer actor,
@@ -212,7 +212,7 @@ public final class Combat {
         }
         NocturneMod.LOGGER.debug("noc sweep dimension={} actor={} range={} cleared={} zeroHealth={} erase={}",
                 level.dimension().location(), actor.getScoreboardName(), NocConfig.range(), executedCount,
-                NocConfig.zeroHealthEnabled(), NocConfig.eraseEnabled());
+                NocConfig.zeroHealthMode(), NocConfig.eraseEnabled());
     }
 
     /** Clears dropped items and experience orbs within the unified blade range. */
@@ -253,7 +253,7 @@ public final class Combat {
             BladeNetwork.syncRangeToPlayer(actor);
             return;
         }
-        NocConfig.updateAndSave(request.range(), request.coneReach(), request.zeroHealth(), request.erase());
+        NocConfig.updateAndSave(request.range(), request.coneReach(), request.zeroHealthMode(), request.erase());
         BladeNetwork.broadcastRange(server);
     }
 
@@ -268,7 +268,7 @@ public final class Combat {
 
     private static Component modeStatusComponent() {
         return Component.translatable("msg.noc.modes_status",
-                Component.translatable(NocConfig.zeroHealthEnabled() ? "gui.noc.on" : "gui.noc.off"),
+                Component.translatable(NocConfig.zeroHealthMode().translationKey()),
                 Component.translatable(NocConfig.eraseEnabled() ? "gui.noc.on" : "gui.noc.off"));
     }
 
@@ -411,7 +411,7 @@ public final class Combat {
                                         .executes(context -> {
                                             boolean enabled = com.mojang.brigadier.arguments.BoolArgumentType.getBool(context, "enabled");
                                             NocConfig.updateAndSave(NocConfig.range(), NocConfig.coneReach(),
-                                                    NocConfig.zeroHealthEnabled(), enabled);
+                                                    NocConfig.zeroHealthMode(), enabled);
                                             BladeNetwork.broadcastRange(context.getSource().getServer());
                                             context.getSource().sendSuccess(Combat::modeStatusComponent, false);
                                             return 1;

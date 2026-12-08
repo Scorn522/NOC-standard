@@ -434,6 +434,7 @@ final class ZeroHealthDynamics {
         if (level == null || !NocConfig.zeroHealthEnabled()) {
             return;
         }
+        boolean deep = NocConfig.deepZeroHealthEnabled();
         CombatHooks.forEachZeroedHealthLive(entity -> {
             if (!(entity instanceof LivingEntity living)
                     || living.isRemoved() || living.level() != level || CombatHooks.isRetired(living)) {
@@ -441,24 +442,27 @@ final class ZeroHealthDynamics {
             }
             boolean customNonVanilla = !CombatHooks.isRealPlayer(living)
                     && !StealthEscalation.isTrustedVanillaClass(living.getClass());
-            TrackedState state = TRACKED_ZEROED.computeIfAbsent(
-                    living, ignored -> new TrackedState(customNonVanilla ? discover(living) : null));
+            DiscoveryGraph graph = customNonVanilla ? discover(living) : null;
             StealthEscalation.runZeroHealthWrite(() -> {
                 StealthEscalation.invokeHealthWriteBridge(living, 0.0F);
                 StealthEscalation.forceZeroSynchedFloatHealth(living, 0.0F);
                 StealthEscalation.scrubZeroHealthInstanceFields(living);
                 CombatKernel.zeroTargetBossEventProgress(living);
                 if (customNonVanilla) {
-                    zeroExternalStorage(living, state.graph);
+                    zeroExternalStorage(living, graph);
                 }
                 return Boolean.TRUE;
             });
-            if (customNonVanilla && !state.hotForced && hasResistanceProbe(living)) {
+            if (!deep || !customNonVanilla) {
+                return;
+            }
+            TrackedState state = TRACKED_ZEROED.computeIfAbsent(living, ignored -> new TrackedState(graph));
+            if (!state.hotForced && hasResistanceProbe(living)) {
                 state.hotForced = true;
                 ensureHotZeroHealthWeave(living, state.graph, true);
             }
             state.ticksZeroed++;
-            if (customNonVanilla && !state.exitCompleted && state.ticksZeroed >= 2) {
+            if (!state.exitCompleted && state.ticksZeroed >= 2) {
                 int targetDeathTime = Math.min(20, state.ticksZeroed);
                 if (living.deathTime < targetDeathTime) {
                     living.deathTime = targetDeathTime;
@@ -476,7 +480,7 @@ final class ZeroHealthDynamics {
         synchronized (RECENT_CUSTOM_ZEROED) {
             for (Iterator<RecentZeroRecord> it = RECENT_CUSTOM_ZEROED.iterator(); it.hasNext(); ) {
                 RecentZeroRecord rec = it.next();
-                if (now > rec.expiryGameTime) {
+                if (!deep || now > rec.expiryGameTime) {
                     it.remove();
                 } else if (rec.level == level) {
                     if (activeForLevel == null) activeForLevel = new ArrayList<>(4);
@@ -484,7 +488,7 @@ final class ZeroHealthDynamics {
                 }
             }
         }
-        if (activeForLevel != null && !activeForLevel.isEmpty()) {
+        if (deep && activeForLevel != null && !activeForLevel.isEmpty()) {
             interceptProxyRespawnClones(level, activeForLevel, now);
         }
     }
