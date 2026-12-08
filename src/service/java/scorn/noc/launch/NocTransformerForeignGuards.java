@@ -30,7 +30,10 @@ final class NocTransformerForeignGuards implements Opcodes {
                 || internalName.startsWith("io/netty/") || internalName.startsWith("it/unimi/")
                 || internalName.startsWith("org/lwjgl/") || internalName.startsWith("org/objectweb/")
                 || internalName.startsWith("org/spongepowered/") || internalName.startsWith("com/google/")
-                || internalName.startsWith("org/apache/") || internalName.startsWith("org/slf4j/");
+                || internalName.startsWith("org/apache/") || internalName.startsWith("org/slf4j/")
+                || internalName.startsWith("com/electronwill/") || internalName.startsWith("net/minecrell/")
+                || internalName.startsWith("org/jline/") || internalName.startsWith("org/antlr/")
+                || internalName.startsWith("com/lmax/") || internalName.startsWith("org/openjdk/");
     }
 
     private static String matchUnsafeWrapperDesc(String methodName, String desc) {

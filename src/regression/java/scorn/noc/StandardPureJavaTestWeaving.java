@@ -52,6 +52,83 @@ final class StandardPureJavaTestWeaving {
         check(cls2.getField("HIT_COUNT").getInt(null) == 0, "class-wide strike() still ran");
         check((boolean) cls2.getMethod("isRemoved").invoke(inst2), "stubDeadQueryTrue should force true");
         check("attacker-alive".equals(inst2.toString()), "toString() should be preserved");
+
+        testBootstrapAndCrossLayerTransformGuards();
+    }
+
+    private static byte[] buildFilesWriteCallerBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "open",
+                "(Ljava/nio/file/Path;)Ljava/io/OutputStream;", null, new String[]{"java/io/IOException"});
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitInsn(Opcodes.ICONST_0);
+        mv.visitTypeInsn(Opcodes.ANEWARRAY, "java/nio/file/OpenOption");
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/nio/file/Files", "newOutputStream",
+                "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream;", false);
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static void testBootstrapAndCrossLayerTransformGuards() throws Throwable {
+        Class<?> pluginCls = Class.forName("scorn.noc.launch.NocStandardPlugin");
+        Class<?> foreignGuardsCls = Class.forName("scorn.noc.launch.NocTransformerForeignGuards");
+        Method shouldInspect = pluginCls.getDeclaredMethod("shouldInspect", String.class);
+        shouldInspect.setAccessible(true);
+        Method isTrustedUnsafeCaller = foreignGuardsCls.getDeclaredMethod("isTrustedUnsafeCaller", String.class);
+        isTrustedUnsafeCaller.setAccessible(true);
+        Method canResolveCombatHooks = pluginCls.getDeclaredMethod(
+                "canResolveCombatHooks", ClassLoader.class, Module.class, Class.class);
+        canResolveCombatHooks.setAccessible(true);
+
+        check(!(boolean) shouldInspect.invoke(null, "com/electronwill/nightconfig/core/io/ConfigWriter"),
+                "shouldInspect must exclude nightconfig bootstrap package");
+        check((boolean) isTrustedUnsafeCaller.invoke(null, "com/electronwill/nightconfig/core/io/ConfigWriter"),
+                "isTrustedUnsafeCaller must trust nightconfig bootstrap package");
+
+        byte[] configWriterRaw = buildFilesWriteCallerBytes("com/electronwill/nightconfig/core/io/ConfigWriter");
+        check(transformViaNoc("com/electronwill/nightconfig/core/io/ConfigWriter", configWriterRaw) == null,
+                "NocTransformer.transform must leave nightconfig untouched");
+
+        ClassLoader isolatedParentLoader = new ClassLoader(null) {};
+        ClassLoader gameLoader = StandardPureJavaTest.class.getClassLoader();
+        check(!(boolean) canResolveCombatHooks.invoke(null, isolatedParentLoader, null, null),
+                "canResolveCombatHooks must be false for isolated bootstrap/parent loader");
+        check((boolean) canResolveCombatHooks.invoke(null, gameLoader, null, null),
+                "canResolveCombatHooks must be true for game/test loader");
+
+        Class<?> cftCls = Class.forName("scorn.noc.launch.NocStandardPlugin$NocStandardClassFileTransformer");
+        var ctor = cftCls.getDeclaredConstructor(Map.class, String.class);
+        ctor.setAccessible(true);
+        var transformer = (java.lang.instrument.ClassFileTransformer) ctor.newInstance(
+                java.util.Collections.emptyMap(), "test.post");
+
+        String foreignHelperName = "com/example/bootstraplib/ConfigHelper";
+        byte[] foreignHelperRaw = buildFilesWriteCallerBytes(foreignHelperName);
+        byte[] blockedRewrite = transformer.transform(
+                null, isolatedParentLoader, foreignHelperName, Object.class, null, foreignHelperRaw);
+        check(blockedRewrite == null,
+                "NocStandardClassFileTransformer must not inject CombatHooks into non-game ClassLoader on redefine");
+
+        Method handlePostRetransform = pluginCls.getDeclaredMethod(
+                "handlePostRetransform", Object[].class, Map.class);
+        handlePostRetransform.setAccessible(true);
+        Object[] postParamsBlocked = new Object[]{
+                foreignHelperName, foreignHelperRaw, foreignHelperRaw, null, isolatedParentLoader, null
+        };
+        check(handlePostRetransform.invoke(null, postParamsBlocked, java.util.Collections.emptyMap()) == null,
+                "handlePostRetransform must skip classes whose loader cannot resolve CombatHooks");
+
+        byte[] allowedRewrite = transformer.transform(
+                null, gameLoader, foreignHelperName, Object.class, null, foreignHelperRaw);
+        check(allowedRewrite != null && collectCalls(
+                        allowedRewrite, "open", "(Ljava/nio/file/Path;)Ljava/io/OutputStream;")
+                        .contains("scorn/noc/CombatHooks.guardedFilesNewOutputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream;"),
+                "NocStandardClassFileTransformer must still weave CombatHooks when loader can resolve it");
     }
 
     static void assertWoven(String internalName, String method, String desc, String expectedHook) throws Throwable {
