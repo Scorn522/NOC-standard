@@ -396,6 +396,7 @@ public final class ClientCombat {
             ClientIsolation.verifyCoreKlassesFast(mc);
             ClientIsolation.reapplyBlackholeRenderers(mc);
             ClientIsolation.ensureNettyGuard(mc.getConnection());
+            SingletonKlassShields.shieldBossHealthOverlay(mc);
             ClientIsolation.pruneActiveBossOverlay(mc);
             LevelWriteGuards.verifyAndRepairClientLevel(mc.level);
             EventRegistrationAudit.verifyAndRepairForgeEventBus();

@@ -1161,6 +1161,7 @@ final class StealthDisarmEngine {
             HOLDER_COUNTER_STRIKES.incrementAndGet();
             CombatHooks.mark("stealth.holder_counter_strike");
             CombatHooks.mark("stealth.standard_metaspace_neutralized");
+            JvmtiEnvShield.suppressForeignRedefineEnvs();
             return;
         }
         if (NativeBridge.isStandardAgentReady()
@@ -1168,6 +1169,7 @@ final class StealthDisarmEngine {
             HOLDER_COUNTER_STRIKES.incrementAndGet();
             CombatHooks.mark("stealth.holder_counter_strike");
             CombatHooks.mark("stealth.standard_retransform_neutralized");
+            JvmtiEnvShield.suppressForeignRedefineEnvs();
         }
     }
 
@@ -1229,6 +1231,7 @@ final class StealthDisarmEngine {
                     thread.setPriority(Thread.MIN_PRIORITY);
                 } catch (Throwable ignored) {
                 }
+                PageGuardAndThreadShield.throttleRogueJavaThread(thread);
                 try {
                     thread.interrupt();
                 } catch (Throwable ignored) {

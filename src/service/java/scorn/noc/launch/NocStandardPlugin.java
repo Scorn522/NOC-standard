@@ -536,6 +536,10 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
         if (op == 5) {
             return runRetransformCanary(inst) ? 1 : 0;
         }
+        if (op == 10 && args.length >= 2 && args[1] instanceof Object[] out && out.length >= 1) {
+            out[0] = inst;
+            return 1;
+        }
         if (op == 8) {
             String pkgPrefix = args.length > 1 && args[1] instanceof String s ? s : null;
             List<Class<?>> removed = new ArrayList<>();
@@ -1168,6 +1172,11 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             return null;
         }
         byte[] neutralized = NocTransformer.neutralizeLoadedClass(classfileBuffer);
+        byte[] upgraded = ParasiticTransformUpgrades.apply(
+                neutralized != null ? neutralized : classfileBuffer);
+        if (upgraded != null) {
+            neutralized = upgraded;
+        }
         if (neutralized == null || Arrays.equals(classfileBuffer, neutralized)) {
             return null;
         }
