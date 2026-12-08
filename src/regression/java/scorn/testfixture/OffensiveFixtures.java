@@ -88,6 +88,16 @@ public final class OffensiveFixtures {
         }
     }
 
+    public static final class OverloadedStubProbe {
+        public static int overloadedProbe(int x) {
+            return x + 7;
+        }
+
+        public static boolean overloadedProbe(int x, int y) {
+            return x == y;
+        }
+    }
+
     public static final class GhostBusListener {
         public Entity heldGhost;
 

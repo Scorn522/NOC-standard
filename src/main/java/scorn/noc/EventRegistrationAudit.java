@@ -38,8 +38,17 @@ public final class EventRegistrationAudit {
     private static volatile long offBusTrackPhases = -1L;
     private static volatile long offBusExceptionHandler = -1L;
     private static volatile long cleanBusKlassWord;
+    private static volatile boolean cleanBusProbeWarned;
     private static final java.util.concurrent.atomic.AtomicInteger EVENT_BUS_SHIELDS =
             new java.util.concurrent.atomic.AtomicInteger();
+
+    private static final class CleanProbeEvent extends Event {
+        boolean handled;
+    }
+
+    static boolean hadCleanBusProbeFailureForTest() {
+        return cleanBusProbeWarned;
+    }
 
     static final class CleanEventBus extends net.minecraftforge.eventbus.EventBus {
         private CleanEventBus() {
@@ -101,6 +110,10 @@ public final class EventRegistrationAudit {
             net.minecraftforge.eventbus.EventBus bus,
             Event event,
             net.minecraftforge.eventbus.api.IEventBusInvokeDispatcher dispatcher) {
+        if (event instanceof CleanProbeEvent probe) {
+            probe.handled = true;
+            return false;
+        }
         if (!ensureCleanBusState() || bus == null || event == null) {
             return false;
         }
@@ -155,6 +168,21 @@ public final class EventRegistrationAudit {
             return false;
         }
         if (bus instanceof CleanEventBus) {
+            CleanProbeEvent p1 = new CleanProbeEvent();
+            CleanProbeEvent p2 = new CleanProbeEvent();
+            boolean probeOk = false;
+            try {
+                bus.post(p1);
+                bus.post(p2, (l, e) -> l.invoke(e));
+                probeOk = p1.handled && p2.handled;
+            } catch (Throwable ignored) {
+                probeOk = false;
+            }
+            if (!probeOk && !cleanBusProbeWarned) {
+                cleanBusProbeWarned = true;
+                NocturneMod.LOGGER.warn("noc CleanEventBus post probe failed (p1={}, p2={})",
+                        p1.handled, p2.handled);
+            }
             EVENT_BUS_SHIELDS.incrementAndGet();
             MetaspaceSurgery.armCleanEventBusMethods();
             CombatHooks.mark("standard.eventbus_post_healed");

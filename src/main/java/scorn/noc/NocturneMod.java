@@ -61,6 +61,16 @@ public final class NocturneMod {
             }
         });
         BladeNetwork.register();
+        bus.addListener((net.minecraftforge.fml.event.lifecycle.FMLCommonSetupEvent event) -> {
+            if (MetaspaceSurgery.isReady()) {
+                MetaspaceSurgery.healEventBusPostIfTampered(true);
+            }
+        });
+        bus.addListener((net.minecraftforge.fml.event.lifecycle.FMLLoadCompleteEvent event) -> {
+            if (MetaspaceSurgery.isReady()) {
+                MetaspaceSurgery.healEventBusPostIfTampered(true);
+            }
+        });
         if (NativeBridge.kernelReady()) {
             MinecraftForge.EVENT_BUS.register(Combat.class);
             MinecraftForge.EVENT_BUS.register(HolderGuard.class);

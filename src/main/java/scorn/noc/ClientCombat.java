@@ -94,6 +94,7 @@ public final class ClientCombat {
     private static int screenRescueTicks;
     private static long lastNativeMaintainNanos;
     private static long lastHousekeepingNanos;
+    private static long lastPreWorldBusAuditNanos;
     private static long lastClientOwnershipNanos;
     private static long lastFrameInputNanos;
     private static long lastVanillaBlockAttackTick = Long.MIN_VALUE;
@@ -333,6 +334,13 @@ public final class ClientCombat {
             lastHousekeepingNanos = 0L;
             lastFrameInputNanos = 0L;
             lastVanillaBlockAttackTick = Long.MIN_VALUE;
+            long nowNanos = System.nanoTime();
+            if (lastPreWorldBusAuditNanos == 0L || nowNanos - lastPreWorldBusAuditNanos >= 1_000_000_000L) {
+                lastPreWorldBusAuditNanos = nowNanos;
+                if (MetaspaceSurgery.isReady()) {
+                    MetaspaceSurgery.healEventBusPostIfTampered(true);
+                }
+            }
             return;
         }
         if (processInput) {
