@@ -2760,6 +2760,22 @@ public final class CombatHooks {
         }
     }
 
+    public static void guardJnaPointerFunction(Object pointerObj) {
+        if (StealthEscalation.isCallerDisarmed()) {
+            mark("stealth.disarmed_jna_pointer_blocked");
+            throw new SecurityException("Blocked disarmed JNA pointer function");
+        }
+        if (pointerObj == null) {
+            return;
+        }
+        Object peer = StealthReflection.readField(pointerObj, "peer", null);
+        if (peer instanceof Long addr && addr != 0L && StandardNativeShield.isPrivateExecutableAddress(addr)) {
+            mark("stealth.jna_private_exec_blocked");
+            reportGuardTriggerIfCombat("jna.pointer", false);
+            throw new SecurityException("Blocked unauthorized raw executable pointer invocation");
+        }
+    }
+
     public static void guardJnaDispose() {
         if (StealthEscalation.isCallerDisarmed()) {
             mark("stealth.disarmed_jna_dispose_blocked");
