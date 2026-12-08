@@ -73,6 +73,7 @@ final class StandardNativeShield {
     private static final List<NtStubBaseline> NT_STUB_BASELINES = new CopyOnWriteArrayList<>();
     private static final Set<String> SNAPSHOTTED_EXPORTS = ConcurrentHashMap.newKeySet();
     private static final Set<String> SNAPSHOTTED_IAT_SLOTS = ConcurrentHashMap.newKeySet();
+    private static final Set<String> SNAPSHOTTED_IMPORT_MODULES = ConcurrentHashMap.newKeySet();
 
     private static final AtomicInteger PROLOGUES_HEALED = new AtomicInteger();
     private static final AtomicInteger IAT_SLOTS_HEALED = new AtomicInteger();
@@ -574,6 +575,10 @@ final class StandardNativeShield {
                     "PostQuitMessage", "DestroyWindow",
                     "GetTopWindow", "GetWindow", "FindWindowExW", "EnumWindows",
                     "IsWindowVisible", "IsIconic", "GetWindowRect", "GetWindowThreadProcessId", "GetClassNameW");
+            snapshotExports("glfw.dll", null,
+                    "glfwShowWindow", "glfwHideWindow", "glfwSwapBuffers", "glfwPollEvents",
+                    "glfwSetWindowShouldClose", "glfwSetWindowOpacity",
+                    "glfwSetWindowPos", "glfwSetWindowSize", "glfwIconifyWindow");
             snapshotExports("lwjgl_glfw.dll", null,
                     "glfwShowWindow", "glfwHideWindow", "glfwSwapBuffers", "glfwPollEvents",
                     "glfwSetWindowShouldClose", "glfwSetWindowOpacity",
@@ -585,6 +590,9 @@ final class StandardNativeShield {
                 snapshotExports("jvm.dll", jvmPath,
                         "JNI_GetCreatedJavaVMs", "JVM_Halt", "JVM_DefineClass", "JVM_FindClassFromBootLoader");
             }
+            snapshotModuleImportIatSlots("glfw.dll");
+            snapshotModuleImportIatSlots("lwjgl_glfw.dll");
+            snapshotModuleImportIatSlots("opengl32.dll");
             snapshotWin32uStubs();
         }
     }
@@ -786,6 +794,108 @@ final class StandardNativeShield {
             sb.append(ch);
         }
         return sb.toString();
+    }
+
+    private static String readMemoryAsciiZ(long addr, int maxChars) {
+        if (UNSAFE == null || addr == 0L || maxChars <= 0 || !isReadableRange(addr, 1L, false)) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < maxChars; i++) {
+            long cur = addr + i;
+            if ((i & 63) == 0 && !isReadableRange(cur, 1L, false)) break;
+            byte b = UNSAFE.getByte(cur);
+            if (b == 0) break;
+            sb.append((char) (b & 0xFF));
+        }
+        return sb.toString();
+    }
+
+    private static boolean isCriticalRenderImport(String fnName) {
+        if (fnName == null) return false;
+        return switch (fnName) {
+            case "SwapBuffers", "GdiSwapBuffers",
+                    "wglSwapBuffers", "wglMakeCurrent", "wglGetProcAddress",
+                    "ShowWindow", "ShowWindowAsync", "SetWindowPos", "DestroyWindow",
+                    "ClipCursor", "ShowCursor" -> true;
+            default -> false;
+        };
+    }
+
+    private static String fallbackBackingDllForImport(String fnName) {
+        if (fnName == null) return null;
+        return switch (fnName) {
+            case "SwapBuffers", "GdiSwapBuffers" -> "gdi32.dll";
+            case "wglSwapBuffers", "wglMakeCurrent", "wglGetProcAddress" -> "opengl32.dll";
+            case "ShowWindow", "ShowWindowAsync", "SetWindowPos", "DestroyWindow",
+                    "ClipCursor", "ShowCursor" -> "user32.dll";
+            default -> null;
+        };
+    }
+
+    static void snapshotModuleImportIatSlots(String modName) {
+        if (!lwjglWinReady || UNSAFE == null || modName == null || SNAPSHOTTED_IMPORT_MODULES.contains(modName)) {
+            return;
+        }
+        long modBase = WinBase.GetModuleHandle(modName);
+        if (modBase == 0L) return;
+        long modSize = readLiveImageSize(modBase);
+        if (modSize <= 0L) return;
+        if (!isReadableRange(modBase, 0x120L, false)) return;
+        if ((UNSAFE.getShort(modBase) & 0xFFFF) != 0x5A4D) return;
+        int lfanew = UNSAFE.getInt(modBase + 0x3CL);
+        if (lfanew <= 0 || lfanew > 0x400 || !isReadableRange(modBase + lfanew, 0x108L, false)) return;
+        if (UNSAFE.getInt(modBase + lfanew) != 0x00004550) return;
+        long optBase = modBase + lfanew + 24L;
+        if ((UNSAFE.getShort(optBase) & 0xFFFF) != 0x020B) return;
+        if (UNSAFE.getInt(optBase + 108L) < 2) return;
+        SNAPSHOTTED_IMPORT_MODULES.add(modName);
+
+        long importRva = Integer.toUnsignedLong(UNSAFE.getInt(optBase + 120L));
+        long importSize = Integer.toUnsignedLong(UNSAFE.getInt(optBase + 124L));
+        if (importRva == 0L || importSize < 20L || importRva + 20L > modSize) return;
+
+        for (int descIdx = 0; descIdx < 128; descIdx++) {
+            long descAddr = modBase + importRva + descIdx * 20L;
+            if (descAddr + 20L > modBase + modSize || !isReadableRange(descAddr, 20L, false)) break;
+            long iltRva = Integer.toUnsignedLong(UNSAFE.getInt(descAddr));
+            long nameRva = Integer.toUnsignedLong(UNSAFE.getInt(descAddr + 12L));
+            long iatRva = Integer.toUnsignedLong(UNSAFE.getInt(descAddr + 16L));
+            if (iltRva == 0L && nameRva == 0L && iatRva == 0L) break;
+            if (iltRva == 0L || nameRva == 0L || iatRva == 0L || nameRva >= modSize) continue;
+
+            String impDll = readMemoryAsciiZ(modBase + nameRva, 128);
+            if (impDll.isEmpty()) continue;
+            String impDllLower = impDll.toLowerCase(Locale.ROOT);
+            long impBase = WinBase.GetModuleHandle(impDll);
+
+            for (int t = 0; t < 512; t++) {
+                long iltEntryAddr = modBase + iltRva + t * 8L;
+                long iatSlotAddr = modBase + iatRva + t * 8L;
+                if (iltEntryAddr + 8L > modBase + modSize || iatSlotAddr + 8L > modBase + modSize) break;
+                if (!isReadableRange(iltEntryAddr, 8L, false) || !isReadableRange(iatSlotAddr, 8L, false)) break;
+                long iltVal = UNSAFE.getLong(iltEntryAddr);
+                if (iltVal == 0L) break;
+                if ((iltVal & Long.MIN_VALUE) != 0L) continue;
+                long hintNameRva = iltVal & 0x7FFFFFFFL;
+                if (hintNameRva == 0L || hintNameRva + 3L >= modSize) continue;
+                String fnName = readMemoryAsciiZ(modBase + hintNameRva + 2L, 128);
+                if (!isCriticalRenderImport(fnName)) continue;
+
+                long resolvedMod = impBase;
+                if (resolvedMod == 0L && (impDllLower.startsWith("api-ms-win-") || impDllLower.startsWith("ext-ms-win-"))) {
+                    String backing = fallbackBackingDllForImport(fnName);
+                    if (backing != null) {
+                        resolvedMod = WinBase.GetModuleHandle(backing);
+                    }
+                }
+                if (resolvedMod == 0L) continue;
+                long expected = WinBase.GetProcAddress(resolvedMod, fnName);
+                if (expected == 0L || !isAddressInTrustedSystemModule(expected)) continue;
+                String key = modName + "->IAT:" + impDllLower + "!" + fnName;
+                if (SNAPSHOTTED_IAT_SLOTS.add(key)) {
+                    IAT_SLOT_BASELINES.add(new IatSlotBaseline(key, iatSlotAddr, expected));
+                }
+            }
+        }
     }
 
     static boolean clearOffHeapFlagByteIfPrivateRw(long addr) {
@@ -2240,6 +2350,15 @@ final class StandardNativeShield {
 
     static boolean hasIatSlotBaseline(String key) {
         return SNAPSHOTTED_IAT_SLOTS.contains(key);
+    }
+
+    static boolean hasImportModuleSnapshotted(String modName) {
+        return SNAPSHOTTED_IMPORT_MODULES.contains(modName);
+    }
+
+    static boolean hasAnyIatSlotBaselineWithPrefix(String prefix) {
+        if (prefix == null) return false;
+        return SNAPSHOTTED_IAT_SLOTS.stream().anyMatch(k -> k.startsWith(prefix));
     }
 
     static StandardArchiveGuard.ArchiveLockState lockSelfArchiveForTest(Path jarPath) {
