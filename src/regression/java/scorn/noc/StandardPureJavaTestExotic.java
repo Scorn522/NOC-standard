@@ -2,6 +2,8 @@ package scorn.noc;
 
 import static scorn.noc.StandardPureJavaTestSupport.check;
 
+import java.lang.instrument.ClassDefinition;
+import java.lang.instrument.Instrumentation;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -50,6 +52,7 @@ final class StandardPureJavaTestExotic {
         testCallSiteMoleProbeEscalation();
         testSyscallSlabIndirectAndSelfHeal();
         testJnaPointerFunctionGuardWeaving();
+        testSelfMethodBaselineSurvivesJvmtiRetransform();
     }
 
     private static final class MemClassLoader extends ClassLoader {
@@ -487,5 +490,62 @@ final class StandardPureJavaTestExotic {
         mv.visitEnd();
         cw.visitEnd();
         return cw.toByteArray();
+    }
+
+    private static byte[] buildRedefineInstanceofProbeBytes(boolean withLeadingNop) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "exotic/redefprobe/RedefineInstanceofProbe", null,
+                "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "checkProbe", "(Ljava/lang/Object;)Z", null, null);
+        mv.visitCode();
+        if (withLeadingNop) {
+            mv.visitInsn(Opcodes.NOP);
+        }
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitTypeInsn(Opcodes.INSTANCEOF, "java/lang/String");
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(1, 1);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static void testSelfMethodBaselineSurvivesJvmtiRetransform() throws Throwable {
+        byte[] v1 = buildRedefineInstanceofProbeBytes(false);
+        byte[] v2 = buildRedefineInstanceofProbeBytes(true);
+        MemClassLoader cl = new MemClassLoader();
+        Class<?> probeCls = cl.define("exotic.redefprobe.RedefineInstanceofProbe", v1);
+        Method checkProbe = probeCls.getDeclaredMethod("checkProbe", Object.class);
+        check((boolean) checkProbe.invoke(null, "ok")
+                        && !(boolean) checkProbe.invoke(null, Integer.valueOf(1)),
+                "RedefineInstanceofProbe initial behavior must match");
+        check(MetaspaceSurgery.snapshotProtectedMethod(
+                        probeCls, "checkProbe", "(Ljava/lang/Object;)Z"),
+                "snapshotProtectedMethod must baseline RedefineInstanceofProbe.checkProbe");
+
+        Instrumentation inst = StandardNativeShield.synthesizeInProcessInstrumentation();
+        check(inst != null && inst.isRedefineClassesSupported(),
+                "Channel 4 Instrumentation must support redefineClasses for JVMTI test");
+
+        try {
+            inst.redefineClasses(new ClassDefinition(probeCls, v2));
+            inst.redefineClasses(new ClassDefinition(probeCls, v1));
+
+            MetaspaceSurgery.auditAndHealProtectedMethods(true);
+            check(CombatHooks.observed("standard.self_redefine_baseline_refreshed"),
+                    "auditAndHealProtectedMethods must refresh baseline across JVMTI redefine");
+
+            MetaspaceSurgery.auditAndHealProtectedMethods(true);
+            for (int i = 0; i < 32; i++) {
+                check((boolean) checkProbe.invoke(null, "still-safe"),
+                        "post-redefine instanceof String must succeed cleanly");
+                check(!(boolean) checkProbe.invoke(null, Integer.valueOf(i)),
+                        "post-redefine instanceof non-String must return false cleanly");
+            }
+        } finally {
+            MetaspaceSurgery.removeProtectedMethodForTest(
+                    probeCls, "checkProbe", "(Ljava/lang/Object;)Z");
+        }
     }
 }
