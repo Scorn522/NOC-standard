@@ -206,10 +206,16 @@ final class JvmtiEnvShield {
         }
         javaVmPtr = vm;
 
-        if (StandardNativeShield.synthesizedJvmtiEnvPtr() == 0L) {
-            StandardNativeShield.synthesizeInProcessInstrumentation();
-        }
         long anchorEnv = StandardNativeShield.synthesizedJvmtiEnvPtr();
+        if (anchorEnv == 0L) {
+            try {
+                long[] own = NativeBridge.queryOwnJvmtiAgentEnvs();
+                if (own.length > 0 && own[0] != 0L) {
+                    anchorEnv = own[0];
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         long probeEnv = allocateRawEnv(vm);
         if (probeEnv == 0L) {
             return false;

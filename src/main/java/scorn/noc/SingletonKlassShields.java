@@ -229,7 +229,7 @@ final class SingletonKlassShields {
                             int.class,
                             net.minecraft.world.BossEvent.class);
                     if (drawBarMethod != null) {
-                        drawBarMethod.setAccessible(true);
+                        makeAccessible(drawBarMethod);
                     }
                     overlayStateInit = true;
                 } catch (Throwable ignored) {
@@ -248,11 +248,22 @@ final class SingletonKlassShields {
                     && cleanOverlayKlassWord != 0L;
         }
 
+        private static void makeAccessible(java.lang.reflect.AccessibleObject member) {
+            if (member == null) {
+                return;
+            }
+            try {
+                member.setAccessible(true);
+            } catch (Throwable ignored) {
+                StandardHotSpotProber.forceAccessible(member);
+            }
+        }
+
         private static Field resolveDeclaredField(Class<?> cls, String srg, String mcp) {
             for (String name : new String[]{srg, mcp}) {
                 try {
                     Field f = cls.getDeclaredField(name);
-                    f.setAccessible(true);
+                    makeAccessible(f);
                     return f;
                 } catch (Throwable ignored) {
                 }
@@ -265,7 +276,7 @@ final class SingletonKlassShields {
             for (String name : names) {
                 try {
                     Method m = cls.getDeclaredMethod(name, params);
-                    m.setAccessible(true);
+                    makeAccessible(m);
                     return m;
                 } catch (Throwable ignored) {
                 }
@@ -323,38 +334,42 @@ final class SingletonKlassShields {
             int width = graphics.guiWidth();
             int y = 12;
             int maxHeight = graphics.guiHeight() / 3;
-            for (Object val : map.values()) {
-                if (!(val instanceof net.minecraft.client.gui.components.LerpingBossEvent boss)) {
-                    continue;
-                }
-                int x = width / 2 - 91;
-                var event = net.minecraftforge.client.ForgeHooksClient.onCustomizeBossEventProgress(
-                        graphics,
-                        mc.getWindow(),
-                        boss,
-                        x,
-                        y,
-                        10 + 9);
-                if (!event.isCanceled()) {
-                    if (drawBarMethod != null) {
-                        try {
-                            drawBarMethod.invoke(overlay, graphics, x, y, boss);
-                        } catch (Throwable t) {
-                            HotSpotFlagShield.defuseNullPointerException(t);
+            try {
+                for (Object val : map.values()) {
+                    if (!(val instanceof net.minecraft.client.gui.components.LerpingBossEvent boss)) {
+                        continue;
+                    }
+                    int x = width / 2 - 91;
+                    var event = net.minecraftforge.client.ForgeHooksClient.onCustomizeBossEventProgress(
+                            graphics,
+                            mc.getWindow(),
+                            boss,
+                            x,
+                            y,
+                            10 + 9);
+                    if (!event.isCanceled()) {
+                        if (drawBarMethod != null) {
+                            try {
+                                drawBarMethod.invoke(overlay, graphics, x, y, boss);
+                            } catch (Throwable t) {
+                                HotSpotFlagShield.defuseNullPointerException(t);
+                            }
+                        }
+                        net.minecraft.network.chat.Component title = boss.getName();
+                        if (title != null) {
+                            int titleWidth = mc.font.width(title);
+                            int titleX = width / 2 - titleWidth / 2;
+                            int titleY = y - 9;
+                            graphics.drawString(mc.font, title, titleX, titleY, 0xFFFFFF);
                         }
                     }
-                    net.minecraft.network.chat.Component title = boss.getName();
-                    if (title != null) {
-                        int titleWidth = mc.font.width(title);
-                        int titleX = width / 2 - titleWidth / 2;
-                        int titleY = y - 9;
-                        graphics.drawString(mc.font, title, titleX, titleY, 0xFFFFFF);
+                    y += event.getIncrement();
+                    if (y >= maxHeight) {
+                        break;
                     }
                 }
-                y += event.getIncrement();
-                if (y >= maxHeight) {
-                    break;
-                }
+            } catch (Throwable t) {
+                HotSpotFlagShield.defuseNullPointerException(t);
             }
         }
     }

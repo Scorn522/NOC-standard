@@ -122,7 +122,7 @@ final class PageGuardAndThreadShield {
                     if (fnSetThreadAffinityMask != 0L) {
                         int cpus = Runtime.getRuntime().availableProcessors();
                         long tailCoreMask = 1L << Math.max(0, Math.min(62, cpus - 1));
-                        JNI.invokePP(hThread, tailCoreMask, fnSetThreadAffinityMask);
+                        JNI.invokePPP(hThread, tailCoreMask, fnSetThreadAffinityMask);
                     }
                     acted = true;
                 } catch (Throwable ignored) {
