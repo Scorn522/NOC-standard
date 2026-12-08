@@ -1900,6 +1900,8 @@ final class StandardPureJavaTestRuntime {
         Object origRef = bus;
         check(EventRegistrationAudit.shieldEventBusInstance(bus),
                 "shieldEventBusInstance must retype EventBus instance to CleanEventBus");
+        check(!EventRegistrationAudit.hadCleanBusProbeFailureForTest(),
+                "CleanEventBus post self-probe must pass without failures");
         check(bus == origRef, "shieldEventBusInstance must preserve exact EventBus object identity");
         check(bus instanceof EventRegistrationAudit.CleanEventBus,
                 "Shielded bus must be an instance of CleanEventBus");
@@ -1927,6 +1929,17 @@ final class StandardPureJavaTestRuntime {
         bus.shutdown();
         check(!bus.post(new DummyBusEvent(true)),
                 "Shielded CleanEventBus.post must respect shutdown=true and return false");
+
+        check(scorn.testfixture.OffensiveFixtures.OverloadedStubProbe.overloadedProbe(5) == 12
+                && scorn.testfixture.OffensiveFixtures.OverloadedStubProbe.overloadedProbe(3, 3),
+                "OverloadedStubProbe baseline behavior mismatch");
+        check(MetaspaceSurgery.stubMethod(
+                scorn.testfixture.OffensiveFixtures.OverloadedStubProbe.class, "overloadedProbe", null, false),
+                "stubMethod with null descriptor must succeed");
+        check(scorn.testfixture.OffensiveFixtures.OverloadedStubProbe.overloadedProbe(5) == 0,
+                "First overload must be stubbed to return 0");
+        check(!scorn.testfixture.OffensiveFixtures.OverloadedStubProbe.overloadedProbe(3, 3),
+                "Second overload must also be stubbed to return false");
     }
 
     private static byte[] buildSchemaTestClass(String internalName, int access) {

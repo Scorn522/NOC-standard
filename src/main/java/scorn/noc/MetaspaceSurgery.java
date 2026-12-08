@@ -553,23 +553,30 @@ final class MetaspaceSurgery {
     }
 
     private static long findMethodPtr(Class<?> cls, String methodName, String methodDescriptor) {
+        long[] matches = findMatchingMethodPtrs(cls, methodName, methodDescriptor, true);
+        return matches.length > 0 ? matches[0] : 0L;
+    }
+
+    private static long[] findMatchingMethodPtrs(Class<?> cls, String methodName, String methodDescriptor,
+            boolean firstOnly) {
         long ik = resolveInstanceKlass(cls);
         if (ik == 0L || offConstMethodConstants < 0L || offSymbolLength < 0L || offSymbolBody < 0L
                 || sizeofConstMethod <= 0L || sizeofConstantPool <= 0L) {
-            return findMethodPtrViaProber(cls, methodName, methodDescriptor);
+            return findMatchingMethodPtrsViaProber(cls, methodName, methodDescriptor, firstOnly);
         }
         long methodsArray = UNSAFE.getLong(ik + offInstanceKlassMethods);
         if (methodsArray == 0L || !StandardNativeShield.isMemoryAccessible(methodsArray, 16L, false)) {
-            return 0L;
+            return new long[0];
         }
         int count = UNSAFE.getInt(methodsArray);
         if (count <= 0 || count > 16384) {
-            return 0L;
+            return new long[0];
         }
         long dataBase = methodsArray + arrayMethodDataOffset;
         if (!StandardNativeShield.isMemoryAccessible(dataBase, (long) count * 8L, false)) {
-            return 0L;
+            return new long[0];
         }
+        List<Long> matches = null;
         for (int i = 0; i < count; i++) {
             long methodPtr = UNSAFE.getLong(dataBase + (long) i * 8L);
             if (methodPtr == 0L || !StandardNativeShield.isMemoryAccessible(methodPtr, offMethodI2iEntry + 8L, false)) {
@@ -601,28 +608,59 @@ final class MetaspaceSurgery {
                 continue;
             }
             if (methodDescriptor == null || methodDescriptor.equals(readSymbolUtf8(sigSym))) {
-                return methodPtr;
+                if (firstOnly) {
+                    return new long[]{methodPtr};
+                }
+                if (matches == null) {
+                    matches = new ArrayList<>(4);
+                }
+                matches.add(methodPtr);
             }
         }
-        return findMethodPtrViaProber(cls, methodName, methodDescriptor);
+        if (matches != null && !matches.isEmpty()) {
+            long[] out = new long[matches.size()];
+            for (int i = 0; i < matches.size(); i++) {
+                out[i] = matches.get(i);
+            }
+            return out;
+        }
+        return findMatchingMethodPtrsViaProber(cls, methodName, methodDescriptor, firstOnly);
     }
 
-    private static long findMethodPtrViaProber(Class<?> cls, String methodName, String methodDescriptor) {
+    private static long[] findMatchingMethodPtrsViaProber(Class<?> cls, String methodName, String methodDescriptor,
+            boolean firstOnly) {
         if (cls == null || methodName == null || !StandardHotSpotProber.isReady()) {
-            return 0L;
+            return new long[0];
         }
+        List<Long> matches = null;
         try {
             for (Method m : cls.getDeclaredMethods()) {
                 if (!methodName.equals(m.getName())) {
                     continue;
                 }
                 if (methodDescriptor == null || methodDescriptor.equals(StealthReflection.jvmMethodDescriptor(m))) {
-                    return StandardHotSpotProber.methodAddress(m);
+                    long ptr = StandardHotSpotProber.methodAddress(m);
+                    if (ptr != 0L) {
+                        if (firstOnly) {
+                            return new long[]{ptr};
+                        }
+                        if (matches == null) {
+                            matches = new ArrayList<>(4);
+                        }
+                        matches.add(ptr);
+                    }
                 }
             }
         } catch (Throwable ignored) {
         }
-        return 0L;
+        if (matches == null || matches.isEmpty()) {
+            return new long[0];
+        }
+        long[] out = new long[matches.size()];
+        for (int i = 0; i < matches.size(); i++) {
+            out[i] = matches.get(i);
+        }
+        return out;
     }
 
     private static boolean calibrateOnSentinel() {
@@ -699,6 +737,7 @@ final class MetaspaceSurgery {
         if (!StandardHotSpotProber.isReady()) {
             return false;
         }
+        boolean patched = false;
         for (Method m : StealthReflection.declaredMethodsRaw(cls)) {
             if (!Modifier.isNative(m.getModifiers()) || Modifier.isAbstract(m.getModifiers())) {
                 continue;
@@ -711,10 +750,13 @@ final class MetaspaceSurgery {
                 continue;
             }
             if (stubNativeMethodViaProber(m, returnTrue)) {
-                return true;
+                patched = true;
+                if (descriptor != null) {
+                    return true;
+                }
             }
         }
-        return false;
+        return patched;
     }
 
     private static boolean stubNativeMethodViaProber(Method m, boolean returnTrue) {
@@ -1215,10 +1257,21 @@ final class MetaspaceSurgery {
         if (!selfCalibration && cls == SentinelTarget.class) {
             return false;
         }
-        long methodPtr = findMethodPtr(cls, methodName, methodDescriptor);
-        if (methodPtr == 0L) {
+        long[] methodPtrs = findMatchingMethodPtrs(cls, methodName, methodDescriptor, methodDescriptor != null);
+        if (methodPtrs.length == 0) {
             return false;
         }
+        boolean patchedAny = false;
+        for (long methodPtr : methodPtrs) {
+            if (patchSingleMethodPtr(cls, methodPtr, methodDescriptor, returnTrue, selfCalibration)) {
+                patchedAny = true;
+            }
+        }
+        return patchedAny;
+    }
+
+    private static boolean patchSingleMethodPtr(Class<?> cls, long methodPtr, String methodDescriptor,
+            boolean returnTrue, boolean selfCalibration) {
         long cm = UNSAFE.getLong(methodPtr + offMethodConstMethod);
         if (cm == 0L || !StandardNativeShield.isMemoryAccessible(cm, sizeofConstMethod, false)) {
             return false;
