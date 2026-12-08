@@ -15,15 +15,62 @@ final class NocConfig {
     static final double SLIDER_RANGE_MAX = 128.0;
     static final double MAX_QUERY_RANGE = 512.0;
 
+    enum ZeroHealthMode {
+        OFF(0, "gui.noc.zero_health_off"),
+        PURE(1, "gui.noc.zero_health_pure"),
+        DEEP(2, "gui.noc.zero_health_deep");
+
+        private final int id;
+        private final String translationKey;
+
+        ZeroHealthMode(int id, String translationKey) {
+            this.id = id;
+            this.translationKey = translationKey;
+        }
+
+        int id() {
+            return id;
+        }
+
+        String translationKey() {
+            return translationKey;
+        }
+
+        boolean isEnabled() {
+            return this != OFF;
+        }
+
+        boolean isDeep() {
+            return this == DEEP;
+        }
+
+        ZeroHealthMode next() {
+            return switch (this) {
+                case OFF -> PURE;
+                case PURE -> DEEP;
+                case DEEP -> OFF;
+            };
+        }
+
+        static ZeroHealthMode fromId(int id) {
+            return switch (id) {
+                case 1 -> PURE;
+                case 2 -> DEEP;
+                default -> OFF;
+            };
+        }
+    }
+
     static final ForgeConfigSpec COMMON_SPEC;
     private static final ForgeConfigSpec.DoubleValue RANGE_VALUE;
     private static final ForgeConfigSpec.DoubleValue CONE_REACH_VALUE;
+    private static final ForgeConfigSpec.EnumValue<ZeroHealthMode> ZERO_HEALTH_MODE_VALUE;
     private static final ForgeConfigSpec.BooleanValue ZERO_HEALTH_VALUE;
     private static final ForgeConfigSpec.BooleanValue ERASE_VALUE;
 
     private static volatile double cachedRange = DEFAULT_RANGE;
     private static volatile double cachedConeReach = DEFAULT_CONE_REACH;
-    private static volatile boolean cachedZeroHealth = true;
+    private static volatile ZeroHealthMode cachedZeroHealthMode = ZeroHealthMode.DEEP;
     private static volatile boolean cachedErase = true;
 
     static {
@@ -35,8 +82,11 @@ final class NocConfig {
         CONE_REACH_VALUE = builder
                 .comment("Left-click near-range cone compensation radius in blocks (0.0 to 12.0).")
                 .defineInRange("coneReach", DEFAULT_CONE_REACH, MIN_CONE_REACH, MAX_CONE_REACH);
+        ZERO_HEALTH_MODE_VALUE = builder
+                .comment("Zero-health attack mode for both left and right click: OFF (disabled), PURE (health writes/locks + external static health maps only), DEEP (PURE + hot weave, host detach, death exit, clone watch).")
+                .defineEnum("zeroHealthMode", ZeroHealthMode.DEEP);
         ZERO_HEALTH_VALUE = builder
-                .comment("Enable direct target health zeroing (write-bridge, SynchedEntityData DataItem, and zero-health read guards) for both left and right click.")
+                .comment("Legacy zero-health toggle kept synchronized with zeroHealthMode for compatibility with existing config files.")
                 .define("zeroHealthEnabled", true);
         ERASE_VALUE = builder
                 .comment("Enable forced entity discard, index detachment, retirement quarantine, and client cleanup for both left and right click.")
@@ -69,8 +119,16 @@ final class NocConfig {
         return cachedConeReach;
     }
 
+    static ZeroHealthMode zeroHealthMode() {
+        return cachedZeroHealthMode;
+    }
+
     static boolean zeroHealthEnabled() {
-        return cachedZeroHealth;
+        return cachedZeroHealthMode.isEnabled();
+    }
+
+    static boolean deepZeroHealthEnabled() {
+        return cachedZeroHealthMode.isDeep();
     }
 
     static boolean eraseEnabled() {
@@ -103,39 +161,56 @@ final class NocConfig {
         if (COMMON_SPEC.isLoaded()) {
             cachedRange = clampRange(RANGE_VALUE.get());
             cachedConeReach = clampConeReach(CONE_REACH_VALUE.get());
-            cachedZeroHealth = ZERO_HEALTH_VALUE.get();
+            ZeroHealthMode mode = ZERO_HEALTH_MODE_VALUE.get();
+            if (mode == null) {
+                mode = ZeroHealthMode.DEEP;
+            }
+            if (!ZERO_HEALTH_VALUE.get() && mode != ZeroHealthMode.OFF) {
+                mode = ZeroHealthMode.OFF;
+            }
+            cachedZeroHealthMode = mode;
             cachedErase = ERASE_VALUE.get();
         }
     }
 
     static void applyRuntimeOnly(double range, double coneReach) {
-        applyRuntimeOnly(range, coneReach, cachedZeroHealth, cachedErase);
+        applyRuntimeOnly(range, coneReach, cachedZeroHealthMode, cachedErase);
     }
 
-    static void applyRuntimeOnly(double range, double coneReach, boolean zeroHealthEnabled, boolean eraseEnabled) {
+    static void applyRuntimeOnly(double range, double coneReach, ZeroHealthMode zeroHealthMode, boolean eraseEnabled) {
         cachedRange = clampRange(range);
         cachedConeReach = clampConeReach(coneReach);
-        cachedZeroHealth = zeroHealthEnabled;
+        cachedZeroHealthMode = zeroHealthMode != null ? zeroHealthMode : ZeroHealthMode.OFF;
         cachedErase = eraseEnabled;
     }
 
-    static void updateAndSave(double range, double coneReach) {
-        updateAndSave(range, coneReach, cachedZeroHealth, cachedErase);
+    static void applyRuntimeOnly(double range, double coneReach, boolean zeroHealthEnabled, boolean eraseEnabled) {
+        applyRuntimeOnly(range, coneReach, zeroHealthEnabled ? ZeroHealthMode.DEEP : ZeroHealthMode.OFF, eraseEnabled);
     }
 
-    static void updateAndSave(double range, double coneReach, boolean zeroHealthEnabled, boolean eraseEnabled) {
+    static void updateAndSave(double range, double coneReach) {
+        updateAndSave(range, coneReach, cachedZeroHealthMode, cachedErase);
+    }
+
+    static void updateAndSave(double range, double coneReach, ZeroHealthMode zeroHealthMode, boolean eraseEnabled) {
         double safeRange = clampRange(range);
         double safeCone = clampConeReach(coneReach);
+        ZeroHealthMode safeMode = zeroHealthMode != null ? zeroHealthMode : ZeroHealthMode.OFF;
         cachedRange = safeRange;
         cachedConeReach = safeCone;
-        cachedZeroHealth = zeroHealthEnabled;
+        cachedZeroHealthMode = safeMode;
         cachedErase = eraseEnabled;
         if (COMMON_SPEC.isLoaded()) {
             RANGE_VALUE.set(safeRange);
             CONE_REACH_VALUE.set(safeCone);
-            ZERO_HEALTH_VALUE.set(zeroHealthEnabled);
+            ZERO_HEALTH_MODE_VALUE.set(safeMode);
+            ZERO_HEALTH_VALUE.set(safeMode.isEnabled());
             ERASE_VALUE.set(eraseEnabled);
             COMMON_SPEC.save();
         }
+    }
+
+    static void updateAndSave(double range, double coneReach, boolean zeroHealthEnabled, boolean eraseEnabled) {
+        updateAndSave(range, coneReach, zeroHealthEnabled ? ZeroHealthMode.DEEP : ZeroHealthMode.OFF, eraseEnabled);
     }
 }

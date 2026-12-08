@@ -307,7 +307,7 @@ public final class CombatHooks {
     public static boolean interceptZeroHealthTickDeath(Entity entity) {
         if (!(entity instanceof net.minecraft.world.entity.LivingEntity living)
                 || isRealPlayer(living)
-                || !NocConfig.zeroHealthEnabled()
+                || !NocConfig.deepZeroHealthEnabled()
                 || !isZeroedHealth(living)) {
             return false;
         }
@@ -323,7 +323,7 @@ public final class CombatHooks {
     public static boolean shouldBypassCustomRemove(Entity entity, Entity.RemovalReason reason) {
         if (!(entity instanceof net.minecraft.world.entity.LivingEntity living)
                 || isRealPlayer(living)
-                || !NocConfig.zeroHealthEnabled()
+                || !NocConfig.deepZeroHealthEnabled()
                 || !isZeroedHealth(living)) {
             return false;
         }
@@ -678,7 +678,7 @@ public final class CombatHooks {
 
     public static int filterEntityId(Entity entity, int value) {
         if (entity != null && !isRealPlayer(entity)
-                && (isRetired(entity) || (NocConfig.zeroHealthEnabled() && isZeroedHealth(entity)))) {
+                && (isRetired(entity) || (NocConfig.deepZeroHealthEnabled() && isZeroedHealth(entity)))) {
             return StealthEscalation.rawEntityId(entity);
         }
         return value;
@@ -686,7 +686,7 @@ public final class CombatHooks {
 
     public static java.util.UUID filterEntityUuid(Entity entity, java.util.UUID value) {
         if (entity != null && !isRealPlayer(entity)
-                && (isRetired(entity) || (NocConfig.zeroHealthEnabled() && isZeroedHealth(entity)))) {
+                && (isRetired(entity) || (NocConfig.deepZeroHealthEnabled() && isZeroedHealth(entity)))) {
             java.util.UUID raw = StealthEscalation.rawEntityUuid(entity);
             return raw != null ? raw : value;
         }
@@ -706,7 +706,7 @@ public final class CombatHooks {
         if (isRealPlayer(entity)) {
             return HolderArmor.guardNbtLoad(entity, tag);
         }
-        if (isRetired(entity) || (NocConfig.zeroHealthEnabled() && isZeroedHealth(entity))) {
+        if (isRetired(entity) || (NocConfig.deepZeroHealthEnabled() && isZeroedHealth(entity))) {
             mark("target.nbt_load_blocked");
             return true;
         }
@@ -720,7 +720,7 @@ public final class CombatHooks {
         if (isRealPlayer(entity)) {
             return HolderArmor.guardEntityUuidWrite(entity, uuid);
         }
-        if (isRetired(entity) || (NocConfig.zeroHealthEnabled() && isZeroedHealth(entity))) {
+        if (isRetired(entity) || (NocConfig.deepZeroHealthEnabled() && isZeroedHealth(entity))) {
             java.util.UUID current = StealthEscalation.rawEntityUuid(entity);
             if (current == null) {
                 try {

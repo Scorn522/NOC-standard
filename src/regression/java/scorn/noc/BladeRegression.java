@@ -1451,4 +1451,48 @@ public final class BladeRegression {
         test.succeed();
     }
 
+    @GameTest(template = "regression")
+    public static void pureZeroHealthModeDoesNotDetachOrForceExit(GameTestHelper test) {
+        var level = test.getLevel();
+        var server = level.getServer();
+        var actor = FakePlayerFactory.getMinecraft(server.overworld());
+        OffensiveFixtures.ProxyHostController.ACTIVE_HOSTS.clear();
+        var shell = new OffensiveFixtures.ProxyRespawnShellEntity(EntityType.SHEEP, level);
+        var controller = new OffensiveFixtures.ProxyHostController(shell);
+        shell.host = controller;
+        shell.moveTo(test.absoluteVec(new Vec3(2, 2, 2)));
+        actor.moveTo(test.absoluteVec(new Vec3(1.5, 2, 1.5)));
+        actor.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND,
+                NocturneMod.BLADE.get().getDefaultInstance());
+        test.assertTrue(level.addFreshEntity(shell), "ProxyRespawnShellEntity failed to spawn");
+        double prevRange = NocConfig.range();
+        double prevCone = NocConfig.coneReach();
+        NocConfig.ZeroHealthMode prevMode = NocConfig.zeroHealthMode();
+        boolean prevErase = NocConfig.eraseEnabled();
+        try {
+            NocConfig.applyRuntimeOnly(12.0, 6.0, NocConfig.ZeroHealthMode.PURE, false);
+            test.assertTrue(Combat.dispatchActionForTest(level, actor, shell, false),
+                    "PURE zeroHealthOnly dispatch failed for ProxyRespawnShellEntity");
+            test.assertTrue(StealthEscalation.safeReadEntityHealth(shell) <= 0.0F
+                            && CombatHooks.isZeroedHealth(shell),
+                    "PURE zeroHealthOnly did not zero shell health");
+            for (int t = 0; t < 22; t++) {
+                CombatKernel.fallbackTick(level);
+            }
+            test.assertTrue(OffensiveFixtures.ProxyHostController.ACTIVE_HOSTS.contains(controller),
+                    "PURE zero-health unexpectedly detached ProxyHostController");
+            test.assertTrue(!shell.isRemoved() && level.getEntity(shell.getUUID()) == shell,
+                    "PURE zero-health unexpectedly forced shell exit after 22 ticks");
+        } finally {
+            NocConfig.applyRuntimeOnly(prevRange, prevCone, prevMode, prevErase);
+            OffensiveFixtures.ProxyHostController.ACTIVE_HOSTS.clear();
+            actor.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, ItemStack.EMPTY);
+            shell.discard();
+            if (controller.proxy != null) {
+                controller.proxy.discard();
+            }
+        }
+        test.succeed();
+    }
+
 }

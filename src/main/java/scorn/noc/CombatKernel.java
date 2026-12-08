@@ -418,18 +418,31 @@ final class CombatKernel {
         boolean bridgeWritten = outcomes[0];
         boolean dataZeroed = outcomes[1];
         boolean fieldZeroed = outcomes[2];
-        boolean[] dynamicOutcomes = customNonVanilla
-                ? ZeroHealthDynamics.onZeroHealthOnly(level, living)
-                : new boolean[]{false, false, false};
+        boolean deep = NocConfig.deepZeroHealthEnabled();
+        boolean[] dynamicOutcomes;
+        if (customNonVanilla) {
+            if (deep) {
+                dynamicOutcomes = ZeroHealthDynamics.onZeroHealthOnly(level, living);
+            } else {
+                ZeroHealthDynamics.DiscoveryGraph graph = ZeroHealthDynamics.discover(living);
+                boolean external = ZeroHealthDynamics.zeroExternalStorage(living, graph) > 0;
+                dynamicOutcomes = new boolean[]{external, false, false};
+            }
+        } else {
+            dynamicOutcomes = new boolean[]{false, false, false};
+        }
         boolean externalZeroed = dynamicOutcomes[0];
         boolean hotWoven = dynamicOutcomes[1];
         boolean hostDetached = dynamicOutcomes[2];
         zeroTargetBossEventProgress(living);
         CombatHooks.mark("attack.zero_health_only");
+        if (!deep) {
+            CombatHooks.mark("attack.zero_health_pure");
+        }
         float healthAfter = StealthEscalation.safeReadEntityHealth(living);
         NocturneMod.LOGGER.info(
-                "noc zero_health_only dimension={} uuid={} id={} bridge={} dataZeroed={} fieldZeroed={} externalZeroed={} hotWoven={} hostDetached={} healthAfter={}",
-                level.dimension().location(), target.getUUID(), target.getId(),
+                "noc zero_health_only mode={} dimension={} uuid={} id={} bridge={} dataZeroed={} fieldZeroed={} externalZeroed={} hotWoven={} hostDetached={} healthAfter={}",
+                NocConfig.zeroHealthMode(), level.dimension().location(), target.getUUID(), target.getId(),
                 bridgeWritten, dataZeroed, fieldZeroed, externalZeroed, hotWoven, hostDetached, healthAfter);
         return bridgeWritten || dataZeroed || fieldZeroed || externalZeroed || hotWoven || hostDetached
                 || (Float.isFinite(healthAfter) && healthAfter <= 0.0F);

@@ -13,7 +13,7 @@ import net.minecraftforge.network.PacketDistributor;
 import net.minecraftforge.network.simple.SimpleChannel;
 
 final class BladeNetwork {
-    private static final String VERSION = "7";
+    private static final String VERSION = "8";
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
             new ResourceLocation(NocturneMod.ID, "combat"), () -> VERSION, VERSION::equals, VERSION::equals);
 
@@ -98,12 +98,13 @@ final class BladeNetwork {
     }
 
     static void sendRangeUpdate(double range, double coneReach) {
-        sendSettingsUpdate(range, coneReach, NocConfig.zeroHealthEnabled(), NocConfig.eraseEnabled());
+        sendSettingsUpdate(range, coneReach, NocConfig.zeroHealthMode(), NocConfig.eraseEnabled());
     }
 
-    static void sendSettingsUpdate(double range, double coneReach, boolean zeroHealth, boolean erase) {
+    static void sendSettingsUpdate(double range, double coneReach, NocConfig.ZeroHealthMode zeroHealthMode,
+                                   boolean erase) {
         CHANNEL.sendToServer(new RangeUpdate(NocConfig.clampRange(range), NocConfig.clampConeReach(coneReach),
-                zeroHealth, erase));
+                zeroHealthMode, erase));
     }
 
     static void syncRangeToPlayer(ServerPlayer player) {
@@ -113,7 +114,7 @@ final class BladeNetwork {
         try {
             CHANNEL.send(PacketDistributor.PLAYER.with(() -> player),
                     new RangeSync(NocConfig.range(), NocConfig.coneReach(),
-                            NocConfig.zeroHealthEnabled(), NocConfig.eraseEnabled()));
+                            NocConfig.zeroHealthMode(), NocConfig.eraseEnabled()));
         } catch (RuntimeException ignored) {
         }
     }
@@ -321,66 +322,68 @@ final class BladeNetwork {
     static final class RangeUpdate {
         private final double range;
         private final double coneReach;
-        private final boolean zeroHealth;
+        private final NocConfig.ZeroHealthMode zeroHealthMode;
         private final boolean erase;
 
-        RangeUpdate(double range, double coneReach, boolean zeroHealth, boolean erase) {
+        RangeUpdate(double range, double coneReach, NocConfig.ZeroHealthMode zeroHealthMode, boolean erase) {
             this.range = range;
             this.coneReach = coneReach;
-            this.zeroHealth = zeroHealth;
+            this.zeroHealthMode = zeroHealthMode != null ? zeroHealthMode : NocConfig.ZeroHealthMode.OFF;
             this.erase = erase;
         }
 
         RangeUpdate(double range, double coneReach) {
-            this(range, coneReach, NocConfig.zeroHealthEnabled(), NocConfig.eraseEnabled());
+            this(range, coneReach, NocConfig.zeroHealthMode(), NocConfig.eraseEnabled());
         }
 
         double range() { return range; }
         double coneReach() { return coneReach; }
-        boolean zeroHealth() { return zeroHealth; }
+        NocConfig.ZeroHealthMode zeroHealthMode() { return zeroHealthMode; }
+        boolean zeroHealth() { return zeroHealthMode.isEnabled(); }
         boolean erase() { return erase; }
 
         void encode(FriendlyByteBuf buffer) {
             buffer.writeDouble(range);
             buffer.writeDouble(coneReach);
-            buffer.writeBoolean(zeroHealth);
+            buffer.writeByte(zeroHealthMode.id());
             buffer.writeBoolean(erase);
         }
 
         static RangeUpdate decode(FriendlyByteBuf buffer) {
             return new RangeUpdate(buffer.readDouble(), buffer.readDouble(),
-                    buffer.readBoolean(), buffer.readBoolean());
+                    NocConfig.ZeroHealthMode.fromId(buffer.readByte()), buffer.readBoolean());
         }
     }
 
     static final class RangeSync {
         private final double range;
         private final double coneReach;
-        private final boolean zeroHealth;
+        private final NocConfig.ZeroHealthMode zeroHealthMode;
         private final boolean erase;
 
-        RangeSync(double range, double coneReach, boolean zeroHealth, boolean erase) {
+        RangeSync(double range, double coneReach, NocConfig.ZeroHealthMode zeroHealthMode, boolean erase) {
             this.range = range;
             this.coneReach = coneReach;
-            this.zeroHealth = zeroHealth;
+            this.zeroHealthMode = zeroHealthMode != null ? zeroHealthMode : NocConfig.ZeroHealthMode.OFF;
             this.erase = erase;
         }
 
         double range() { return range; }
         double coneReach() { return coneReach; }
-        boolean zeroHealth() { return zeroHealth; }
+        NocConfig.ZeroHealthMode zeroHealthMode() { return zeroHealthMode; }
+        boolean zeroHealth() { return zeroHealthMode.isEnabled(); }
         boolean erase() { return erase; }
 
         void encode(FriendlyByteBuf buffer) {
             buffer.writeDouble(range);
             buffer.writeDouble(coneReach);
-            buffer.writeBoolean(zeroHealth);
+            buffer.writeByte(zeroHealthMode.id());
             buffer.writeBoolean(erase);
         }
 
         static RangeSync decode(FriendlyByteBuf buffer) {
             return new RangeSync(buffer.readDouble(), buffer.readDouble(),
-                    buffer.readBoolean(), buffer.readBoolean());
+                    NocConfig.ZeroHealthMode.fromId(buffer.readByte()), buffer.readBoolean());
         }
     }
 

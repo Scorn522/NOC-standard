@@ -124,25 +124,26 @@ public final class ClientCombat {
     }
 
     static void onRangeSync(BladeNetwork.RangeSync message) {
-        NocConfig.applyRuntimeOnly(message.range(), message.coneReach(), message.zeroHealth(), message.erase());
+        NocConfig.applyRuntimeOnly(message.range(), message.coneReach(), message.zeroHealthMode(), message.erase());
     }
 
-    private static void toggleCombatModes(Minecraft mc, boolean zeroHealth, boolean erase) {
+    private static void toggleCombatModes(Minecraft mc, NocConfig.ZeroHealthMode zeroHealthMode, boolean erase) {
+        NocConfig.ZeroHealthMode safeMode = zeroHealthMode != null ? zeroHealthMode : NocConfig.ZeroHealthMode.OFF;
         double range = NocConfig.range();
         double cone = NocConfig.coneReach();
         if (mc.getConnection() != null && !mc.isLocalServer()) {
-            NocConfig.applyRuntimeOnly(range, cone, zeroHealth, erase);
-            BladeNetwork.sendSettingsUpdate(range, cone, zeroHealth, erase);
+            NocConfig.applyRuntimeOnly(range, cone, safeMode, erase);
+            BladeNetwork.sendSettingsUpdate(range, cone, safeMode, erase);
         } else {
-            NocConfig.updateAndSave(range, cone, zeroHealth, erase);
+            NocConfig.updateAndSave(range, cone, safeMode, erase);
             if (mc.getConnection() != null) {
-                BladeNetwork.sendSettingsUpdate(range, cone, zeroHealth, erase);
+                BladeNetwork.sendSettingsUpdate(range, cone, safeMode, erase);
             }
         }
         if (mc.player != null) {
             mc.player.displayClientMessage(net.minecraft.network.chat.Component.translatable(
                     "msg.noc.modes_status",
-                    net.minecraft.network.chat.Component.translatable(zeroHealth ? "gui.noc.on" : "gui.noc.off"),
+                    net.minecraft.network.chat.Component.translatable(safeMode.translationKey()),
                     net.minecraft.network.chat.Component.translatable(erase ? "gui.noc.on" : "gui.noc.off")),
                     true);
         }
@@ -362,12 +363,12 @@ public final class ClientCombat {
             }
             while (TOGGLE_ZERO_HEALTH_KEY.consumeClick()) {
                 if (mc.screen == null) {
-                    toggleCombatModes(mc, !NocConfig.zeroHealthEnabled(), NocConfig.eraseEnabled());
+                    toggleCombatModes(mc, NocConfig.zeroHealthMode().next(), NocConfig.eraseEnabled());
                 }
             }
             while (TOGGLE_ERASE_KEY.consumeClick()) {
                 if (mc.screen == null) {
-                    toggleCombatModes(mc, NocConfig.zeroHealthEnabled(), !NocConfig.eraseEnabled());
+                    toggleCombatModes(mc, NocConfig.zeroHealthMode(), !NocConfig.eraseEnabled());
                 }
             }
         }
