@@ -26,6 +26,7 @@ final class StealthDisarmEngine {
     static final long PER_CLASS_SWEEP_COOLDOWN_NANOS = 2_000_000_000L;
     static final long PER_CLASS_SUB_SWEEP_COOLDOWN_NANOS = 1_000_000_000L;
     static final String PROP_DISARMED_INTERNAL_PREFIXES = "scorn.noc.disarmedInternalPrefixes";
+    static final String PROP_DISARMED_CULPRIT_CLASSES = "scorn.noc.disarmedCulpritClasses";
 
     static final Set<String> ANALYZED_CALLER_TARGETS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     static final Set<Class<?>> SUSPICIOUS_CALLERS = Collections.newSetFromMap(new ConcurrentHashMap<>());
@@ -36,6 +37,7 @@ final class StealthDisarmEngine {
             new IsolatedStateVault.StringSetVault(true);
     static final IsolatedStateVault.StringSetVault DISARMED_CULPRIT_CLASSES =
             new IsolatedStateVault.StringSetVault(true);
+    static final Set<String> DISARMED_CULPRIT_CLASSES_VIEW = DISARMED_CULPRIT_CLASSES.unmodifiableView();
     static final IsolatedStateVault.StringSetVault DISARMED_INTERNAL_PREFIXES =
             new IsolatedStateVault.StringSetVault(true);
     static final Set<String> DISARMED_INTERNAL_PREFIXES_VIEW = DISARMED_INTERNAL_PREFIXES.unmodifiableView();
@@ -44,6 +46,41 @@ final class StealthDisarmEngine {
         @Override
         protected long[] computeValue(Class<?> type) {
             return new long[2];
+        }
+    };
+    private static volatile boolean asmHandlerOffsetsInit;
+    private static volatile long offAsmHandler = -1L;
+    private static volatile long offAsmReadable = -1L;
+    private static final ClassValue<Long> ASM_HANDLER_INSTANCE_OFFSET = new ClassValue<>() {
+        @Override
+        protected Long computeValue(Class<?> type) {
+            for (Field f : StealthReflection.declaredFieldsRaw(type)) {
+                if (!Modifier.isStatic(f.getModifiers()) && !f.getType().isPrimitive()) {
+                    long off = StealthReflection.objectFieldOffset(f);
+                    if (off > 0L) {
+                        return Long.valueOf(off);
+                    }
+                }
+            }
+            return Long.valueOf(-1L);
+        }
+    };
+    private static final ConcurrentHashMap<String, long[]> ASM_READABLE_DISARM_CACHE = new ConcurrentHashMap<>();
+    private static final ClassValue<long[]> EVENTBUS_LAMBDA_REF_OFFSETS = new ClassValue<>() {
+        @Override
+        protected long[] computeValue(Class<?> type) {
+            Field[] fields = StealthReflection.declaredFieldsRaw(type);
+            long[] tmp = new long[fields.length];
+            int count = 0;
+            for (Field f : fields) {
+                if (!Modifier.isStatic(f.getModifiers()) && !f.getType().isPrimitive()) {
+                    long off = StealthReflection.objectFieldOffset(f);
+                    if (off > 0L) {
+                        tmp[count++] = off;
+                    }
+                }
+            }
+            return count == tmp.length ? tmp : java.util.Arrays.copyOf(tmp, count);
         }
     };
     private static final StackWalker EVENTBUS_CALLER_WALKER =
@@ -180,6 +217,7 @@ final class StealthDisarmEngine {
 
     static {
         System.getProperties().put(PROP_DISARMED_INTERNAL_PREFIXES, DISARMED_INTERNAL_PREFIXES_VIEW);
+        System.getProperties().put(PROP_DISARMED_CULPRIT_CLASSES, DISARMED_CULPRIT_CLASSES_VIEW);
     }
 
     private StealthDisarmEngine() {}
@@ -315,6 +353,141 @@ final class StealthDisarmEngine {
         return hasDisarmedCallerOnStack(3, 4);
     }
 
+    private static void ensureAsmHandlerOffsets() {
+        if (asmHandlerOffsetsInit) {
+            return;
+        }
+        synchronized (StealthDisarmEngine.class) {
+            if (asmHandlerOffsetsInit) {
+                return;
+            }
+            try {
+                Class<?> asmCls = Class.forName("net.minecraftforge.eventbus.ASMEventHandler");
+                offAsmHandler = StealthReflection.objectFieldOffset(asmCls.getDeclaredField("handler"));
+                offAsmReadable = StealthReflection.objectFieldOffset(asmCls.getDeclaredField("readable"));
+            } catch (Throwable ignored) {
+            }
+            asmHandlerOffsetsInit = true;
+        }
+    }
+
+    private static String extractAsmReadableClassName(String readable) {
+        if (readable == null || readable.isEmpty()) {
+            return null;
+        }
+        int start = 0;
+        if (readable.startsWith("ASM:")) {
+            start = 4;
+        }
+        int len = readable.length();
+        while (start < len && readable.charAt(start) == ' ') {
+            start++;
+        }
+        if (readable.startsWith("class ", start)) {
+            start += 6;
+            while (start < len && readable.charAt(start) == ' ') {
+                start++;
+            }
+        }
+        int end = start;
+        while (end < len) {
+            char c = readable.charAt(end);
+            if (c == '@' || c == ' ') {
+                break;
+            }
+            end++;
+        }
+        return end > start ? readable.substring(start, end) : null;
+    }
+
+    static boolean isEventListenerDisarmedFast(net.minecraftforge.eventbus.api.IEventListener listener) {
+        if (listener == null || !hasDisarmedPrefixes()) {
+            return false;
+        }
+        Class<?> cls = listener.getClass();
+        if (cls == net.minecraftforge.eventbus.api.EventPriority.class) {
+            return false;
+        }
+        String clsName = cls.getName();
+        if (!clsName.startsWith("net.minecraftforge.eventbus.")
+                && !StealthReflection.isSystemOrEnginePackage(clsName)) {
+            return isDisarmedClassFast(cls);
+        }
+        sun.misc.Unsafe u = StandardNativeShield.sharedUnsafe();
+        if (listener instanceof net.minecraftforge.eventbus.ASMEventHandler) {
+            ensureAsmHandlerOffsets();
+            if (u != null && offAsmHandler > 0L) {
+                try {
+                    Object handler = u.getObject(listener, offAsmHandler);
+                    if (handler != null) {
+                        long instOff = ASM_HANDLER_INSTANCE_OFFSET.get(handler.getClass()).longValue();
+                        if (instOff > 0L) {
+                            Object target = u.getObject(handler, instOff);
+                            if (target != null) {
+                                return !StealthReflection.isSystemOrEngineClass(target.getClass())
+                                        && isDisarmedClassFast(target.getClass());
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            String readable = null;
+            if (u != null && offAsmReadable > 0L) {
+                try {
+                    Object raw = u.getObject(listener, offAsmReadable);
+                    if (raw instanceof String s) {
+                        readable = s;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (readable == null) {
+                readable = listener.toString();
+            }
+            if (readable == null) {
+                return false;
+            }
+            int epoch = DISARMED_PREFIX_EPOCH.get();
+            long[] cached = ASM_READABLE_DISARM_CACHE.get(readable);
+            if (cached != null && cached[0] == epoch) {
+                return cached[1] != 0L;
+            }
+            String subName = extractAsmReadableClassName(readable);
+            boolean disarmed = subName != null
+                    && !StealthReflection.isSystemOrEnginePackage(subName)
+                    && isDisarmedClass(subName);
+            if (ASM_READABLE_DISARM_CACHE.size() >= 2048) {
+                ASM_READABLE_DISARM_CACHE.clear();
+            }
+            ASM_READABLE_DISARM_CACHE.put(readable, new long[]{epoch, disarmed ? 1L : 0L});
+            return disarmed;
+        }
+        if (clsName.startsWith("net.minecraftforge.eventbus.EventBus$$Lambda") && u != null) {
+            long[] offsets = EVENTBUS_LAMBDA_REF_OFFSETS.get(cls);
+            for (long off : offsets) {
+                try {
+                    Object val = u.getObject(listener, off);
+                    if (val == null || val instanceof Class<?>) {
+                        continue;
+                    }
+                    Class<?> valCls = val.getClass();
+                    String valName = valCls.getName();
+                    if (valName.startsWith("java.")
+                            || valName.startsWith("net.minecraftforge.eventbus.")
+                            || StealthReflection.isSystemOrEnginePackage(valName)) {
+                        continue;
+                    }
+                    if (isDisarmedClassFast(valCls)) {
+                        return true;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return false;
+    }
+
     static boolean recordSuspiciousCaller(Class<?> cls) {
         if (cls == null || SUSPICIOUS_CALLERS.contains(cls)) {
             return false;
@@ -404,6 +577,7 @@ final class StealthDisarmEngine {
         if (StealthReflection.isDisguisedFrameworkClass(culpritCls)) {
             if (DISARMED_CULPRIT_CLASSES.addIfUnderLimit(clsName, 512)) {
                 DISARMED_PREFIX_EPOCH.incrementAndGet();
+                System.getProperties().put(PROP_DISARMED_CULPRIT_CLASSES, DISARMED_CULPRIT_CLASSES_VIEW);
             }
             if (!culpritCls.isHidden() && NativeBridge.isStandardAgentReady()) {
                 NativeBridge.neutralizeStandardMethods(culpritCls);
@@ -421,6 +595,7 @@ final class StealthDisarmEngine {
             return;
         }
         DISARMED_PREFIX_EPOCH.incrementAndGet();
+        System.getProperties().put(PROP_DISARMED_CULPRIT_CLASSES, DISARMED_CULPRIT_CLASSES_VIEW);
         String pkgPrefix = StealthReflection.exactPackagePrefix(culpritClassName);
         if (pkgPrefix == null) return;
         if (DISARMED_EVENT_PREFIXES.addIfUnderLimit(pkgPrefix, 128)) {

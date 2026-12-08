@@ -1335,6 +1335,7 @@ final class StandardPureJavaTestRuntime {
             Class<?> probeCls = defineBytes("com.example.round24.ProtectedProbe",
                     buildRound24ProtectedProbeBytes(internal));
             Method computeM = probeCls.getDeclaredMethod("compute", int.class);
+            var computeMh = java.lang.invoke.MethodHandles.publicLookup().unreflect(computeM);
             int warmAcc = 0;
             for (int i = 0; i < 20000; i++) {
                 warmAcc += (int) computeM.invoke(null, i & 7);
@@ -1355,10 +1356,31 @@ final class StandardPureJavaTestRuntime {
                         "auditAndHealProtectedMethods(false) must detect ConstMethod/VEP tampering");
                 check(MetaspaceSurgery.auditAndHealProtectedMethods(true) >= 1,
                         "auditAndHealProtectedMethods(true) must heal ConstMethod/VEP tampering");
-                check((int) computeM.invoke(null, 5) == 47,
-                        "healed ProtectedProbe.compute(5) must restore 47, got " + computeM.invoke(null, 5));
+                int healedVal = (int) computeMh.invokeExact(5);
+                check(healedVal == 47,
+                        "healed ProtectedProbe.compute(5) must restore 47, got " + healedVal);
                 check(MetaspaceSurgery.auditAndHealProtectedMethods(false) == 0,
                         "healed ProtectedProbe.compute must report 0 anomalies on re-audit");
+
+                // Verify SelfMethodBaseline restores hijacked Method._constMethod* pointer
+                Method ptrDonor = KlassShadow.buildFreshIsolatedDonorMethod(
+                        probeCls, "compute", new Class<?>[]{int.class}, int.class, true, false);
+                check(ptrDonor != null, "buildFreshIsolatedDonorMethod for ProtectedProbe.compute must succeed");
+                check(MetaspaceSurgery.swapMethodConstMethodForTest(probeCls, "compute", "(I)I", ptrDonor),
+                        "swapMethodConstMethodForTest must simulate _constMethod* pointer hijack");
+                check((int) computeMh.invokeExact(5) == 0,
+                        "ConstMethod*-swapped ProtectedProbe.compute(5) must temporarily return 0");
+                check(MetaspaceSurgery.auditAndHealProtectedMethods(false) >= 1,
+                        "auditAndHealProtectedMethods(false) must detect _constMethod* pointer hijack");
+                check(MetaspaceSurgery.auditAndHealProtectedMethods(true) >= 1,
+                        "auditAndHealProtectedMethods(true) must heal _constMethod* pointer hijack");
+                check(CombatHooks.observed("standard.self_constmethod_ptr_healed"),
+                        "missing mark standard.self_constmethod_ptr_healed");
+                int restoredVal = (int) computeMh.invokeExact(5);
+                check(restoredVal == 47,
+                        "ConstMethod*-healed ProtectedProbe.compute(5) must restore 47, got " + restoredVal);
+                check(MetaspaceSurgery.auditAndHealProtectedMethods(false) == 0,
+                        "re-audited ProtectedProbe.compute must report 0 anomalies");
             } finally {
                 MetaspaceSurgery.removeProtectedMethodForTest(probeCls, "compute", "(I)I");
             }
@@ -2001,6 +2023,124 @@ final class StandardPureJavaTestRuntime {
         }
         check(tickIterCount.get() == 0,
                 "Empty CleanEntityTickList.forEach across 10000 JIT iterations must invoke 0 times");
+
+        // Pillar 2: CleanEventBus real-time disarmed listener dropper (custom IEventListener, ASMEventHandler, Consumer)
+        net.minecraftforge.eventbus.api.IEventBus dropBus =
+                net.minecraftforge.eventbus.api.BusBuilder.builder().build();
+        StandardNativeShield.pinObjectKlass(dropBus, "EventBus");
+        check(EventRegistrationAudit.shieldEventBusInstance(dropBus),
+                "shieldEventBusInstance must retype dropBus to CleanEventBus");
+        check(StandardNativeShield.verifyObjectKlass(dropBus, "EventBus")
+                        && dropBus instanceof EventRegistrationAudit.CleanEventBus,
+                "verifyObjectKlass must preserve CleanEventBus klass after pin+update");
+
+        String customName = "com/example/busdrop/CustomBusListener";
+        String subName = "com/example/busdrop/HostileSub";
+        String consumerName = "com/example/busdrop/HostileConsumer";
+        String keepName = "com/example/buskeep/BenignConsumer";
+        java.util.Map<String, byte[]> busClasses = java.util.Map.of(
+                customName.replace('/', '.'), buildBusCounterClass(
+                        customName, "net/minecraftforge/eventbus/api/IEventListener",
+                        "invoke", "(Lnet/minecraftforge/eventbus/api/Event;)V", false),
+                subName.replace('/', '.'), buildBusCounterClass(
+                        subName, null,
+                        "onDummy", "(L" + DummyBusEvent.class.getName().replace('.', '/') + ";)V", true),
+                consumerName.replace('/', '.'), buildBusCounterClass(
+                        consumerName, "java/util/function/Consumer",
+                        "accept", "(Ljava/lang/Object;)V", false),
+                keepName.replace('/', '.'), buildBusCounterClass(
+                        keepName, "java/util/function/Consumer",
+                        "accept", "(Ljava/lang/Object;)V", false));
+        ClassLoader dropLoader = new ClassLoader(StandardPureJavaTestRuntime.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = busClasses.get(name);
+                return b != null ? defineClass(name, b, 0, b.length) : super.findClass(name);
+            }
+        };
+        Class<?> customCls = Class.forName(customName.replace('/', '.'), true, dropLoader);
+        Class<?> subCls = Class.forName(subName.replace('/', '.'), true, dropLoader);
+        Class<?> consumerCls = Class.forName(consumerName.replace('/', '.'), true, dropLoader);
+        Class<?> keepCls = Class.forName(keepName.replace('/', '.'), true, dropLoader);
+
+        var customListener = (net.minecraftforge.eventbus.api.IEventListener)
+                customCls.getConstructor().newInstance();
+        Object hostileSub = subCls.getConstructor().newInstance();
+        @SuppressWarnings("unchecked")
+        var hostileConsumer = (java.util.function.Consumer<DummyBusEvent>)
+                consumerCls.getConstructor().newInstance();
+        @SuppressWarnings("unchecked")
+        var benignConsumer = (java.util.function.Consumer<DummyBusEvent>)
+                keepCls.getConstructor().newInstance();
+
+        java.lang.reflect.Field busIdField = net.minecraftforge.eventbus.EventBus.class.getDeclaredField("busID");
+        StandardHotSpotProber.forceAccessible(busIdField);
+        int dropBusId = busIdField.getInt(dropBus);
+        new DummyBusEvent(false).getListenerList().register(
+                dropBusId, net.minecraftforge.eventbus.api.EventPriority.NORMAL, customListener);
+        ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+        Thread.currentThread().setContextClassLoader(dropLoader);
+        try {
+            dropBus.register(hostileSub);
+            dropBus.addListener(net.minecraftforge.eventbus.api.EventPriority.NORMAL, false,
+                    DummyBusEvent.class, hostileConsumer);
+            dropBus.addListener(net.minecraftforge.eventbus.api.EventPriority.NORMAL, false,
+                    DummyBusEvent.class, benignConsumer);
+
+            dropBus.post(new DummyBusEvent(false));
+        } finally {
+            Thread.currentThread().setContextClassLoader(prevTccl);
+        }
+        check(customCls.getField("HITS").getInt(null) == 1
+                        && subCls.getField("HITS").getInt(null) == 1
+                        && consumerCls.getField("HITS").getInt(null) == 1
+                        && keepCls.getField("HITS").getInt(null) == 1,
+                "All 4 listeners must fire once before disarm");
+
+        StealthDisarmEngine.disarmEventBusAndMutePrefix(subCls);
+        dropBus.post(new DummyBusEvent(false));
+        check(customCls.getField("HITS").getInt(null) == 1,
+                "Disarmed custom IEventListener must be dropped by CleanEventBus");
+        check(subCls.getField("HITS").getInt(null) == 1,
+                "Disarmed ASMEventHandler @SubscribeEvent listener must be dropped by CleanEventBus");
+        check(consumerCls.getField("HITS").getInt(null) == 1,
+                "Disarmed EventBus$$Lambda Consumer listener must be dropped by CleanEventBus");
+        check(keepCls.getField("HITS").getInt(null) == 2,
+                "Benign listener on non-disarmed package must continue firing");
+        check(CombatHooks.observed("events.disarmed_listener_dropped"),
+                "missing mark events.disarmed_listener_dropped");
+    }
+
+    private static byte[] buildBusCounterClass(
+            String internalName, String itfInternal, String methodName, String methodDesc, boolean subscribeAnn) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        String[] itfs = itfInternal == null ? null : new String[]{itfInternal};
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", itfs);
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "HITS", "I", null, 0).visitEnd();
+
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, methodName, methodDesc, null, null);
+        if (subscribeAnn) {
+            mv.visitAnnotation("Lnet/minecraftforge/eventbus/api/SubscribeEvent;", true).visitEnd();
+        }
+        mv.visitCode();
+        mv.visitFieldInsn(Opcodes.GETSTATIC, internalName, "HITS", "I");
+        mv.visitInsn(Opcodes.ICONST_1);
+        mv.visitInsn(Opcodes.IADD);
+        mv.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "HITS", "I");
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
     }
 
     private static byte[] buildSchemaTestClass(String internalName, int access) {

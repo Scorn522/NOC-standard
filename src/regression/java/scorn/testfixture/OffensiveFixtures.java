@@ -98,6 +98,24 @@ public final class OffensiveFixtures {
         }
     }
 
+    public static final class InvokeAtHeadProbe {
+        public static boolean helperFlag() {
+            return true;
+        }
+
+        public static boolean staticInvokeHead() {
+            return helperFlag();
+        }
+
+        public boolean instanceInvokeHead() {
+            return helperFlag();
+        }
+
+        public boolean instanceInvokeHeadTrue() {
+            return !helperFlag();
+        }
+    }
+
     public static final class GhostBusListener {
         public Entity heldGhost;
 
