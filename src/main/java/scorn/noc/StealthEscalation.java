@@ -444,6 +444,11 @@ final class StealthEscalation {
                     failure.getClass().getName(), offenderClasses);
         }
         StackTraceElement[] frameArr = collectedFrames.toArray(new StackTraceElement[0]);
+        if (MetaspaceSurgery.isReady()) {
+            if (MetaspaceSurgery.healEventBusPostIfTampered(true) == 0) {
+                MetaspaceSurgery.repairHijackedEventBusPostFromStack(frameArr);
+            }
+        }
         for (String clsName : offenderClasses) {
             StealthDisarmEngine.disarmEventBusAndMutePrefix(clsName);
             try {

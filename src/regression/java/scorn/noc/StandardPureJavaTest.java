@@ -61,6 +61,7 @@ public final class StandardPureJavaTest {
         StandardPureJavaTestStealth.testCallSiteSurgery();
         StandardPureJavaTestHardening.testRound28HiddenCarrierDefense();
         StandardPureJavaTestHardening.testRound29BootstrapManifestOnlyAgentAttach();
+        StandardPureJavaTestRuntime.testEventBusPostMetaspaceDonorHeal();
         StandardPureJavaTestRuntime.testNoc3LaunchBoundEncryption();
         System.out.println("verifyStandard: ALL PASSED");
     }

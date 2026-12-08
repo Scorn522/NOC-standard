@@ -30,6 +30,138 @@ public final class EventRegistrationAudit {
     private static volatile net.minecraftforge.eventbus.api.IEventBus anchoredForgeBus;
     private static volatile Object forgeBusFieldBase;
     private static volatile long forgeBusFieldOffset = -1L;
+    private static volatile boolean cleanBusOffsetsInitialized;
+    private static volatile long offBusShutdown = -1L;
+    private static volatile long offBusCheckTypes = -1L;
+    private static volatile long offBusBaseType = -1L;
+    private static volatile long offBusId = -1L;
+    private static volatile long offBusTrackPhases = -1L;
+    private static volatile long offBusExceptionHandler = -1L;
+    private static volatile long cleanBusKlassWord;
+    private static final java.util.concurrent.atomic.AtomicInteger EVENT_BUS_SHIELDS =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    static final class CleanEventBus extends net.minecraftforge.eventbus.EventBus {
+        private CleanEventBus() {
+            super((net.minecraftforge.eventbus.BusBuilderImpl) null);
+        }
+
+        @Override
+        public boolean post(Event event) {
+            return dispatchCleanEventBusPost(this, event, null);
+        }
+
+        @Override
+        public boolean post(Event event, net.minecraftforge.eventbus.api.IEventBusInvokeDispatcher dispatcher) {
+            return dispatchCleanEventBusPost(this, event, dispatcher);
+        }
+    }
+
+    private static synchronized boolean ensureCleanBusState() {
+        sun.misc.Unsafe u = StandardNativeShield.sharedUnsafe();
+        if (u == null) {
+            return false;
+        }
+        if (!cleanBusOffsetsInitialized) {
+            try {
+                Class<?> ebCls = net.minecraftforge.eventbus.EventBus.class;
+                offBusShutdown = u.objectFieldOffset(ebCls.getDeclaredField("shutdown"));
+                offBusCheckTypes = u.objectFieldOffset(ebCls.getDeclaredField("checkTypesOnDispatch"));
+                offBusBaseType = u.objectFieldOffset(ebCls.getDeclaredField("baseType"));
+                offBusId = u.objectFieldOffset(ebCls.getDeclaredField("busID"));
+                offBusTrackPhases = u.objectFieldOffset(ebCls.getDeclaredField("trackPhases"));
+                offBusExceptionHandler = u.objectFieldOffset(ebCls.getDeclaredField("exceptionHandler"));
+                cleanBusOffsetsInitialized = true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        if (cleanBusKlassWord == 0L) {
+            Object sample = StealthReflection.allocateShellInstance(CleanEventBus.class);
+            if (sample != null) {
+                cleanBusKlassWord = StealthReflection.readOopKlass(sample);
+            }
+        }
+        return cleanBusOffsetsInitialized
+                && offBusShutdown >= 0L
+                && offBusCheckTypes >= 0L
+                && offBusBaseType >= 0L
+                && offBusId >= 0L
+                && offBusTrackPhases >= 0L
+                && offBusExceptionHandler >= 0L
+                && cleanBusKlassWord != 0L;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> RuntimeException throwUnchecked(Throwable t) throws T {
+        throw (T) t;
+    }
+
+    static boolean dispatchCleanEventBusPost(
+            net.minecraftforge.eventbus.EventBus bus,
+            Event event,
+            net.minecraftforge.eventbus.api.IEventBusInvokeDispatcher dispatcher) {
+        if (!ensureCleanBusState() || bus == null || event == null) {
+            return false;
+        }
+        sun.misc.Unsafe u = StandardNativeShield.sharedUnsafe();
+        if (u.getBooleanVolatile(bus, offBusShutdown)) {
+            return false;
+        }
+        if (u.getBoolean(bus, offBusCheckTypes)) {
+            Class<?> baseType = (Class<?>) u.getObject(bus, offBusBaseType);
+            if (baseType != null && !baseType.isInstance(event)) {
+                throw new IllegalArgumentException("Cannot post incompatible event");
+            }
+        }
+        int busId = u.getInt(bus, offBusId);
+        boolean trackPhases = u.getBoolean(bus, offBusTrackPhases);
+        net.minecraftforge.eventbus.api.IEventExceptionHandler excHandler =
+                (net.minecraftforge.eventbus.api.IEventExceptionHandler) u.getObject(bus, offBusExceptionHandler);
+        net.minecraftforge.eventbus.api.IEventListener[] listeners = event.getListenerList().getListeners(busId);
+        int i = 0;
+        try {
+            for (; i < listeners.length; i++) {
+                net.minecraftforge.eventbus.api.IEventListener l = listeners[i];
+                if (!trackPhases && l.getClass() == net.minecraftforge.eventbus.api.EventPriority.class) {
+                    continue;
+                }
+                if (dispatcher != null) {
+                    dispatcher.invoke(l, event);
+                } else {
+                    l.invoke(event);
+                }
+            }
+        } catch (Throwable t) {
+            if (excHandler != null) {
+                excHandler.handleException(bus, event, listeners, i, t);
+            }
+            throw throwUnchecked(t);
+        }
+        return event.isCancelable() && event.isCanceled();
+    }
+
+    static boolean shieldEventBusInstance(net.minecraftforge.eventbus.api.IEventBus bus) {
+        if (bus == null || bus instanceof CleanEventBus) {
+            return false;
+        }
+        if (bus.getClass() != net.minecraftforge.eventbus.EventBus.class) {
+            return false;
+        }
+        if (!ensureCleanBusState()) {
+            return false;
+        }
+        if (!StealthReflection.writeOopKlass(bus, cleanBusKlassWord)) {
+            return false;
+        }
+        if (bus instanceof CleanEventBus) {
+            EVENT_BUS_SHIELDS.incrementAndGet();
+            MetaspaceSurgery.armCleanEventBusMethods();
+            CombatHooks.mark("standard.eventbus_post_healed");
+            return true;
+        }
+        return false;
+    }
 
     static {
         anchorForgeEventBus();
@@ -51,7 +183,7 @@ public final class EventRegistrationAudit {
         if (anchoredForgeBus == null) {
             try {
                 var bus = MinecraftForge.EVENT_BUS;
-                if (bus != null && "net.minecraftforge.eventbus.EventBus".equals(bus.getClass().getName())) {
+                if (bus instanceof net.minecraftforge.eventbus.EventBus) {
                     anchoredForgeBus = bus;
                 }
             } catch (Throwable ignored) {
@@ -94,7 +226,10 @@ public final class EventRegistrationAudit {
         if (f == null && !busShutdownResolved) {
             busShutdownResolved = true;
             try {
-                java.lang.reflect.Field candidate = bus.getClass().getDeclaredField("shutdown");
+                Class<?> owner = (bus instanceof net.minecraftforge.eventbus.EventBus)
+                        ? net.minecraftforge.eventbus.EventBus.class
+                        : bus.getClass();
+                java.lang.reflect.Field candidate = owner.getDeclaredField("shutdown");
                 if (candidate.getType() == boolean.class) {
                     candidate.setAccessible(true);
                     busShutdownField = candidate;
@@ -128,6 +263,7 @@ public final class EventRegistrationAudit {
         MinecraftForge.EVENT_BUS.post(pulse);
         int seen = activePulseMask | pulse.seen;
         if (seen != 7) {
+            shieldEventBusInstance(MinecraftForge.EVENT_BUS);
             // Forge 6.2 register(Class) is idempotent for already registered targets.
             if ((seen & 1) == 0) MinecraftForge.EVENT_BUS.register(Combat.class);
             if ((seen & 2) == 0) MinecraftForge.EVENT_BUS.register(HolderGuard.class);

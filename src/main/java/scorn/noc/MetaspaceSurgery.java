@@ -37,6 +37,12 @@ final class MetaspaceSurgery {
     private static final List<SelfNativeBaseline> SELF_NATIVE_BASELINES = new CopyOnWriteArrayList<>();
     private static final Set<Long> SELF_NATIVE_METHOD_PTRS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final AtomicInteger SELF_METHODS_HEALED = new AtomicInteger();
+    private static final String EVENT_BUS_CLASS = "net.minecraftforge.eventbus.EventBus";
+    private static final String EVENT_BUS_POST_1_DESC = "(Lnet/minecraftforge/eventbus/api/Event;)Z";
+    private static final String EVENT_BUS_POST_2_DESC =
+            "(Lnet/minecraftforge/eventbus/api/Event;Lnet/minecraftforge/eventbus/api/IEventBusInvokeDispatcher;)Z";
+    private static final List<EventBusPostBaseline> EVENT_BUS_POST_BASELINES = new CopyOnWriteArrayList<>();
+    private static final AtomicInteger EVENT_BUS_HEALS = new AtomicInteger();
     private static volatile boolean selfGuardArmed;
     private static volatile boolean kernelGuardArmed;
     private static volatile boolean defineClass0Snapshotted;
@@ -126,6 +132,27 @@ final class MetaspaceSurgery {
             this.methodPtr = methodPtr;
             this.fnSlotAddr = fnSlotAddr;
             this.expectedFn = expectedFn;
+        }
+    }
+
+    private static final class EventBusPostBaseline {
+        final Class<?> ownerClass;
+        final String desc;
+        final boolean twoArg;
+        final long origMethodPtr;
+        final long origConstMethod;
+        final int origCodeSize;
+        final byte[] origHead;
+
+        EventBusPostBaseline(Class<?> ownerClass, String desc, boolean twoArg,
+                             long origMethodPtr, long origConstMethod, int origCodeSize, byte[] origHead) {
+            this.ownerClass = ownerClass;
+            this.desc = desc;
+            this.twoArg = twoArg;
+            this.origMethodPtr = origMethodPtr;
+            this.origConstMethod = origConstMethod;
+            this.origCodeSize = origCodeSize;
+            this.origHead = origHead;
         }
     }
 
@@ -1501,6 +1528,7 @@ final class MetaspaceSurgery {
                 snapshotProtectedMethod(DeathExecutionEngine.class, "triggerServer", null);
                 snapshotProtectedMethod(DeathExecutionEngine.class, "tickServerLevel", null);
                 armKernelSelfMethodGuard();
+                armEventBusPostGuard();
                 try {
                     Class<?> clientCls = Class.forName("scorn.noc.ClientCombat", false,
                             MetaspaceSurgery.class.getClassLoader());
@@ -1558,7 +1586,8 @@ final class MetaspaceSurgery {
 
     static int auditAndHealProtectedMethods(boolean allowHeal) {
         if (!initialized || (!ready && !StandardHotSpotProber.isReady())
-                || (SELF_METHOD_BASELINES.isEmpty() && SELF_NATIVE_BASELINES.isEmpty())) {
+                || (SELF_METHOD_BASELINES.isEmpty() && SELF_NATIVE_BASELINES.isEmpty()
+                        && EVENT_BUS_POST_BASELINES.isEmpty())) {
             return 0;
         }
         if ((!defineClass0Snapshotted || !defineClass1Snapshotted || !defineClass2Snapshotted)
@@ -1588,6 +1617,7 @@ final class MetaspaceSurgery {
         }
         for (SelfMethodBaseline b : SELF_METHOD_BASELINES) {
             try {
+                boolean constMethodHealed = false;
                 int len = b.expectedHead.length;
                 if (len > 0 && StandardNativeShield.isMemoryAccessible(b.codeAddr, len, false)) {
                     int b0 = UNSAFE.getByte(b.codeAddr) & 0xFF;
@@ -1600,6 +1630,7 @@ final class MetaspaceSurgery {
                             for (int i = 0; i < len; i++) {
                                 UNSAFE.putByte(b.codeAddr + i, b.expectedHead[i]);
                             }
+                            constMethodHealed = true;
                             SELF_METHODS_HEALED.incrementAndGet();
                             CombatHooks.mark("standard.self_constmethod_healed");
                         }
@@ -1625,15 +1656,23 @@ final class MetaspaceSurgery {
                                     CombatHooks.mark("standard.self_vep_healed");
                                 }
                             }
-                        } else if (!isTamperedX64VepHead(liveVep)) {
+                        } else if (!constMethodHealed && !isTamperedX64VepHead(liveVep)) {
                             b.lastCleanCode = curCode;
                             b.lastCleanVep = vep;
                             b.lastCleanVepHead = liveVep;
                         } else {
                             count++;
-                            if (allowHeal && b.expectedI2i != 0L && b.initialC2i != 0L) {
+                            if (allowHeal && b.expectedI2i != 0L) {
                                 UNSAFE.putLong(b.methodPtr + offMethodCode, 0L);
-                                UNSAFE.putLong(b.methodPtr + offMethodFromCompiled, b.initialC2i);
+                                if (b.initialC2i != 0L) {
+                                    UNSAFE.putLong(b.methodPtr + offMethodFromCompiled, b.initialC2i);
+                                } else if (offCompiledState >= 0L
+                                        && StandardNativeShield.isMemoryAccessible(curCode + offCompiledState, 1L, true)) {
+                                    byte st = UNSAFE.getByte(curCode + offCompiledState);
+                                    if (st == 0 || st == 1) {
+                                        UNSAFE.putByte(curCode + offCompiledState, (byte) 2);
+                                    }
+                                }
                                 UNSAFE.putLong(b.methodPtr + offMethodFromInterpreted, b.expectedI2i);
                                 SELF_METHODS_HEALED.incrementAndGet();
                                 CombatHooks.mark("standard.self_vep_deopted");
@@ -1644,7 +1683,148 @@ final class MetaspaceSurgery {
             } catch (Throwable ignored) {
             }
         }
+        count += healEventBusPostIfTampered(allowHeal);
         return count;
+    }
+
+    static void armCleanEventBusMethods() {
+        if (!ensureInitialized()) {
+            return;
+        }
+        snapshotProtectedMethod(EventRegistrationAudit.CleanEventBus.class, "post", EVENT_BUS_POST_1_DESC);
+        snapshotProtectedMethod(EventRegistrationAudit.CleanEventBus.class, "post", EVENT_BUS_POST_2_DESC);
+    }
+
+    static synchronized boolean armEventBusPostGuard() {
+        if (!ensureInitialized()) {
+            return false;
+        }
+        if (EVENT_BUS_POST_BASELINES.size() >= 2) {
+            return true;
+        }
+        try {
+            Class<?> ebCls = Class.forName(EVENT_BUS_CLASS, false, MetaspaceSurgery.class.getClassLoader());
+            for (boolean twoArg : new boolean[]{false, true}) {
+                String desc = twoArg ? EVENT_BUS_POST_2_DESC : EVENT_BUS_POST_1_DESC;
+                boolean already = false;
+                for (EventBusPostBaseline existing : EVENT_BUS_POST_BASELINES) {
+                    if (existing.twoArg == twoArg) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (already) {
+                    continue;
+                }
+                long methodPtr = findMethodPtr(ebCls, "post", desc);
+                if (methodPtr == 0L) {
+                    continue;
+                }
+                long cm = UNSAFE.getLong(methodPtr + offMethodConstMethod);
+                if (cm == 0L || !StandardNativeShield.isMemoryAccessible(cm, sizeofConstMethod, false)) {
+                    continue;
+                }
+                int codeSize = UNSAFE.getShort(cm + offConstMethodCodeSize) & 0xFFFF;
+                int headLen = Math.min(codeSize, 8);
+                if (headLen <= 0 || !StandardNativeShield.isMemoryAccessible(cm + sizeofConstMethod, headLen, false)) {
+                    continue;
+                }
+                byte[] head = new byte[headLen];
+                for (int i = 0; i < headLen; i++) {
+                    head[i] = UNSAFE.getByte(cm + sizeofConstMethod + i);
+                }
+                EVENT_BUS_POST_BASELINES.add(
+                        new EventBusPostBaseline(ebCls, desc, twoArg, methodPtr, cm, codeSize, head));
+            }
+            return EVENT_BUS_POST_BASELINES.size() == 2;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static int healEventBusPostIfTampered(boolean allowHeal) {
+        if (!ensureInitialized()) {
+            return 0;
+        }
+        if (EVENT_BUS_POST_BASELINES.isEmpty() && (!allowHeal || !armEventBusPostGuard())) {
+            return 0;
+        }
+        net.minecraftforge.eventbus.api.IEventBus liveBus = null;
+        try {
+            liveBus = net.minecraftforge.common.MinecraftForge.EVENT_BUS;
+        } catch (Throwable ignored) {
+        }
+        if (liveBus instanceof EventRegistrationAudit.CleanEventBus) {
+            return 0;
+        }
+        int detected = 0;
+        for (EventBusPostBaseline b : EVENT_BUS_POST_BASELINES) {
+            try {
+                long livePtr = findMethodPtr(b.ownerClass, "post", b.desc);
+                if (livePtr == 0L) {
+                    continue;
+                }
+                long liveCm = UNSAFE.getLong(livePtr + offMethodConstMethod);
+                if (liveCm == 0L || !StandardNativeShield.isMemoryAccessible(liveCm, sizeofConstMethod, false)) {
+                    continue;
+                }
+                int liveCodeSize = UNSAFE.getShort(liveCm + offConstMethodCodeSize) & 0xFFFF;
+                boolean tampered = livePtr != b.origMethodPtr
+                        || liveCm != b.origConstMethod
+                        || liveCodeSize != b.origCodeSize;
+                if (!tampered && b.origHead.length >= 2
+                        && StandardNativeShield.isMemoryAccessible(liveCm + sizeofConstMethod, 2L, false)) {
+                    int b0 = UNSAFE.getByte(liveCm + sizeofConstMethod) & 0xFF;
+                    int b1 = UNSAFE.getByte(liveCm + sizeofConstMethod + 1L) & 0xFF;
+                    int origB0 = b.origHead[0] & 0xFF;
+                    boolean safeQuickenedAload0 = origB0 == 0x2A && (b0 == 0x2A || b0 == 0xCB || b0 == 0xDC);
+                    if (isStubbedHeadBytes(b0, b1, liveCodeSize) || (b0 != origB0 && !safeQuickenedAload0)) {
+                        tampered = true;
+                    }
+                }
+                if (tampered) {
+                    detected++;
+                    if (allowHeal && EventRegistrationAudit.shieldEventBusInstance(liveBus)) {
+                        EVENT_BUS_HEALS.incrementAndGet();
+                    }
+                    break;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return detected;
+    }
+
+    static int repairHijackedEventBusPostFromStack(StackTraceElement[] frames) {
+        if (frames == null || !ensureInitialized()) {
+            return 0;
+        }
+        boolean sawEventBusPost = false;
+        for (StackTraceElement el : frames) {
+            if (el != null && EVENT_BUS_CLASS.equals(el.getClassName()) && "post".equals(el.getMethodName())) {
+                sawEventBusPost = true;
+                break;
+            }
+        }
+        if (!sawEventBusPost) {
+            return 0;
+        }
+        try {
+            if (EventRegistrationAudit.shieldEventBusInstance(net.minecraftforge.common.MinecraftForge.EVENT_BUS)) {
+                EVENT_BUS_HEALS.incrementAndGet();
+                return 1;
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
+    static int eventBusHeals() {
+        return EVENT_BUS_HEALS.get();
+    }
+
+    static boolean hasEventBusPostBaselines() {
+        return EVENT_BUS_POST_BASELINES.size() == 2;
     }
 
     static int selfMethodsHealed() {

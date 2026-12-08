@@ -1855,6 +1855,80 @@ final class StandardPureJavaTestRuntime {
                 "NocMemoryFs mounted Path must return exact payload bytes");
     }
 
+    public static final class DummyBusEvent extends net.minecraftforge.eventbus.api.Event {
+        private final boolean cancelable;
+
+        public DummyBusEvent() {
+            this(false);
+        }
+
+        public DummyBusEvent(boolean cancelable) {
+            this.cancelable = cancelable;
+        }
+
+        @Override
+        public boolean isCancelable() {
+            return cancelable;
+        }
+    }
+
+    static void testEventBusPostMetaspaceDonorHeal() throws Throwable {
+        if (!NativeBridge.isStandardEdition() || !StandardNativeShield.isWindows64()) {
+            return;
+        }
+        StandardNativeShield.initialize();
+        if (!MetaspaceSurgery.isReady()) {
+            return;
+        }
+        check(MetaspaceSurgery.armEventBusPostGuard() && MetaspaceSurgery.hasEventBusPostBaselines(),
+                "EventBus.post baselines must initialize cleanly");
+
+        net.minecraftforge.eventbus.api.IEventBus bus =
+                net.minecraftforge.eventbus.api.BusBuilder.builder().build();
+        java.util.concurrent.atomic.AtomicInteger hits = new java.util.concurrent.atomic.AtomicInteger();
+        bus.addListener(net.minecraftforge.eventbus.api.EventPriority.NORMAL, false, DummyBusEvent.class, e -> {
+            hits.incrementAndGet();
+            if (e.isCancelable()) {
+                e.setCanceled(true);
+            }
+        });
+
+        check(!bus.post(new DummyBusEvent(false)), "Non-cancelable baseline post must return false");
+        check(bus.post(new DummyBusEvent(true)), "Cancelable baseline post must return true when canceled");
+        check(hits.get() == 2, "Baseline EventBus listener count mismatch: " + hits.get());
+
+        Object origRef = bus;
+        check(EventRegistrationAudit.shieldEventBusInstance(bus),
+                "shieldEventBusInstance must retype EventBus instance to CleanEventBus");
+        check(bus == origRef, "shieldEventBusInstance must preserve exact EventBus object identity");
+        check(bus instanceof EventRegistrationAudit.CleanEventBus,
+                "Shielded bus must be an instance of CleanEventBus");
+        check(bus instanceof net.minecraftforge.eventbus.EventBus,
+                "Shielded bus must still remain an instance of EventBus");
+        check(!EventRegistrationAudit.shieldEventBusInstance(bus),
+                "shieldEventBusInstance must be idempotent when already shielded");
+
+        net.minecraftforge.eventbus.EventBus concreteBus = (net.minecraftforge.eventbus.EventBus) bus;
+        net.minecraftforge.eventbus.api.IEventBusInvokeDispatcher directDispatcher =
+                net.minecraftforge.eventbus.api.IEventListener::invoke;
+
+        hits.set(0);
+        for (int i = 0; i < 20000; i++) {
+            check(!bus.post(new DummyBusEvent(false)),
+                    "Shielded CleanEventBus 1-arg post must return false at iter=" + i);
+            check(concreteBus.post(new DummyBusEvent(true), directDispatcher),
+                    "Shielded CleanEventBus 2-arg post must return true at iter=" + i);
+        }
+        check(hits.get() == 40000,
+                "Expected 40000 listener calls after 20000 C1/C2 iterations, got " + hits.get());
+        check(MetaspaceSurgery.healEventBusPostIfTampered(true) == 0,
+                "healEventBusPostIfTampered must remain 0 when unpatched");
+
+        bus.shutdown();
+        check(!bus.post(new DummyBusEvent(true)),
+                "Shielded CleanEventBus.post must respect shutdown=true and return false");
+    }
+
     private static byte[] buildSchemaTestClass(String internalName, int access) {
         ClassWriter cw = new ClassWriter(0);
         cw.visit(Opcodes.V17, access, internalName, null, "java/lang/Object", null);
