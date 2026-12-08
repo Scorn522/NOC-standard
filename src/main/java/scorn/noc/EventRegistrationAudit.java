@@ -133,10 +133,16 @@ public final class EventRegistrationAudit {
         net.minecraftforge.eventbus.api.IEventExceptionHandler excHandler =
                 (net.minecraftforge.eventbus.api.IEventExceptionHandler) u.getObject(bus, offBusExceptionHandler);
         net.minecraftforge.eventbus.api.IEventListener[] listeners = event.getListenerList().getListeners(busId);
+        if (listeners == null) {
+            return false;
+        }
         int i = 0;
         try {
             for (; i < listeners.length; i++) {
                 net.minecraftforge.eventbus.api.IEventListener l = listeners[i];
+                if (l == null) {
+                    continue;
+                }
                 if (!trackPhases && l.getClass() == net.minecraftforge.eventbus.api.EventPriority.class) {
                     continue;
                 }
@@ -152,6 +158,11 @@ public final class EventRegistrationAudit {
                 }
             }
         } catch (Throwable t) {
+            HotSpotFlagShield.defuseNullPointerException(t);
+            if (event instanceof Pulse) {
+                CombatHooks.mark("events.pulse_listener_exception_isolated");
+                return false;
+            }
             if (excHandler != null) {
                 excHandler.handleException(bus, event, listeners, i, t);
             }
