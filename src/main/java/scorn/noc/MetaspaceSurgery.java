@@ -1877,14 +1877,18 @@ final class MetaspaceSurgery {
                             count++;
                             if (allowHeal && b.expectedI2i != 0L) {
                                 UNSAFE.putLong(b.methodPtr + offMethodCode, 0L);
-                                if (b.initialC2i != 0L) {
-                                    UNSAFE.putLong(b.methodPtr + offMethodFromCompiled, b.initialC2i);
-                                } else if (offCompiledState >= 0L
+                                if (offCompiledState >= 0L
                                         && StandardNativeShield.isMemoryAccessible(curCode + offCompiledState, 1L, true)) {
                                     byte st = UNSAFE.getByte(curCode + offCompiledState);
                                     if (st == 0 || st == 1) {
                                         UNSAFE.putByte(curCode + offCompiledState, (byte) 2);
                                     }
+                                }
+                                long cleanC2i = b.initialC2i != 0L
+                                        ? b.initialC2i
+                                        : resolveCompatibleC2iEntry(b.ownerClass, b.methodPtr, b.desc);
+                                if (cleanC2i != 0L) {
+                                    UNSAFE.putLong(b.methodPtr + offMethodFromCompiled, cleanC2i);
                                 }
                                 UNSAFE.putLong(b.methodPtr + offMethodFromInterpreted, b.expectedI2i);
                                 SELF_METHODS_HEALED.incrementAndGet();

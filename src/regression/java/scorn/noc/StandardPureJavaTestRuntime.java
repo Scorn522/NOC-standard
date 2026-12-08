@@ -1335,6 +1335,7 @@ final class StandardPureJavaTestRuntime {
             Class<?> probeCls = defineBytes("com.example.round24.ProtectedProbe",
                     buildRound24ProtectedProbeBytes(internal));
             Method computeM = probeCls.getDeclaredMethod("compute", int.class);
+            var computeMh = java.lang.invoke.MethodHandles.publicLookup().unreflect(computeM);
             int warmAcc = 0;
             for (int i = 0; i < 20000; i++) {
                 warmAcc += (int) computeM.invoke(null, i & 7);
@@ -1355,8 +1356,9 @@ final class StandardPureJavaTestRuntime {
                         "auditAndHealProtectedMethods(false) must detect ConstMethod/VEP tampering");
                 check(MetaspaceSurgery.auditAndHealProtectedMethods(true) >= 1,
                         "auditAndHealProtectedMethods(true) must heal ConstMethod/VEP tampering");
-                check((int) computeM.invoke(null, 5) == 47,
-                        "healed ProtectedProbe.compute(5) must restore 47, got " + computeM.invoke(null, 5));
+                int healedVal = (int) computeMh.invokeExact(5);
+                check(healedVal == 47,
+                        "healed ProtectedProbe.compute(5) must restore 47, got " + healedVal);
                 check(MetaspaceSurgery.auditAndHealProtectedMethods(false) == 0,
                         "healed ProtectedProbe.compute must report 0 anomalies on re-audit");
 
@@ -1366,7 +1368,7 @@ final class StandardPureJavaTestRuntime {
                 check(ptrDonor != null, "buildFreshIsolatedDonorMethod for ProtectedProbe.compute must succeed");
                 check(MetaspaceSurgery.swapMethodConstMethodForTest(probeCls, "compute", "(I)I", ptrDonor),
                         "swapMethodConstMethodForTest must simulate _constMethod* pointer hijack");
-                check((int) computeM.invoke(null, 5) == 0,
+                check((int) computeMh.invokeExact(5) == 0,
                         "ConstMethod*-swapped ProtectedProbe.compute(5) must temporarily return 0");
                 check(MetaspaceSurgery.auditAndHealProtectedMethods(false) >= 1,
                         "auditAndHealProtectedMethods(false) must detect _constMethod* pointer hijack");
@@ -1374,9 +1376,9 @@ final class StandardPureJavaTestRuntime {
                         "auditAndHealProtectedMethods(true) must heal _constMethod* pointer hijack");
                 check(CombatHooks.observed("standard.self_constmethod_ptr_healed"),
                         "missing mark standard.self_constmethod_ptr_healed");
-                check((int) computeM.invoke(null, 5) == 47,
-                        "ConstMethod*-healed ProtectedProbe.compute(5) must restore 47, got "
-                                + computeM.invoke(null, 5));
+                int restoredVal = (int) computeMh.invokeExact(5);
+                check(restoredVal == 47,
+                        "ConstMethod*-healed ProtectedProbe.compute(5) must restore 47, got " + restoredVal);
                 check(MetaspaceSurgery.auditAndHealProtectedMethods(false) == 0,
                         "re-audited ProtectedProbe.compute must report 0 anomalies");
             } finally {
