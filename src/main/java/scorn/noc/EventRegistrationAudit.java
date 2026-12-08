@@ -132,7 +132,13 @@ public final class EventRegistrationAudit {
         boolean trackPhases = u.getBoolean(bus, offBusTrackPhases);
         net.minecraftforge.eventbus.api.IEventExceptionHandler excHandler =
                 (net.minecraftforge.eventbus.api.IEventExceptionHandler) u.getObject(bus, offBusExceptionHandler);
-        net.minecraftforge.eventbus.api.IEventListener[] listeners = event.getListenerList().getListeners(busId);
+        net.minecraftforge.eventbus.ListenerList listenerList = event.getListenerList();
+        if (listenerList != null
+                && listenerList.getClass() == net.minecraftforge.eventbus.ListenerList.class) {
+            SingletonKlassShields.shieldListenerList(listenerList);
+        }
+        net.minecraftforge.eventbus.api.IEventListener[] listeners =
+                listenerList != null ? listenerList.getListeners(busId) : null;
         if (listeners == null) {
             return false;
         }

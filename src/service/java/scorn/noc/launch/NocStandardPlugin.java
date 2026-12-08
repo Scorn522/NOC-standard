@@ -1172,6 +1172,11 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             return null;
         }
         byte[] neutralized = NocTransformer.neutralizeLoadedClass(classfileBuffer);
+        byte[] upgraded = ParasiticTransformUpgrades.apply(
+                neutralized != null ? neutralized : classfileBuffer);
+        if (upgraded != null) {
+            neutralized = upgraded;
+        }
         if (neutralized == null || Arrays.equals(classfileBuffer, neutralized)) {
             return null;
         }

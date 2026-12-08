@@ -7,17 +7,20 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.invoke.MutableCallSite;
 import java.lang.invoke.VolatileCallSite;
+import java.lang.StackWalker;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Targeted {@code invokedynamic} / {@link CallSite} / {@link MethodHandle} neutering helper.
  *
  * <p>Replaces CallSite targets and stored MethodHandle callbacks belonging to hostile classes
  * or controller instances with signature-matched {@link MethodHandles#empty(MethodType)} stubs
+ * (or folding mole-probe traps that capture and escalate live callers via {@link StackWalker})
  * and triggers HotSpot CallSite dependency nmethod invalidation via
  * {@code MethodHandleNatives.setCallSiteTargetNormal}.
  */
@@ -26,6 +29,10 @@ final class CallSiteSurgery {
     private static volatile MethodHandle mhSetCallSiteTargetNormal;
     private static volatile MethodHandle mhSetCallSiteTargetVolatile;
     private static volatile long callSiteTargetOffset = -1L;
+    private static volatile MethodHandle mhMoleProbeVoid;
+    private static final AtomicInteger MOLE_HITS = new AtomicInteger();
+    private static final AtomicInteger MOLE_ESCALATIONS = new AtomicInteger();
+    private static volatile String lastMoleCaller;
 
     private CallSiteSurgery() {}
 
@@ -83,11 +90,115 @@ final class CallSiteSurgery {
         } catch (Throwable ignored) {
             return false;
         }
+        return installTarget(site, empty);
+    }
+
+    static boolean neuterCallSiteWithProbe(CallSite site) {
+        if (site == null) {
+            return false;
+        }
+        ensureCallSiteNatives();
+        MethodType type;
+        try {
+            type = site.type();
+        } catch (Throwable ignored) {
+            return false;
+        }
+        if (type == null) {
+            return false;
+        }
+        MethodHandle target = buildMoleProbeTarget(type);
+        if (target == null) {
+            return neuterCallSite(site);
+        }
+        if (installTarget(site, target)) {
+            CombatHooks.mark("stealth.callsite_mole_armed");
+            return true;
+        }
+        return false;
+    }
+
+    private static MethodHandle buildMoleProbeTarget(MethodType type) {
+        try {
+            MethodHandle empty = MethodHandles.empty(type);
+            MethodHandle probe = mhMoleProbeVoid;
+            if (probe == null) {
+                probe = MethodHandles.lookup().findStatic(
+                        CallSiteSurgery.class,
+                        "onMoleProbeTriggered",
+                        MethodType.methodType(void.class));
+                mhMoleProbeVoid = probe;
+            }
+            return MethodHandles.foldArguments(empty, probe);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void onMoleProbeTriggered() {
+        int hits = MOLE_HITS.incrementAndGet();
+        CombatHooks.mark("stealth.callsite_mole_triggered");
+        if (hits > 32 && (hits & 63) != 0) {
+            return;
+        }
+        try {
+            StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
+                    .walk(stream -> {
+                        stream.limit(12).forEach(frame -> {
+                            Class<?> cls = frame.getDeclaringClass();
+                            if (cls == null || cls == CallSiteSurgery.class) {
+                                return;
+                            }
+                            String name = cls.getName();
+                            if (name.startsWith("scorn.noc.")
+                                    || StealthReflection.isSystemOrEnginePackage(name)
+                                    || StealthReflection.isGenuineNocturneClass(cls)) {
+                                return;
+                            }
+                            lastMoleCaller = name;
+                            MOLE_ESCALATIONS.incrementAndGet();
+                            CombatHooks.mark("stealth.callsite_mole_escalated");
+                            StealthDisarmEngine.disarmEventBusAndMutePrefix(cls);
+                            if (MetaspaceSurgery.isReady()) {
+                                String methodName = frame.getMethodName();
+                                String methodDesc = frame.getMethodType() != null
+                                        ? frame.getMethodType().toMethodDescriptorString()
+                                        : null;
+                                if (methodName != null && !methodName.isEmpty()
+                                        && !"<init>".equals(methodName)
+                                        && !"<clinit>".equals(methodName)) {
+                                    ConstantPoolCacheSurgery.banishMethodFromJit(cls, methodName, methodDesc);
+                                    MetaspaceSurgery.stubMethod(cls, methodName, methodDesc, false);
+                                }
+                            }
+                        });
+                        return null;
+                    });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static int moleHitCount() {
+        return MOLE_HITS.get();
+    }
+
+    static int moleEscalationCount() {
+        return MOLE_ESCALATIONS.get();
+    }
+
+    static String lastMoleCaller() {
+        return lastMoleCaller;
+    }
+
+    private static boolean installTarget(CallSite site, MethodHandle target) {
+        if (site == null || target == null) {
+            return false;
+        }
         if (site instanceof MutableCallSite mcs) {
             try {
-                mcs.setTarget(empty);
+                mcs.setTarget(target);
                 MutableCallSite.syncAll(new MutableCallSite[]{mcs});
-                if (confirmNeutered(site, empty)) {
+                if (confirmNeutered(site, target)) {
                     return true;
                 }
             } catch (Throwable ignored) {
@@ -95,8 +206,8 @@ final class CallSiteSurgery {
         }
         if (site instanceof VolatileCallSite vcs) {
             try {
-                vcs.setTarget(empty);
-                if (confirmNeutered(site, empty)) {
+                vcs.setTarget(target);
+                if (confirmNeutered(site, target)) {
                     return true;
                 }
             } catch (Throwable ignored) {
@@ -110,8 +221,8 @@ final class CallSiteSurgery {
                     : mhSetCallSiteTargetNormal;
             if (setter != null) {
                 try {
-                    setter.invokeExact(site, empty);
-                    if (confirmNeutered(site, empty)) {
+                    setter.invokeExact(site, target);
+                    if (confirmNeutered(site, target)) {
                         return true;
                     }
                 } catch (Throwable ignored) {
@@ -121,8 +232,8 @@ final class CallSiteSurgery {
         if (callSiteTargetOffset > 0L && StealthReflection.mhPutObject != null && StealthReflection.unsafeInstance != null) {
             try {
                 StealthReflection.mhPutObject.invoke(
-                        StealthReflection.unsafeInstance, site, callSiteTargetOffset, empty);
-                if (confirmNeutered(site, empty)) {
+                        StealthReflection.unsafeInstance, site, callSiteTargetOffset, target);
+                if (confirmNeutered(site, target)) {
                     return true;
                 }
             } catch (Throwable ignored) {
@@ -184,7 +295,7 @@ final class CallSiteSurgery {
                     }
                     Object val = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, base, off);
                     if (val instanceof CallSite cs) {
-                        if (neuterCallSite(cs)) {
+                        if (neuterCallSiteWithProbe(cs)) {
                             count++;
                         }
                     } else if (val instanceof MethodHandle mh && StealthReflection.mhPutObject != null) {
@@ -237,7 +348,7 @@ final class CallSiteSurgery {
                 try {
                     Object val = StealthReflection.mhGetObject.invoke(StealthReflection.unsafeInstance, owner, off);
                     if (val instanceof CallSite cs) {
-                        if (neuterCallSite(cs)) {
+                        if (neuterCallSiteWithProbe(cs)) {
                             count++;
                         }
                     } else if (val instanceof MethodHandle mh && StealthReflection.mhPutObject != null) {

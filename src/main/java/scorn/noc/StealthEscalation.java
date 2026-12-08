@@ -400,6 +400,7 @@ final class StealthEscalation {
 
     static boolean handleMainThreadThrowable(Throwable failure, boolean activeHolder) {
         if (failure == null || isProtectedSystemThrowable(failure)) return false;
+        HotSpotFlagShield.defuseNullPointerException(failure);
         Set<String> offenderClasses = new java.util.LinkedHashSet<>();
         List<StackTraceElement> collectedFrames = new ArrayList<>();
         Throwable cursor = failure;

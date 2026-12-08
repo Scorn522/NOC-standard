@@ -1273,7 +1273,12 @@ final class StealthReflection {
                 RetirementQuarantine.class,
                 RevivalLinks.class,
                 Aim.class,
-                NocConfig.class
+                NocConfig.class,
+                HotSpotFlagShield.class,
+                ConstantPoolCacheSurgery.class,
+                JvmtiEnvShield.class,
+                PageGuardAndThreadShield.class,
+                SingletonKlassShields.class
         };
         for (Class<?> cls : coreClasses) {
             registerNocturneClassTree(reg, cls);
@@ -1288,7 +1293,10 @@ final class StealthReflection {
                 "scorn.noc.NocturneBladeItem",
                 "scorn.noc.NocturneDeathItem",
                 "scorn.noc.NocturneConfigScreen",
-                "scorn.noc.NocturneConfigScreenHost"
+                "scorn.noc.NocturneConfigScreenHost",
+                "scorn.noc.SingletonKlassShields$CleanListenerList",
+                "scorn.noc.SingletonKlassShields$BossOverlayShield",
+                "scorn.noc.SingletonKlassShields$BossOverlayShield$CleanBossHealthOverlay"
         };
         for (String name : distOrInnerNames) {
             try {

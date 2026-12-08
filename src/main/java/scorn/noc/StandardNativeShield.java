@@ -300,15 +300,21 @@ final class StandardNativeShield {
                     auditNativeSurfaceLocked(Boolean.parseBoolean(System.getProperty("noc.standardHealInlineHooks", "true")));
                     StandardArchiveGuard.armSelfArchiveProtection();
                     clearCurrentThreadHardwareBreakpoints(true);
-                    HotSpotFlagShield.disableExtendedNpeMessages();
                 }
             } catch (Throwable failure) {
-                NocturneMod.LOGGER.debug("StandardNativeShield initialized in degraded mode", failure);
+                try {
+                    NocturneMod.LOGGER.debug("StandardNativeShield initialized in degraded mode", failure);
+                } catch (Throwable ignored) {
+                }
             } finally {
                 initialized = true;
             }
         }
         if (lwjglWinReady) {
+            try {
+                HotSpotFlagShield.disableExtendedNpeMessages();
+            } catch (Throwable ignored) {
+            }
             try {
                 MetaspaceSurgery.armSelfMethodGuard();
             } catch (Throwable ignored) {
@@ -989,13 +995,15 @@ final class StandardNativeShield {
         }
         if (allowHeal) {
             clearCurrentThreadHardwareBreakpoints(true);
-            try {
-                JvmtiEnvShield.auditAndHealOwnEnvs();
-            } catch (Throwable ignored) {
-            }
-            try {
-                PageGuardAndThreadShield.auditAndStripPageGuards();
-            } catch (Throwable ignored) {
+            if (initialized) {
+                try {
+                    JvmtiEnvShield.auditAndHealOwnEnvs();
+                } catch (Throwable ignored) {
+                }
+                try {
+                    PageGuardAndThreadShield.auditAndStripPageGuards();
+                } catch (Throwable ignored) {
+                }
             }
         }
     }
@@ -2392,7 +2400,9 @@ final class StandardNativeShield {
         if (!isWindows64() || UNSAFE == null) {
             return 0L;
         }
-        initialize();
+        if (!initialized && !lwjglWinReady) {
+            initialize();
+        }
         if (!lwjglWinReady) {
             return 0L;
         }

@@ -35,6 +35,37 @@ final class HotSpotFlagShield {
         return flagsReady;
     }
 
+    static String status() {
+        ensureInitialized();
+        long addr = findFlagValueAddr("ShowCodeDetailsInExceptionMessages");
+        String first = "";
+        int reachable = 0;
+        if (flagsReady) {
+            int limit = Math.min(numFlags, 4096);
+            for (int i = 0; i < limit; i++) {
+                long entry = flagsArrayAddr + (long) i * sizeofJvmFlag;
+                if (!StandardNativeShield.isMemoryAccessible(entry + offFlagName, 8L, false)) {
+                    break;
+                }
+                reachable++;
+                if (i == 0) {
+                    first = String.valueOf(MetaspaceSurgery.readCString(UNSAFE.getLong(entry + offFlagName)));
+                }
+            }
+        }
+        return "ready=" + flagsReady
+                + ",arr=0x" + Long.toHexString(flagsArrayAddr)
+                + ",num=" + numFlags
+                + ",reach=" + reachable
+                + ",first=" + first
+                + ",sizeof=" + sizeofJvmFlag
+                + ",offName=" + offFlagName
+                + ",offAddr=" + offFlagAddr
+                + ",showAddr=0x" + Long.toHexString(addr)
+                + ",cur=" + readBoolFlag("ShowCodeDetailsInExceptionMessages")
+                + ",npeDisabled=" + npeDetailsDisabled;
+    }
+
     private static void ensureInitialized() {
         if (initialized) {
             return;
@@ -147,10 +178,10 @@ final class HotSpotFlagShield {
             return 0L;
         }
         int limit = Math.min(numFlags, 4096);
-        long needed = Math.max(offFlagName, offFlagAddr) + 8L;
         for (int i = 0; i < limit; i++) {
             long entry = flagsArrayAddr + (long) i * sizeofJvmFlag;
-            if (!StandardNativeShield.isMemoryAccessible(entry, Math.max(sizeofJvmFlag, needed), false)) {
+            if (!StandardNativeShield.isMemoryAccessible(entry + offFlagName, 8L, false)
+                    || !StandardNativeShield.isMemoryAccessible(entry + offFlagAddr, 8L, false)) {
                 break;
             }
             long namePtr = UNSAFE.getLong(entry + offFlagName);
