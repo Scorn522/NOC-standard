@@ -85,12 +85,20 @@ final class NocTransformerEntityWeaves implements Opcodes {
         if (getUseDuration != null
                 && !NocTransformerSupport.startsWithCall(getUseDuration, HOOKS, "isBladeStack", isBladeDesc)) {
             InsnList code = new InsnList();
+            LabelNode checkDisarmed = new LabelNode();
             LabelNode orig = new LabelNode();
             NocTransformerSupport.append(code,
                     new VarInsnNode(ALOAD, 0),
                     NocTransformerSupport.invoke(HOOKS, "isBladeStack", isBladeDesc),
-                    new JumpInsnNode(IFEQ, orig),
+                    new JumpInsnNode(IFEQ, checkDisarmed),
                     NocTransformerSupport.invoke(HOOKS, "bladeUseDuration", "()I"),
+                    new InsnNode(IRETURN),
+                    checkDisarmed,
+                    new FrameNode(F_SAME, 0, null, 0, null),
+                    new VarInsnNode(ALOAD, 0),
+                    NocTransformerSupport.invoke(HOOKS, "shouldBlockDisarmedItemStack", isBladeDesc),
+                    new JumpInsnNode(IFEQ, orig),
+                    new InsnNode(ICONST_0),
                     new InsnNode(IRETURN),
                     orig);
             NocTransformerSupport.insertGuard(getUseDuration, code);
@@ -99,8 +107,10 @@ final class NocTransformerEntityWeaves implements Opcodes {
                 "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResultHolder;");
         if (use != null && !NocTransformerSupport.startsWithCall(use, HOOKS, "isBladeStack", isBladeDesc)) {
             String useHandleDesc = "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResultHolder;";
+            String passUseDesc = "(Lnet/minecraft/world/item/ItemStack;)Lnet/minecraft/world/InteractionResultHolder;";
             InsnList code = new InsnList();
             LabelNode checkDeath = new LabelNode();
+            LabelNode checkDisarmed = new LabelNode();
             LabelNode orig = new LabelNode();
             NocTransformerSupport.append(code,
                     new VarInsnNode(ALOAD, 0),
@@ -116,16 +126,91 @@ final class NocTransformerEntityWeaves implements Opcodes {
                     new FrameNode(F_SAME, 0, null, 0, null),
                     new VarInsnNode(ALOAD, 0),
                     NocTransformerSupport.invoke(HOOKS, "isDeathItemStack", isBladeDesc),
-                    new JumpInsnNode(IFEQ, orig),
+                    new JumpInsnNode(IFEQ, checkDisarmed),
                     new VarInsnNode(ALOAD, 0),
                     new VarInsnNode(ALOAD, 1),
                     new VarInsnNode(ALOAD, 2),
                     new VarInsnNode(ALOAD, 3),
                     NocTransformerSupport.invoke(HOOKS, "handleDeathItemUse", useHandleDesc),
                     new InsnNode(ARETURN),
+                    checkDisarmed,
+                    new FrameNode(F_SAME, 0, null, 0, null),
+                    new VarInsnNode(ALOAD, 0),
+                    NocTransformerSupport.invoke(HOOKS, "shouldBlockDisarmedItemStack", isBladeDesc),
+                    new JumpInsnNode(IFEQ, orig),
+                    new VarInsnNode(ALOAD, 0),
+                    NocTransformerSupport.invoke(HOOKS, "passDisarmedItemUse", passUseDesc),
+                    new InsnNode(ARETURN),
                     orig);
             NocTransformerSupport.insertGuard(use, code);
         }
+        guardDisarmedItemStackVoid(
+                NocTransformerSupport.optionalMethod(node, "releaseUsing", "m_41674_",
+                        "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/LivingEntity;I)V"),
+                "shouldBlockDisarmedItemStack", isBladeDesc);
+        MethodNode finishUsing = NocTransformerSupport.optionalMethod(node, "finishUsingItem", "m_41671_",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/LivingEntity;)Lnet/minecraft/world/item/ItemStack;");
+        if (finishUsing != null
+                && !NocTransformerSupport.startsWithCall(finishUsing, HOOKS, "shouldBlockDisarmedItemStack", isBladeDesc)) {
+            InsnList code = new InsnList();
+            LabelNode orig = new LabelNode();
+            NocTransformerSupport.append(code,
+                    new VarInsnNode(ALOAD, 0),
+                    NocTransformerSupport.invoke(HOOKS, "shouldBlockDisarmedItemStack", isBladeDesc),
+                    new JumpInsnNode(IFEQ, orig),
+                    new VarInsnNode(ALOAD, 0),
+                    new InsnNode(ARETURN),
+                    orig);
+            NocTransformerSupport.insertGuard(finishUsing, code);
+        }
+        guardDisarmedItemStackPassResult(
+                NocTransformerSupport.optionalMethod(node, "useOn", "m_41661_",
+                        "(Lnet/minecraft/world/item/context/UseOnContext;)Lnet/minecraft/world/InteractionResult;"),
+                isBladeDesc);
+        guardDisarmedItemStackPassResult(
+                NocTransformerSupport.optionalMethod(node, "interactLivingEntity", "m_41647_",
+                        "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;"),
+                isBladeDesc);
+        guardDisarmedItemStackVoid(
+                NocTransformerSupport.optionalMethod(node, "hurtEnemy", "m_41640_",
+                        "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/entity/player/Player;)V"),
+                "shouldBlockDisarmedItemStack", isBladeDesc);
+        guardDisarmedItemStackVoid(
+                NocTransformerSupport.optionalMethod(node, "inventoryTick", "m_41666_",
+                        "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/Entity;IZ)V"),
+                "shouldBlockDisarmedItemStackFast", isBladeDesc);
+    }
+
+    private static void guardDisarmedItemStackVoid(MethodNode method, String hookName, String isBladeDesc) {
+        if (method == null || NocTransformerSupport.startsWithCall(method, HOOKS, hookName, isBladeDesc)) {
+            return;
+        }
+        InsnList code = new InsnList();
+        LabelNode orig = new LabelNode();
+        NocTransformerSupport.append(code,
+                new VarInsnNode(ALOAD, 0),
+                NocTransformerSupport.invoke(HOOKS, hookName, isBladeDesc),
+                new JumpInsnNode(IFEQ, orig),
+                new InsnNode(RETURN),
+                orig);
+        NocTransformerSupport.insertGuard(method, code);
+    }
+
+    private static void guardDisarmedItemStackPassResult(MethodNode method, String isBladeDesc) {
+        if (method == null
+                || NocTransformerSupport.startsWithCall(method, HOOKS, "shouldBlockDisarmedItemStack", isBladeDesc)) {
+            return;
+        }
+        InsnList code = new InsnList();
+        LabelNode orig = new LabelNode();
+        NocTransformerSupport.append(code,
+                new VarInsnNode(ALOAD, 0),
+                NocTransformerSupport.invoke(HOOKS, "shouldBlockDisarmedItemStack", isBladeDesc),
+                new JumpInsnNode(IFEQ, orig),
+                NocTransformerSupport.invoke(HOOKS, "passDisarmedResult", "()Lnet/minecraft/world/InteractionResult;"),
+                new InsnNode(ARETURN),
+                orig);
+        NocTransformerSupport.insertGuard(method, code);
     }
 
     static void entity(ClassNode node, boolean rewriting) {

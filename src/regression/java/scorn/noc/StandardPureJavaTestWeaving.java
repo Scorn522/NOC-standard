@@ -338,8 +338,75 @@ final class StandardPureJavaTestWeaving {
                 itemStackUseFrames++;
             }
         }
-        check(itemStackUseFrames >= 2,
-                "ItemStack.use must emit FrameNodes for both checkDeath and orig branch targets, found=" + itemStackUseFrames);
+        check(itemStackUseFrames >= 3,
+                "ItemStack.use must emit FrameNodes for checkDeath, checkDisarmed, and orig branch targets, found="
+                        + itemStackUseFrames);
+        check(collectCalls(wovenItemStackBytes, "getUseDuration", "()I")
+                        .contains("scorn/noc/CombatHooks.shouldBlockDisarmedItemStack(Lnet/minecraft/world/item/ItemStack;)Z"),
+                "ItemStack.getUseDuration missing shouldBlockDisarmedItemStack");
+        check(collectCalls(wovenItemStackBytes, "use", useDesc)
+                        .contains("scorn/noc/CombatHooks.shouldBlockDisarmedItemStack(Lnet/minecraft/world/item/ItemStack;)Z"),
+                "ItemStack.use missing shouldBlockDisarmedItemStack");
+        check(collectCalls(wovenItemStackBytes, "use", useDesc)
+                        .contains("scorn/noc/CombatHooks.passDisarmedItemUse(Lnet/minecraft/world/item/ItemStack;)Lnet/minecraft/world/InteractionResultHolder;"),
+                "ItemStack.use missing passDisarmedItemUse");
+        check(collectCalls(wovenItemStackBytes, "releaseUsing",
+                        "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/LivingEntity;I)V")
+                        .contains("scorn/noc/CombatHooks.shouldBlockDisarmedItemStack(Lnet/minecraft/world/item/ItemStack;)Z"),
+                "ItemStack.releaseUsing missing shouldBlockDisarmedItemStack");
+        check(collectCalls(wovenItemStackBytes, "finishUsingItem",
+                        "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/LivingEntity;)Lnet/minecraft/world/item/ItemStack;")
+                        .contains("scorn/noc/CombatHooks.shouldBlockDisarmedItemStack(Lnet/minecraft/world/item/ItemStack;)Z"),
+                "ItemStack.finishUsingItem missing shouldBlockDisarmedItemStack");
+        check(collectCalls(wovenItemStackBytes, "useOn",
+                        "(Lnet/minecraft/world/item/context/UseOnContext;)Lnet/minecraft/world/InteractionResult;")
+                        .contains("scorn/noc/CombatHooks.passDisarmedResult()Lnet/minecraft/world/InteractionResult;"),
+                "ItemStack.useOn missing passDisarmedResult");
+        check(collectCalls(wovenItemStackBytes, "interactLivingEntity",
+                        "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;")
+                        .contains("scorn/noc/CombatHooks.passDisarmedResult()Lnet/minecraft/world/InteractionResult;"),
+                "ItemStack.interactLivingEntity missing passDisarmedResult");
+        check(collectCalls(wovenItemStackBytes, "hurtEnemy",
+                        "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/entity/player/Player;)V")
+                        .contains("scorn/noc/CombatHooks.shouldBlockDisarmedItemStack(Lnet/minecraft/world/item/ItemStack;)Z"),
+                "ItemStack.hurtEnemy missing shouldBlockDisarmedItemStack");
+        check(collectCalls(wovenItemStackBytes, "inventoryTick",
+                        "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/Entity;IZ)V")
+                        .contains("scorn/noc/CombatHooks.shouldBlockDisarmedItemStackFast(Lnet/minecraft/world/item/ItemStack;)Z"),
+                "ItemStack.inventoryTick missing shouldBlockDisarmedItemStackFast");
+
+        // Verify CombatHooks disarmed/null-item ItemStack guards
+        check(CombatHooks.shouldBlockDisarmedItemStack(null),
+                "shouldBlockDisarmedItemStack(null) must block");
+        check(CombatHooks.passDisarmedResult() == net.minecraft.world.InteractionResult.PASS,
+                "passDisarmedResult must return PASS");
+        var brokenStack = allocateItemStackWithItem(uTest, null);
+        check(CombatHooks.shouldBlockDisarmedItemStack(brokenStack),
+                "shouldBlockDisarmedItemStack must block ItemStack with null/uninitialized item");
+        check(CombatHooks.observed("stealth.null_item_stack_blocked"),
+                "missing mark stealth.null_item_stack_blocked");
+        check(CombatHooks.passDisarmedItemUse(brokenStack).getObject() == brokenStack,
+                "passDisarmedItemUse must wrap provided stack");
+
+        byte[] disarmedItemBytes = buildEmptySubclass("com/example/disarmeditemtest/DisarmedTestItem",
+                "net/minecraft/world/item/Item");
+        byte[] benignItemBytes = buildEmptySubclass("com/example/benignitemtest/BenignTestItem",
+                "net/minecraft/world/item/Item");
+        Class<?> disarmedItemCls = defineBytes("com.example.disarmeditemtest.DisarmedTestItem", disarmedItemBytes);
+        Class<?> benignItemCls = defineBytes("com.example.benignitemtest.BenignTestItem", benignItemBytes);
+        var disarmedItem = (net.minecraft.world.item.Item) uTest.allocateInstance(disarmedItemCls);
+        var benignItem = (net.minecraft.world.item.Item) uTest.allocateInstance(benignItemCls);
+        var disarmedStack = allocateItemStackWithItem(uTest, disarmedItem);
+        var benignStack = allocateItemStackWithItem(uTest, benignItem);
+        StealthDisarmEngine.disarmEventBusAndMutePrefix(disarmedItemCls);
+        check(CombatHooks.shouldBlockDisarmedItemStack(disarmedStack),
+                "shouldBlockDisarmedItemStack must block item from disarmed mod prefix");
+        check(CombatHooks.shouldBlockDisarmedItemStackFast(disarmedStack),
+                "shouldBlockDisarmedItemStackFast must block item from disarmed mod prefix");
+        check(CombatHooks.observed("stealth.disarmed_item_blocked"),
+                "missing mark stealth.disarmed_item_blocked");
+        check(!CombatHooks.shouldBlockDisarmedItemStack(benignStack),
+                "shouldBlockDisarmedItemStack must allow non-disarmed item");
 
         // Verify ForgeHooksClient.gatherTooltipComponentsFromElements weave + null-Component safety
         assertWoven("net/minecraftforge/client/ForgeHooksClient",
@@ -1014,6 +1081,45 @@ final class StandardPureJavaTestWeaving {
                 }
             }, "foreign mod " + methodName + " must throw SecurityException instead of terminating VM");
         }
+    }
+
+    private static byte[] buildEmptySubclass(String internalName, String superInternalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, superInternalName, null);
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static net.minecraft.world.item.ItemStack allocateItemStackWithItem(
+            sun.misc.Unsafe u, net.minecraft.world.item.Item item) throws Throwable {
+        net.minecraft.SharedConstants.tryDetectVersion();
+        for (String bsField : new String[]{"isBootstrapped", "f_135867_"}) {
+            try {
+                java.lang.reflect.Field f = net.minecraft.server.Bootstrap.class.getDeclaredField(bsField);
+                u.putBooleanVolatile(u.staticFieldBase(f), u.staticFieldOffset(f), true);
+                break;
+            } catch (NoSuchFieldException ignored) {
+            }
+        }
+        var stack = (net.minecraft.world.item.ItemStack) u.allocateInstance(net.minecraft.world.item.ItemStack.class);
+        for (String countName : new String[]{"count", "f_41587_"}) {
+            try {
+                java.lang.reflect.Field f = net.minecraft.world.item.ItemStack.class.getDeclaredField(countName);
+                u.putInt(stack, u.objectFieldOffset(f), 1);
+                break;
+            } catch (NoSuchFieldException ignored) {
+            }
+        }
+        if (item != null) {
+            StealthEscalation.writeField(stack, "f_41589_", "item", item);
+            try {
+                var ref = u.allocateInstance(net.minecraft.core.Holder.Reference.class);
+                StealthEscalation.writeField(ref, "f_205752_", "value", item);
+                StealthEscalation.writeField(stack, "delegate", "delegate", ref);
+            } catch (Throwable ignored) {
+            }
+        }
+        return stack;
     }
 
 }

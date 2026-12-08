@@ -3043,6 +3043,54 @@ public final class CombatHooks {
         return net.minecraft.world.InteractionResultHolder.sidedSuccess(stack, level != null && level.isClientSide);
     }
 
+    public static boolean shouldBlockDisarmedItemStack(ItemStack stack) {
+        if (stack == null) {
+            return true;
+        }
+        try {
+            if (stack.isEmpty()) {
+                return false;
+            }
+            net.minecraft.world.item.Item item = stack.getItem();
+            if (item == null) {
+                mark("stealth.null_item_stack_blocked");
+                return true;
+            }
+            if (!StealthEscalation.hasDisarmedPrefixes()) {
+                return false;
+            }
+            String itemClassName = item.getClass().getName();
+            if (itemClassName.startsWith("scorn.noc.")
+                    || itemClassName.startsWith("net.minecraft.")
+                    || itemClassName.startsWith("net.minecraftforge.")) {
+                return false;
+            }
+            if (StealthEscalation.isDisarmedClassFast(item.getClass())) {
+                mark("stealth.disarmed_item_blocked");
+                return true;
+            }
+            return false;
+        } catch (Throwable ignored) {
+            mark("stealth.null_item_stack_blocked");
+            return true;
+        }
+    }
+
+    public static boolean shouldBlockDisarmedItemStackFast(ItemStack stack) {
+        if (!StealthEscalation.hasDisarmedPrefixes()) {
+            return false;
+        }
+        return shouldBlockDisarmedItemStack(stack);
+    }
+
+    public static net.minecraft.world.InteractionResultHolder<ItemStack> passDisarmedItemUse(ItemStack stack) {
+        return net.minecraft.world.InteractionResultHolder.pass(stack != null ? stack : ItemStack.EMPTY);
+    }
+
+    public static net.minecraft.world.InteractionResult passDisarmedResult() {
+        return net.minecraft.world.InteractionResult.PASS;
+    }
+
     public static net.minecraft.network.chat.MutableComponent emptyComponent() {
         return net.minecraft.network.chat.Component.empty();
     }
