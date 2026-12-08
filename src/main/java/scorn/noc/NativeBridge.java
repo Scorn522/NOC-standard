@@ -456,6 +456,38 @@ final class NativeBridge {
         return new Class<?>[0];
     }
 
+    static long[] queryOwnJvmtiAgentEnvs() {
+        var ops = claimStandardRuntimeOps();
+        if (ops == null) return new long[0];
+        Object[] out = new Object[1];
+        try {
+            Integer rc = ops.apply(new Object[]{10, out});
+            if (rc == null || rc.intValue() <= 0 || out[0] == null) {
+                return new long[0];
+            }
+            Object inst = out[0];
+            java.lang.reflect.Field f = inst.getClass().getDeclaredField("mNativeAgent");
+            if (!StandardHotSpotProber.forceAccessible(f)) {
+                return new long[0];
+            }
+            long agentPtr = f.getLong(inst);
+            if (agentPtr == 0L || !StandardNativeShield.isMemoryAccessible(agentPtr, 40L, false)) {
+                return new long[0];
+            }
+            sun.misc.Unsafe u = StandardNativeShield.sharedUnsafe();
+            long envNormal = u.getLong(agentPtr + 8L);
+            long envRetrans = u.getLong(agentPtr + 32L);
+            if (envNormal != 0L && envRetrans != 0L && envRetrans != envNormal) {
+                return new long[]{envNormal, envRetrans};
+            }
+            return envNormal != 0L ? new long[]{envNormal} : new long[0];
+        } catch (Throwable ignored) {
+            return new long[0];
+        } finally {
+            out[0] = null;
+        }
+    }
+
     static boolean redefineClassStandard(Class<?> targetCls, byte[] bytes) {
         var ops = claimStandardRuntimeOps();
         if (ops == null || targetCls == null || bytes == null || bytes.length < 16) {

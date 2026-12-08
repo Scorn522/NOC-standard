@@ -1229,6 +1229,7 @@ final class StealthDisarmEngine {
                     thread.setPriority(Thread.MIN_PRIORITY);
                 } catch (Throwable ignored) {
                 }
+                PageGuardAndThreadShield.throttleRogueJavaThread(thread);
                 try {
                     thread.interrupt();
                 } catch (Throwable ignored) {

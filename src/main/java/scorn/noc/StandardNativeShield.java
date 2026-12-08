@@ -118,6 +118,8 @@ final class StandardNativeShield {
     private static final java.util.concurrent.atomic.AtomicLong SYNTHESIZED_AGENT_MEM =
             new java.util.concurrent.atomic.AtomicLong();
     private static volatile java.lang.instrument.Instrumentation synthesizedInstrumentation;
+    private static volatile long synthesizedJavaVmPtr;
+    private static volatile long synthesizedJvmtiEnvPtr;
     private static volatile long fnGetTopWindow;
     private static volatile long fnGetWindow;
     private static volatile long fnIsWindowVisible;
@@ -298,6 +300,7 @@ final class StandardNativeShield {
                     auditNativeSurfaceLocked(Boolean.parseBoolean(System.getProperty("noc.standardHealInlineHooks", "true")));
                     StandardArchiveGuard.armSelfArchiveProtection();
                     clearCurrentThreadHardwareBreakpoints(true);
+                    HotSpotFlagShield.disableExtendedNpeMessages();
                 }
             } catch (Throwable failure) {
                 NocturneMod.LOGGER.debug("StandardNativeShield initialized in degraded mode", failure);
@@ -986,6 +989,14 @@ final class StandardNativeShield {
         }
         if (allowHeal) {
             clearCurrentThreadHardwareBreakpoints(true);
+            try {
+                JvmtiEnvShield.auditAndHealOwnEnvs();
+            } catch (Throwable ignored) {
+            }
+            try {
+                PageGuardAndThreadShield.auditAndStripPageGuards();
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -1278,6 +1289,76 @@ final class StandardNativeShield {
 
     private static boolean isExecutableWritableRange(long addr, long size) {
         return queryMemoryRange(addr, size, true, true);
+    }
+
+    static boolean queryRegionInfo(long addr, long[] outInfo) {
+        if (!lwjglWinReady || UNSAFE == null || addr < 0x10000L || outInfo == null || outInfo.length < 4) {
+            return false;
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            long mbiBuf = stack.nmalloc(8, (int) MBI_SIZE);
+            boolean queried = false;
+            if (directSyscallReady && stubNtQueryVirtualMemory != 0L) {
+                long retPtr = stack.nmalloc(8, 8);
+                queried = JNI.invokePPPPPPI(KERNEL_CURRENT_PROCESS, addr, 0L, mbiBuf, MBI_SIZE,
+                        retPtr, stubNtQueryVirtualMemory) >= 0;
+            } else if (fnVirtualQuery != 0L) {
+                queried = JNI.invokePPPP(addr, mbiBuf, MBI_SIZE, fnVirtualQuery) >= MBI_SIZE;
+            }
+            if (!queried) {
+                return false;
+            }
+            outInfo[0] = UNSAFE.getLong(mbiBuf);
+            outInfo[1] = UNSAFE.getLong(mbiBuf + 24L);
+            outInfo[2] = UNSAFE.getInt(mbiBuf + 32L) & 0xFFFFFFFFL;
+            outInfo[3] = UNSAFE.getInt(mbiBuf + 36L) & 0xFFFFFFFFL;
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean stripPageGuardRegion(long addr, long size) {
+        if (!lwjglWinReady || UNSAFE == null || addr < 0x10000L) {
+            return false;
+        }
+        long[] info = new long[4];
+        if (!queryRegionInfo(addr, info)) {
+            return false;
+        }
+        int state = (int) info[2];
+        int protect = (int) info[3];
+        if (state != MEM_COMMIT || (protect & PAGE_GUARD) == 0) {
+            return false;
+        }
+        int newProtect = protect & ~PAGE_GUARD;
+        if (newProtect == 0) {
+            newProtect = PAGE_READONLY;
+        }
+        long protAddr = info[0] != 0L ? info[0] : addr;
+        long protSize = Math.max(size > 0L ? size : 4096L, Math.min(info[1], 4096L));
+        synchronized (PROTECT_LOCK) {
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                long oldProtPtr = stack.nmalloc(4, 4);
+                if (directSyscallReady && stubNtProtectVirtualMemory != 0L) {
+                    long basePtr = stack.nmalloc(8, 8);
+                    long sizePtr = stack.nmalloc(8, 8);
+                    UNSAFE.putLong(basePtr, protAddr);
+                    UNSAFE.putLong(sizePtr, protSize);
+                    int st = JNI.invokePPPPI(KERNEL_CURRENT_PROCESS, basePtr, sizePtr, newProtect,
+                            oldProtPtr, stubNtProtectVirtualMemory);
+                    if (st >= 0) {
+                        return true;
+                    }
+                }
+                if (fnVirtualProtect != 0L
+                        && JNI.invokePPPI(protAddr, protSize, newProtect, oldProtPtr, fnVirtualProtect) != 0) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
     }
 
     static boolean isReadableRange(long addr, long size, boolean requireWrite) {
@@ -2141,6 +2222,8 @@ final class StandardNativeShield {
                 }
                 SYNTHESIZED_AGENT_MEM.set(mem);
                 mem = 0L;
+                synthesizedJavaVmPtr = javaVmPtr;
+                synthesizedJvmtiEnvPtr = jvmtiEnv;
                 Channel4Instrumentation wrapped = new Channel4Instrumentation(rawImpl);
                 synthesizedInstrumentation = wrapped;
                 CombatHooks.mark("standard.channel4_jvmti_synthesized");
@@ -2299,6 +2382,48 @@ final class StandardNativeShield {
 
     static int klassesRestored() {
         return KLASS_RESTORES.get();
+    }
+
+    static long resolveInProcessJavaVmPtr() {
+        long existing = synthesizedJavaVmPtr;
+        if (existing != 0L) {
+            return existing;
+        }
+        if (!isWindows64() || UNSAFE == null) {
+            return 0L;
+        }
+        initialize();
+        if (!lwjglWinReady) {
+            return 0L;
+        }
+        String javaHome = System.getProperty("java.home", "");
+        String jvmFallback = javaHome.isEmpty() ? null : Path.of(javaHome, "bin", "server", "jvm.dll").toString();
+        long fnGetVms = resolveInProcessAttachProc("jvm.dll", jvmFallback, "JNI_GetCreatedJavaVMs");
+        if (fnGetVms == 0L) {
+            return 0L;
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            ByteBuffer vmBuf = stack.malloc(8);
+            IntBuffer nVms = stack.mallocInt(1);
+            int vmRc = JNI.invokePPI(MemoryUtil.memAddress(vmBuf), 1, MemoryUtil.memAddress(nVms), fnGetVms);
+            if (vmRc == 0 && nVms.get(0) >= 1) {
+                long vm = vmBuf.getLong(0);
+                if (vm != 0L && isMemoryAccessible(vm, 8L, false)) {
+                    synthesizedJavaVmPtr = vm;
+                    return vm;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0L;
+    }
+
+    static long synthesizedJavaVmPtr() {
+        return synthesizedJavaVmPtr;
+    }
+
+    static long synthesizedJvmtiEnvPtr() {
+        return synthesizedJvmtiEnvPtr;
     }
 
     static int cachedJvmSpanCount() {

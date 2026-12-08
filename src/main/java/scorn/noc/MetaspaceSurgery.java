@@ -2016,6 +2016,12 @@ final class MetaspaceSurgery {
             }
         }
         count += healEventBusPostIfTampered(allowHeal);
+        if (allowHeal && count > 0) {
+            try {
+                JvmtiEnvShield.suppressForeignRedefineEnvs();
+            } catch (Throwable ignored) {
+            }
+        }
         return count;
     }
 
