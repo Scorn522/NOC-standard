@@ -103,16 +103,60 @@ def gameJar = tasks.named('jar', Jar) {
 }
 
 def packagedGameJar = layout.buildDirectory.file('intermediates/noc-game/noc-game-packaged.jar')
-def encryptPayload = { byte[] plain, String domain ->
-    def keyBytes = MessageDigest.getInstance('SHA-256')
-            .digest(("nocturne-l1-key:${domain}:a7c391e4b208f5d1").getBytes(StandardCharsets.UTF_8))
+def boundLaunchClassEntries = [
+        'scorn/noc/launch/LaunchPipelineGuard.class',
+        'scorn/noc/launch/NocModLocator.class',
+        'scorn/noc/launch/NocStandardAgent.class',
+        'scorn/noc/launch/NocStandardBootstrap.class',
+        'scorn/noc/launch/NocStandardService.class',
+        'scorn/noc/launch/NocStandardWindowProvider.class'
+]
+def computeLaunchDigest = { ->
+    def md = MessageDigest.getInstance('SHA-256')
+    def dirs = sourceSets.service.output.classesDirs.files
+    boundLaunchClassEntries.each { String entry ->
+        File clsFile = dirs.collect { new File(it, entry) }.find { it.isFile() }
+        if (clsFile == null) {
+            throw new GradleException("Missing bound launch class for NOC3 digest: ${entry}")
+        }
+        byte[] bytes = clsFile.bytes
+        int len = bytes.length
+        md.update(entry.getBytes(StandardCharsets.UTF_8))
+        md.update((byte) 0)
+        md.update((byte) ((len >>> 24) & 0xFF))
+        md.update((byte) ((len >>> 16) & 0xFF))
+        md.update((byte) ((len >>> 8) & 0xFF))
+        md.update((byte) (len & 0xFF))
+        md.update(bytes)
+    }
+    return md.digest()
+}
+def encryptPayload = { byte[] plain, String domain, byte[] launchDigest ->
+    def rng = new SecureRandom()
+    def salt = new byte[16]
     def iv = new byte[12]
-    new SecureRandom().nextBytes(iv)
+    rng.nextBytes(salt)
+    rng.nextBytes(iv)
+    def kdf = MessageDigest.getInstance('SHA-256')
+    kdf.update('nocturne-l3-key:'.getBytes(StandardCharsets.UTF_8))
+    kdf.update(domain.getBytes(StandardCharsets.UTF_8))
+    kdf.update((byte) 0x3A)
+    kdf.update(salt)
+    kdf.update((byte) 0x3A)
+    kdf.update(launchDigest)
+    def keyBytes = kdf.digest()
+    def aadHeader = ("NOC3|${domain}|").getBytes(StandardCharsets.UTF_8)
+    def aadOut = new ByteArrayOutputStream(aadHeader.length + salt.length + launchDigest.length)
+    aadOut.write(aadHeader)
+    aadOut.write(salt)
+    aadOut.write(launchDigest)
     def cipher = Cipher.getInstance('AES/GCM/NoPadding')
     cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(keyBytes, 'AES'), new GCMParameterSpec(128, iv))
+    cipher.updateAAD(aadOut.toByteArray())
     def encrypted = cipher.doFinal(plain)
-    def out = new ByteArrayOutputStream(4 + iv.length + encrypted.length)
-    out.write('NOC2'.getBytes(StandardCharsets.US_ASCII))
+    def out = new ByteArrayOutputStream(4 + salt.length + iv.length + encrypted.length)
+    out.write('NOC3'.getBytes(StandardCharsets.US_ASCII))
+    out.write(salt)
     out.write(iv)
     out.write(encrypted)
     return out.toByteArray()
@@ -159,9 +203,9 @@ tasks.named('compileServiceRtJava') {
 }
 
 tasks.register('packageServiceRtPayload') {
-    dependsOn 'compileServiceRtJava'
+    dependsOn 'compileServiceRtJava', 'compileServiceJava'
     def classesDirs = sourceSets.serviceRt.output.classesDirs
-    inputs.files(classesDirs)
+    inputs.files(classesDirs, sourceSets.service.output.classesDirs)
     outputs.file(encryptedServiceRtPayload)
     doLast {
         def baos = new ByteArrayOutputStream()
@@ -178,7 +222,7 @@ tasks.register('packageServiceRtPayload') {
         }
         def outFile = encryptedServiceRtPayload.get().asFile
         outFile.parentFile.mkdirs()
-        outFile.bytes = encryptPayload(baos.toByteArray(), 'service-rt')
+        outFile.bytes = encryptPayload(baos.toByteArray(), 'service-rt', computeLaunchDigest())
     }
 }
 
@@ -215,8 +259,8 @@ tasks.register('packagePlainGame') {
 def integrityProperties = layout.buildDirectory.file('intermediates/standard/integrity.properties')
 tasks.register('packageGamePayload') {
     inputs.property('nocEdition', nocEdition)
-    dependsOn 'packagePlainGame', 'generateEditionProperties'
-    inputs.files(packagedGameJar, editionPropertiesFile)
+    dependsOn 'packagePlainGame', 'generateEditionProperties', 'compileServiceJava'
+    inputs.files(packagedGameJar, editionPropertiesFile, sourceSets.service.output.classesDirs)
     outputs.files(encryptedGamePayload, integrityProperties)
     doLast {
         def outputFile = packagedGameJar.get().asFile
@@ -226,7 +270,7 @@ tasks.register('packageGamePayload') {
         properties.setText('edition=standard\ngame=' + digest(outputFile.bytes) + '\n', 'UTF-8')
         def encGameFile = encryptedGamePayload.get().asFile
         encGameFile.parentFile.mkdirs()
-        encGameFile.bytes = encryptPayload(outputFile.bytes, 'game-jar')
+        encGameFile.bytes = encryptPayload(outputFile.bytes, 'game-jar', computeLaunchDigest())
     }
 }
 

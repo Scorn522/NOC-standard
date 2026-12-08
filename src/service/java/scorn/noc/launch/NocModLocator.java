@@ -33,8 +33,17 @@ import net.minecraftforge.forgespi.locating.ModFileFactory;
 
 public final class NocModLocator implements IModLocator {
     private static final String PAYLOAD = "/META-INF/noc/payload.dat";
+    private static final String[] BOUND_LAUNCH_CLASSES = {
+            "scorn/noc/launch/LaunchPipelineGuard.class",
+            "scorn/noc/launch/NocModLocator.class",
+            "scorn/noc/launch/NocStandardAgent.class",
+            "scorn/noc/launch/NocStandardBootstrap.class",
+            "scorn/noc/launch/NocStandardService.class",
+            "scorn/noc/launch/NocStandardWindowProvider.class"
+    };
     private static byte[] cachedGameBytes;
     private static Path cachedGamePath;
+    private static byte[] cachedLaunchDigest;
 
     static {
         NocStandardBootstrap.ensureBootstrapped();
@@ -117,18 +126,66 @@ public final class NocModLocator implements IModLocator {
     static final boolean nativeDigestVerified = false;
     static final boolean stage1DigestVerified = false;
 
+    static synchronized byte[] computeLaunchDigest() throws IOException {
+        if (cachedLaunchDigest == null) {
+            try {
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                for (String entry : BOUND_LAUNCH_CLASSES) {
+                    byte[] bytes = resource(NocModLocator.class, "/" + entry);
+                    int len = bytes.length;
+                    md.update(entry.getBytes(StandardCharsets.UTF_8));
+                    md.update((byte) 0);
+                    md.update((byte) ((len >>> 24) & 0xFF));
+                    md.update((byte) ((len >>> 16) & 0xFF));
+                    md.update((byte) ((len >>> 8) & 0xFF));
+                    md.update((byte) (len & 0xFF));
+                    md.update(bytes);
+                }
+                cachedLaunchDigest = md.digest();
+            } catch (NoSuchAlgorithmException error) {
+                throw new IOException("SHA-256 unavailable while verifying Nocturne launch layer", error);
+            }
+        }
+        return cachedLaunchDigest.clone();
+    }
+
     static byte[] decrypt(String domain, byte[] blob) throws IOException {
-        if (blob.length < 16 || blob[0] != 'N' || blob[1] != 'O' || blob[2] != 'C' || blob[3] != '2') {
+        return decryptWithLaunchDigest(domain, blob, computeLaunchDigest());
+    }
+
+    static byte[] decryptWithLaunchDigest(String domain, byte[] blob, byte[] launchDigest) throws IOException {
+        if (blob == null || blob.length < 48
+                || blob[0] != 'N' || blob[1] != 'O' || blob[2] != 'C' || blob[3] != '3') {
             throw new IOException("Corrupt Nocturne encrypted payload header for " + domain);
         }
+        if (launchDigest == null || launchDigest.length != 32) {
+            throw new IOException("Invalid Nocturne launch digest for " + domain);
+        }
         try {
-            byte[] keyBytes = MessageDigest.getInstance("SHA-256")
-                    .digest(("nocturne-l1-key:" + domain + ":a7c391e4b208f5d1").getBytes(StandardCharsets.UTF_8));
+            byte[] salt = new byte[16];
             byte[] iv = new byte[12];
-            System.arraycopy(blob, 4, iv, 0, iv.length);
+            System.arraycopy(blob, 4, salt, 0, salt.length);
+            System.arraycopy(blob, 20, iv, 0, iv.length);
+
+            MessageDigest kdf = MessageDigest.getInstance("SHA-256");
+            kdf.update("nocturne-l3-key:".getBytes(StandardCharsets.UTF_8));
+            kdf.update(domain.getBytes(StandardCharsets.UTF_8));
+            kdf.update((byte) ':');
+            kdf.update(salt);
+            kdf.update((byte) ':');
+            kdf.update(launchDigest);
+            byte[] keyBytes = kdf.digest();
+
+            byte[] aadHeader = ("NOC3|" + domain + "|").getBytes(StandardCharsets.UTF_8);
+            byte[] aad = new byte[aadHeader.length + salt.length + launchDigest.length];
+            System.arraycopy(aadHeader, 0, aad, 0, aadHeader.length);
+            System.arraycopy(salt, 0, aad, aadHeader.length, salt.length);
+            System.arraycopy(launchDigest, 0, aad, aadHeader.length + salt.length, launchDigest.length);
+
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), new GCMParameterSpec(128, iv));
-            return cipher.doFinal(blob, 16, blob.length - 16);
+            cipher.updateAAD(aad);
+            return cipher.doFinal(blob, 32, blob.length - 32);
         } catch (GeneralSecurityException error) {
             throw new IOException("Failed to decrypt Nocturne payload for " + domain, error);
         }

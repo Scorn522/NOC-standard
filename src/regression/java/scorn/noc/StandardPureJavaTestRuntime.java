@@ -1720,4 +1720,99 @@ final class StandardPureJavaTestRuntime {
                 java.util.Map<Class<?>, List<Class<?>>> extraProvides) {}
         @Override public boolean isModifiableModule(Module module) { return false; }
     }
+
+    static void testNoc3LaunchBoundEncryption() throws Throwable {
+        Class<?> locatorCls = Class.forName("scorn.noc.launch.NocModLocator");
+        Method computeDigestM = locatorCls.getDeclaredMethod("computeLaunchDigest");
+        Method decryptM = locatorCls.getDeclaredMethod("decrypt", String.class, byte[].class);
+        Method decryptWithDigestM = locatorCls.getDeclaredMethod(
+                "decryptWithLaunchDigest", String.class, byte[].class, byte[].class);
+        computeDigestM.setAccessible(true);
+        decryptM.setAccessible(true);
+        decryptWithDigestM.setAccessible(true);
+
+        byte[] launchDigest = (byte[]) computeDigestM.invoke(null);
+        boolean digestNonZero = launchDigest != null && launchDigest.length == 32;
+        if (digestNonZero) {
+            int nonZeroCount = 0;
+            for (byte b : launchDigest) {
+                if (b != 0) nonZeroCount++;
+            }
+            digestNonZero = nonZeroCount > 0;
+        }
+        check(digestNonZero, "NocModLocator.computeLaunchDigest must return 32 non-zero bytes");
+
+        byte[] plainPayload = "NOC3-launch-bound-payload-check".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] sampleSalt = new byte[16];
+        byte[] sampleIv = new byte[12];
+        new java.security.SecureRandom().nextBytes(sampleSalt);
+        new java.security.SecureRandom().nextBytes(sampleIv);
+        var kdfMd = java.security.MessageDigest.getInstance("SHA-256");
+        kdfMd.update("nocturne-l3-key:game-jar:".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        kdfMd.update(sampleSalt);
+        kdfMd.update((byte) ':');
+        kdfMd.update(launchDigest);
+        byte[] derivedKey = kdfMd.digest();
+        byte[] aadPrefix = "NOC3|game-jar|".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] aad = new byte[aadPrefix.length + sampleSalt.length + launchDigest.length];
+        System.arraycopy(aadPrefix, 0, aad, 0, aadPrefix.length);
+        System.arraycopy(sampleSalt, 0, aad, aadPrefix.length, sampleSalt.length);
+        System.arraycopy(launchDigest, 0, aad, aadPrefix.length + sampleSalt.length, launchDigest.length);
+        var gcmCipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+        gcmCipher.init(javax.crypto.Cipher.ENCRYPT_MODE,
+                new javax.crypto.spec.SecretKeySpec(derivedKey, "AES"),
+                new javax.crypto.spec.GCMParameterSpec(128, sampleIv));
+        gcmCipher.updateAAD(aad);
+        byte[] encTail = gcmCipher.doFinal(plainPayload);
+        byte[] noc3Blob = new byte[4 + sampleSalt.length + sampleIv.length + encTail.length];
+        noc3Blob[0] = 'N';
+        noc3Blob[1] = 'O';
+        noc3Blob[2] = 'C';
+        noc3Blob[3] = '3';
+        System.arraycopy(sampleSalt, 0, noc3Blob, 4, sampleSalt.length);
+        System.arraycopy(sampleIv, 0, noc3Blob, 20, sampleIv.length);
+        System.arraycopy(encTail, 0, noc3Blob, 32, encTail.length);
+
+        byte[] roundTrip = (byte[]) decryptM.invoke(null, "game-jar", noc3Blob);
+        check(java.util.Arrays.equals(plainPayload, roundTrip),
+                "NOC3 decrypt round-trip must recover exact plaintext");
+
+        byte[] tamperedDigest = launchDigest.clone();
+        tamperedDigest[0] ^= 0x01;
+        boolean rejectedDigest = false;
+        try {
+            decryptWithDigestM.invoke(null, "game-jar", noc3Blob, tamperedDigest);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            rejectedDigest = ite.getCause() instanceof java.io.IOException;
+        }
+        check(rejectedDigest, "NOC3 decryptWithLaunchDigest must reject tampered launch digest");
+
+        boolean rejectedDomain = false;
+        try {
+            decryptM.invoke(null, "service-rt", noc3Blob);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            rejectedDomain = ite.getCause() instanceof java.io.IOException;
+        }
+        check(rejectedDomain, "NOC3 decrypt must reject wrong domain");
+
+        byte[] badSaltBlob = noc3Blob.clone();
+        badSaltBlob[4] ^= 0x01;
+        boolean rejectedSalt = false;
+        try {
+            decryptM.invoke(null, "game-jar", badSaltBlob);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            rejectedSalt = ite.getCause() instanceof java.io.IOException;
+        }
+        check(rejectedSalt, "NOC3 decrypt must reject mutated salt");
+
+        byte[] badCtBlob = noc3Blob.clone();
+        badCtBlob[badCtBlob.length - 1] ^= 0x01;
+        boolean rejectedCt = false;
+        try {
+            decryptM.invoke(null, "game-jar", badCtBlob);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            rejectedCt = ite.getCause() instanceof java.io.IOException;
+        }
+        check(rejectedCt, "NOC3 decrypt must reject mutated ciphertext");
+    }
 }
