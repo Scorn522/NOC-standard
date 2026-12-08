@@ -140,6 +140,11 @@ public final class EventRegistrationAudit {
                 if (!trackPhases && l.getClass() == net.minecraftforge.eventbus.api.EventPriority.class) {
                     continue;
                 }
+                if (StealthDisarmEngine.hasDisarmedPrefixes()
+                        && StealthDisarmEngine.isEventListenerDisarmedFast(l)) {
+                    CombatHooks.mark("events.disarmed_listener_dropped");
+                    continue;
+                }
                 if (dispatcher != null) {
                     dispatcher.invoke(l, event);
                 } else {
@@ -169,6 +174,8 @@ public final class EventRegistrationAudit {
             return false;
         }
         if (bus instanceof CleanEventBus) {
+            StandardNativeShield.pinObjectKlass(bus, "EventBus");
+            StandardNativeShield.updatePinnedObjectKlass(bus, cleanBusKlassWord);
             CleanProbeEvent p1 = new CleanProbeEvent();
             CleanProbeEvent p2 = new CleanProbeEvent();
             boolean probeOk = false;

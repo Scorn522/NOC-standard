@@ -99,7 +99,10 @@ final class MetaspaceSurgery {
     private static long arrayMethodDataOffset = 8L;
 
     private static final class SelfMethodBaseline {
+        final Class<?> ownerClass;
+        final String desc;
         final long methodPtr;
+        final long origConstMethod;
         final long codeAddr;
         final int codeSize;
         final byte[] expectedHead;
@@ -109,10 +112,14 @@ final class MetaspaceSurgery {
         volatile long lastCleanVep;
         volatile byte[] lastCleanVepHead;
 
-        SelfMethodBaseline(long methodPtr, long codeAddr, int codeSize, byte[] expectedHead,
+        SelfMethodBaseline(Class<?> ownerClass, String desc, long methodPtr, long origConstMethod,
+                           long codeAddr, int codeSize, byte[] expectedHead,
                            long expectedI2i, long initialC2i,
                            long lastCleanCode, long lastCleanVep, byte[] lastCleanVepHead) {
+            this.ownerClass = ownerClass;
+            this.desc = desc;
             this.methodPtr = methodPtr;
+            this.origConstMethod = origConstMethod;
             this.codeAddr = codeAddr;
             this.codeSize = codeSize;
             this.expectedHead = expectedHead;
@@ -1386,13 +1393,67 @@ final class MetaspaceSurgery {
                 UNSAFE.putByte(codeAddr + i, bytecodePatch[i]);
             }
         }
-        if (!vepPatched && !canPatchConstMethod) {
-            return false;
-        }
         boolean isStatic = offMethodAccessFlags >= 0L
                 && (UNSAFE.getInt(methodPtr + offMethodAccessFlags) & Modifier.STATIC) != 0;
+        if (!vepPatched && !canPatchConstMethod) {
+            return !selfCalibration
+                    && fallbackReplaceWithIsolatedDonor(cls, methodPtr, resolvedDesc, isStatic, returnTrue);
+        }
         triggerChaDeoptIfEligible(cls, isStatic, selfCalibration);
         return true;
+    }
+
+    private static String resolveMethodName(long methodPtr) {
+        if (methodPtr == 0L || offMethodConstMethod < 0L || offConstMethodConstants < 0L
+                || offConstMethodNameIndex < 0L || sizeofConstMethod <= 0L || sizeofConstantPool <= 0L) {
+            return null;
+        }
+        long cm = UNSAFE.getLong(methodPtr + offMethodConstMethod);
+        if (cm == 0L || !StandardNativeShield.isMemoryAccessible(cm, sizeofConstMethod, false)) {
+            return null;
+        }
+        long cp = UNSAFE.getLong(cm + offConstMethodConstants);
+        if (cp == 0L || !StandardNativeShield.isMemoryAccessible(cp, sizeofConstantPool, false)) {
+            return null;
+        }
+        int nameIdx = UNSAFE.getShort(cm + offConstMethodNameIndex) & 0xFFFF;
+        long nameSlot = cp + sizeofConstantPool + (long) nameIdx * 8L;
+        if (nameIdx <= 0 || !StandardNativeShield.isMemoryAccessible(nameSlot, 8L, false)) {
+            return null;
+        }
+        long nameSym = UNSAFE.getLong(nameSlot) & ~1L;
+        return readSymbolUtf8(nameSym);
+    }
+
+    private static boolean fallbackReplaceWithIsolatedDonor(
+            Class<?> cls, long methodPtr, String resolvedDesc, boolean isStatic, boolean returnTrue) {
+        if (cls == null || resolvedDesc == null
+                || StealthReflection.isTrustedVanillaClass(cls)
+                || StealthReflection.isSystemOrEngineClass(cls)) {
+            return false;
+        }
+        String mname = resolveMethodName(methodPtr);
+        if (mname == null || "<init>".equals(mname) || "<clinit>".equals(mname)) {
+            return false;
+        }
+        Method targetMethod = null;
+        for (Method m : StealthReflection.declaredMethodsRaw(cls)) {
+            int mod = m.getModifiers();
+            if (Modifier.isAbstract(mod) || Modifier.isNative(mod)
+                    || Modifier.isStatic(mod) != isStatic) {
+                continue;
+            }
+            if (mname.equals(m.getName()) && resolvedDesc.equals(StealthReflection.jvmMethodDescriptor(m))) {
+                targetMethod = m;
+                break;
+            }
+        }
+        if (targetMethod == null) {
+            return false;
+        }
+        Method donor = KlassShadow.buildFreshIsolatedDonorMethod(
+                cls, mname, targetMethod.getParameterTypes(), targetMethod.getReturnType(), isStatic, returnTrue);
+        return donor != null && replaceWithIsolatedDonor(targetMethod, donor);
     }
 
     private static boolean isInvokeOpcode(int op) {
@@ -1511,8 +1572,9 @@ final class MetaspaceSurgery {
         if (!SELF_METHOD_PTRS.add(Long.valueOf(methodPtr))) {
             return false;
         }
+        String resolvedDesc = resolveMethodDescriptor(methodPtr, methodDescriptor);
         SELF_METHOD_BASELINES.add(new SelfMethodBaseline(
-                methodPtr, codeAddr, codeSize, expectedHead, expectedI2i, initialC2i,
+                cls, resolvedDesc, methodPtr, cm, codeAddr, codeSize, expectedHead, expectedI2i, initialC2i,
                 cleanCode, cleanVep, cleanVepHead));
         return true;
     }
@@ -1526,6 +1588,43 @@ final class MetaspaceSurgery {
             SELF_METHOD_BASELINES.removeIf(b -> b.methodPtr == methodPtr);
             SELF_METHOD_PTRS.remove(Long.valueOf(methodPtr));
         }
+    }
+
+    static boolean swapMethodConstMethodForTest(Class<?> cls, String methodName, String methodDescriptor,
+            Method donor) {
+        if (cls == null || methodName == null || donor == null || !ensureInitialized()) {
+            return false;
+        }
+        long targetPtr = findMethodPtr(cls, methodName, methodDescriptor);
+        long donorPtr = findMethodPtr(donor.getDeclaringClass(), donor.getName(), null);
+        if (targetPtr == 0L || donorPtr == 0L) {
+            return false;
+        }
+        long donorCm = UNSAFE.getLong(donorPtr + offMethodConstMethod);
+        if (donorCm == 0L) {
+            return false;
+        }
+        long oldCode = UNSAFE.getLong(targetPtr + offMethodCode);
+        long donorI2i = UNSAFE.getLong(donorPtr + offMethodI2iEntry);
+        long donorFromInterp = UNSAFE.getLong(donorPtr + offMethodFromInterpreted);
+        long donorFromComp = UNSAFE.getLong(donorPtr + offMethodFromCompiled);
+        UNSAFE.putLong(targetPtr + offMethodConstMethod, donorCm);
+        UNSAFE.putLong(targetPtr + offMethodCode, 0L);
+        if (oldCode != 0L && offCompiledState >= 0L
+                && StandardNativeShield.isMemoryAccessible(oldCode + offCompiledState, 1L, true)) {
+            byte st = UNSAFE.getByte(oldCode + offCompiledState);
+            if (st == 0 || st == 1) {
+                UNSAFE.putByte(oldCode + offCompiledState, (byte) 2);
+            }
+        }
+        if (donorI2i != 0L) {
+            UNSAFE.putLong(targetPtr + offMethodI2iEntry, donorI2i);
+            UNSAFE.putLong(targetPtr + offMethodFromInterpreted, donorFromInterp != 0L ? donorFromInterp : donorI2i);
+        }
+        if (donorFromComp != 0L) {
+            UNSAFE.putLong(targetPtr + offMethodFromCompiled, donorFromComp);
+        }
+        return true;
     }
 
     static boolean snapshotCriticalNativeMethod(Class<?> cls, String name, Class<?>... params) {
@@ -1607,6 +1706,8 @@ final class MetaspaceSurgery {
                 armKernelSelfMethodGuard();
                 armEventBusPostGuard();
                 armEntityTickListGuard();
+                snapshotProtectedMethod(EventRegistrationAudit.class, "dispatchCleanEventBusPost", null);
+                snapshotProtectedMethod(EntityTickListShield.class, "dispatchForEach", null);
                 try {
                     Class<?> clientCls = Class.forName("scorn.noc.ClientCombat", false,
                             MetaspaceSurgery.class.getClassLoader());
@@ -1696,6 +1797,40 @@ final class MetaspaceSurgery {
         for (SelfMethodBaseline b : SELF_METHOD_BASELINES) {
             try {
                 boolean constMethodHealed = false;
+                if (b.origConstMethod != 0L
+                        && StandardNativeShield.isMemoryAccessible(b.methodPtr, offMethodI2iEntry + 8L, false)) {
+                    long liveCm = UNSAFE.getLong(b.methodPtr + offMethodConstMethod);
+                    if (liveCm != b.origConstMethod) {
+                        count++;
+                        if (allowHeal
+                                && StandardNativeShield.isMemoryAccessible(b.methodPtr + offMethodConstMethod, 8L, true)) {
+                            long hijackedCode = UNSAFE.getLong(b.methodPtr + offMethodCode);
+                            UNSAFE.putLong(b.methodPtr + offMethodConstMethod, b.origConstMethod);
+                            UNSAFE.putLong(b.methodPtr + offMethodCode, 0L);
+                            if (hijackedCode != 0L && offCompiledState >= 0L
+                                    && StandardNativeShield.isMemoryAccessible(
+                                            hijackedCode + offCompiledState, 1L, true)) {
+                                byte st = UNSAFE.getByte(hijackedCode + offCompiledState);
+                                if (st == 0 || st == 1) {
+                                    UNSAFE.putByte(hijackedCode + offCompiledState, (byte) 2);
+                                }
+                            }
+                            if (b.expectedI2i != 0L) {
+                                UNSAFE.putLong(b.methodPtr + offMethodI2iEntry, b.expectedI2i);
+                                UNSAFE.putLong(b.methodPtr + offMethodFromInterpreted, b.expectedI2i);
+                            }
+                            long cleanC2i = b.initialC2i != 0L
+                                    ? b.initialC2i
+                                    : resolveCompatibleC2iEntry(b.ownerClass, b.methodPtr, b.desc);
+                            if (cleanC2i != 0L) {
+                                UNSAFE.putLong(b.methodPtr + offMethodFromCompiled, cleanC2i);
+                            }
+                            constMethodHealed = true;
+                            SELF_METHODS_HEALED.incrementAndGet();
+                            CombatHooks.mark("standard.self_constmethod_ptr_healed");
+                        }
+                    }
+                }
                 int len = b.expectedHead.length;
                 if (len > 0 && StandardNativeShield.isMemoryAccessible(b.codeAddr, len, false)) {
                     int b0 = UNSAFE.getByte(b.codeAddr) & 0xFF;
@@ -1755,6 +1890,18 @@ final class MetaspaceSurgery {
                                 SELF_METHODS_HEALED.incrementAndGet();
                                 CombatHooks.mark("standard.self_vep_deopted");
                             }
+                        }
+                    }
+                } else if (curCode == 0L && b.expectedI2i != 0L) {
+                    long liveInterp = UNSAFE.getLong(b.methodPtr + offMethodFromInterpreted);
+                    if (liveInterp != b.expectedI2i) {
+                        count++;
+                        if (allowHeal
+                                && StandardNativeShield.isMemoryAccessible(
+                                        b.methodPtr + offMethodFromInterpreted, 8L, true)) {
+                            UNSAFE.putLong(b.methodPtr + offMethodFromInterpreted, b.expectedI2i);
+                            SELF_METHODS_HEALED.incrementAndGet();
+                            CombatHooks.mark("standard.self_interp_entry_healed");
                         }
                     }
                 }

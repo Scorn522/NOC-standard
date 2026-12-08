@@ -96,13 +96,18 @@ final class StandardPureJavaTestMetaspace {
         check(staticHotAfter == 0, "patched C2-hot static int method must return 0, got " + staticHotAfter);
         check(mObj.invoke(null) == null, "patched Object method must return null");
 
-        // 3b. bci=1 invokestatic ConstMethod guard & pure-VEP patch on JIT-compiled bci=1 invokestatic
+        // 3b. bci=1 invokestatic ConstMethod guard + isolated donor fallback & pure-VEP patch
         Method mColdBci1 = dummyCls.getDeclaredMethod("coldInvokeAtBci1", Object.class);
         Method mHotBci1 = dummyCls.getDeclaredMethod("hotInvokeAtBci1", Object.class);
+        check(MetaspaceSurgery.isHeadOpcodeProtectedForPatchTest(0x2A, 0xB8, 2),
+                "isHeadOpcodeProtectedForPatchTest must still guard in-place bci=1 invokestatic overwrite");
         check((boolean) mColdBci1.invoke(null, "x"), "coldInvokeAtBci1 must return true pre-stub");
-        check(!MetaspaceSurgery.stubMethod(dummyCls, "coldInvokeAtBci1", "(Ljava/lang/Object;)Z", false),
-                "coldInvokeAtBci1 with bci=1 invokestatic must refuse ConstMethod overwrite when not JIT-compiled");
-        check((boolean) mColdBci1.invoke(null, "x"), "coldInvokeAtBci1 must still safely return true");
+        check(MetaspaceSurgery.stubMethod(dummyCls, "coldInvokeAtBci1", "(Ljava/lang/Object;)Z", false),
+                "coldInvokeAtBci1 with bci=1 invokestatic must heal via isolated donor fallback");
+        check(CombatHooks.observed("standard.metaspace_donor_swapped"),
+                "missing mark standard.metaspace_donor_swapped after coldInvokeAtBci1 donor fallback");
+        check(!(boolean) mColdBci1.invoke(null, "x"),
+                "donor-swapped coldInvokeAtBci1 must safely return false");
         int hotBci1Warm = 0;
         for (int i = 0; i < 25000; i++) {
             if ((boolean) mHotBci1.invoke(null, "x")) {
@@ -1690,6 +1695,31 @@ final class StandardPureJavaTestMetaspace {
                 .unreflect(hotStaticMethod)
                 .invokeExact(88);
         check(postStatic == 888, "hot C2 static method after donor swap must return 888, got " + postStatic);
+
+        // 7. Automatic isolated hidden-donor fallback when invoke-at-head prevents direct ConstMethod head patching.
+        check(scorn.testfixture.OffensiveFixtures.InvokeAtHeadProbe.staticInvokeHead(),
+                "InvokeAtHeadProbe.staticInvokeHead baseline must return true");
+        scorn.testfixture.OffensiveFixtures.InvokeAtHeadProbe headProbe =
+                new scorn.testfixture.OffensiveFixtures.InvokeAtHeadProbe();
+        check(headProbe.instanceInvokeHead(),
+                "InvokeAtHeadProbe.instanceInvokeHead baseline must return true");
+        check(!headProbe.instanceInvokeHeadTrue(),
+                "InvokeAtHeadProbe.instanceInvokeHeadTrue baseline must return false");
+        check(MetaspaceSurgery.stubMethod(
+                scorn.testfixture.OffensiveFixtures.InvokeAtHeadProbe.class, "staticInvokeHead", "()Z", false),
+                "stubMethod must fall back to isolated hidden donor for static invoke-at-head");
+        check(MetaspaceSurgery.stubMethod(
+                scorn.testfixture.OffensiveFixtures.InvokeAtHeadProbe.class, "instanceInvokeHead", "()Z", false),
+                "stubMethod must fall back to isolated hidden donor for instance invoke-at-head");
+        check(MetaspaceSurgery.stubMethod(
+                scorn.testfixture.OffensiveFixtures.InvokeAtHeadProbe.class, "instanceInvokeHeadTrue", "()Z", true),
+                "stubMethod must fall back to isolated hidden donor with returnTrue=true");
+        check(!scorn.testfixture.OffensiveFixtures.InvokeAtHeadProbe.staticInvokeHead(),
+                "InvokeAtHeadProbe.staticInvokeHead must return false after donor fallback");
+        check(!headProbe.instanceInvokeHead(),
+                "InvokeAtHeadProbe.instanceInvokeHead must return false after donor fallback");
+        check(headProbe.instanceInvokeHeadTrue(),
+                "InvokeAtHeadProbe.instanceInvokeHeadTrue must return true after donor fallback");
     }
 
     private static Object[] createGcResilientSwappedPair() throws Throwable {

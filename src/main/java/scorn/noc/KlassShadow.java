@@ -243,10 +243,6 @@ final class KlassShadow {
         if (pkgAnchor == null || params == null || retType == null) {
             return null;
         }
-        MethodHandles.Lookup rootLookup = implLookup();
-        if (rootLookup == null) {
-            return null;
-        }
         String desc = buildDescriptor(params, retType);
         String pkg = pkgAnchor.getPackageName();
         String cacheKey = pkg + "#" + desc;
@@ -254,7 +250,40 @@ final class KlassShadow {
         if (cached != null) {
             return cached;
         }
+        Method m = buildNoopStubMethodInternal(pkgAnchor, "nocStub", params, retType, true, false);
+        if (m == null) {
+            return null;
+        }
+        if (EXACT_STUB_CACHE.size() >= 128) {
+            var it = EXACT_STUB_CACHE.keySet().iterator();
+            if (it.hasNext()) {
+                it.next();
+                it.remove();
+            }
+        }
+        EXACT_STUB_CACHE.put(cacheKey, m);
+        return m;
+    }
+
+    static Method buildFreshIsolatedDonorMethod(
+            Class<?> pkgAnchor, String methodName, Class<?>[] params, Class<?> retType,
+            boolean isStatic, boolean returnTrue) {
+        if (pkgAnchor == null || methodName == null || methodName.isEmpty() || params == null || retType == null) {
+            return null;
+        }
+        return buildNoopStubMethodInternal(pkgAnchor, methodName, params, retType, isStatic, returnTrue);
+    }
+
+    private static Method buildNoopStubMethodInternal(
+            Class<?> pkgAnchor, String methodName, Class<?>[] params, Class<?> retType,
+            boolean isStatic, boolean returnTrue) {
+        MethodHandles.Lookup rootLookup = implLookup();
+        if (rootLookup == null) {
+            return null;
+        }
         try {
+            String desc = buildDescriptor(params, retType);
+            String pkg = pkgAnchor.getPackageName();
             String prefix = pkg.isEmpty() ? "" : pkg.replace('.', '/') + "/";
             String thisInternal = prefix + "NocCpStub";
             String superInternal = "java/lang/Object";
@@ -263,9 +292,9 @@ final class KlassShadow {
             int thisIdx = cp.addClass(thisInternal);
             int superIdx = cp.addClass(superInternal);
             int codeAttrIdx = cp.addUtf8("Code");
-            int nameIdx = cp.addUtf8("nocStub");
+            int nameIdx = cp.addUtf8(methodName);
             int descIdx = cp.addUtf8(desc);
-            MethodStubSpec stubSpec = buildMethodStubImpl("nocStub", desc, retType, params, true, cp);
+            MethodStubSpec stubSpec = buildMethodStubImpl(methodName, desc, retType, params, isStatic, cp, returnTrue);
 
             ByteArrayOutputStream baos = new ByteArrayOutputStream(512);
             DataOutputStream out = new DataOutputStream(baos);
@@ -279,7 +308,7 @@ final class KlassShadow {
             out.writeShort(0);
             out.writeShort(0);
             out.writeShort(1);
-            out.writeShort(ACC_PUBLIC | ACC_STATIC);
+            out.writeShort(isStatic ? (ACC_PUBLIC | ACC_STATIC) : ACC_PUBLIC);
             out.writeShort(nameIdx);
             out.writeShort(descIdx);
             out.writeShort(1);
@@ -296,16 +325,7 @@ final class KlassShadow {
 
             MethodHandles.Lookup scoped = MethodHandles.privateLookupIn(pkgAnchor, rootLookup);
             Class<?> stubCls = scoped.defineHiddenClass(baos.toByteArray(), true).lookupClass();
-            Method m = stubCls.getDeclaredMethod("nocStub", params);
-            if (EXACT_STUB_CACHE.size() >= 128) {
-                var it = EXACT_STUB_CACHE.keySet().iterator();
-                if (it.hasNext()) {
-                    it.next();
-                    it.remove();
-                }
-            }
-            EXACT_STUB_CACHE.put(cacheKey, m);
-            return m;
+            return stubCls.getDeclaredMethod(methodName, params);
         } catch (Throwable failure) {
             return null;
         }
@@ -384,7 +404,7 @@ final class KlassShadow {
                 if (!aboveEntityBase && !STUB_ENTITY_METHODS.contains(mname)) {
                     continue;
                 }
-                stubs.add(buildMethodStubImpl(mname, desc, m.getReturnType(), m.getParameterTypes(), false, cp));
+                stubs.add(buildMethodStubImpl(mname, desc, m.getReturnType(), m.getParameterTypes(), false, cp, false));
             }
         }
         int[] nameIdxs = new int[stubs.size()];
@@ -492,7 +512,7 @@ final class KlassShadow {
     }
 
     private static MethodStubSpec buildMethodStubImpl(String name, String desc, Class<?> ret,
-            Class<?>[] params, boolean isStatic, ConstantPool cp) throws IOException {
+            Class<?>[] params, boolean isStatic, ConstantPool cp, boolean forceReturnTrue) throws IOException {
         int locals = isStatic ? 0 : 1;
         for (Class<?> p : params) {
             locals += (p == long.class || p == double.class) ? 2 : 1;
@@ -503,7 +523,7 @@ final class KlassShadow {
             code = new byte[]{(byte) 0xB1}; // return
             maxStack = 0;
         } else if (ret == boolean.class) {
-            byte c = RETURN_TRUE_METHODS.contains(name) ? (byte) 0x04 : (byte) 0x03; // iconst_1 / iconst_0
+            byte c = (forceReturnTrue || RETURN_TRUE_METHODS.contains(name)) ? (byte) 0x04 : (byte) 0x03; // iconst_1 / iconst_0
             code = new byte[]{c, (byte) 0xAC}; // ireturn
             maxStack = 1;
         } else if (ret == float.class) {

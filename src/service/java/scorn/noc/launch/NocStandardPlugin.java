@@ -1103,12 +1103,79 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
         }
         IN_TRANSFORM.set(Boolean.TRUE);
         try {
+            byte[] parasitic = tryParasiticNeutralize(className, modified, true);
+            if (parasitic != null) {
+                return parasitic;
+            }
             return NocTransformer.transform(className, modified, true, incoming);
         } catch (Throwable ignored) {
             return null;
         } finally {
             IN_TRANSFORM.set(Boolean.FALSE);
         }
+    }
+
+    static boolean isDisarmedClassForParasiticNeutralize(String internalName) {
+        if (internalName == null || internalName.isEmpty() || CORE_TARGET_SET.contains(internalName)) {
+            return false;
+        }
+        if (internalName.startsWith("scorn/noc/")
+                || internalName.startsWith("net/minecraft/")
+                || internalName.startsWith("net/minecraftforge/")
+                || internalName.startsWith("com/mojang/")
+                || internalName.startsWith("cpw/mods/")
+                || internalName.startsWith("java/")
+                || internalName.startsWith("javax/")
+                || internalName.startsWith("jdk/")
+                || internalName.startsWith("sun/")) {
+            return false;
+        }
+        String binaryName = internalName.replace('/', '.');
+        if (isProtectedRuntimeTarget(binaryName)) {
+            return false;
+        }
+        Object rawPrefixes = System.getProperties().get("scorn.noc.disarmedInternalPrefixes");
+        if (rawPrefixes instanceof Set<?> prefixes && !prefixes.isEmpty()) {
+            try {
+                for (Object item : prefixes) {
+                    if (item instanceof String p && !p.isEmpty() && !p.startsWith("scorn/noc/")
+                            && internalName.startsWith(p)) {
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        Object rawCulprits = System.getProperties().get("scorn.noc.disarmedCulpritClasses");
+        if (rawCulprits instanceof Set<?> culprits && !culprits.isEmpty()) {
+            try {
+                if (culprits.contains(binaryName)) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    private static byte[] tryParasiticNeutralize(
+            String className, byte[] classfileBuffer, boolean redefining) {
+        if (!isDisarmedClassForParasiticNeutralize(className)) {
+            return null;
+        }
+        byte[] neutralized = NocTransformer.neutralizeLoadedClass(classfileBuffer);
+        if (neutralized == null || Arrays.equals(classfileBuffer, neutralized)) {
+            return null;
+        }
+        if (redefining && !PatchLedger.validateSchema(classfileBuffer, neutralized, className)) {
+            return null;
+        }
+        PatchLedger.recordApplied(
+                className,
+                redefining ? "parasitic_redefine_neutralize" : "disarmed_load_neutralize",
+                classfileBuffer,
+                neutralized);
+        return neutralized;
     }
 
     private static Map<String, byte[]> unpackPristineGameClasses(byte[] gameJarBytes) {
@@ -1203,6 +1270,10 @@ public final class NocStandardPlugin implements ILaunchPluginService, BooleanSup
             }
             IN_TRANSFORM.set(Boolean.TRUE);
             try {
+                byte[] parasitic = tryParasiticNeutralize(className, classfileBuffer, classBeingRedefined != null);
+                if (parasitic != null) {
+                    return parasitic;
+                }
                 if (classBeingRedefined != null) {
                     return NocTransformer.transform(className, classfileBuffer, true, null);
                 }

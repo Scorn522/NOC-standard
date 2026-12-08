@@ -129,6 +129,80 @@ final class StandardPureJavaTestWeaving {
                         allowedRewrite, "open", "(Ljava/nio/file/Path;)Ljava/io/OutputStream;")
                         .contains("scorn/noc/CombatHooks.guardedFilesNewOutputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream;"),
                 "NocStandardClassFileTransformer must still weave CombatHooks when loader can resolve it");
+
+        // Pillar 4: Parasitic ClassFileLoadHook neutralization on disarmed package prefixes
+        String parasiticName = "com/example/parasitic/ReviveDaemon";
+        byte[] parasiticRaw = buildParasiticHostileClassBytes(parasiticName);
+        Object prevPrefixes = System.getProperties().get("scorn.noc.disarmedInternalPrefixes");
+        try {
+            Set<String> testPrefixes = new HashSet<>();
+            testPrefixes.add("com/example/parasitic/");
+            System.getProperties().put("scorn.noc.disarmedInternalPrefixes", testPrefixes);
+
+            byte[] parasiticRedefine = transformer.transform(
+                    null, gameLoader, parasiticName, Object.class, null, parasiticRaw);
+            check(parasiticRedefine != null,
+                    "NocStandardClassFileTransformer must neutrally rewrite disarmed class on parasitic redefine");
+            byte[] disarmedLazyLoad = transformer.transform(
+                    null, gameLoader, parasiticName, null, null, parasiticRaw);
+            check(disarmedLazyLoad != null,
+                    "NocStandardClassFileTransformer must neutrally rewrite disarmed class on lazy load");
+            Object[] parasiticPost = new Object[]{
+                    parasiticName, parasiticRaw, parasiticRaw, null, gameLoader, null
+            };
+            byte[] postNeutralized = (byte[]) handlePostRetransform.invoke(
+                    null, parasiticPost, java.util.Collections.emptyMap());
+            check(postNeutralized != null,
+                    "handlePostRetransform must also neutrally rewrite disarmed class");
+
+            Class<?> neutralizedCls = defineBytes(parasiticName.replace('/', '.'), parasiticRedefine);
+            Object inst = neutralizedCls.getDeclaredConstructor().newInstance();
+            neutralizedCls.getMethod("strike").invoke(inst);
+            check(neutralizedCls.getField("HIT_COUNT").getInt(null) == 0,
+                    "parasitic neutralized strike() must be a no-op");
+            check((boolean) neutralizedCls.getMethod("isRemoved").invoke(inst),
+                    "parasitic neutralized isRemoved() must return true");
+        } finally {
+            if (prevPrefixes != null) {
+                System.getProperties().put("scorn.noc.disarmedInternalPrefixes", prevPrefixes);
+            } else {
+                System.getProperties().remove("scorn.noc.disarmedInternalPrefixes");
+            }
+        }
+    }
+
+    private static byte[] buildParasiticHostileClassBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "HIT_COUNT", "I", null, 0).visitEnd();
+
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+
+        MethodVisitor strike = cw.visitMethod(Opcodes.ACC_PUBLIC, "strike", "()V", null, null);
+        strike.visitCode();
+        strike.visitFieldInsn(Opcodes.GETSTATIC, internalName, "HIT_COUNT", "I");
+        strike.visitInsn(Opcodes.ICONST_1);
+        strike.visitInsn(Opcodes.IADD);
+        strike.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "HIT_COUNT", "I");
+        strike.visitInsn(Opcodes.RETURN);
+        strike.visitMaxs(0, 0);
+        strike.visitEnd();
+
+        MethodVisitor isRemoved = cw.visitMethod(Opcodes.ACC_PUBLIC, "isRemoved", "()Z", null, null);
+        isRemoved.visitCode();
+        isRemoved.visitInsn(Opcodes.ICONST_0);
+        isRemoved.visitInsn(Opcodes.IRETURN);
+        isRemoved.visitMaxs(0, 0);
+        isRemoved.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
     }
 
     static void assertWoven(String internalName, String method, String desc, String expectedHook) throws Throwable {
