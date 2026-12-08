@@ -276,7 +276,7 @@ tasks.register('packageGamePayload') {
 
 tasks.register('serviceJar', Jar) {
     archiveBaseName = 'noc'
-    archiveClassifier = 'standard'
+    archiveClassifier = 'standard-compat-test'
     inputs.property('nocEdition', nocEdition)
     dependsOn 'packageGamePayload', 'packageServiceRtPayload', 'generateEditionProperties', 'generateStandardModuleInfo'
     from(sourceSets.service.output) {

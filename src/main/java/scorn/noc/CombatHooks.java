@@ -2637,7 +2637,36 @@ public final class CombatHooks {
         runtime.halt(status);
     }
 
+    private static volatile boolean fmlLoadCompleted = false;
+    private static volatile boolean testStartupCompatOverride = false;
+
+    static void markFmlLoadComplete() {
+        fmlLoadCompleted = true;
+    }
+
+    static void setStartupCompatTestStateForTest(boolean forceProdWindow, boolean completed) {
+        if (net.minecraftforge.fml.loading.FMLEnvironment.production) {
+            throw new SecurityException("Nocturne test hook denied in production");
+        }
+        testStartupCompatOverride = forceProdWindow;
+        fmlLoadCompleted = completed;
+    }
+
+    static boolean isStartupLwjglCompatAllowed(String op) {
+        if (op == null || (!op.startsWith("Library.") && !op.startsWith("JNI."))) {
+            return false;
+        }
+        if (fmlLoadCompleted || StealthEscalation.isCallerDisarmed()) {
+            return false;
+        }
+        return net.minecraftforge.fml.loading.FMLEnvironment.production || testStartupCompatOverride;
+    }
+
     public static void guardLwjglNativeEscape(String op) {
+        if (isStartupLwjglCompatAllowed(op)) {
+            mark("stealth.lwjgl_startup_compat_allowed");
+            return;
+        }
         if (StealthEscalation.isCallerDisarmed() || !isAuthorizedVmTerminationCaller(false)) {
             mark("stealth.lwjgl_native_blocked");
             reportGuardTriggerIfCombat("lwjgl." + (op == null ? "native" : op), true);

@@ -60,6 +60,10 @@ public final class NocturneMod {
                 event.accept(DEATH_ITEM);
             }
         });
+        bus.addListener((net.minecraftforge.fml.event.lifecycle.FMLLoadCompleteEvent event) -> {
+            CombatHooks.markFmlLoadComplete();
+            LOGGER.info("Nocturne compat-test startup LWJGL window closed at FMLLoadCompleteEvent");
+        });
         BladeNetwork.register();
         if (NativeBridge.kernelReady()) {
             MinecraftForge.EVENT_BUS.register(Combat.class);

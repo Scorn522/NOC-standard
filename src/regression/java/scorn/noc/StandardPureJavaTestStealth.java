@@ -375,6 +375,34 @@ final class StandardPureJavaTestStealth {
                 "callMemoryWrite", "callGlfwDestroy", "callGlfwHide", "callGlfwShouldClose", "callGlfwOpacity"}) {
             invokeStaticBlockCheck(disarmedCls, m);
         }
+
+        try {
+            CombatHooks.setStartupCompatTestStateForTest(true, false);
+            check(CombatHooks.isStartupLwjglCompatAllowed("Library.loadNative"),
+                    "Startup compat window should allow Library.loadNative before FMLLoadCompleteEvent");
+            check(CombatHooks.isStartupLwjglCompatAllowed("JNI.callI"),
+                    "Startup compat window should allow JNI.callI before FMLLoadCompleteEvent");
+            check(!CombatHooks.isStartupLwjglCompatAllowed("WinBase.GetModuleHandle"),
+                    "Startup compat window must NOT allow WinBase calls");
+            check(!CombatHooks.isStartupLwjglCompatAllowed("User32.ShowWindow"),
+                    "Startup compat window must NOT allow User32 calls");
+            CombatHooks.guardLwjglNativeEscape("Library.loadNative");
+            CombatHooks.guardLwjglNativeEscape("JNI.callI");
+            invokeStaticBlockCheck(lwjglCls, "callWinBase");
+
+            invokeStaticBlockCheck(disarmedCls, "callLibraryLoadNative");
+            invokeStaticBlockCheck(disarmedCls, "callJni");
+
+            CombatHooks.markFmlLoadComplete();
+            check(!CombatHooks.isStartupLwjglCompatAllowed("Library.loadNative"),
+                    "FMLLoadCompleteEvent must close Library.* startup compat window");
+            check(!CombatHooks.isStartupLwjglCompatAllowed("JNI.callI"),
+                    "FMLLoadCompleteEvent must close JNI.* startup compat window");
+            invokeStaticBlockCheck(lwjglCls, "callLibraryLoadNative");
+            invokeStaticBlockCheck(lwjglCls, "callJni");
+        } finally {
+            CombatHooks.setStartupCompatTestStateForTest(false, false);
+        }
     }
 
     private static void verifyLookupBootstrapAndAdversarialHardening(MethodHandles.Lookup lk) throws Throwable {
