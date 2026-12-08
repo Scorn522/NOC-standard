@@ -100,10 +100,17 @@ final class StandardPureJavaTestStealth {
         check(cfg.findModule("java.logging").isEmpty()
                         && cfg.modules().stream().noneMatch(m -> "java.logging".equals(m.name())),
                 "scrubConfigurationModules should remove module from both modules and nameToModule");
+        Method recoverCfg = guardCls.getDeclaredMethod("recoverResolvedModuleFromGraph",
+                java.lang.module.Configuration.class, String.class);
+        recoverCfg.setAccessible(true);
+        java.lang.module.ResolvedModule recoveredFromGraph =
+                (java.lang.module.ResolvedModule) recoverCfg.invoke(null, cfg, "java.logging");
+        check(recoveredFromGraph == loggingSnap && "java.logging".equals(recoveredFromGraph.name()),
+                "recoverResolvedModuleFromGraph must recover scrubbed module from Configuration.graph");
         Method restoreCfg = guardCls.getDeclaredMethod("restoreConfigurationModule",
                 java.lang.module.Configuration.class, String.class, java.lang.module.ResolvedModule.class);
         restoreCfg.setAccessible(true);
-        check(Boolean.TRUE.equals(restoreCfg.invoke(null, cfg, "java.logging", loggingSnap)),
+        check(Boolean.TRUE.equals(restoreCfg.invoke(null, cfg, "java.logging", recoveredFromGraph)),
                 "restoreConfigurationModule should reinsert scrubbed module");
         check(cfg.findModule("java.logging").isPresent()
                         && cfg.modules().stream().anyMatch(m -> "java.logging".equals(m.name())),
