@@ -84,6 +84,21 @@ final class StandardPureJavaTestRuntime {
                 check(StandardNativeShield.hasIatSlotBaseline("user32.dll!ShowWindow"),
                         "Must snapshot IAT slot baseline for user32.dll!ShowWindow");
 
+                org.lwjgl.system.windows.WinBase.LoadLibrary("opengl32.dll");
+                StandardNativeShield.auditNativeSurface(false);
+                check(StandardNativeShield.hasSnapshottedExport("opengl32.dll!wglGetProcAddress"),
+                        "Must snapshot opengl32.dll!wglGetProcAddress export baseline");
+                check(StandardNativeShield.hasImportModuleSnapshotted("opengl32.dll"),
+                        "Must scan opengl32.dll PE import table");
+                check(StandardNativeShield.hasAnyIatSlotBaselineWithPrefix("opengl32.dll->IAT:"),
+                        "Must snapshot critical render IAT slots inside opengl32.dll");
+                if (org.lwjgl.system.windows.WinBase.GetModuleHandle("glfw.dll") != 0L) {
+                    check(StandardNativeShield.hasSnapshottedExport("glfw.dll!glfwSwapBuffers"),
+                            "Must snapshot glfw.dll!glfwSwapBuffers when glfw.dll is loaded");
+                    check(StandardNativeShield.hasImportModuleSnapshotted("glfw.dll"),
+                            "Must scan glfw.dll PE import table when glfw.dll is loaded");
+                }
+
                 long fakeFn = org.lwjgl.system.MemoryUtil.nmemAlloc(16L);
                 try {
                     long untrustedTarget = fakeFn + 0x100000L;
