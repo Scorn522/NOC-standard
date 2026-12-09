@@ -74,6 +74,7 @@ final class DeathExecutionEngine {
             DISARMED_EXEC_PKG_NANOS.clear();
         }
         restoreTargetState(uuid, player);
+        DifferentialFieldProbe.clearPinnedSlots(player);
         if (player instanceof ServerPlayer sp) {
             BladeNetwork.syncDeathExec(sp, false);
         }
@@ -104,6 +105,7 @@ final class DeathExecutionEngine {
             DISARMED_EXEC_PKG_NANOS.clear();
         }
         restoreTargetState(uuid, player);
+        DifferentialFieldProbe.clearPinnedSlots(player);
         if (wasActive) {
             BladeNetwork.syncDeathExec(player, false);
             CombatHooks.mark("death_item.respawn_cleared");
@@ -122,6 +124,7 @@ final class DeathExecutionEngine {
             DISARMED_EXEC_PKG_NANOS.clear();
         }
         restoreTargetState(uuid, player);
+        DifferentialFieldProbe.clearPinnedSlots(player);
         if (wasActive) {
             CombatHooks.mark("death_item.logout_cleared");
         }
@@ -138,6 +141,7 @@ final class DeathExecutionEngine {
     }
 
     static void tickServerLevel(ServerLevel level) {
+        DifferentialFieldProbe.checkAndSuppressPendingSnapshots();
         if (ACTIVE_TARGETS.isEmpty() || level == null) {
             return;
         }
@@ -557,6 +561,7 @@ final class DeathExecutionEngine {
             }
         }
         HolderArmor.forcePlayerHealthRaw(player, 0.0F);
+        DifferentialFieldProbe.suppressPinnedSlots(player);
         player.dead = true;
         player.deathTime = Math.min(20, Math.max(1, player.deathTime + 1));
         if (player.connection != null) {

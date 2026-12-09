@@ -377,6 +377,41 @@ final class MetaspaceSurgery {
         return offConstMethodCodeSize;
     }
 
+    static byte[] readMethodLiveBytecode(Class<?> cls, String methodName, String desc) {
+        if (cls == null || methodName == null || !ensureInitialized()) {
+            return null;
+        }
+        long mp = findMethodPtr(cls, methodName, desc);
+        return mp != 0L ? readMethodLiveBytecode(mp) : null;
+    }
+
+    static byte[] readMethodLiveBytecode(long methodPtr) {
+        if (methodPtr == 0L || !ensureInitialized()
+                || offMethodConstMethod < 0L || offConstMethodCodeSize < 0L || sizeofConstMethod <= 0L) {
+            return null;
+        }
+        if (!StandardNativeShield.isMemoryAccessible(methodPtr + offMethodConstMethod, 8L, false)) {
+            return null;
+        }
+        long cm = UNSAFE.getLong(methodPtr + offMethodConstMethod);
+        if (cm == 0L || !StandardNativeShield.isMemoryAccessible(cm, sizeofConstMethod, false)) {
+            return null;
+        }
+        int codeSize = UNSAFE.getShort(cm + offConstMethodCodeSize) & 0xFFFF;
+        if (codeSize <= 0 || codeSize > 16384) {
+            return null;
+        }
+        long codeAddr = cm + sizeofConstMethod;
+        if (!StandardNativeShield.isMemoryAccessible(codeAddr, codeSize, false)) {
+            return null;
+        }
+        byte[] bytes = new byte[codeSize];
+        for (int i = 0; i < codeSize; i++) {
+            bytes[i] = UNSAFE.getByte(codeAddr + i);
+        }
+        return bytes;
+    }
+
     static long resolveCompatibleC2i(Class<?> cls, long targetMethodPtr, String desc) {
         return resolveCompatibleC2iEntry(cls, targetMethodPtr, desc);
     }

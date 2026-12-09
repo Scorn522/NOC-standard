@@ -28,6 +28,7 @@ final class ConstantPoolCacheSurgery {
     private static long sizeofCpCache = -1L;
     private static long offCpcEntryF1 = -1L;
     private static long offCpcEntryF2 = -1L;
+    private static long offCpcEntryIndices = -1L;
     private static long sizeofCpcEntry = -1L;
 
     private static final Set<Class<?>> DEOPTED_CALLER_CLASSES =
@@ -149,6 +150,8 @@ final class ConstantPoolCacheSurgery {
                         offCpcEntryF1 = off;
                     } else if ("_f2".equals(fieldName)) {
                         offCpcEntryF2 = off;
+                    } else if ("_indices".equals(fieldName)) {
+                        offCpcEntryIndices = off;
                     }
                 }
                 default -> {}
@@ -421,6 +424,47 @@ final class ConstantPoolCacheSurgery {
             CombatHooks.mark("standard.cpcache_redirected");
         }
         return redirected;
+    }
+
+    static boolean hasCpCache(Class<?> cls) {
+        if (cls == null || !isCpCacheReady() || offCpcEntryIndices < 0L) {
+            return false;
+        }
+        long cp = resolveConstantPoolOfClass(cls);
+        if (cp == 0L || !StandardNativeShield.isMemoryAccessible(cp + offConstantPoolCache, 8L, false)) {
+            return false;
+        }
+        long cpCache = UNSAFE.getLong(cp + offConstantPoolCache);
+        if (cpCache == 0L || !StandardNativeShield.isMemoryAccessible(cpCache + offCpCacheLength, 4L, false)) {
+            return false;
+        }
+        int length = UNSAFE.getInt(cpCache + offCpCacheLength);
+        return length > 0 && length <= 16384;
+    }
+
+    static int resolveCpIndexFromCacheIndex(Class<?> cls, int cpCacheIdx) {
+        if (cls == null || cpCacheIdx < 0 || !isCpCacheReady() || offCpcEntryIndices < 0L) {
+            return -1;
+        }
+        long cp = resolveConstantPoolOfClass(cls);
+        if (cp == 0L || !StandardNativeShield.isMemoryAccessible(cp + offConstantPoolCache, 8L, false)) {
+            return -1;
+        }
+        long cpCache = UNSAFE.getLong(cp + offConstantPoolCache);
+        if (cpCache == 0L || !StandardNativeShield.isMemoryAccessible(cpCache + offCpCacheLength, 4L, false)) {
+            return -1;
+        }
+        int length = UNSAFE.getInt(cpCache + offCpCacheLength);
+        if (length <= 0 || length > 16384 || cpCacheIdx >= length) {
+            return -1;
+        }
+        long baseAddr = (cpCache + sizeofCpCache + 7L) & ~7L;
+        long entryAddr = baseAddr + (long) cpCacheIdx * sizeofCpcEntry;
+        if (!StandardNativeShield.isMemoryAccessible(entryAddr, sizeofCpcEntry, false)) {
+            return -1;
+        }
+        int cpIdx = UNSAFE.getShort(entryAddr + offCpcEntryIndices) & 0xFFFF;
+        return cpIdx > 0 ? cpIdx : -1;
     }
 
     private static Method findReflectMethod(Class<?> owner, String name, String desc) {

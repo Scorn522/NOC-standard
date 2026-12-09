@@ -2126,6 +2126,12 @@ final class StandardPureJavaTestMetaspace {
         check(scorn.testfixture.OffensiveFixtures.invokeRound31Virtual(vtableSub, 42) == -999
                         && scorn.testfixture.OffensiveFixtures.invokeRound31Interface(vtableSub, 42) == -999,
                 "pre-rebind Round31HostileSub virtual/interface calls must return -999");
+        Thread.yield();
+        for (int i = 0; i < 50; i++) {
+            var r = polyReceivers[i % polyReceivers.length];
+            scorn.testfixture.OffensiveFixtures.invokeRound31Virtual(r, 1);
+            scorn.testfixture.OffensiveFixtures.invokeRound31Interface(r, 1);
+        }
 
         int reverted = MetaspaceSurgery.revertOverridesToSuper(
                 scorn.testfixture.OffensiveFixtures.Round31HostileSub.class,
@@ -2342,5 +2348,86 @@ final class StandardPureJavaTestMetaspace {
                 "MDO radar must discover Round32MdoReceiver from Method::_method_data, got " + mdoClasses);
         check(CombatHooks.observed("standard.mdo_radar_hit"),
                 "missing mark standard.mdo_radar_hit");
+    }
+
+    static void testRound33Wave2ConstMethodDataflowAndDifferentialProbe() throws Throwable {
+        // Part A: Technique 3 (ConstMethodDataflow) on fully obfuscated fields + wrapper/array/static
+        scorn.testfixture.OffensiveFixtures.Round33ObfuscatedEntity.g = true;
+        var obf = new scorn.testfixture.OffensiveFixtures.Round33ObfuscatedEntity();
+        float warmHp = 0.0F;
+        for (int i = 0; i < 6_000; i++) {
+            warmHp += obf.getHealth();
+            if (!obf.isAlive() || obf.hurt(1.0F)) {
+                throw new AssertionError("unexpected pre-scrub obfuscated state");
+            }
+            obf.die();
+        }
+        check(warmHp > 0.0F && obf.d.get() == 9 && obf.f[0] == 120.0F
+                        && scorn.testfixture.OffensiveFixtures.Round33ObfuscatedEntity.g,
+                "pre-scrub Round33ObfuscatedEntity state mismatch");
+
+        int scrubbed = ConstMethodDataflow.scrubObject(obf);
+        check(scrubbed >= 5, "ConstMethodDataflow must scrub obfuscated health/bool/atomic/array/static fields, got "
+                + scrubbed);
+        check(CombatHooks.observed("standard.constmethod_dataflow_scrubbed"),
+                "missing mark standard.constmethod_dataflow_scrubbed");
+        check(obf.a == 0.0F, "obf.a float health must be zeroed, got " + obf.a);
+        check(obf.b, "obf.b (inverted dead flag) must be inferred TRUE");
+        check(!obf.c, "obf.c (hurt guard) must be inferred FALSE");
+        check(obf.d.get() == 0, "obf.d AtomicInteger via depth-1 helper e() must be zeroed, got " + obf.d.get());
+        check(obf.f[0] == 0.0F, "obf.f[0] float[] cell must be zeroed, got " + obf.f[0]);
+        check(!scorn.testfixture.OffensiveFixtures.Round33ObfuscatedEntity.g,
+                "static guard Round33ObfuscatedEntity.g in die() must be cleared");
+        check(!obf.isAlive(), "obf.isAlive() must become false after dataflow scrub");
+        check(obf.hurt(1.0F), "obf.hurt(1.0F) must succeed after dataflow guard scrub");
+        check(obf.getHealth() == 0.0F, "obf.getHealth() must be 0 after dataflow scrub, got " + obf.getHealth());
+
+        // Part B: Technique 3 on Hidden Class with NO .class resource on classpath/disk
+        Object hiddenInst = scorn.testfixture.OffensiveFixtures.Round33HiddenClassBuilder.newInstance();
+        Class<?> hiddenCls = hiddenInst.getClass();
+        Method hiddenGetHealth = hiddenCls.getDeclaredMethod("getHealth");
+        Method hiddenIsAlive = hiddenCls.getDeclaredMethod("isAlive");
+        for (int i = 0; i < 3_000; i++) {
+            float hp = (float) hiddenGetHealth.invoke(hiddenInst);
+            boolean alive = (boolean) hiddenIsAlive.invoke(hiddenInst);
+            if (hp != 500.0F || !alive) {
+                throw new AssertionError("unexpected pre-scrub hidden class state");
+            }
+        }
+        int hiddenScrubbed = ConstMethodDataflow.scrubObject(hiddenInst);
+        check(hiddenScrubbed >= 2, "ConstMethodDataflow must scrub hidden class fields, got "
+                + hiddenScrubbed + ", targets=" + ConstMethodDataflow.inspectTargetsForTest(hiddenCls));
+        check(((float) hiddenGetHealth.invoke(hiddenInst)) == 0.0F,
+                "hidden class getHealth() must be 0.0F after dataflow scrub");
+        check(!((boolean) hiddenIsAlive.invoke(hiddenInst)),
+                "hidden class isAlive() must be false after dataflow scrub");
+
+        // Part C: Technique 5 (DifferentialFieldProbe) XOR snapshot fuzzer & slot pinning
+        var diffTarget = new scorn.testfixture.OffensiveFixtures.Round33DiffTarget();
+        try {
+            DifferentialFieldProbe.Snapshot snap = DifferentialFieldProbe.capture(diffTarget, null);
+            diffTarget.p = 20.0F;
+            diffTarget.q.set(4);
+            diffTarget.r = true;
+            diffTarget.s[0] = 99.0F;
+
+            int pinned = DifferentialFieldProbe.diffAndPinHostileMutations(snap, diffTarget, null, true);
+            check(pinned >= 4, "DifferentialFieldProbe must catch all 4 mutated slots, got " + pinned);
+            check(CombatHooks.observed("stealth.diff_fuzzer_slot_pinned"),
+                    "missing mark stealth.diff_fuzzer_slot_pinned");
+            check(DifferentialFieldProbe.pinnedSlotCount(diffTarget) >= 4,
+                    "pinnedSlotCount must be >= 4, got " + DifferentialFieldProbe.pinnedSlotCount(diffTarget));
+            check(diffTarget.p == 0.0F && diffTarget.q.get() == 0 && !diffTarget.r && diffTarget.s[0] == 0.0F,
+                    "diffAndPinHostileMutations(..., true) must suppress all 4 slots immediately");
+
+            diffTarget.p = 50.0F;
+            diffTarget.r = true;
+            diffTarget.s[0] = 77.0F;
+            DifferentialFieldProbe.suppressPinnedSlots(diffTarget);
+            check(diffTarget.p == 0.0F && !diffTarget.r && diffTarget.s[0] == 0.0F,
+                    "suppressPinnedSlots must re-zero rebound/flipped pinned slots");
+        } finally {
+            DifferentialFieldProbe.clearPinnedSlots(diffTarget);
+        }
     }
 }

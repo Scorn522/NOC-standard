@@ -226,6 +226,7 @@ final class StealthFieldScrub {
             applyFieldScrub(target, ops);
             CombatHooks.mark("stealth.unsafe_scrub");
         }
+        ConstMethodDataflow.scrubObject(target);
         scrubPendingDropCollections(target);
     }
 
@@ -300,6 +301,9 @@ final class StealthFieldScrub {
                 }
             } catch (Throwable ignored) {
             }
+        }
+        if (ConstMethodDataflow.scrubNumericOnly(target) > 0) {
+            changed = true;
         }
         return changed;
     }
