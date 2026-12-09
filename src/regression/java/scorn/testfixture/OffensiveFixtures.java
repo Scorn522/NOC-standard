@@ -1011,6 +1011,26 @@ public final class OffensiveFixtures {
         public Round35AbstractComponent comp;
     }
 
+    /**
+     * C2/C1 CodeCache culprit fixture for Round 36 HWBP RIP-to-Method* lookup.
+     */
+    public static final class Round36JitCulprit {
+        private Round36JitCulprit() {}
+
+        public static int hammer(Round34HeapWatchTarget target, int value) {
+            target.secretSlot = value;
+            return value + 1;
+        }
+
+        public static int warmHammer(Round34HeapWatchTarget target) {
+            int acc = 0;
+            for (int i = 0; i < 30_000; i++) {
+                acc ^= hammer(target, i);
+            }
+            return acc;
+        }
+    }
+
     private OffensiveFixtures() {
     }
 }
