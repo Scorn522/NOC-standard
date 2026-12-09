@@ -179,6 +179,9 @@ final class DifferentialFieldProbe {
                 if (suppressNow) {
                     applySuppress(pinned);
                 }
+                if (slot.key().field != null) {
+                    WriteSiteVaporizer.vaporizeWritesToField(slot.key().field, extraStaticClasses);
+                }
             } else if (suppressNow) {
                 applySuppress(pinned);
                 detected++;

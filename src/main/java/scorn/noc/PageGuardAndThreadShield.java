@@ -206,7 +206,7 @@ final class PageGuardAndThreadShield {
         }
     }
 
-    private static int resolveWindowsThreadId(Thread thread) {
+    static int resolveWindowsThreadId(Thread thread) {
         if (thread == null || UNSAFE == null || !StandardNativeShield.isWindows64()) {
             return 0;
         }

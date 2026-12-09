@@ -945,7 +945,7 @@ final class StealthReflection {
         return sb.toString();
     }
 
-    private static String jvmTypeDescriptor(Class<?> type) {
+    static String jvmTypeDescriptor(Class<?> type) {
         if (type == null || type == void.class) return "V";
         if (type.isPrimitive()) {
             if (type == boolean.class) return "Z";

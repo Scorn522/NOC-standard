@@ -377,12 +377,39 @@ final class MetaspaceSurgery {
         return offConstMethodCodeSize;
     }
 
+    static boolean isSafeSkipMethodName(String name) {
+        return name == null || SAFE_SKIP_NAMES.contains(name);
+    }
+
     static byte[] readMethodLiveBytecode(Class<?> cls, String methodName, String desc) {
         if (cls == null || methodName == null || !ensureInitialized()) {
             return null;
         }
         long mp = findMethodPtr(cls, methodName, desc);
         return mp != 0L ? readMethodLiveBytecode(mp) : null;
+    }
+
+    static long methodCodeAddress(Class<?> cls, String methodName, String desc) {
+        if (cls == null || methodName == null || !ensureInitialized()) {
+            return 0L;
+        }
+        long mp = findMethodPtr(cls, methodName, desc);
+        return mp != 0L ? methodCodeAddress(mp) : 0L;
+    }
+
+    static long methodCodeAddress(long methodPtr) {
+        if (methodPtr == 0L || !ensureInitialized()
+                || offMethodConstMethod < 0L || sizeofConstMethod <= 0L) {
+            return 0L;
+        }
+        if (!StandardNativeShield.isMemoryAccessible(methodPtr + offMethodConstMethod, 8L, false)) {
+            return 0L;
+        }
+        long cm = UNSAFE.getLong(methodPtr + offMethodConstMethod);
+        if (cm == 0L || !StandardNativeShield.isMemoryAccessible(cm, sizeofConstMethod, false)) {
+            return 0L;
+        }
+        return cm + sizeofConstMethod;
     }
 
     static byte[] readMethodLiveBytecode(long methodPtr) {

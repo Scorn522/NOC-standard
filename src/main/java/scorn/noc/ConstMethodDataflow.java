@@ -142,6 +142,15 @@ final class ConstMethodDataflow {
         int scrubbed = applyTargets(target, targets, false);
         if (scrubbed > 0) {
             CombatHooks.mark("standard.constmethod_dataflow_scrubbed");
+            for (DataflowFieldTarget t : targets) {
+                if (t.field() != null && (t.kind() == TargetKind.FLOAT_ZERO
+                        || t.kind() == TargetKind.DOUBLE_ZERO
+                        || t.kind() == TargetKind.INT_ZERO
+                        || t.kind() == TargetKind.LONG_ZERO
+                        || t.kind() == TargetKind.BOOL_SET)) {
+                    WriteSiteVaporizer.vaporizeWritesToField(t.field(), null);
+                }
+            }
         }
         return scrubbed;
     }
