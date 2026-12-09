@@ -1,10 +1,18 @@
 package scorn.noc;
 
+import java.lang.invoke.CallSite;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Set;
+import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 import sun.misc.Unsafe;
 
 /**
@@ -25,6 +33,7 @@ final class ConstantPoolCacheSurgery {
     private static long offInstanceKlassConstants = -1L;
     private static long offConstantPoolCache = -1L;
     private static long offCpCacheLength = -1L;
+    private static long offCpCacheResolvedRefs = -1L;
     private static long sizeofCpCache = -1L;
     private static long offCpcEntryF1 = -1L;
     private static long offCpcEntryF2 = -1L;
@@ -35,6 +44,14 @@ final class ConstantPoolCacheSurgery {
             Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
     private static final Set<Class<?>> RETAINED_DONOR_CLASSES =
             Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+    private static final Set<Class<?>> NEUTERED_RESOLVED_REFS_CLASSES =
+            Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+
+    private static final Runnable NOOP_RUNNABLE = () -> {};
+    private static final Consumer<Object> NOOP_CONSUMER = x -> {};
+    private static final BiConsumer<Object, Object> NOOP_BICONSUMER = (x, y) -> {};
+    private static final Predicate<Object> FALSE_PREDICATE = x -> false;
+    private static final BooleanSupplier FALSE_BOOL_SUPPLIER = () -> false;
 
     private ConstantPoolCacheSurgery() {}
 
@@ -143,6 +160,8 @@ final class ConstantPoolCacheSurgery {
                 case "ConstantPoolCache" -> {
                     if ("_length".equals(fieldName)) {
                         offCpCacheLength = off;
+                    } else if ("_resolved_references".equals(fieldName)) {
+                        offCpCacheResolvedRefs = off;
                     }
                 }
                 case "ConstantPoolCacheEntry" -> {
@@ -465,6 +484,175 @@ final class ConstantPoolCacheSurgery {
         }
         int cpIdx = UNSAFE.getShort(entryAddr + offCpcEntryIndices) & 0xFFFF;
         return cpIdx > 0 ? cpIdx : -1;
+    }
+
+    static Object[] readResolvedReferencesArray(Class<?> cls) {
+        if (cls == null || !isCpCacheReady() || offCpCacheResolvedRefs < 0L) {
+            return null;
+        }
+        long cp = resolveConstantPoolOfClass(cls);
+        if (cp == 0L || !StandardNativeShield.isMemoryAccessible(cp + offConstantPoolCache, 8L, false)) {
+            return null;
+        }
+        long cpCache = UNSAFE.getLong(cp + offConstantPoolCache);
+        if (cpCache == 0L || !StandardNativeShield.isMemoryAccessible(cpCache + offCpCacheResolvedRefs, 8L, false)) {
+            return null;
+        }
+        long oopHandleObjPtr = UNSAFE.getLong(cpCache + offCpCacheResolvedRefs);
+        if (Long.compareUnsigned(oopHandleObjPtr, 0x10000L) <= 0
+                || (oopHandleObjPtr & 7L) != 0L
+                || !StandardNativeShield.isMemoryAccessible(oopHandleObjPtr, 8L, false)) {
+            return null;
+        }
+        long rawOop = UNSAFE.getLong(oopHandleObjPtr);
+        Object obj = HardwareWatchpointTrap.materializeHeapObject(rawOop);
+        return obj instanceof Object[] arr ? arr : null;
+    }
+
+    static int neuterResolvedLambdaReferences(Class<?> cls) {
+        if (cls == null || cls.isInterface() || cls.isArray() || cls.isPrimitive()
+                || StealthReflection.isTrustedVanillaClass(cls)
+                || StealthReflection.isSystemOrEngineClass(cls)) {
+            return 0;
+        }
+        if (NEUTERED_RESOLVED_REFS_CLASSES.size() >= 512 || !NEUTERED_RESOLVED_REFS_CLASSES.add(cls)) {
+            return 0;
+        }
+        Object[] refs = readResolvedReferencesArray(cls);
+        if (refs == null || refs.length == 0) {
+            return 0;
+        }
+        int neutered = 0;
+        for (int i = 0; i < refs.length; i++) {
+            Object elem = refs[i];
+            if (elem == null) {
+                continue;
+            }
+            if (elem instanceof CallSite cs) {
+                MethodType mt = cs.type();
+                if (mt.returnType() == String.class) {
+                    continue;
+                }
+                MethodHandle noop = buildNoopHandleForType(mt);
+                if (noop != null) {
+                    boolean updated = false;
+                    try {
+                        cs.setTarget(noop);
+                        updated = true;
+                    } catch (Throwable ignored) {
+                    }
+                    if (!updated) {
+                        var targetField = StealthReflection.findDeclaredFieldDeep(CallSite.class, "target");
+                        if (targetField != null) {
+                            long off = StealthReflection.objectFieldOffset(targetField);
+                            if (off > 0L) {
+                                UNSAFE.putObject(cs, off, noop);
+                                UNSAFE.storeFence();
+                                updated = true;
+                            }
+                        }
+                    }
+                    if (updated) {
+                        neutered++;
+                    }
+                }
+            } else if (elem instanceof MethodHandle mh) {
+                MethodType mt = mh.type();
+                if (mt.returnType() == String.class) {
+                    continue;
+                }
+                MethodHandle noop = buildNoopHandleForType(mt);
+                if (noop != null) {
+                    refs[i] = noop;
+                    neutered++;
+                }
+            } else if (elem.getClass().isSynthetic() || elem.getClass().isHidden()) {
+                if (elem instanceof Runnable) {
+                    refs[i] = NOOP_RUNNABLE;
+                    neutered++;
+                } else if (elem instanceof BooleanSupplier) {
+                    refs[i] = FALSE_BOOL_SUPPLIER;
+                    neutered++;
+                } else if (elem instanceof Predicate<?>) {
+                    refs[i] = FALSE_PREDICATE;
+                    neutered++;
+                } else if (elem instanceof Consumer<?>) {
+                    refs[i] = NOOP_CONSUMER;
+                    neutered++;
+                } else if (elem instanceof BiConsumer<?, ?>) {
+                    refs[i] = NOOP_BICONSUMER;
+                    neutered++;
+                }
+            }
+        }
+        if (neutered > 0) {
+            for (Method m : StealthReflection.declaredMethodsRaw(cls)) {
+                if (Modifier.isAbstract(m.getModifiers()) || Modifier.isNative(m.getModifiers())) {
+                    continue;
+                }
+                String desc = StealthReflection.jvmMethodDescriptor(m);
+                long mp = MetaspaceSurgery.methodAddress(cls, m.getName(), desc);
+                if (mp != 0L) {
+                    deoptSingleMethod(mp, cls, desc);
+                }
+            }
+            CombatHooks.mark("standard.resolved_refs_neutered");
+        }
+        return neutered;
+    }
+
+    private static MethodHandle buildNoopHandleForType(MethodType mt) {
+        if (mt == null) {
+            return null;
+        }
+        try {
+            Class<?> ret = mt.returnType();
+            if (ret == void.class) {
+                return MethodHandles.empty(mt);
+            }
+            if (ret == boolean.class) {
+                return MethodHandles.dropArguments(
+                        MethodHandles.constant(boolean.class, Boolean.FALSE), 0, mt.parameterList());
+            }
+            if (ret == float.class) {
+                return MethodHandles.dropArguments(
+                        MethodHandles.constant(float.class, 0.0F), 0, mt.parameterList());
+            }
+            if (ret == double.class) {
+                return MethodHandles.dropArguments(
+                        MethodHandles.constant(double.class, 0.0D), 0, mt.parameterList());
+            }
+            if (ret == int.class) {
+                return MethodHandles.dropArguments(
+                        MethodHandles.constant(int.class, 0), 0, mt.parameterList());
+            }
+            if (ret == long.class) {
+                return MethodHandles.dropArguments(
+                        MethodHandles.constant(long.class, 0L), 0, mt.parameterList());
+            }
+            if (ret == Runnable.class) {
+                return MethodHandles.dropArguments(
+                        MethodHandles.constant(Runnable.class, NOOP_RUNNABLE), 0, mt.parameterList());
+            }
+            if (ret == Consumer.class) {
+                return MethodHandles.dropArguments(
+                        MethodHandles.constant(Consumer.class, NOOP_CONSUMER), 0, mt.parameterList());
+            }
+            if (ret == BiConsumer.class) {
+                return MethodHandles.dropArguments(
+                        MethodHandles.constant(BiConsumer.class, NOOP_BICONSUMER), 0, mt.parameterList());
+            }
+            if (ret == Predicate.class) {
+                return MethodHandles.dropArguments(
+                        MethodHandles.constant(Predicate.class, FALSE_PREDICATE), 0, mt.parameterList());
+            }
+            if (ret == BooleanSupplier.class) {
+                return MethodHandles.dropArguments(
+                        MethodHandles.constant(BooleanSupplier.class, FALSE_BOOL_SUPPLIER), 0, mt.parameterList());
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static Method findReflectMethod(Class<?> owner, String name, String desc) {

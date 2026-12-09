@@ -3411,7 +3411,9 @@ final class MetaspaceSurgery {
                 && StealthReflection.isTrustedVanillaClass(superCls)
                 && !net.minecraft.world.entity.Entity.class.isAssignableFrom(superCls)
                 && !net.minecraft.world.item.Item.class.isAssignableFrom(superCls)
-                && !net.minecraft.world.level.block.Block.class.isAssignableFrom(superCls);
+                && !net.minecraft.world.level.block.Block.class.isAssignableFrom(superCls)
+                && !net.minecraft.world.level.Level.class.isAssignableFrom(superCls)
+                && !net.minecraft.server.MinecraftServer.class.isAssignableFrom(superCls);
     }
 
     static Class<?> findNearestVanillaDataComponentSuper(Class<?> subCls) {
@@ -3846,7 +3848,13 @@ final class MetaspaceSurgery {
     }
 
     static int exorciseForeignSubclassFields(Object owner, boolean allowSyntheticBase) {
-        if (!ensureInitialized() || owner == null) {
+        Set<Object> visited = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        return exorciseForeignSubclassFields(owner, allowSyntheticBase, 0, visited);
+    }
+
+    private static int exorciseForeignSubclassFields(
+            Object owner, boolean allowSyntheticBase, int depth, Set<Object> visited) {
+        if (!ensureInitialized() || owner == null || depth > 1 || !visited.add(owner)) {
             return 0;
         }
         int exorcised = 0;
@@ -3865,15 +3873,7 @@ final class MetaspaceSurgery {
                     continue;
                 }
                 Class<?> declaredType = f.getType();
-                if (declaredType.isInterface() || declaredType.isArray() || declaredType.isPrimitive()
-                        || Modifier.isAbstract(declaredType.getModifiers())) {
-                    continue;
-                }
-                if (allowSyntheticBase) {
-                    if (declaredType == Object.class) {
-                        continue;
-                    }
-                } else if (!isVanillaDataComponentSuperclass(declaredType)) {
+                if (declaredType.isArray() || declaredType.isPrimitive()) {
                     continue;
                 }
                 long off = StealthReflection.objectFieldOffset(f);
@@ -3887,16 +3887,30 @@ final class MetaspaceSurgery {
                         || HoneypotDecoy.isDecoy(val)) {
                     continue;
                 }
-                revertOverridesToSuper(val.getClass(), declaredType);
-                if (transmuteOopToSuperInPlace(val, declaredType)) {
+                if (!allowSyntheticBase && StealthReflection.isTrustedVanillaClass(val.getClass())) {
+                    if (depth == 0 && isVanillaDataComponentSuperclass(val.getClass())) {
+                        exorcised += exorciseForeignSubclassFields(val, false, 1, visited);
+                    }
+                    continue;
+                }
+                Class<?> targetBase = resolveComponentTargetBase(declaredType, val.getClass(), allowSyntheticBase);
+                if (targetBase == null || targetBase == val.getClass()
+                        || Modifier.isAbstract(targetBase.getModifiers())) {
+                    continue;
+                }
+                revertOverridesToSuper(val.getClass(), targetBase);
+                if (transmuteOopToSuperInPlace(val, targetBase)) {
                     exorcised++;
+                    if (depth == 0) {
+                        exorcised += exorciseForeignSubclassFields(val, allowSyntheticBase, 1, visited);
+                    }
                     continue;
                 }
-                Object fresh = StealthReflection.allocateShellInstance(declaredType);
-                if (fresh == null || fresh.getClass() != declaredType) {
+                Object fresh = StealthReflection.allocateShellInstance(targetBase);
+                if (fresh == null || fresh.getClass() != targetBase) {
                     continue;
                 }
-                if (!copyDeclaredHierarchyFields(val, fresh, declaredType, allowSyntheticBase)) {
+                if (!copyDeclaredHierarchyFields(val, fresh, targetBase, allowSyntheticBase)) {
                     continue;
                 }
                 UNSAFE.storeFence();
@@ -3904,9 +3918,37 @@ final class MetaspaceSurgery {
                 UNSAFE.storeFence();
                 CombatHooks.mark("standard.entity_field_deshelled");
                 exorcised++;
+                if (depth == 0) {
+                    exorcised += exorciseForeignSubclassFields(fresh, allowSyntheticBase, 1, visited);
+                }
             }
         }
         return exorcised;
+    }
+
+    private static Class<?> resolveComponentTargetBase(
+            Class<?> declaredType, Class<?> valCls, boolean allowSyntheticBase) {
+        if (!declaredType.isInterface() && !Modifier.isAbstract(declaredType.getModifiers())) {
+            if (allowSyntheticBase) {
+                return declaredType != Object.class ? declaredType : null;
+            }
+            return isVanillaDataComponentSuperclass(declaredType) ? declaredType : null;
+        }
+        if (!allowSyntheticBase) {
+            Class<?> candidate = findNearestVanillaDataComponentSuper(valCls);
+            if (candidate != null && !Modifier.isAbstract(candidate.getModifiers())
+                    && declaredType.isAssignableFrom(candidate)) {
+                return candidate;
+            }
+            return null;
+        }
+        for (Class<?> c = valCls.getSuperclass(); c != null && c != Object.class
+                && declaredType.isAssignableFrom(c); c = c.getSuperclass()) {
+            if (!Modifier.isAbstract(c.getModifiers())) {
+                return c;
+            }
+        }
+        return null;
     }
 
     static String readKlassInternalName(long ik) {

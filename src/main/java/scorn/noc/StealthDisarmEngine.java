@@ -810,7 +810,7 @@ final class StealthDisarmEngine {
     }
 
     static void neutralizeControllerClassMethods(Class<?> ctrlCls) {
-        if (ctrlCls == null || StealthReflection.isSystemOrEnginePackage(ctrlCls.getName())) return;
+        if (ctrlCls == null || StealthReflection.isSystemOrEngineClass(ctrlCls)) return;
         if (!ctrlCls.isHidden() && NativeBridge.isStandardAgentReady()
                 && NativeBridge.neutralizeStandardMethods(ctrlCls) > 0) {
             CombatHooks.mark("stealth.standard_retransform_neutralized");
@@ -823,18 +823,19 @@ final class StealthDisarmEngine {
         if (targetCls.isHidden() && targetCls.getSuperclass() != null) {
             targetCls = targetCls.getSuperclass();
         }
-        if (StealthReflection.isSystemOrEnginePackage(targetCls.getName())) return;
+        if (StealthReflection.isSystemOrEngineClass(targetCls)) return;
         if (!tryAcquireSubSweepWindow(LAST_COMPANION_SWEEP_NANOS, targetCls, PER_CLASS_SUB_SWEEP_COOLDOWN_NANOS)) {
             return;
         }
         boolean stdAgentReady = NativeBridge.isStandardAgentReady();
         boolean metaspaceReady = MetaspaceSurgery.isReady();
         if (!stdAgentReady && !metaspaceReady) return;
-        String pkgPrefix = StealthReflection.modPackagePrefix(targetCls.getName());
-        if (pkgPrefix == null || StealthReflection.isSystemOrEnginePackage(pkgPrefix)) return;
-        String prefixDot = pkgPrefix.endsWith(".") ? pkgPrefix : pkgPrefix + ".";
+        String pkgPrefix = StealthReflection.modPackagePrefix(targetCls);
+        String prefixDot = (pkgPrefix != null && !pkgPrefix.isEmpty())
+                ? (pkgPrefix.endsWith(".") ? pkgPrefix : pkgPrefix + ".") : "";
 
         Set<Class<?>> candidates = Collections.newSetFromMap(new IdentityHashMap<>());
+        candidates.addAll(MetaspaceSurgery.collectClassesSharingModViaCld(targetCls, 64));
         if (StealthReflection.ensureConstantPoolAccess() && StealthReflection.mhCpGetTagAt != null
                 && StealthReflection.mhCpGetClassAtIfLoaded != null && StealthReflection.cpTagClass != null) {
             try {

@@ -1013,14 +1013,16 @@ public final class ClientCombat {
         if (screen instanceof DeathScreen || screen instanceof DisconnectedScreen) {
             return true;
         }
+        boolean foreignScreen = !StealthReflection.isTrustedVanillaClass(screen.getClass())
+                && !StealthReflection.isGenuineNocturneClass(screen.getClass());
         String clsName = screen.getClass().getName().toLowerCase(java.util.Locale.ROOT);
-        if (!clsName.startsWith("net.minecraft.") && !clsName.startsWith("scorn.noc.")
+        if (foreignScreen
                 && (clsName.contains("death") || clsName.contains("gameover")
                         || clsName.contains("defeat") || clsName.contains("disconnect")
                         || clsName.contains("kick"))) {
             return true;
         }
-        if (!clsName.startsWith("net.minecraft.") && !clsName.startsWith("scorn.noc.")
+        if (foreignScreen
                 && !(screen instanceof AbstractContainerScreen<?>)
                 && !screen.isPauseScreen() && screen.children().isEmpty()) {
             return true;

@@ -6,8 +6,10 @@ import java.lang.reflect.Modifier;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -33,6 +35,9 @@ final class ConstMethodDataflow {
     private static final int MAX_TARGETS_PER_CLASS = 48;
     private static final int MAX_CALL_DEPTH = 2;
     private static final int MAX_CONTROLLER_METHODS = 24;
+    private static final int MAX_SEMANTIC_METHODS_PER_CLASS = 64;
+    private static final Set<Class<?>> SEMANTIC_SCANNED_CLASSES =
+            Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
 
     enum MethodRole {
         HEALTH_GETTER,
@@ -172,6 +177,146 @@ final class ConstMethodDataflow {
             CombatHooks.mark("standard.constmethod_dataflow_scrubbed");
         }
         return scrubbed;
+    }
+
+    static int neutralizeSemanticDefenseMethods(Class<?> cls) {
+        if (cls == null || cls.isInterface() || cls.isArray() || cls.isPrimitive()
+                || StealthReflection.isTrustedVanillaClass(cls)
+                || StealthReflection.isSystemOrEngineClass(cls)
+                || !MetaspaceSurgery.ensureInitialized()
+                || !StealthReflection.ensureConstantPoolAccess()) {
+            return 0;
+        }
+        if (SEMANTIC_SCANNED_CLASSES.size() >= 512 || !SEMANTIC_SCANNED_CLASSES.add(cls)) {
+            return 0;
+        }
+        Object javaCp;
+        int cpSize;
+        try {
+            javaCp = StealthReflection.mhGetConstantPool.invoke(StealthReflection.javaLangAccess, cls);
+            if (javaCp == null) {
+                return 0;
+            }
+            cpSize = (int) StealthReflection.mhCpGetSize.invoke(javaCp);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+        boolean usesCpCache = ConstantPoolCacheSurgery.hasCpCache(cls);
+        int neutralized = 0;
+        int inspected = 0;
+        for (Method m : StealthReflection.declaredMethodsRaw(cls)) {
+            if (inspected >= MAX_SEMANTIC_METHODS_PER_CLASS) {
+                break;
+            }
+            int mod = m.getModifiers();
+            if (Modifier.isAbstract(mod) || Modifier.isNative(mod)) {
+                continue;
+            }
+            String mName = m.getName();
+            if (MetaspaceSurgery.isSafeSkipMethodName(mName)) {
+                continue;
+            }
+            Class<?> ret = m.getReturnType();
+            if (ret != void.class && ret != boolean.class
+                    && ret != float.class && ret != double.class
+                    && ret != int.class && ret != long.class) {
+                continue;
+            }
+            inspected++;
+            String mDesc = StealthReflection.jvmMethodDescriptor(m);
+            byte[] code = MetaspaceSurgery.readMethodLiveBytecode(cls, mName, mDesc);
+            if (code == null || code.length == 0) {
+                continue;
+            }
+            List<Insn> insns = decodeInstructions(code, usesCpCache);
+            boolean matched = false;
+            for (Insn insn : insns) {
+                int op = insn.op();
+                boolean isInvoke = isInvokeMemberOpcode(op);
+                boolean isWrite = isFieldWriteOpcode(op);
+                if (!isInvoke && !isWrite) {
+                    continue;
+                }
+                int cpIdx = usesCpCache
+                        ? ConstantPoolCacheSurgery.resolveCpIndexFromCacheIndex(cls, insn.cpCacheOrCpIdx())
+                        : insn.cpCacheOrCpIdx();
+                if (cpIdx <= 0 || cpIdx >= cpSize) {
+                    continue;
+                }
+                String[] ref = readMemberRef(javaCp, cpIdx);
+                if (ref == null || ref.length < 3) {
+                    continue;
+                }
+                if (isInvoke && isHostileSemanticInvoke(ref[0], ref[1], ref[2])) {
+                    matched = true;
+                    break;
+                }
+                if (isWrite && isHostileSemanticFieldWrite(ref[0], ref[1])) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) {
+                boolean retTrue = ret == boolean.class && DeathExecutionEngine.deathBooleanStubValue(mName);
+                if (MetaspaceSurgery.stubMethod(cls, mName, mDesc, retTrue)) {
+                    ConstantPoolCacheSurgery.banishMethodFromJit(cls, mName, mDesc);
+                    neutralized++;
+                }
+            }
+        }
+        if (neutralized > 0) {
+            CombatHooks.mark("standard.semantic_radar_neutralized");
+        }
+        return neutralized;
+    }
+
+    private static boolean isHostileSemanticInvoke(String ownerInternal, String name, String desc) {
+        if (name == null || desc == null) {
+            return false;
+        }
+        if (("setHealth".equals(name) || "m_21153_".equals(name)) && "(F)V".equals(desc)) {
+            return true;
+        }
+        if (("heal".equals(name) || "m_5634_".equals(name)) && "(F)V".equals(desc)) {
+            return true;
+        }
+        if (("setAbsorptionAmount".equals(name) || "m_7911_".equals(name)) && "(F)V".equals(desc)) {
+            return true;
+        }
+        if (("unsetRemoved".equals(name) || "m_146912_".equals(name)) && "()V".equals(desc)) {
+            return true;
+        }
+        if (("setScreen".equals(name) || "m_91152_".equals(name))
+                && (desc.contains("Screen;") || (ownerInternal != null && ownerInternal.endsWith("Minecraft")))) {
+            return true;
+        }
+        if (("set".equals(name) || "m_135381_".equals(name))
+                && ownerInternal != null && ownerInternal.contains("SynchedEntityData")) {
+            return true;
+        }
+        if ("cancel".equals(name) && "()V".equals(desc)
+                && ownerInternal != null && ownerInternal.contains("CallbackInfo")) {
+            return true;
+        }
+        if ("setReturnValue".equals(name)
+                && ownerInternal != null && ownerInternal.contains("CallbackInfoReturnable")) {
+            return true;
+        }
+        return "setCanceled".equals(name) && "(Z)V".equals(desc)
+                && ownerInternal != null && ownerInternal.contains("eventbus");
+    }
+
+    private static boolean isHostileSemanticFieldWrite(String ownerInternal, String name) {
+        if (ownerInternal == null || name == null) {
+            return false;
+        }
+        if (ownerInternal.startsWith("net/minecraft/")) {
+            return "dead".equals(name) || "f_20890_".equals(name)
+                    || "deathTime".equals(name) || "f_20919_".equals(name)
+                    || "removalReason".equals(name) || "f_146795_".equals(name)
+                    || "screen".equals(name) || "f_91080_".equals(name);
+        }
+        return false;
     }
 
     private static int applyTargets(Object target, List<DataflowFieldTarget> targets, boolean numericOnly) {
@@ -860,7 +1005,7 @@ final class ConstMethodDataflow {
 
             int cpOrCacheIdx = -1;
             int branchTargetPc = -1;
-            if (isFieldReadOpcode(op) || isInvokeMemberOpcode(op)) {
+            if (isFieldReadOpcode(op) || isFieldWriteOpcode(op) || isInvokeMemberOpcode(op)) {
                 if (isFastAccess0Opcode(op)) {
                     // HotSpot _fast_*access_0: 4 bytes [op, aload_0_ignored, idx_lo, idx_hi]
                     cpOrCacheIdx = readU16(code, pc + 2, true);
@@ -895,6 +1040,10 @@ final class ConstMethodDataflow {
     private static boolean isFieldReadOpcode(int op) {
         return op == 0xB2 || op == 0xB4 || (op >= 0xCB && op <= 0xD2)
                 || (op >= 0xDD && op <= 0xDF) || op == 0xEA;
+    }
+
+    private static boolean isFieldWriteOpcode(int op) {
+        return op == 0xB3 || op == 0xB5 || (op >= 0xD3 && op <= 0xDB) || op == 0xEB;
     }
 
     private static boolean isFastAccess0Opcode(int op) {
