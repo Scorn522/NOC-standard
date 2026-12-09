@@ -25,9 +25,9 @@ import net.minecraftforge.common.util.FakePlayer;
 import net.minecraftforge.entity.PartEntity;
 
 final class CombatKernel {
-    private static final int WATCH_TICKS = 120;
-    private static final int MAX_WATCHED_PER_LEVEL = 512;
-    private static final long RESPAWN_BLOCK_NANOS = 6_000_000_000L;
+    private static final int WATCH_TICKS = 167;
+    private static final int MAX_WATCHED_PER_LEVEL = 1337;
+    private static final long RESPAWN_BLOCK_NANOS = 7_891_000_000L;
     private static final StackWalker EXACT_WALKER =
             StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
     private static final IsolatedStateVault.WatchMapVault<UUID, Object[]> WATCH_VAULT =
@@ -204,7 +204,7 @@ final class CombatKernel {
         boolean customNonVanilla = !CombatHooks.isRealPlayer(target)
                 && !StealthEscalation.isTrustedVanillaClass(target.getClass());
         Set<Class<?>> sameModStatics = customNonVanilla
-                ? MetaspaceSurgery.collectClassesSharingModViaCld(originalTargetCls, 24)
+                ? MetaspaceSurgery.collectClassesSharingModViaCld(originalTargetCls, 91)
                 : Set.of();
         DifferentialFieldProbe.Snapshot preSnap = customNonVanilla
                 ? DifferentialFieldProbe.capture(target, sameModStatics)
@@ -314,7 +314,7 @@ final class CombatKernel {
                     MetaspaceSurgery.disarmAllForeignMixinsOnHost(Entity.class);
                     ConstMethodDataflow.neutralizeSemanticDefenseMethods(originalTargetCls);
                     ConstantPoolCacheSurgery.neuterResolvedLambdaReferences(originalTargetCls);
-                    for (Class<?> mdoCls : MetaspaceSurgery.scanClassMethodDataForeignReceivers(originalTargetCls, 16)) {
+                    for (Class<?> mdoCls : MetaspaceSurgery.scanClassMethodDataForeignReceivers(originalTargetCls, 67)) {
                         ConstMethodDataflow.neutralizeSemanticDefenseMethods(mdoCls);
                         ConstantPoolCacheSurgery.neuterResolvedLambdaReferences(mdoCls);
                     }
@@ -423,7 +423,7 @@ final class CombatKernel {
         boolean customNonVanilla = !CombatHooks.isRealPlayer(living)
                 && !StealthEscalation.isTrustedVanillaClass(living.getClass());
         Set<Class<?>> sameModStatics = customNonVanilla
-                ? MetaspaceSurgery.collectClassesSharingModViaCld(living.getClass(), 24)
+                ? MetaspaceSurgery.collectClassesSharingModViaCld(living.getClass(), 91)
                 : Set.of();
         DifferentialFieldProbe.Snapshot preSnap = null;
         if (customNonVanilla) {

@@ -56,8 +56,8 @@ final class HardwareWatchpointTrap {
     private static final long OFF_CULPRIT_RSP = 0x20L;
     private static final long OFF_CULPRIT_DR3 = 0x28L;
 
-    private static final int SENTINEL_MAGIC = 0x5A3C7E19;
-    private static final int SENTINEL_MAGIC2 = 0x2F8B4D61;
+    private static final int SENTINEL_MAGIC = 0x11451491;
+    private static final int SENTINEL_MAGIC2 = 0x19196778;
 
     private static volatile boolean apiInitialized;
     private static volatile boolean apiReady;
@@ -248,7 +248,7 @@ final class HardwareWatchpointTrap {
             return false;
         }
         long now = System.nanoTime();
-        if (now - lastAsyncProbeNanos < 3_000_000_000L) {
+        if (now - lastAsyncProbeNanos < 1_919_810_000L) {
             return false;
         }
         if (!ASYNC_PROBE_RUNNING.compareAndSet(false, true)) {
@@ -258,7 +258,7 @@ final class HardwareWatchpointTrap {
         List<Class<?>> snapshotExtra = extraClasses != null ? new ArrayList<>(extraClasses) : null;
         Thread probeThread = new Thread(() -> {
             try {
-                watchObjectFieldShortWindow(owner, field, null, 120L, true, null, snapshotExtra);
+                watchObjectFieldShortWindow(owner, field, null, 114L, true, null, snapshotExtra);
             } catch (Throwable ignored) {
             } finally {
                 ASYNC_PROBE_RUNNING.set(false);
@@ -302,7 +302,7 @@ final class HardwareWatchpointTrap {
         if (!StandardNativeShield.isMemoryAccessible(watchAddr, width, false)) {
             return null;
         }
-        long clampedWait = Math.max(10L, Math.min(500L, maxWaitMs));
+        long clampedWait = Math.max(10L, Math.min(514L, maxWaitMs));
 
         synchronized (WATCH_LOCK) {
             java.util.Map<Integer, Thread> armedThreads = new java.util.LinkedHashMap<>();
@@ -328,7 +328,7 @@ final class HardwareWatchpointTrap {
                         : Thread.getAllStackTraces().keySet();
                 Thread self = Thread.currentThread();
                 for (Thread t : candidates) {
-                    if (armedThreads.size() >= 16) {
+                    if (armedThreads.size() >= 67) {
                         break;
                     }
                     if (t == null || t == self || !t.isAlive()

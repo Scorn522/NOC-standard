@@ -25,8 +25,8 @@ import sun.misc.Unsafe;
  */
 final class WriteSiteVaporizer {
     private static final Unsafe UNSAFE = StandardNativeShield.sharedUnsafe();
-    private static final int MAX_WRITER_CLASSES = 96;
-    private static final int MAX_VAPORIZED_CACHE = 512;
+    private static final int MAX_WRITER_CLASSES = 514;
+    private static final int MAX_VAPORIZED_CACHE = 1919;
 
     private static final ConcurrentHashMap<String, Boolean> VAPORIZED_FIELD_KEYS =
             new ConcurrentHashMap<>();
