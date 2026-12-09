@@ -716,6 +716,20 @@ public final class OffensiveFixtures {
         }
     }
 
+    public static class Round31AltSub2 extends Round31Base {
+        @Override
+        public int compute(int x) {
+            return x + 30;
+        }
+    }
+
+    public static class Round31AltSub3 extends Round31Base {
+        @Override
+        public int compute(int x) {
+            return x + 40;
+        }
+    }
+
     public static class Round31HeavySub extends Round31Base {
         public long extraFieldA = 999L;
         public String extraFieldB = "heavy";

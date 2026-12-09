@@ -2110,11 +2110,15 @@ final class StandardPureJavaTestMetaspace {
         // 1. Vtable + Itable Super-Rebind on megamorphic C2 polymorphic subclass override
         var baseInst = new scorn.testfixture.OffensiveFixtures.Round31Base();
         var altSub = new scorn.testfixture.OffensiveFixtures.Round31AltSub();
+        var altSub2 = new scorn.testfixture.OffensiveFixtures.Round31AltSub2();
+        var altSub3 = new scorn.testfixture.OffensiveFixtures.Round31AltSub3();
         var vtableSub = new scorn.testfixture.OffensiveFixtures.Round31HostileSub();
-        scorn.testfixture.OffensiveFixtures.Round31Base[] polyReceivers = {baseInst, altSub, vtableSub};
+        scorn.testfixture.OffensiveFixtures.Round31Base[] polyReceivers = {
+                baseInst, altSub, altSub2, altSub3, vtableSub
+        };
         long warm = 0L;
         for (int i = 0; i < 25_000; i++) {
-            var r = polyReceivers[i % 3];
+            var r = polyReceivers[i % polyReceivers.length];
             warm += scorn.testfixture.OffensiveFixtures.invokeRound31Virtual(r, i & 7);
             warm += scorn.testfixture.OffensiveFixtures.invokeRound31Interface(r, i & 7);
         }
