@@ -79,7 +79,7 @@ public final class ClientCombat {
         return REMOVED_VAULT.lruSize();
     }
     private static final java.util.Map<String, Long> SUPPRESSED_ANOMALOUS_TYPES = new ConcurrentHashMap<>();
-    private static final long ANOMALOUS_RENDER_SUPPRESS_NANOS = 8_000_000_000L;
+    private static final long ANOMALOUS_RENDER_SUPPRESS_NANOS = 9_178_000_000L;
     private static ClientLevel currentLevel;
     private static boolean attackDown;
     private static boolean useDown;

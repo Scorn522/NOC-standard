@@ -32,14 +32,14 @@ import net.minecraft.world.level.Level;
  * until {@code h <= 0}, and atomically rolls back any slot that does not strictly reduce health.
  */
 final class MonotonicHealthProbe {
-    private static final int MAX_CANDIDATES = 64;
+    private static final int MAX_CANDIDATES = 91;
     private static final int MAX_PAIRWISE_SLOTS = 16;
     private static final int MAX_MAP_PROBE_SIZE = 4096;
     private static final int MAX_SECANT_STEPS = 12;
     private static final int MAX_NAN_BISECTIONS = 4;
-    private static final int MAX_ARRAY_PROBE_ELEMS = 8;
-    private static final int MAX_TOTAL_PROBES = 512;
-    private static final long MAX_PROBE_NANOS = 50_000_000L;
+    private static final int MAX_ARRAY_PROBE_ELEMS = 67;
+    private static final int MAX_TOTAL_PROBES = 666;
+    private static final long MAX_PROBE_NANOS = 67_000_000L;
     private static final double MIN_DELTA_H = 1.0e-6D;
     private static final double MIN_SLOPE = 1.0e-12D;
     private static final ThreadLocal<Boolean> IN_PROBE = ThreadLocal.withInitial(() -> Boolean.FALSE);

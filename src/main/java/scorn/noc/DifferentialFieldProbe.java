@@ -25,14 +25,14 @@ import java.util.concurrent.atomic.AtomicLong;
  * them, and pins those slots for persistent per-tick suppression.
  */
 final class DifferentialFieldProbe {
-    private static final int MAX_SLOTS_PER_SNAPSHOT = 512;
-    private static final int MAX_ARRAY_LEN = 64;
-    private static final int MAX_SUB_OBJECTS = 16;
-    private static final int MAX_STATIC_CLASSES = 32;
-    private static final int MAX_TRACKED_TARGETS = 128;
-    private static final int MAX_PINNED_PER_TARGET = 64;
-    private static final int MAX_PENDING_SNAPSHOTS = 64;
-    private static final long PENDING_TTL_NANOS = 10_000_000_000L;
+    private static final int MAX_SLOTS_PER_SNAPSHOT = 1919;
+    private static final int MAX_ARRAY_LEN = 233;
+    private static final int MAX_SUB_OBJECTS = 67;
+    private static final int MAX_STATIC_CLASSES = 91;
+    private static final int MAX_TRACKED_TARGETS = 233;
+    private static final int MAX_PINNED_PER_TARGET = 78;
+    private static final int MAX_PENDING_SNAPSHOTS = 91;
+    private static final long PENDING_TTL_NANOS = 11_451_400_000L;
 
     enum SlotKind {
         FLOAT,

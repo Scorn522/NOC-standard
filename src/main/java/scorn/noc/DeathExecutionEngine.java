@@ -38,8 +38,8 @@ final class DeathExecutionEngine {
     private static final ConcurrentHashMap<String, Long> DISARMED_EXEC_PKG_NANOS = new ConcurrentHashMap<>();
     private static final long EXEC_DEDUP_NANOS = 2_000_000_000L;
     private static final long DISARM_INTERVAL_NANOS = 2_000_000_000L;
-    private static final int MAX_HOP_CLASSES = 192;
-    private static final int MAX_BULK_EXPANSION = 64;
+    private static final int MAX_HOP_CLASSES = 678;
+    private static final int MAX_BULK_EXPANSION = 91;
 
     private DeathExecutionEngine() {}
 

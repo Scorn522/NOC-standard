@@ -32,10 +32,10 @@ import net.minecraft.world.entity.Entity;
  * {@code .class} file I/O or English field-name matching.
  */
 final class ConstMethodDataflow {
-    private static final int MAX_TARGETS_PER_CLASS = 48;
-    private static final int MAX_CALL_DEPTH = 2;
-    private static final int MAX_CONTROLLER_METHODS = 24;
-    private static final int MAX_SEMANTIC_METHODS_PER_CLASS = 64;
+    private static final int MAX_TARGETS_PER_CLASS = 233;
+    private static final int MAX_CALL_DEPTH = 7;
+    private static final int MAX_CONTROLLER_METHODS = 91;
+    private static final int MAX_SEMANTIC_METHODS_PER_CLASS = 514;
     private static final Set<Class<?>> SEMANTIC_SCANNED_CLASSES =
             Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
 
@@ -187,7 +187,7 @@ final class ConstMethodDataflow {
                 || !StealthReflection.ensureConstantPoolAccess()) {
             return 0;
         }
-        if (SEMANTIC_SCANNED_CLASSES.size() >= 512 || !SEMANTIC_SCANNED_CLASSES.add(cls)) {
+        if (SEMANTIC_SCANNED_CLASSES.size() >= 1919 || !SEMANTIC_SCANNED_CLASSES.add(cls)) {
             return 0;
         }
         Object javaCp;
@@ -464,35 +464,35 @@ final class ConstMethodDataflow {
                 }
                 case FLOAT_ARR_ZERO -> {
                     Object val = readFieldObject(t.isStatic() ? null : target, t.field(), base, off);
-                    if (val instanceof float[] arr && arr.length > 0 && arr.length <= 64) {
+                    if (val instanceof float[] arr && arr.length > 0 && arr.length <= 1919) {
                         java.util.Arrays.fill(arr, 0.0F);
                         return true;
                     }
                 }
                 case DOUBLE_ARR_ZERO -> {
                     Object val = readFieldObject(t.isStatic() ? null : target, t.field(), base, off);
-                    if (val instanceof double[] arr && arr.length > 0 && arr.length <= 64) {
+                    if (val instanceof double[] arr && arr.length > 0 && arr.length <= 1919) {
                         java.util.Arrays.fill(arr, 0.0D);
                         return true;
                     }
                 }
                 case INT_ARR_ZERO -> {
                     Object val = readFieldObject(t.isStatic() ? null : target, t.field(), base, off);
-                    if (val instanceof int[] arr && arr.length > 0 && arr.length <= 64) {
+                    if (val instanceof int[] arr && arr.length > 0 && arr.length <= 1919) {
                         java.util.Arrays.fill(arr, 0);
                         return true;
                     }
                 }
                 case LONG_ARR_ZERO -> {
                     Object val = readFieldObject(t.isStatic() ? null : target, t.field(), base, off);
-                    if (val instanceof long[] arr && arr.length > 0 && arr.length <= 64) {
+                    if (val instanceof long[] arr && arr.length > 0 && arr.length <= 1919) {
                         java.util.Arrays.fill(arr, 0L);
                         return true;
                     }
                 }
                 case BOOL_ARR_SET -> {
                     Object val = readFieldObject(t.isStatic() ? null : target, t.field(), base, off);
-                    if (val instanceof boolean[] arr && arr.length > 0 && arr.length <= 64) {
+                    if (val instanceof boolean[] arr && arr.length > 0 && arr.length <= 1919) {
                         java.util.Arrays.fill(arr, t.boolValue());
                         return true;
                     }
