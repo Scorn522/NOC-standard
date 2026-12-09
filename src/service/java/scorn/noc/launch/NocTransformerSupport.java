@@ -419,6 +419,7 @@ final class NocTransformerSupport implements Opcodes {
         LabelNode resume = new LabelNode();
         append(code, invoke(owner, hook, descriptor), new JumpInsnNode(IFEQ, resume));
         if (result == IRETURN) code.add(new InsnNode(ICONST_0));
+        if (result == FRETURN) code.add(new InsnNode(FCONST_0));
         if (result == ARETURN) code.add(invoke(HOLDER, "emptyStack", "()Lnet/minecraft/world/item/ItemStack;"));
         append(code, new InsnNode(result), resume);
         insertGuard(method, code);

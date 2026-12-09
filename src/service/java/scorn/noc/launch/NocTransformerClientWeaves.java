@@ -65,6 +65,20 @@ final class NocTransformerClientWeaves implements Opcodes {
         if (render != null && !NocTransformerSupport.startsWithCall(render, HOOKS, "guardClientRenderFrame", "()V")) {
             render.instructions.insert(NocTransformerSupport.invoke(HOOKS, "guardClientRenderFrame", "()V"));
         }
+        MethodNode nightVision = NocTransformerSupport.optionalMethod(
+                node,
+                "getNightVisionScale",
+                "m_109108_",
+                "(Lnet/minecraft/world/entity/LivingEntity;F)F");
+        if (nightVision != null) {
+            NocTransformerSupport.guard(
+                    nightVision,
+                    "client.night_vision_guard.woven",
+                    "guardMissingNightVisionEffect",
+                    "(Lnet/minecraft/world/entity/LivingEntity;)Z",
+                    FRETURN,
+                    new VarInsnNode(ALOAD, 0));
+        }
     }
 
     static void itemInHandRenderer(ClassNode node) {

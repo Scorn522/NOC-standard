@@ -10,6 +10,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import sun.misc.Unsafe;
@@ -32,6 +33,11 @@ final class MetaspaceSurgery {
     private static final Set<Long> CONSUMED_DONOR_CPS =
             Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Object HIDDEN_UNFLAG_LOCK = new Object();
+    private static final StackWalker STACK_WALKER =
+            StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+    private static final ConcurrentLinkedQueue<PendingOffStackFinalize> PENDING_OFFSTACK_FINALIZATIONS =
+            new ConcurrentLinkedQueue<>();
+    private static final Set<Long> PENDING_OFFSTACK_PTRS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final List<SelfMethodBaseline> SELF_METHOD_BASELINES = new CopyOnWriteArrayList<>();
     private static final Set<Long> SELF_METHOD_PTRS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final List<SelfNativeBaseline> SELF_NATIVE_BASELINES = new CopyOnWriteArrayList<>();
@@ -1223,6 +1229,326 @@ final class MetaspaceSurgery {
         return cascaded;
     }
 
+    private static final class PendingOffStackFinalize {
+        final Class<?> cls;
+        final String methodName;
+        final long targetPtr;
+        final long donorPtr;
+        final long donorCm;
+        final String resolvedDesc;
+        final boolean isStatic;
+        final boolean returnTrue;
+        int attempts;
+
+        PendingOffStackFinalize(Class<?> cls, String methodName, long targetPtr, long donorPtr, long donorCm,
+                String resolvedDesc, boolean isStatic, boolean returnTrue, int attempts) {
+            this.cls = cls;
+            this.methodName = methodName;
+            this.targetPtr = targetPtr;
+            this.donorPtr = donorPtr;
+            this.donorCm = donorCm;
+            this.resolvedDesc = resolvedDesc;
+            this.isStatic = isStatic;
+            this.returnTrue = returnTrue;
+            this.attempts = attempts;
+        }
+    }
+
+    static boolean isMethodActiveOnAnyStack(Class<?> cls, String methodName) {
+        if (cls == null || methodName == null || methodName.isEmpty()) {
+            return false;
+        }
+        try {
+            boolean onCurrent = STACK_WALKER.walk(frames ->
+                    frames.anyMatch(f -> f.getDeclaringClass() == cls && methodName.equals(f.getMethodName())));
+            if (onCurrent) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            String targetClsName = cls.getName();
+            Thread current = Thread.currentThread();
+            for (var entry : Thread.getAllStackTraces().entrySet()) {
+                if (entry.getKey() == current) {
+                    continue;
+                }
+                for (StackTraceElement ste : entry.getValue()) {
+                    if (targetClsName.equals(ste.getClassName()) && methodName.equals(ste.getMethodName())) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static List<Class<?>> collectActiveForeignCallersOnStack(Class<?> targetCls) {
+        List<Class<?>> callers = new ArrayList<>(8);
+        try {
+            STACK_WALKER.walk(frames -> {
+                frames.forEach(frame -> {
+                    if (callers.size() >= 8) {
+                        return;
+                    }
+                    Class<?> decl = frame.getDeclaringClass();
+                    if (isEligibleForeignCaller(decl) && !callers.contains(decl)) {
+                        callers.add(decl);
+                    }
+                });
+                return null;
+            });
+        } catch (Throwable ignored) {
+        }
+        if (callers.size() < 8 && isEligibleForeignCaller(targetCls) && !callers.contains(targetCls)) {
+            callers.add(targetCls);
+        }
+        return callers;
+    }
+
+    private static boolean isEligibleForeignCaller(Class<?> cls) {
+        return cls != null
+                && !cls.isPrimitive()
+                && !cls.isArray()
+                && !cls.isInterface()
+                && !StealthReflection.isTrustedVanillaClass(cls)
+                && !StealthReflection.isSystemOrEngineClass(cls);
+    }
+
+    private static void enqueuePendingOffStackFinalize(PendingOffStackFinalize entry) {
+        if (entry == null || entry.targetPtr == 0L || PENDING_OFFSTACK_FINALIZATIONS.size() >= 256) {
+            return;
+        }
+        if (PENDING_OFFSTACK_PTRS.add(Long.valueOf(entry.targetPtr))) {
+            PENDING_OFFSTACK_FINALIZATIONS.add(entry);
+        }
+    }
+
+    static int drainPendingOffStackFinalizations() {
+        int size = PENDING_OFFSTACK_FINALIZATIONS.size();
+        if (size <= 0 || !ensureInitialized()) {
+            return 0;
+        }
+        int budget = Math.min(32, size);
+        int finalized = 0;
+        for (int i = 0; i < budget; i++) {
+            PendingOffStackFinalize entry = PENDING_OFFSTACK_FINALIZATIONS.poll();
+            if (entry == null) {
+                break;
+            }
+            if (isMethodActiveOnAnyStack(entry.cls, entry.methodName)) {
+                entry.attempts++;
+                if (entry.attempts < 60) {
+                    PENDING_OFFSTACK_FINALIZATIONS.add(entry);
+                } else {
+                    PENDING_OFFSTACK_PTRS.remove(Long.valueOf(entry.targetPtr));
+                }
+                continue;
+            }
+            PENDING_OFFSTACK_PTRS.remove(Long.valueOf(entry.targetPtr));
+            if (entry.donorCm != 0L && entry.donorPtr != 0L) {
+                if (finalizeRetiredMethodPtrWithDonor(entry.targetPtr, entry.donorPtr, entry.donorCm)) {
+                    triggerChaDeoptIfEligible(entry.cls, entry.isStatic, false);
+                    finalized++;
+                }
+            } else {
+                if (patchSingleMethodPtr(entry.cls, entry.targetPtr, entry.resolvedDesc, entry.returnTrue, false)) {
+                    finalized++;
+                }
+            }
+        }
+        return finalized;
+    }
+
+    private static boolean finalizeRetiredMethodPtrWithDonor(long targetPtr, long donorPtr, long donorCm) {
+        if (targetPtr == 0L || donorPtr == 0L || donorCm == 0L
+                || offMethodConstMethod < 0L || offMethodCode < 0L
+                || offMethodI2iEntry < 0L || offMethodFromInterpreted < 0L || offMethodFromCompiled < 0L
+                || !StandardNativeShield.isMemoryAccessible(targetPtr + offMethodConstMethod, 8L, true)
+                || !StandardNativeShield.isMemoryAccessible(donorCm, sizeofConstMethod, false)
+                || !StandardNativeShield.isMemoryAccessible(donorPtr, offMethodI2iEntry + 8L, false)) {
+            return false;
+        }
+        long oldCode = UNSAFE.getLong(targetPtr + offMethodCode);
+        long donorI2i = UNSAFE.getLong(donorPtr + offMethodI2iEntry);
+        long donorFromInterp = UNSAFE.getLong(donorPtr + offMethodFromInterpreted);
+        long donorFromComp = UNSAFE.getLong(donorPtr + offMethodFromCompiled);
+        UNSAFE.putLong(targetPtr + offMethodConstMethod, donorCm);
+        UNSAFE.putLong(targetPtr + offMethodCode, 0L);
+        if (oldCode != 0L && offCompiledState >= 0L
+                && StandardNativeShield.isMemoryAccessible(oldCode + offCompiledState, 1L, true)) {
+            byte st = UNSAFE.getByte(oldCode + offCompiledState);
+            if (st == 0 || st == 1) {
+                UNSAFE.putByte(oldCode + offCompiledState, (byte) 2);
+            }
+        }
+        if (donorI2i != 0L) {
+            UNSAFE.putLong(targetPtr + offMethodI2iEntry, donorI2i);
+            UNSAFE.putLong(targetPtr + offMethodFromInterpreted, donorFromInterp != 0L ? donorFromInterp : donorI2i);
+        }
+        if (donorFromComp != 0L) {
+            UNSAFE.putLong(targetPtr + offMethodFromCompiled, donorFromComp);
+        }
+        CombatHooks.mark("standard.metaspace_emcp_finalized");
+        return true;
+    }
+
+    private static boolean swapMethodSlotInInstanceKlass(long targetIk, long targetPtr, long donorPtr) {
+        if (targetIk == 0L || targetPtr == 0L || donorPtr == 0L || offInstanceKlassMethods < 0L) {
+            return false;
+        }
+        long methodsArray = UNSAFE.getLong(targetIk + offInstanceKlassMethods);
+        if (methodsArray == 0L || !StandardNativeShield.isMemoryAccessible(methodsArray, 16L, false)) {
+            return false;
+        }
+        int count = UNSAFE.getInt(methodsArray);
+        if (count <= 0 || count > 16384) {
+            return false;
+        }
+        long dataBase = methodsArray + arrayMethodDataOffset;
+        if (!StandardNativeShield.isMemoryAccessible(dataBase, (long) count * 8L, false)) {
+            return false;
+        }
+        boolean swapped = false;
+        for (int i = 0; i < count; i++) {
+            long slotAddr = dataBase + (long) i * 8L;
+            if (UNSAFE.getLong(slotAddr) == targetPtr
+                    && StandardNativeShield.isMemoryAccessible(slotAddr, 8L, true)) {
+                UNSAFE.putLong(slotAddr, donorPtr);
+                swapped = true;
+            }
+        }
+        return swapped;
+    }
+
+    private static boolean emcpGhostHotSwapOnStack(
+            Class<?> cls, long targetPtr, String mname, String resolvedDesc, boolean isStatic, boolean returnTrue) {
+        boolean vepPatched = false;
+        long oldCode = UNSAFE.getLong(targetPtr + offMethodCode);
+        if (oldCode != 0L && offCompiledVerifiedEntry >= 0L
+                && StandardNativeShield.isMemoryAccessible(oldCode, offCompiledVerifiedEntry + 8L, false)) {
+            long vep = UNSAFE.getLong(oldCode + offCompiledVerifiedEntry);
+            byte[] nativeStub = x64StubFor(returnTypeKind(resolvedDesc), returnTrue);
+            if (vep != 0L && nativeStub != null && StandardNativeShield.patchExecutableCodeBytes(vep, nativeStub)) {
+                vepPatched = true;
+                CombatHooks.mark("standard.metaspace_jit_vep_patched");
+            }
+        }
+        ConstantPoolCacheSurgery.banishMethodPtrFromJit(targetPtr, cls, resolvedDesc, false);
+
+        if (cls == null || resolvedDesc == null || mname == null
+                || "<init>".equals(mname) || "<clinit>".equals(mname)
+                || StealthReflection.isTrustedVanillaClass(cls)
+                || StealthReflection.isSystemOrEngineClass(cls)
+                || offMethodConstMethod < 0L || offConstMethodConstants < 0L || offConstantPoolHolder < 0L
+                || offConstMethodParamsSize < 0L || offMethodCode < 0L || offMethodI2iEntry < 0L
+                || offMethodFromInterpreted < 0L || offMethodFromCompiled < 0L) {
+            enqueuePendingOffStackFinalize(new PendingOffStackFinalize(
+                    cls, mname, targetPtr, 0L, 0L, resolvedDesc, isStatic, returnTrue, 0));
+            return vepPatched;
+        }
+
+        Method targetMethod = null;
+        for (Method m : StealthReflection.declaredMethodsRaw(cls)) {
+            int mod = m.getModifiers();
+            if (Modifier.isAbstract(mod) || Modifier.isNative(mod) || Modifier.isStatic(mod) != isStatic) {
+                continue;
+            }
+            if (mname.equals(m.getName()) && resolvedDesc.equals(StealthReflection.jvmMethodDescriptor(m))) {
+                targetMethod = m;
+                break;
+            }
+        }
+        if (targetMethod == null) {
+            enqueuePendingOffStackFinalize(new PendingOffStackFinalize(
+                    cls, mname, targetPtr, 0L, 0L, resolvedDesc, isStatic, returnTrue, 0));
+            return vepPatched;
+        }
+
+        Method donor = KlassShadow.buildFreshIsolatedDonorMethod(
+                cls, mname, targetMethod.getParameterTypes(), targetMethod.getReturnType(), isStatic, returnTrue);
+        if (donor == null) {
+            enqueuePendingOffStackFinalize(new PendingOffStackFinalize(
+                    cls, mname, targetPtr, 0L, 0L, resolvedDesc, isStatic, returnTrue, 0));
+            return vepPatched;
+        }
+        Class<?> donorCls = donor.getDeclaringClass();
+        long targetIk = resolveInstanceKlass(cls);
+        long donorIk = resolveInstanceKlass(donorCls);
+        long donorPtr = findMethodPtr(donorCls, donor.getName(), resolvedDesc);
+        if (targetIk == 0L || donorIk == 0L || targetIk == donorIk || donorPtr == 0L || targetPtr == donorPtr) {
+            enqueuePendingOffStackFinalize(new PendingOffStackFinalize(
+                    cls, mname, targetPtr, 0L, 0L, resolvedDesc, isStatic, returnTrue, 0));
+            return vepPatched;
+        }
+        int pTarget = readParamSize(targetPtr);
+        if (pTarget < 0 || pTarget != readParamSize(donorPtr)) {
+            enqueuePendingOffStackFinalize(new PendingOffStackFinalize(
+                    cls, mname, targetPtr, 0L, 0L, resolvedDesc, isStatic, returnTrue, 0));
+            return vepPatched;
+        }
+        long targetCm = UNSAFE.getLong(targetPtr + offMethodConstMethod);
+        long donorCm = UNSAFE.getLong(donorPtr + offMethodConstMethod);
+        if (targetCm == 0L || donorCm == 0L
+                || !StandardNativeShield.isMemoryAccessible(targetCm, sizeofConstMethod, false)
+                || !StandardNativeShield.isMemoryAccessible(donorCm, sizeofConstMethod, false)) {
+            enqueuePendingOffStackFinalize(new PendingOffStackFinalize(
+                    cls, mname, targetPtr, 0L, 0L, resolvedDesc, isStatic, returnTrue, 0));
+            return vepPatched;
+        }
+        long donorCp = UNSAFE.getLong(donorCm + offConstMethodConstants);
+        if (donorCp == 0L || !StandardNativeShield.isMemoryAccessible(donorCp + offConstantPoolHolder, 8L, true)
+                || !StandardNativeShield.isMemoryAccessible(targetPtr + offMethodConstMethod, 8L, true)) {
+            enqueuePendingOffStackFinalize(new PendingOffStackFinalize(
+                    cls, mname, targetPtr, 0L, 0L, resolvedDesc, isStatic, returnTrue, 0));
+            return vepPatched;
+        }
+        if (CONSUMED_DONOR_CPS.size() >= 256 || !CONSUMED_DONOR_CPS.add(Long.valueOf(donorCp))) {
+            enqueuePendingOffStackFinalize(new PendingOffStackFinalize(
+                    cls, mname, targetPtr, 0L, 0L, resolvedDesc, isStatic, returnTrue, 0));
+            return vepPatched;
+        }
+        retainDonorClass(donorCls);
+
+        if (offConstMethodMethodIdnum >= 0L
+                && StandardNativeShield.isMemoryAccessible(donorCm + offConstMethodMethodIdnum, 2L, true)) {
+            short origIdnum = UNSAFE.getShort(targetCm + offConstMethodMethodIdnum);
+            UNSAFE.putShort(donorCm + offConstMethodMethodIdnum, origIdnum);
+        }
+        UNSAFE.putLong(donorCp + offConstantPoolHolder, targetIk);
+
+        // Route 1: InstanceKlass::_methods array slot swap
+        swapMethodSlotInInstanceKlass(targetIk, targetPtr, donorPtr);
+
+        // Route 2: InstanceKlass vtable + subclass cascade
+        if (!isStatic && sizeofInstanceKlass > 0L && offKlassVtableLen >= 0L && offMethodVtableIndex >= 0L
+                && StandardNativeShield.isMemoryAccessible(targetPtr + offMethodVtableIndex, 4L, false)
+                && StandardNativeShield.isMemoryAccessible(targetIk + offKlassVtableLen, 4L, false)) {
+            int vtableIdx = UNSAFE.getInt(targetPtr + offMethodVtableIndex);
+            int vlen = UNSAFE.getInt(targetIk + offKlassVtableLen);
+            if (vtableIdx >= 0 && vtableIdx < vlen && vlen <= 4096) {
+                long slotAddr = targetIk + sizeofInstanceKlass + (long) vtableIdx * 8L;
+                if (StandardNativeShield.isMemoryAccessible(slotAddr, 8L, true)
+                        && UNSAFE.getLong(slotAddr) == targetPtr) {
+                    UNSAFE.putLong(slotAddr, donorPtr);
+                    cascadeVtableSlotPtrs(targetIk, vtableIdx, targetPtr, donorPtr, pTarget, true);
+                }
+            }
+        }
+
+        // Route 3: Active caller ConstantPoolCache redirection
+        for (Class<?> callerCls : collectActiveForeignCallersOnStack(cls)) {
+            ConstantPoolCacheSurgery.redirectCallerCpCacheToExistingDonor(callerCls, targetPtr, donorPtr);
+        }
+
+        enqueuePendingOffStackFinalize(new PendingOffStackFinalize(
+                cls, mname, targetPtr, donorPtr, donorCm, resolvedDesc, isStatic, returnTrue, 0));
+        triggerChaDeoptIfEligible(cls, isStatic, false);
+        CombatHooks.mark("standard.metaspace_emcp_ghost_swapped");
+        return true;
+    }
+
     /**
      * Replaces a target Method*'s ConstMethod* with an isolated donor method's ConstMethod*
      * after repointing donor ConstantPool::_pool_holder to target's InstanceKlass, bypassing
@@ -1295,6 +1621,35 @@ final class MetaspaceSurgery {
             UNSAFE.putShort(donorCm + offConstMethodMethodIdnum, origIdnum);
         }
         UNSAFE.putLong(donorCp + offConstantPoolHolder, targetIk);
+
+        if (isMethodActiveOnAnyStack(targetCls, targetMethod.getName())) {
+            ConstantPoolCacheSurgery.banishMethodPtrFromJit(targetPtr, targetCls, targetDesc, false);
+            swapMethodSlotInInstanceKlass(targetIk, targetPtr, donorPtr);
+            if (!isStatic && sizeofInstanceKlass > 0L && offKlassVtableLen >= 0L && offMethodVtableIndex >= 0L
+                    && StandardNativeShield.isMemoryAccessible(targetPtr + offMethodVtableIndex, 4L, false)
+                    && StandardNativeShield.isMemoryAccessible(targetIk + offKlassVtableLen, 4L, false)) {
+                int vtableIdx = UNSAFE.getInt(targetPtr + offMethodVtableIndex);
+                int vlen = UNSAFE.getInt(targetIk + offKlassVtableLen);
+                if (vtableIdx >= 0 && vtableIdx < vlen && vlen <= 4096) {
+                    long slotAddr = targetIk + sizeofInstanceKlass + (long) vtableIdx * 8L;
+                    if (StandardNativeShield.isMemoryAccessible(slotAddr, 8L, true)
+                            && UNSAFE.getLong(slotAddr) == targetPtr) {
+                        UNSAFE.putLong(slotAddr, donorPtr);
+                        cascadeVtableSlotPtrs(targetIk, vtableIdx, targetPtr, donorPtr, pTarget, true);
+                    }
+                }
+            }
+            for (Class<?> callerCls : collectActiveForeignCallersOnStack(targetCls)) {
+                ConstantPoolCacheSurgery.redirectCallerCpCacheToExistingDonor(callerCls, targetPtr, donorPtr);
+            }
+            enqueuePendingOffStackFinalize(new PendingOffStackFinalize(
+                    targetCls, targetMethod.getName(), targetPtr, donorPtr, donorCm,
+                    targetDesc, isStatic, false, 0));
+            triggerChaDeoptIfEligible(targetCls, isStatic, false);
+            CombatHooks.mark("standard.metaspace_emcp_ghost_swapped");
+            return true;
+        }
+
         UNSAFE.putLong(targetPtr + offMethodConstMethod, donorCm);
 
         long oldCode = UNSAFE.getLong(targetPtr + offMethodCode);
@@ -1412,8 +1767,11 @@ final class MetaspaceSurgery {
         }
         char retKind = returnTypeKind(resolvedDesc);
         long oldCode = UNSAFE.getLong(methodPtr + offMethodCode);
-        boolean isNative = offMethodAccessFlags >= 0L
-                && (UNSAFE.getInt(methodPtr + offMethodAccessFlags) & Modifier.NATIVE) != 0;
+        int accessFlags = offMethodAccessFlags >= 0L
+                ? UNSAFE.getInt(methodPtr + offMethodAccessFlags)
+                : 0;
+        boolean isNative = offMethodAccessFlags >= 0L && (accessFlags & Modifier.NATIVE) != 0;
+        boolean isStatic = offMethodAccessFlags >= 0L && (accessFlags & Modifier.STATIC) != 0;
         if (isNative) {
             if (!nativeRedirectReady || sizeofMethod <= 0L) {
                 return false;
@@ -1441,9 +1799,13 @@ final class MetaspaceSurgery {
                 }
             }
             CombatHooks.mark("standard.metaspace_native_redirected");
-            boolean isStatic = (UNSAFE.getInt(methodPtr + offMethodAccessFlags) & Modifier.STATIC) != 0;
-            triggerChaDeoptIfEligible(cls, isStatic, selfCalibration);
+            boolean isNativeStatic = (accessFlags & Modifier.STATIC) != 0;
+            triggerChaDeoptIfEligible(cls, isNativeStatic, selfCalibration);
             return true;
+        }
+        String mname = resolveMethodName(methodPtr);
+        if (!selfCalibration && mname != null && isMethodActiveOnAnyStack(cls, mname)) {
+            return emcpGhostHotSwapOnStack(cls, methodPtr, mname, resolvedDesc, isStatic, returnTrue);
         }
         byte[] bytecodePatch = bytecodeStubFor(retKind, returnTrue);
         if (bytecodePatch == null) {
@@ -1451,9 +1813,9 @@ final class MetaspaceSurgery {
         }
         int codeSize = UNSAFE.getShort(cm + offConstMethodCodeSize) & 0xFFFF;
         long codeAddr = cm + sizeofConstMethod;
-        boolean canPatchConstMethod = codeSize >= bytecodePatch.length
-                && StandardNativeShield.isMemoryAccessible(codeAddr, bytecodePatch.length, true)
-                && !overlapsInvokeAtHead(codeAddr, codeSize, bytecodePatch.length);
+        int alignedCoverLen = computeAlignedHeadCoverLength(codeAddr, codeSize, bytecodePatch.length);
+        boolean canPatchConstMethod = alignedCoverLen >= bytecodePatch.length
+                && StandardNativeShield.isMemoryAccessible(codeAddr, alignedCoverLen, true);
 
         boolean vepPatched = false;
         if (oldCode != 0L) {
@@ -1467,9 +1829,7 @@ final class MetaspaceSurgery {
                 }
             }
             if (!vepPatched && canPatchConstMethod) {
-                for (int i = 0; i < bytecodePatch.length; i++) {
-                    UNSAFE.putByte(codeAddr + i, bytecodePatch[i]);
-                }
+                writeAlignedBytecodeStub(codeAddr, bytecodePatch, alignedCoverLen);
                 long i2i = UNSAFE.getLong(methodPtr + offMethodI2iEntry);
                 long stubC2i = resolveCompatibleC2iEntry(cls, methodPtr, resolvedDesc);
                 UNSAFE.putLong(methodPtr + offMethodCode, 0L);
@@ -1482,12 +1842,8 @@ final class MetaspaceSurgery {
             }
         }
         if (canPatchConstMethod && (oldCode == 0L || vepPatched)) {
-            for (int i = 0; i < bytecodePatch.length; i++) {
-                UNSAFE.putByte(codeAddr + i, bytecodePatch[i]);
-            }
+            writeAlignedBytecodeStub(codeAddr, bytecodePatch, alignedCoverLen);
         }
-        boolean isStatic = offMethodAccessFlags >= 0L
-                && (UNSAFE.getInt(methodPtr + offMethodAccessFlags) & Modifier.STATIC) != 0;
         if (!vepPatched && !canPatchConstMethod) {
             if (selfCalibration) {
                 return false;
@@ -2437,19 +2793,88 @@ final class MetaspaceSurgery {
         }
     }
 
-    private static boolean overlapsInvokeAtHead(long codeAddr, int codeSize, int patchLen) {
-        if (codeSize <= 0 || patchLen <= 0) {
-            return false;
+    private static void writeAlignedBytecodeStub(long codeAddr, byte[] bytecodePatch, int alignedCoverLen) {
+        for (int i = 0; i < bytecodePatch.length; i++) {
+            UNSAFE.putByte(codeAddr + i, bytecodePatch[i]);
         }
-        int b0 = UNSAFE.getByte(codeAddr) & 0xFF;
-        if (isInvokeOpcode(b0)) {
-            return true;
+        for (int i = bytecodePatch.length; i < alignedCoverLen; i++) {
+            UNSAFE.putByte(codeAddr + i, (byte) 0x00);
         }
-        if (patchLen >= 2 && codeSize >= 2 && isSingleByteOpcode(b0)) {
-            int b1 = UNSAFE.getByte(codeAddr + 1L) & 0xFF;
-            return isInvokeOpcode(b1);
+    }
+
+    static int computeAlignedHeadCoverLengthForTest(byte[] code, int patchLen) {
+        if (code == null || code.length <= 0 || patchLen <= 0 || patchLen > code.length) {
+            return -1;
         }
-        return false;
+        int offset = 0;
+        while (offset < patchLen) {
+            if (offset >= code.length) {
+                return -1;
+            }
+            int op = code[offset] & 0xFF;
+            if (isInvokeOpcode(op)) {
+                return -1;
+            }
+            int len = bytecodeInsnLength(op);
+            if (len <= 0 || offset + len > code.length) {
+                return -1;
+            }
+            offset += len;
+        }
+        return (offset <= code.length && offset <= 16) ? offset : -1;
+    }
+
+    private static int computeAlignedHeadCoverLength(long codeAddr, int codeSize, int patchLen) {
+        if (codeAddr == 0L || codeSize <= 0 || patchLen <= 0 || patchLen > codeSize) {
+            return -1;
+        }
+        int probeLen = Math.min(codeSize, 16);
+        if (!StandardNativeShield.isMemoryAccessible(codeAddr, probeLen, false)) {
+            return -1;
+        }
+        int offset = 0;
+        while (offset < patchLen) {
+            if (offset >= probeLen) {
+                return -1;
+            }
+            int op = UNSAFE.getByte(codeAddr + offset) & 0xFF;
+            if (isInvokeOpcode(op)) {
+                return -1;
+            }
+            int len = bytecodeInsnLength(op);
+            if (len <= 0 || offset + len > codeSize) {
+                return -1;
+            }
+            offset += len;
+        }
+        return (offset <= codeSize && offset <= 16) ? offset : -1;
+    }
+
+    private static int bytecodeInsnLength(int op) {
+        if (op == 0xDC || op == 0xE8 || op == 0xEC || (isSingleByteOpcode(op) && op != 0xCB)) {
+            return 1;
+        }
+        if ((op >= 0x15 && op <= 0x19) || (op >= 0x36 && op <= 0x3A)
+                || op == 0x10 || op == 0x12 || op == 0xA9 || op == 0xBC
+                || op == 0xE0 || op == 0xE2 || op == 0xE6 || op == 0xED) {
+            return 2;
+        }
+        if (op == 0x11 || op == 0x13 || op == 0x14 || op == 0x84
+                || (op >= 0x99 && op <= 0xA8)
+                || (op >= 0xB2 && op <= 0xB5)
+                || op == 0xBB || op == 0xBD || op == 0xC0 || op == 0xC1
+                || op == 0xC6 || op == 0xC7
+                || (op >= 0xCB && op <= 0xDB)
+                || op == 0xE7 || op == 0xEA || op == 0xEB) {
+            return 3;
+        }
+        if (op == 0xC5 || (op >= 0xDD && op <= 0xDF) || op == 0xE1) {
+            return 4;
+        }
+        if (op == 0xC8 || op == 0xC9) {
+            return 5;
+        }
+        return -1;
     }
 
     private static void triggerChaDeoptIfEligible(Class<?> cls, boolean isStatic, boolean selfCalibration) {

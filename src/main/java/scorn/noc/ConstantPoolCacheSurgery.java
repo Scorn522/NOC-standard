@@ -283,6 +283,47 @@ final class ConstantPoolCacheSurgery {
         return 0L;
     }
 
+    static int redirectCallerCpCacheToExistingDonor(
+            Class<?> callerCls, long targetMethodPtr, long donorMethodPtr) {
+        if (callerCls == null || targetMethodPtr == 0L || donorMethodPtr == 0L
+                || targetMethodPtr == donorMethodPtr
+                || callerCls.isInterface() || callerCls.isPrimitive() || callerCls.isArray()
+                || StealthReflection.isTrustedVanillaClass(callerCls)
+                || StealthReflection.isSystemOrEngineClass(callerCls)
+                || !isCpCacheReady()) {
+            return 0;
+        }
+        long cp = resolveConstantPoolOfClass(callerCls);
+        if (cp == 0L || !StandardNativeShield.isMemoryAccessible(cp + offConstantPoolCache, 8L, false)) {
+            return 0;
+        }
+        long cpCache = UNSAFE.getLong(cp + offConstantPoolCache);
+        if (cpCache == 0L || !StandardNativeShield.isMemoryAccessible(cpCache + offCpCacheLength, 4L, false)) {
+            return 0;
+        }
+        int length = UNSAFE.getInt(cpCache + offCpCacheLength);
+        if (length <= 0 || length > 16384) {
+            return 0;
+        }
+        long baseAddr = (cpCache + sizeofCpCache + 7L) & ~7L;
+        int redirected = 0;
+        for (int i = 0; i < length; i++) {
+            long entryAddr = baseAddr + (long) i * sizeofCpcEntry;
+            if (!StandardNativeShield.isMemoryAccessible(entryAddr, sizeofCpcEntry, false)) {
+                break;
+            }
+            if (UNSAFE.getLong(entryAddr + offCpcEntryF1) == targetMethodPtr
+                    && StandardNativeShield.isMemoryAccessible(entryAddr + offCpcEntryF1, 8L, true)) {
+                UNSAFE.putLong(entryAddr + offCpcEntryF1, donorMethodPtr);
+                redirected++;
+            }
+        }
+        if (redirected > 0) {
+            CombatHooks.mark("standard.cpcache_redirected");
+        }
+        return redirected;
+    }
+
     /**
      * Redirects resolved {@code ConstantPoolCacheEntry::_f1} call-site pointers inside {@code callerCls}
      * pointing to {@code targetOwner.targetMethodName(targetDesc)} toward an isolated signature-matched

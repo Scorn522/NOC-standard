@@ -1220,6 +1220,10 @@ final class StandardNativeShield {
                 MetaspaceSurgery.auditAndHealProtectedMethods(allowHeal);
             } catch (Throwable ignored) {
             }
+            try {
+                MetaspaceSurgery.drainPendingOffStackFinalizations();
+            } catch (Throwable ignored) {
+            }
         }
         if (allowHeal) {
             clearCurrentThreadHardwareBreakpoints(true);

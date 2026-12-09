@@ -1875,4 +1875,161 @@ final class StandardPureJavaTestMetaspace {
             mv.visitIntInsn(Opcodes.SIPUSH, value);
         }
     }
+
+    static void testRound30EmcpGhostHotSwapAndAlignedPatching() throws Throwable {
+        // 1. Live on-stack EMCP Ghost Method Hot-Swap + System.gc() OopMap safety
+        byte[] carrierBytes = buildRound30OnStackCarrierBytes("com/example/emcp/OnStackCarrier");
+        Class<?> carrierCls = defineBytes("com.example.emcp.OnStackCarrier", carrierBytes);
+        Object carrierObj = carrierCls.getConstructor().newInstance();
+        Method cachedRunDeep = carrierCls.getDeclaredMethod("runDeep", Runnable.class, int[].class);
+        Method callVirtual = carrierCls.getDeclaredMethod("callVirtual", Runnable.class, int[].class);
+        int[] counter = new int[]{0};
+        boolean[] callbackRan = new boolean[]{false};
+
+        Runnable insideCallback = () -> {
+            callbackRan[0] = true;
+            try {
+                check(MetaspaceSurgery.stubMethod(
+                                carrierCls, "runDeep", "(Ljava/lang/Runnable;[I)V", false),
+                        "stubMethod on live on-stack runDeep must succeed via EMCP ghost hot-swap");
+                check(CombatHooks.observed("standard.metaspace_emcp_ghost_swapped"),
+                        "missing mark standard.metaspace_emcp_ghost_swapped");
+                // Reproduces generateOopMap.cpp:2165 scenario: force GC while outer runDeep is active on stack
+                System.gc();
+                System.gc();
+
+                Runnable reentrantProbe = () -> counter[0] += 100;
+                callVirtual.invoke(carrierObj, reentrantProbe, counter);
+                Method freshReflect = carrierCls.getDeclaredMethod("runDeep", Runnable.class, int[].class);
+                freshReflect.invoke(carrierObj, reentrantProbe, counter);
+                check(counter[0] == 0,
+                        "new calls to ghost-swapped runDeep while outer frame is on stack must be no-ops, counter="
+                                + counter[0]);
+            } catch (Throwable t) {
+                throw new RuntimeException(t);
+            }
+        };
+
+        cachedRunDeep.invoke(carrierObj, insideCallback, counter);
+        check(callbackRan[0], "outer on-stack callback must have executed");
+        check(counter[0] == 1,
+                "outer untouched frame tail must finish cleanly with counter=1, got " + counter[0]);
+
+        MetaspaceSurgery.drainPendingOffStackFinalizations();
+        check(CombatHooks.observed("standard.metaspace_emcp_finalized"),
+                "missing mark standard.metaspace_emcp_finalized after draining off-stack frame");
+
+        Runnable postProbe = () -> counter[0] += 1000;
+        cachedRunDeep.invoke(carrierObj, postProbe, counter);
+        callVirtual.invoke(carrierObj, postProbe, counter);
+        check(counter[0] == 1,
+                "finalized runDeep must stay neutralized across cached Method and invokevirtual, counter="
+                        + counter[0]);
+
+        // 2. Instruction-boundary alignment check for ConstMethod head patching
+        check(MetaspaceSurgery.computeAlignedHeadCoverLengthForTest(
+                        new byte[]{(byte) 0xB2, 0x00, (byte) 0xFF, (byte) 0xB1}, 1) == 3,
+                "3-byte getstatic before return must align head cover length to 3");
+        check(MetaspaceSurgery.computeAlignedHeadCoverLengthForTest(
+                        new byte[]{(byte) 0xAA, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, 1) == -1,
+                "tableswitch head opcode must return -1 for alignment fallback");
+        check(MetaspaceSurgery.computeAlignedHeadCoverLengthForTest(
+                        new byte[]{(byte) 0xB8, 0x00, 0x01, (byte) 0xB1}, 1) == -1,
+                "invokestatic head opcode must return -1 for alignment fallback");
+
+        // 3. GameRenderer.m_109108_ null night-vision effect guard weaving and hook behavior
+        byte[] grBytes = buildRound30SyntheticGameRendererBytes();
+        byte[] wovenGr = transformViaNoc("net/minecraft/client/renderer/GameRenderer", grBytes);
+        Set<String> calls = collectCalls(
+                wovenGr, "m_109108_", "(Lnet/minecraft/world/entity/LivingEntity;F)F");
+        check(calls.contains("scorn/noc/CombatHooks.guardMissingNightVisionEffect(Lnet/minecraft/world/entity/LivingEntity;)Z"),
+                "GameRenderer.m_109108_ must weave guardMissingNightVisionEffect, calls=" + calls);
+        check(CombatHooks.guardMissingNightVisionEffect(null),
+                "guardMissingNightVisionEffect(null) must return true");
+        check(CombatHooks.observed("client.night_vision_null_guarded"),
+                "missing mark client.night_vision_null_guarded");
+    }
+
+    private static byte[] buildRound30OnStackCarrierBytes(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+
+        MethodVisitor deep = cw.visitMethod(
+                Opcodes.ACC_PUBLIC, "runDeep", "(Ljava/lang/Runnable;[I)V", null, null);
+        deep.visitCode();
+        // Local slots & allocations to advance bci and hold live oops across GC
+        deep.visitTypeInsn(Opcodes.NEW, "java/lang/Object");
+        deep.visitInsn(Opcodes.DUP);
+        deep.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        deep.visitVarInsn(Opcodes.ASTORE, 3);
+        deep.visitIntInsn(Opcodes.BIPUSH, 7);
+        deep.visitVarInsn(Opcodes.ISTORE, 4);
+        deep.visitIincInsn(4, 5);
+        org.objectweb.asm.Label skipInc = new org.objectweb.asm.Label();
+        deep.visitVarInsn(Opcodes.ALOAD, 1);
+        deep.visitJumpInsn(Opcodes.IFNULL, skipInc);
+        deep.visitVarInsn(Opcodes.ALOAD, 1);
+        deep.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/lang/Runnable", "run", "()V", true);
+        deep.visitLabel(skipInc);
+        deep.visitVarInsn(Opcodes.ALOAD, 3);
+        deep.visitJumpInsn(Opcodes.IFNULL, skipInc);
+        deep.visitVarInsn(Opcodes.ALOAD, 2);
+        deep.visitInsn(Opcodes.ICONST_0);
+        deep.visitInsn(Opcodes.DUP2);
+        deep.visitInsn(Opcodes.IALOAD);
+        deep.visitInsn(Opcodes.ICONST_1);
+        deep.visitInsn(Opcodes.IADD);
+        deep.visitInsn(Opcodes.IASTORE);
+        deep.visitInsn(Opcodes.RETURN);
+        deep.visitMaxs(0, 0);
+        deep.visitEnd();
+
+        MethodVisitor caller = cw.visitMethod(
+                Opcodes.ACC_PUBLIC, "callVirtual", "(Ljava/lang/Runnable;[I)V", null, null);
+        caller.visitCode();
+        caller.visitVarInsn(Opcodes.ALOAD, 0);
+        caller.visitVarInsn(Opcodes.ALOAD, 1);
+        caller.visitVarInsn(Opcodes.ALOAD, 2);
+        caller.visitMethodInsn(Opcodes.INVOKEVIRTUAL, internalName, "runDeep", "(Ljava/lang/Runnable;[I)V", false);
+        caller.visitInsn(Opcodes.RETURN);
+        caller.visitMaxs(0, 0);
+        caller.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildRound30SyntheticGameRendererBytes() {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/client/renderer/GameRenderer", null,
+                "java/lang/Object", null);
+        MethodVisitor render = cw.visitMethod(Opcodes.ACC_PUBLIC, "m_109093_", "(FJZ)V", null, null);
+        render.visitCode();
+        render.visitInsn(Opcodes.RETURN);
+        render.visitMaxs(0, 0);
+        render.visitEnd();
+
+        MethodVisitor nv = cw.visitMethod(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "m_109108_",
+                "(Lnet/minecraft/world/entity/LivingEntity;F)F",
+                null,
+                null);
+        nv.visitCode();
+        nv.visitInsn(Opcodes.FCONST_1);
+        nv.visitInsn(Opcodes.FRETURN);
+        nv.visitMaxs(0, 0);
+        nv.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
 }
