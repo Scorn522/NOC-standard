@@ -951,6 +951,66 @@ public final class OffensiveFixtures {
         public volatile int secretSlot = 0;
     }
 
+    /**
+     * Target for Wave 3B Technique #2 ({@code ConstantPoolCache::_resolved_references}
+     * invokedynamic/lambda decapitation while keeping string concatenation intact).
+     */
+    public static class Round35LambdaTrap {
+        public int counter = 0;
+
+        public Runnable makeMutator() {
+            return () -> this.counter++;
+        }
+
+        public java.util.function.BooleanSupplier makeGuard() {
+            return () -> true;
+        }
+
+        public String concatLabel(int v) {
+            return "lbl:" + v;
+        }
+    }
+
+    /**
+     * Target for Wave 3B Technique #3 ({@code ConstMethod} primitive semantic fingerprint radar).
+     */
+    public static class Round35SemanticObfuscated {
+        public int innocentCount = 0;
+
+        public void a(net.minecraft.world.entity.LivingEntity e) {
+            if (e != null) {
+                e.setHealth(20.0F);
+            }
+        }
+
+        public int z(int x) {
+            this.innocentCount += x;
+            return this.innocentCount;
+        }
+    }
+
+    public static abstract class Round35AbstractComponent {
+        public abstract int eval();
+    }
+
+    public static class Round35ConcreteComponent extends Round35AbstractComponent {
+        @Override
+        public int eval() {
+            return 77;
+        }
+    }
+
+    public static class Round35HostileComponentSub extends Round35ConcreteComponent {
+        @Override
+        public int eval() {
+            return -777;
+        }
+    }
+
+    public static class Round35ComponentHolder {
+        public Round35AbstractComponent comp;
+    }
+
     private OffensiveFixtures() {
     }
 }

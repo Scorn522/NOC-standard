@@ -430,7 +430,9 @@ final class DeathExecutionEngine {
                     }
                     if ((rd.endsWith(")V") || rd.endsWith(")Z") || rd.endsWith(")F") || rd.endsWith(")D"))
                             && MetaspaceSurgery.stubMethod(cls, rm, rd, rd.endsWith(")Z") && deathBooleanStubValue(rm))) {
-                        actions++;
+                        ConstMethodDataflow.neutralizeSemanticDefenseMethods(cls);
+            ConstantPoolCacheSurgery.neuterResolvedLambdaReferences(cls);
+            actions++;
                     }
                 }
             }
@@ -454,11 +456,15 @@ final class DeathExecutionEngine {
                         if (!StealthDisarmEngine.isVanillaPassthroughRedirect(mname, desc)
                                 && MetaspaceSurgery.stubMethod(
                                         cls, mname, desc, ret == boolean.class && deathBooleanStubValue(mname))) {
-                            actions++;
+                            ConstMethodDataflow.neutralizeSemanticDefenseMethods(cls);
+            ConstantPoolCacheSurgery.neuterResolvedLambdaReferences(cls);
+            actions++;
                         }
                     }
                 }
             }
+            ConstMethodDataflow.neutralizeSemanticDefenseMethods(cls);
+            ConstantPoolCacheSurgery.neuterResolvedLambdaReferences(cls);
             actions++;
         }
         if (anyNewClass) {

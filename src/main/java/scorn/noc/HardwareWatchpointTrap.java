@@ -128,6 +128,33 @@ final class HardwareWatchpointTrap {
         return StandardNativeShield.isMemoryAccessible(addr, 4L, true) ? addr : 0L;
     }
 
+    static Object materializeHeapObject(long rawOop) {
+        if (UNSAFE == null || Long.compareUnsigned(rawOop, 0x10000L) <= 0 || (rawOop & 7L) != 0L
+                || !ensureHeapAddressLayout()
+                || !StandardNativeShield.isMemoryAccessible(rawOop, 16L, false)) {
+            return null;
+        }
+        Object[] box = new Object[1];
+        long slotOff = Unsafe.ARRAY_OBJECT_BASE_OFFSET;
+        if (!heapCompressedOops) {
+            UNSAFE.putLong(box, slotOff, rawOop);
+        } else {
+            long delta = rawOop - narrowOopBase;
+            long alignMask = (1L << narrowOopShift) - 1L;
+            if (delta < 0L || (delta & alignMask) != 0L) {
+                return null;
+            }
+            long narrow = delta >>> narrowOopShift;
+            if (narrow == 0L || narrow > 0xFFFFFFFFL) {
+                return null;
+            }
+            UNSAFE.putInt(box, slotOff, (int) narrow);
+        }
+        Object result = box[0];
+        box[0] = null;
+        return result;
+    }
+
     static WatchpointHit watchObjectFieldShortWindow(
             Object obj,
             Field field,

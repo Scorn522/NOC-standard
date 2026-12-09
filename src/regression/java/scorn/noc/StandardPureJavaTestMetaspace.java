@@ -2559,4 +2559,60 @@ final class StandardPureJavaTestMetaspace {
         check(heapTarget.secretSlot == 4242,
                 "heap write must complete after VEH disarms DR3, got " + heapTarget.secretSlot);
     }
+
+    static void testRound35Wave3BResolvedRefsSemanticRadarAndGeneralizedExorcism() throws Throwable {
+        // Part A: Technique #2 (ConstantPoolCache::_resolved_references lambda decapitation)
+        var trap = new scorn.testfixture.OffensiveFixtures.Round35LambdaTrap();
+        for (int i = 0; i < 1_000; i++) {
+            trap.makeMutator().run();
+            if (!trap.makeGuard().getAsBoolean()) {
+                throw new AssertionError("pre-neuter guard must return true");
+            }
+        }
+        check(trap.counter == 1_000 && "lbl:7".equals(trap.concatLabel(7)),
+                "pre-neuter Round35LambdaTrap state mismatch");
+        check(ConstantPoolCacheSurgery.readResolvedReferencesArray(
+                        scorn.testfixture.OffensiveFixtures.Round35LambdaTrap.class) != null,
+                "readResolvedReferencesArray must resolve Object[] from ConstantPoolCache::_resolved_references");
+
+        int neutered = ConstantPoolCacheSurgery.neuterResolvedLambdaReferences(
+                scorn.testfixture.OffensiveFixtures.Round35LambdaTrap.class);
+        check(neutered >= 2, "neuterResolvedLambdaReferences must decapitate mutator + guard lambdas, got " + neutered);
+        check(CombatHooks.observed("standard.resolved_refs_neutered"),
+                "missing mark standard.resolved_refs_neutered");
+
+        trap.makeMutator().run();
+        check(trap.counter == 1_000,
+                "mutator lambda must be inert after _resolved_references swap, counter=" + trap.counter);
+        check(!trap.makeGuard().getAsBoolean(),
+                "guard lambda must return false after _resolved_references swap");
+        check("lbl:42".equals(trap.concatLabel(42)),
+                "invokedynamic String concat must remain functional after _resolved_references swap");
+
+        // Part B: Technique #3 (ConstMethod primitive semantic fingerprint radar)
+        var sem = new scorn.testfixture.OffensiveFixtures.Round35SemanticObfuscated();
+        check(sem.z(5) == 5, "pre-radar innocent z(5) must return 5");
+        int semCount = ConstMethodDataflow.neutralizeSemanticDefenseMethods(
+                scorn.testfixture.OffensiveFixtures.Round35SemanticObfuscated.class);
+        check(semCount >= 1, "semantic radar must catch obfuscated a(LivingEntity) calling setHealth, got " + semCount);
+        check(CombatHooks.observed("standard.semantic_radar_neutralized"),
+                "missing mark standard.semantic_radar_neutralized");
+        check(MetaspaceSurgery.isMethodHeadStubbed(
+                        scorn.testfixture.OffensiveFixtures.Round35SemanticObfuscated.class,
+                        "a", "(Lnet/minecraft/world/entity/LivingEntity;)V"),
+                "obfuscated a(LivingEntity) must be stubbed by semantic radar");
+        check(sem.z(10) == 15, "innocent method z(int) must remain intact after semantic radar, got " + sem.z(10));
+
+        // Part C: Technique #4 (Generalized abstract-field vanilla component exorcism)
+        var holder = new scorn.testfixture.OffensiveFixtures.Round35ComponentHolder();
+        holder.comp = new scorn.testfixture.OffensiveFixtures.Round35HostileComponentSub();
+        check(holder.comp.eval() == -777, "pre-exorcism abstract component must return -777");
+        int exorcised = MetaspaceSurgery.exorciseForeignSubclassFields(holder, true);
+        check(exorcised >= 1, "generalized exorciseForeignSubclassFields must rescue abstract-typed field, got "
+                + exorcised);
+        check(holder.comp.getClass() == scorn.testfixture.OffensiveFixtures.Round35ConcreteComponent.class,
+                "exorcised component must become Round35ConcreteComponent, got " + holder.comp.getClass());
+        check(holder.comp.eval() == 77,
+                "exorcised component eval() must revert to concrete 77, got " + holder.comp.eval());
+    }
 }

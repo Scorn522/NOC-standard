@@ -5,6 +5,7 @@ import java.lang.ref.WeakReference;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.ServerLevel;
@@ -200,14 +201,20 @@ final class CombatKernel {
         CombatHooks.mark("attack.discard_requested");
         boolean anomalousTarget = StealthEscalation.hasAnomalousIdentityOrBounds(target);
         boolean javaFallbackAllowed = NativeBridge.isStandardEdition() || anomalousTarget;
+        boolean customNonVanilla = !CombatHooks.isRealPlayer(target)
+                && !StealthEscalation.isTrustedVanillaClass(target.getClass());
+        Set<Class<?>> sameModStatics = customNonVanilla
+                ? MetaspaceSurgery.collectClassesSharingModViaCld(originalTargetCls, 24)
+                : Set.of();
+        DifferentialFieldProbe.Snapshot preSnap = customNonVanilla
+                ? DifferentialFieldProbe.capture(target, sameModStatics)
+                : null;
+        if (customNonVanilla) {
+            DifferentialFieldProbe.suppressPinnedSlots(target);
+        }
         float priorHealth = NocConfig.zeroHealthEnabled()
                 ? StealthEscalation.safeReadEntityHealth(target) : Float.NaN;
         StealthEscalation.scrubTargetPrivateFields(target);
-        if (NocConfig.zeroHealthEnabled()) {
-            CombatHooks.forceZeroEntityHealthState(target, priorHealth);
-        }
-        boolean customNonVanilla = !CombatHooks.isRealPlayer(target)
-                && !StealthEscalation.isTrustedVanillaClass(target.getClass());
         Entity.RemovalReason reason;
         boolean callbackCleared;
         EntitySlots.State residue;
@@ -225,6 +232,9 @@ final class CombatKernel {
                 } catch (Throwable ignored) {
                     CombatHooks.mark("attack.discard_throw_caught");
                 }
+            }
+            if (NocConfig.zeroHealthEnabled()) {
+                CombatHooks.forceZeroEntityHealthState(target, priorHealth);
             }
             if (skipHostileVirtualDiscard) {
                 CombatHooks.mark("standard.discard_virtual_bypassed");
@@ -299,6 +309,15 @@ final class CombatKernel {
                         StealthEscalation.disarmEventBusAndMutePrefix(target.getClass());
                     }
                     MetaspaceSurgery.neutralizeEntityClass(originalTargetCls);
+                    MetaspaceSurgery.exorciseForeignVanillaSubclassFields(target);
+                    MetaspaceSurgery.disarmAllForeignMixinsOnHost(LivingEntity.class);
+                    MetaspaceSurgery.disarmAllForeignMixinsOnHost(Entity.class);
+                    ConstMethodDataflow.neutralizeSemanticDefenseMethods(originalTargetCls);
+                    ConstantPoolCacheSurgery.neuterResolvedLambdaReferences(originalTargetCls);
+                    for (Class<?> mdoCls : MetaspaceSurgery.scanClassMethodDataForeignReceivers(originalTargetCls, 16)) {
+                        ConstMethodDataflow.neutralizeSemanticDefenseMethods(mdoCls);
+                        ConstantPoolCacheSurgery.neuterResolvedLambdaReferences(mdoCls);
+                    }
                     StealthDisarmEngine.neutralizeCompanionGettersAndRenderers(originalTargetCls);
                     StealthEscalation.neutralizeHostileEntityMachinery(level, target, false);
                     MethodDefense.escalateSuperFallback(target);
@@ -356,12 +375,19 @@ final class CombatKernel {
                     MetaspaceSurgery.neutralizeEntityClass(originalTargetCls);
                 }
                 StealthEscalation.purgeEntityFromStaticContainers(target);
+                MetaspaceSurgery.exorciseForeignVanillaSubclassFields(target);
+                ConstMethodDataflow.neutralizeSemanticDefenseMethods(originalTargetCls);
+                ConstantPoolCacheSurgery.neuterResolvedLambdaReferences(originalTargetCls);
                 StealthEscalation.neutralizeHostileEntityMachinery(level, target, hasNativeBridge);
                 sweepNeutralizedRemovedSiblings(level, target);
                 if (!hasNativeBridge && NativeBridge.isStandardEdition()) {
                     NativeBridge.auditStandardNativeSurface(true);
                 }
             }
+        }
+        if (customNonVanilla && preSnap != null) {
+            DifferentialFieldProbe.diffAndPinHostileMutations(preSnap, target, sameModStatics, true);
+            DifferentialFieldProbe.recordPostStrikeSnapshot(target, sameModStatics);
         }
         if (customNonVanilla || anomalousTarget || resistedDiscard) {
             recordRespawnBlock(level, target);
@@ -396,9 +422,12 @@ final class CombatKernel {
         }
         boolean customNonVanilla = !CombatHooks.isRealPlayer(living)
                 && !StealthEscalation.isTrustedVanillaClass(living.getClass());
+        Set<Class<?>> sameModStatics = customNonVanilla
+                ? MetaspaceSurgery.collectClassesSharingModViaCld(living.getClass(), 24)
+                : Set.of();
         DifferentialFieldProbe.Snapshot preSnap = null;
         if (customNonVanilla) {
-            preSnap = DifferentialFieldProbe.capture(living, null);
+            preSnap = DifferentialFieldProbe.capture(living, sameModStatics);
             DifferentialFieldProbe.suppressPinnedSlots(living);
         }
         float priorHealth = StealthEscalation.safeReadEntityHealth(living);
@@ -433,10 +462,11 @@ final class CombatKernel {
                 boolean external = ZeroHealthDynamics.zeroExternalStorage(living, graph) > 0;
                 dynamicOutcomes = new boolean[]{external, false, false};
             }
-            if (preSnap != null && DifferentialFieldProbe.diffAndPinHostileMutations(preSnap, living, null, true) > 0) {
+            if (preSnap != null && DifferentialFieldProbe.diffAndPinHostileMutations(
+                    preSnap, living, sameModStatics, true) > 0) {
                 fieldZeroed = true;
             }
-            DifferentialFieldProbe.recordPostStrikeSnapshot(living, null);
+            DifferentialFieldProbe.recordPostStrikeSnapshot(living, sameModStatics);
         } else {
             dynamicOutcomes = new boolean[]{false, false, false};
         }

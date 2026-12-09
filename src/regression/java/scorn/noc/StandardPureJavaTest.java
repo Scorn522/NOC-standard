@@ -69,6 +69,7 @@ public final class StandardPureJavaTest {
         StandardPureJavaTestMetaspace.testRound32Wave1ExoticMixinPassthroughCldAndMdoRadar();
         StandardPureJavaTestMetaspace.testRound33Wave2ConstMethodDataflowAndDifferentialProbe();
         StandardPureJavaTestMetaspace.testRound34Wave3AWriteSiteVaporizationAndHardwareWatchpoint();
+        StandardPureJavaTestMetaspace.testRound35Wave3BResolvedRefsSemanticRadarAndGeneralizedExorcism();
         StandardPureJavaTestExotic.runAll();
         System.out.println("verifyStandard: ALL PASSED");
     }
