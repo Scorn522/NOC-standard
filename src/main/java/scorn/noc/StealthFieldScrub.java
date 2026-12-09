@@ -62,8 +62,7 @@ final class StealthFieldScrub {
             if (!StealthReflection.ensureUnsafe()) return List.of();
             List<FieldOp> ops = new ArrayList<>();
             for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
-                String name = cur.getName();
-                if (StealthReflection.isSystemOrEnginePackage(name)) break;
+                if (StealthReflection.isSystemOrEngineClass(cur)) break;
                 for (Field f : StealthReflection.declaredFieldsRaw(cur)) {
                     if (Modifier.isStatic(f.getModifiers())) continue;
                     String fn = f.getName().toLowerCase(Locale.ROOT);
@@ -233,7 +232,7 @@ final class StealthFieldScrub {
     private static void scrubPendingDropCollections(Entity target) {
         if (target == null || StealthReflection.mhGetObject == null) return;
         for (Class<?> cur = target.getClass(); cur != null && cur != Object.class
-                && !StealthReflection.isSystemOrEnginePackage(cur.getName()); cur = cur.getSuperclass()) {
+                && !StealthReflection.isSystemOrEngineClass(cur); cur = cur.getSuperclass()) {
             for (Field f : StealthReflection.declaredFieldsRaw(cur)) {
                 if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) continue;
                 try {

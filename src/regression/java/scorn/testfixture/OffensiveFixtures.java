@@ -775,6 +775,36 @@ public final class OffensiveFixtures {
         return holder.component.compute(x);
     }
 
+    public static class Round32MixinHost {
+        public float modifyVariable$test000$clampHealth(float hp) {
+            return hp < 20.0F ? 20.0F : hp;
+        }
+
+        public String modifyArg$test000$tamperTag(int x, String tag) {
+            return "hijacked:" + x + ":" + tag;
+        }
+    }
+
+    public static float warmRound32MixinHost(Round32MixinHost host) {
+        float sum = 0.0F;
+        for (int i = 0; i < 25_000; i++) {
+            sum += host.modifyVariable$test000$clampHealth(1.0F);
+            host.modifyArg$test000$tamperTag(i, "seed");
+        }
+        return sum;
+    }
+
+    public static int round32MdoDispatch(Round31Contract target) {
+        return target.compute(1);
+    }
+
+    public static class Round32MdoReceiver implements Round31Contract {
+        @Override
+        public int compute(int x) {
+            return x + 100;
+        }
+    }
+
     private OffensiveFixtures() {
     }
 }

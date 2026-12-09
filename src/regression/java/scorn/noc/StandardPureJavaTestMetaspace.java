@@ -2256,4 +2256,91 @@ final class StandardPureJavaTestMetaspace {
         check(CombatHooks.observed("entity.travel_gravity_recovered"),
                 "missing mark entity.travel_gravity_recovered");
     }
+
+    static void testRound32Wave1ExoticMixinPassthroughCldAndMdoRadar() throws Throwable {
+        // 1. Mixin identity pass-through (Technique 1) on C2-warmed modifier methods
+        var host = new scorn.testfixture.OffensiveFixtures.Round32MixinHost();
+        float warmSum = scorn.testfixture.OffensiveFixtures.warmRound32MixinHost(host);
+        check(warmSum > 10_000.0F, "baseline warmSum must reflect 20.0F clamp, got " + warmSum);
+        check(host.modifyVariable$test000$clampHealth(0.0F) == 20.0F
+                        && "hijacked:9:clean".equals(host.modifyArg$test000$tamperTag(9, "clean")),
+                "baseline Round32MixinHost methods must intercept arguments/values");
+
+        Method mClamp = scorn.testfixture.OffensiveFixtures.Round32MixinHost.class.getDeclaredMethod(
+                "modifyVariable$test000$clampHealth", float.class);
+        Method mTag = scorn.testfixture.OffensiveFixtures.Round32MixinHost.class.getDeclaredMethod(
+                "modifyArg$test000$tamperTag", int.class, String.class);
+        check(MetaspaceSurgery.passThroughForeignMixinModifier(
+                        scorn.testfixture.OffensiveFixtures.Round32MixinHost.class, mClamp, 0),
+                "passThroughForeignMixinModifier must succeed on float modifier");
+        check(MetaspaceSurgery.passThroughForeignMixinModifier(
+                        scorn.testfixture.OffensiveFixtures.Round32MixinHost.class, mTag, 1),
+                "passThroughForeignMixinModifier must succeed on slot-2 String modifier");
+        check(CombatHooks.observed("standard.metaspace_mixin_passthrough"),
+                "missing mark standard.metaspace_mixin_passthrough");
+
+        check(host.modifyVariable$test000$clampHealth(0.0F) == 0.0F
+                        && host.modifyVariable$test000$clampHealth(7.5F) == 7.5F,
+                "pass-through clampHealth must preserve input floats (0.0f / 7.5f), got "
+                        + host.modifyVariable$test000$clampHealth(7.5F));
+        check("clean".equals(host.modifyArg$test000$tamperTag(9, "clean")),
+                "pass-through tamperTag must preserve arg #1 ('clean'), got "
+                        + host.modifyArg$test000$tamperTag(9, "clean"));
+
+        Method doubleDonor = KlassShadow.buildFreshIdentityDonorMethod(
+                scorn.testfixture.OffensiveFixtures.Round32MixinHost.class,
+                "idDouble", new Class<?>[]{int.class, double.class}, double.class, true, 1);
+        Method objDonor = KlassShadow.buildFreshIdentityDonorMethod(
+                MetaspaceSurgery.class,
+                "idObj", new Class<?>[]{Object.class, String.class}, CharSequence.class, false, 1);
+        check(doubleDonor != null, "buildFreshIdentityDonorMethod must return double donor");
+        doubleDonor.setAccessible(true);
+        check(((Double) doubleDonor.invoke(null, 5, 3.25D)).doubleValue() == 3.25D,
+                "buildFreshIdentityDonorMethod must pass through double slot");
+        check(objDonor != null && objDonor.getDeclaringClass().getClassLoader() != null,
+                "buildFreshIdentityDonorMethod must support trusted-anchor JPMS fallback for assignable objects");
+
+        System.gc();
+        System.gc();
+        check(host.modifyVariable$test000$clampHealth(12.5F) == 12.5F
+                        && "ok".equals(host.modifyArg$test000$tamperTag(1, "ok")),
+                "pass-through modifiers must survive double System.gc()");
+
+        // 2. ClassLoaderData::_klasses graph walk & modPackagePrefix(Class) (Technique 2)
+        String internalName = MetaspaceSurgery.readKlassInternalName(
+                MetaspaceSurgery.klassOf(MetaspaceSurgery.class));
+        check("scorn/noc/MetaspaceSurgery".equals(internalName),
+                "readKlassInternalName mismatch: " + internalName);
+        String fixturePkg = StealthReflection.modPackagePrefix(
+                scorn.testfixture.OffensiveFixtures.Round32MixinHost.class);
+        check("scorn.testfixture.".equals(fixturePkg),
+                "modPackagePrefix(Class) mismatch: " + fixturePkg);
+
+        Set<Class<?>> cldSiblings = MetaspaceSurgery.collectClassesSharingModViaCld(
+                scorn.testfixture.OffensiveFixtures.Round32MixinHost.class, 128);
+        check(cldSiblings.contains(scorn.testfixture.OffensiveFixtures.Round31Base.class)
+                        && cldSiblings.contains(scorn.testfixture.OffensiveFixtures.Round31HostileSub.class)
+                        && !cldSiblings.contains(MetaspaceSurgery.class),
+                "CLD graph walk must enumerate sibling fixture classes and exclude noc/system, size="
+                        + cldSiblings.size());
+        check(CombatHooks.observed("standard.cld_graph_enumerated"),
+                "missing mark standard.cld_graph_enumerated");
+
+        // 3. HotSpot MethodData (MDO) receiver-type radar (Technique 4)
+        var mdoReceiver = new scorn.testfixture.OffensiveFixtures.Round32MdoReceiver();
+        long mdoSum = 0L;
+        for (int i = 0; i < 6_000; i++) {
+            mdoSum += scorn.testfixture.OffensiveFixtures.round32MdoDispatch(mdoReceiver);
+        }
+        check(mdoSum > 0L, "MDO warm-up sum mismatch");
+        Set<Class<?>> mdoClasses = MetaspaceSurgery.scanMethodDataForeignReceivers(
+                scorn.testfixture.OffensiveFixtures.class,
+                "round32MdoDispatch",
+                "(Lscorn/testfixture/OffensiveFixtures$Round31Contract;)I",
+                32);
+        check(mdoClasses.contains(scorn.testfixture.OffensiveFixtures.Round32MdoReceiver.class),
+                "MDO radar must discover Round32MdoReceiver from Method::_method_data, got " + mdoClasses);
+        check(CombatHooks.observed("standard.mdo_radar_hit"),
+                "missing mark standard.mdo_radar_hit");
+    }
 }

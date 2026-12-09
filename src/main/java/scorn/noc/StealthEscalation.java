@@ -132,8 +132,8 @@ final class StealthEscalation {
             }
             for (Class<?> sus : StealthDisarmEngine.SUSPICIOUS_CALLERS) {
                 if (sus != null && sus != targetCls && !sus.isHidden()
-                        && !StealthReflection.isSystemOrEnginePackage(sus.getName())
-                        && modPkg != null && modPkg.equals(StealthReflection.modPackagePrefix(sus.getName()))) {
+                        && !StealthReflection.isSystemOrEngineClass(sus)
+                        && modPkg != null && modPkg.equals(StealthReflection.modPackagePrefix(sus))) {
                     StealthDisarmEngine.neutralizeControllerClassMethods(sus);
                 }
             }
@@ -150,7 +150,7 @@ final class StealthEscalation {
             Object dispObj = StealthReflection.readField(commands, "f_82090_", "dispatcher");
             if (dispObj instanceof com.mojang.brigadier.CommandDispatcher<?> disp
                     && disp.getClass() != com.mojang.brigadier.CommandDispatcher.class) {
-                if (!StealthReflection.isSystemOrEnginePackage(disp.getClass().getName())) {
+                if (!StealthReflection.isSystemOrEngineClass(disp.getClass())) {
                     StealthDisarmEngine.resetHostileClassStaticState(disp.getClass(), targetCls);
                 }
                 @SuppressWarnings({"rawtypes", "unchecked"})
@@ -168,7 +168,7 @@ final class StealthEscalation {
                 if (level.getClass().getName().startsWith("net.minecraft.")) {
                     var current = levels.get(level.dimension());
                     if (current == null || !current.getClass().getName().startsWith("net.minecraft.")) {
-                        if (current != null && !StealthReflection.isSystemOrEnginePackage(current.getClass().getName())) {
+                        if (current != null && !StealthReflection.isSystemOrEngineClass(current.getClass())) {
                             StealthDisarmEngine.resetHostileClassStaticState(current.getClass(), targetCls);
                         }
                         levels.put(level.dimension(), level);
@@ -180,7 +180,7 @@ final class StealthEscalation {
                     if (baseLevel == null || baseLevel.getServer() != server) continue;
                     var current = levels.get(entry.getKey());
                     if (current == null || !current.getClass().getName().startsWith("net.minecraft.")) {
-                        if (current != null && !StealthReflection.isSystemOrEnginePackage(current.getClass().getName())) {
+                        if (current != null && !StealthReflection.isSystemOrEngineClass(current.getClass())) {
                             StealthDisarmEngine.resetHostileClassStaticState(current.getClass(), targetCls);
                         }
                         levels.put(entry.getKey(), baseLevel);
@@ -198,16 +198,16 @@ final class StealthEscalation {
         KlassShadow.shadowInstance(target);
 
         Class<?> targetCls = target.getClass();
-        String targetPkg = StealthReflection.modPackagePrefix(targetCls.getName());
+        String targetPkg = StealthReflection.modPackagePrefix(targetCls);
         Set<Object> matchedWrappers = Collections.newSetFromMap(new IdentityHashMap<>());
         StealthContainerSweep.purgeControllerFromRegistries(targetCls, null, target, matchedWrappers);
         StealthContainerSweep.purgeThreadLocalsAndLambdas(target, target.getUUID(), targetPkg, matchedWrappers);
         recordQuarantinedLineage(target);
-        if (!StealthReflection.isSystemOrEnginePackage(targetCls.getName())
+        if (!StealthReflection.isSystemOrEngineClass(targetCls)
                 && target.level() != null && QUARANTINED_SPAWN_AURA.size() < 256) {
             QUARANTINED_SPAWN_AURA.put(targetCls, Long.valueOf(target.level().getGameTime() + 200L));
         }
-        if (!StealthReflection.isSystemOrEnginePackage(targetCls.getName())) {
+        if (!StealthReflection.isSystemOrEngineClass(targetCls)) {
             StealthFieldScrub.scrubEcsSnapshotArrays(targetCls, target.getUUID());
             StealthDisarmEngine.neutralizeCompanionGettersAndRenderers(targetCls);
             if (!targetCls.isHidden() && NativeBridge.isStandardAgentReady()
@@ -217,7 +217,7 @@ final class StealthEscalation {
         }
         if (!targetCls.isHidden() && !StealthReflection.isSystemOrEngineClass(targetCls)) {
             StealthDisarmEngine.recordSuspiciousCaller(targetCls);
-            StealthDisarmEngine.disarmEventBusAndMutePrefix(targetCls.getName());
+            StealthDisarmEngine.disarmEventBusAndMutePrefix(targetCls);
         }
         if (NativeBridge.isStandardAgentReady()) {
             for (Class<?> callerCls : StealthDisarmEngine.SUSPICIOUS_CALLERS) {
@@ -229,8 +229,7 @@ final class StealthEscalation {
     static void recordQuarantinedLineage(Entity target) {
         if (target == null) return;
         Class<?> cls = target.getClass();
-        String name = cls.getName();
-        if (StealthReflection.isSystemOrEnginePackage(name)) return;
+        if (StealthReflection.isSystemOrEngineClass(cls)) return;
         ClassLoader cl = cls.getClassLoader();
         if (cl != null && QUARANTINED_CUSTOM_LOADERS.size() < 32) {
             QUARANTINED_CUSTOM_LOADERS.add(cl);
@@ -244,7 +243,7 @@ final class StealthEscalation {
     static boolean isQuarantinedCustomLineage(Entity candidate) {
         if (candidate == null || CombatHooks.isRealPlayer(candidate)) return false;
         Class<?> cls = candidate.getClass();
-        if (StealthReflection.isSystemOrEnginePackage(cls.getName())) return false;
+        if (StealthReflection.isSystemOrEngineClass(cls)) return false;
         if (QUARANTINED_CUSTOM_TYPES.contains(candidate.getType())) return true;
         ClassLoader cl = cls.getClassLoader();
         return cl != null && QUARANTINED_CUSTOM_LOADERS.contains(cl) && cls.isHidden();
@@ -350,8 +349,7 @@ final class StealthEscalation {
                 .filter(frame -> {
                     Class<?> cls = frame.getDeclaringClass();
                     if (cls == null) return false;
-                    String name = cls.getName();
-                    if (StealthReflection.isSystemOrEnginePackage(name)) return false;
+                    if (StealthReflection.isSystemOrEngineClass(cls)) return false;
                     String methodName = frame.getMethodName();
                     return !"<init>".equals(methodName) && !"<clinit>".equals(methodName);
                 })
@@ -479,15 +477,14 @@ final class StealthEscalation {
         for (StackWalker.StackFrame frame : frames) {
             Class<?> cls = frame.getDeclaringClass();
             if (cls == null) continue;
-            String name = cls.getName();
-            if (StealthReflection.isSystemOrEnginePackage(name)) continue;
+            if (StealthReflection.isSystemOrEngineClass(cls)) continue;
             try {
                 var pd = cls.getProtectionDomain();
                 var cs = pd == null ? null : pd.getCodeSource();
                 var loc = cs == null ? null : cs.getLocation();
                 String locStr = loc == null ? "" : loc.toString().toLowerCase(Locale.ROOT);
                 if (locStr.contains("/mods/") || locStr.contains("%5cmods%5c") || locStr.endsWith(".jar")) {
-                    StealthDisarmEngine.disarmEventBusAndMutePrefix(name);
+                    StealthDisarmEngine.disarmEventBusAndMutePrefix(cls);
                     CombatHooks.mark("stealth.mods_provenance_muted");
                 }
             } catch (Throwable ignored) {

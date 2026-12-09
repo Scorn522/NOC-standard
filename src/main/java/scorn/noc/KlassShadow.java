@@ -274,6 +274,114 @@ final class KlassShadow {
         return buildNoopStubMethodInternal(pkgAnchor, methodName, params, retType, isStatic, returnTrue);
     }
 
+    static Method buildFreshIdentityDonorMethod(
+            Class<?> pkgAnchor, String methodName, Class<?>[] params, Class<?> retType,
+            boolean isStatic, int passThroughParamIndex) {
+        if (pkgAnchor == null || methodName == null || methodName.isEmpty()
+                || params == null || retType == null || retType == void.class
+                || passThroughParamIndex < 0 || passThroughParamIndex >= params.length) {
+            return null;
+        }
+        Class<?> paramType = params[passThroughParamIndex];
+        boolean compatible = (retType == paramType)
+                || (!retType.isPrimitive() && !paramType.isPrimitive() && retType.isAssignableFrom(paramType));
+        if (!compatible) {
+            return null;
+        }
+        int targetSlot = isStatic ? 0 : 1;
+        for (int i = 0; i < passThroughParamIndex; i++) {
+            targetSlot += (params[i] == long.class || params[i] == double.class) ? 2 : 1;
+        }
+        int totalLocals = isStatic ? 0 : 1;
+        for (Class<?> p : params) {
+            totalLocals += (p == long.class || p == double.class) ? 2 : 1;
+        }
+        if (targetSlot > 255) {
+            return null;
+        }
+        MethodHandles.Lookup rootLookup = implLookup();
+        if (rootLookup == null) {
+            return null;
+        }
+        try {
+            Class<?> lookupAnchor = (StealthReflection.isTrustedVanillaClass(pkgAnchor)
+                    || StealthReflection.isSystemOrEngineClass(pkgAnchor))
+                    ? KlassShadow.class : pkgAnchor;
+            String pkg = lookupAnchor.getPackageName();
+            String prefix = pkg.isEmpty() ? "" : pkg.replace('.', '/') + "/";
+            String thisInternal = prefix + "NocIdDonor";
+            String desc = buildDescriptor(params, retType);
+            byte[] code = identityLoadReturnBytecode(retType, targetSlot);
+            int maxStack = (retType == long.class || retType == double.class) ? 2 : 1;
+
+            ConstantPool cp = new ConstantPool();
+            int thisIdx = cp.addClass(thisInternal);
+            int superIdx = cp.addClass("java/lang/Object");
+            int codeAttrIdx = cp.addUtf8("Code");
+            int nameIdx = cp.addUtf8(methodName);
+            int descIdx = cp.addUtf8(desc);
+
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(512);
+            DataOutputStream out = new DataOutputStream(baos);
+            out.writeInt(MAGIC);
+            out.writeShort(0);
+            out.writeShort(MAJOR_JAVA17);
+            cp.writeTo(out);
+            out.writeShort(ACC_FINAL | ACC_SUPER);
+            out.writeShort(thisIdx);
+            out.writeShort(superIdx);
+            out.writeShort(0);
+            out.writeShort(0);
+            out.writeShort(1);
+            out.writeShort(isStatic ? (ACC_PUBLIC | ACC_STATIC) : ACC_PUBLIC);
+            out.writeShort(nameIdx);
+            out.writeShort(descIdx);
+            out.writeShort(1);
+            out.writeShort(codeAttrIdx);
+            out.writeInt(12 + code.length);
+            out.writeShort(maxStack);
+            out.writeShort(totalLocals);
+            out.writeInt(code.length);
+            out.write(code);
+            out.writeShort(0);
+            out.writeShort(0);
+            out.writeShort(0);
+            out.flush();
+
+            MethodHandles.Lookup scoped = MethodHandles.privateLookupIn(lookupAnchor, rootLookup);
+            Class<?> stubCls = scoped.defineHiddenClass(baos.toByteArray(), true).lookupClass();
+            return stubCls.getDeclaredMethod(methodName, params);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static byte[] identityLoadReturnBytecode(Class<?> ret, int slot) {
+        if (ret == long.class) {
+            return slot <= 3
+                    ? new byte[]{(byte) (0x1E + slot), (byte) 0xAD}
+                    : new byte[]{0x16, (byte) slot, (byte) 0xAD};
+        }
+        if (ret == float.class) {
+            return slot <= 3
+                    ? new byte[]{(byte) (0x22 + slot), (byte) 0xAE}
+                    : new byte[]{0x17, (byte) slot, (byte) 0xAE};
+        }
+        if (ret == double.class) {
+            return slot <= 3
+                    ? new byte[]{(byte) (0x26 + slot), (byte) 0xAF}
+                    : new byte[]{0x18, (byte) slot, (byte) 0xAF};
+        }
+        if (ret.isPrimitive()) {
+            return slot <= 3
+                    ? new byte[]{(byte) (0x1A + slot), (byte) 0xAC}
+                    : new byte[]{0x15, (byte) slot, (byte) 0xAC};
+        }
+        return slot <= 3
+                ? new byte[]{(byte) (0x2A + slot), (byte) 0xB0}
+                : new byte[]{0x19, (byte) slot, (byte) 0xB0};
+    }
+
     private static Method buildNoopStubMethodInternal(
             Class<?> pkgAnchor, String methodName, Class<?>[] params, Class<?> retType,
             boolean isStatic, boolean returnTrue) {
