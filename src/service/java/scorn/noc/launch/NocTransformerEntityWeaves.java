@@ -429,6 +429,39 @@ final class NocTransformerEntityWeaves implements Opcodes {
             NocTransformerSupport.guard(readSaveData, "entity.nbt_read.woven", "guardEntityNbtLoad",
                     "(" + ENTITY + compoundTag + ")Z", RETURN, new VarInsnNode(ALOAD, 0), new VarInsnNode(ALOAD, 1));
         }
+        MethodNode travel = NocTransformerSupport.optionalMethod(
+                node, "travel", "m_7023_", "(Lnet/minecraft/world/phys/Vec3;)V");
+        if (travel != null) {
+            String guardDesc = "(Lnet/minecraft/world/entity/ai/attributes/AttributeInstance;"
+                    + "Lnet/minecraft/world/entity/LivingEntity;)"
+                    + "Lnet/minecraft/world/entity/ai/attributes/AttributeInstance;";
+            boolean alreadyWoven = false;
+            for (AbstractInsnNode insn : travel.instructions.toArray()) {
+                if (NocTransformerSupport.calls(insn, HOOKS, "ensureTravelGravityAttribute", guardDesc)) {
+                    alreadyWoven = true;
+                    break;
+                }
+            }
+            if (!alreadyWoven) {
+                boolean woven = false;
+                for (AbstractInsnNode insn : travel.instructions.toArray()) {
+                    if (insn instanceof MethodInsnNode call
+                            && call.getOpcode() == INVOKEVIRTUAL
+                            && ("getAttribute".equals(call.name) || "m_21051_".equals(call.name))
+                            && "(Lnet/minecraft/world/entity/ai/attributes/Attribute;)Lnet/minecraft/world/entity/ai/attributes/AttributeInstance;"
+                                    .equals(call.desc)) {
+                        InsnList recover = new InsnList();
+                        recover.add(new VarInsnNode(ALOAD, 0));
+                        recover.add(NocTransformerSupport.invoke(HOOKS, "ensureTravelGravityAttribute", guardDesc));
+                        travel.instructions.insert(call, recover);
+                        woven = true;
+                    }
+                }
+                if (woven && !NocTransformerSupport.startsWithMarker(travel, "entity.travel_gravity_guard.woven")) {
+                    travel.instructions.insert(NocTransformerSupport.marker("entity.travel_gravity_guard.woven"));
+                }
+            }
+        }
     }
 
     static boolean holderLife(ClassNode node) {

@@ -181,6 +181,9 @@ final class DeathExecutionEngine {
             LAST_DISARM_NANOS.put(player.getUUID(), System.nanoTime());
         }
         int actions = player != null ? disarmVanillaHierarchyMixinsForDeath(player) : 0;
+        if (player != null) {
+            actions += MetaspaceSurgery.exorciseForeignVanillaSubclassFields(player);
+        }
 
         Set<Class<?>> seedClasses = Collections.newSetFromMap(new IdentityHashMap<>());
         if (player != null) {
@@ -228,6 +231,9 @@ final class DeathExecutionEngine {
                 anchorCls != null ? anchorCls : DeathExecutionEngine.class,
                 player != null,
                 force);
+        if (player != null) {
+            actions += MetaspaceSurgery.exorciseForeignVanillaSubclassFields(player);
+        }
         if (force || actions > 0) {
             StandardNativeShield.healRenderProloguesIfTampered();
         }
@@ -381,6 +387,7 @@ final class DeathExecutionEngine {
             } else {
                 StealthDisarmEngine.disarmEventBusAndMutePrefix(cls);
             }
+            actions += MetaspaceSurgery.revertOverridesToVanillaSuper(cls);
             if (batch.nativeStubbedClasses.add(cls)) {
                 actions += MetaspaceSurgery.stubAllForeignNativeMethods(cls);
             }

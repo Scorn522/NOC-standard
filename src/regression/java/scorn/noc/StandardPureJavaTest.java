@@ -65,6 +65,7 @@ public final class StandardPureJavaTest {
         StandardPureJavaTestRuntime.testNoc3LaunchBoundEncryption();
         StandardPureJavaTestRuntime.testZeroHealthModesAndNetwork();
         StandardPureJavaTestMetaspace.testRound30EmcpGhostHotSwapAndAlignedPatching();
+        StandardPureJavaTestMetaspace.testRound31HotSpotSubclassExorcismAndOopTransmutation();
         StandardPureJavaTestExotic.runAll();
         System.out.println("verifyStandard: ALL PASSED");
     }

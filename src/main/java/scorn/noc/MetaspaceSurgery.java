@@ -1,13 +1,17 @@
 package scorn.noc;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -31,6 +35,9 @@ final class MetaspaceSurgery {
     private static final Set<Class<?>> RETAINED_DONOR_CLASSES =
             Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<Long> CONSUMED_DONOR_CPS =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final ConcurrentHashMap<Class<?>, Long> PROTOTYPE_KLASS_WORDS = new ConcurrentHashMap<>();
+    private static final Set<Class<?>> EXORCISED_SUBCLASSES =
             Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Object HIDDEN_UNFLAG_LOCK = new Object();
     private static final StackWalker STACK_WALKER =
@@ -95,6 +102,8 @@ final class MetaspaceSurgery {
     private static long sizeofConstantPool = -1L;
     private static long sizeofInstanceKlass = -1L;
     private static long offKlassVtableLen = -1L;
+    private static long offKlassItableLen = -1L;
+    private static long offKlassLayoutHelper = -1L;
     private static long offKlassSubklass = -1L;
     private static long offKlassNextSibling = -1L;
     private static long offKlassAccessFlags = -1L;
@@ -445,11 +454,14 @@ final class MetaspaceSurgery {
                             offInstanceKlassMethods = val;
                         } else if ("_constants".equals(fieldName)) {
                             offInstanceKlassConstants = val;
+                        } else if ("_itable_len".equals(fieldName)) {
+                            offKlassItableLen = val;
                         }
                     }
                     case "Klass" -> {
                         switch (fieldName) {
                             case "_vtable_len" -> offKlassVtableLen = val;
+                            case "_layout_helper" -> offKlassLayoutHelper = val;
                             case "_subklass" -> offKlassSubklass = val;
                             case "_next_sibling" -> offKlassNextSibling = val;
                             case "_access_flags" -> offKlassAccessFlags = val;
@@ -855,6 +867,18 @@ final class MetaspaceSurgery {
             }
             return false;
         }
+        Class<?> vanillaSuper = findNearestVanillaDataComponentSuper(cls);
+        if (vanillaSuper != null && descriptor != null) {
+            long superPtr = findConcreteMethodPtrInHierarchy(vanillaSuper, name, descriptor);
+            long subPtr = methodAddress(cls, name, descriptor);
+            if (superPtr != 0L && subPtr != 0L
+                    && revertSingleMethodOverrideToSuper(cls, subPtr, vanillaSuper, superPtr, descriptor)) {
+                if (STUBBED_KEYS.size() < 4096) {
+                    STUBBED_KEYS.add(key);
+                }
+                return true;
+            }
+        }
         boolean patched = patchMethodInternal(cls, name, descriptor, returnTrue, false);
         if (patched && STUBBED_KEYS.size() < 4096) {
             STUBBED_KEYS.add(key);
@@ -939,6 +963,18 @@ final class MetaspaceSurgery {
         String key = cls.getName() + "#" + name + descriptor + "#" + returnTrue;
         if (STUBBED_KEYS.contains(key)) {
             return true;
+        }
+        Class<?> vanillaSuper = findNearestVanillaDataComponentSuper(cls);
+        if (vanillaSuper != null && descriptor != null) {
+            long superPtr = findConcreteMethodPtrInHierarchy(vanillaSuper, name, descriptor);
+            long subPtr = methodAddress(cls, name, descriptor);
+            if (superPtr != 0L && subPtr != 0L
+                    && revertSingleMethodOverrideToSuper(cls, subPtr, vanillaSuper, superPtr, descriptor)) {
+                if (STUBBED_KEYS.size() < 4096) {
+                    STUBBED_KEYS.add(key);
+                }
+                return true;
+            }
         }
         boolean patched = patchMethodInternal(cls, name, descriptor, returnTrue, false);
         if (patched && STUBBED_KEYS.size() < 4096) {
@@ -2983,6 +3019,510 @@ final class MetaspaceSurgery {
             return null;
         }
         return resolveTypeDescriptor(desc.substring(close + 1), loader);
+    }
+
+    static boolean isVanillaDataComponentSuperclass(Class<?> superCls) {
+        return superCls != null
+                && superCls != Object.class
+                && StealthReflection.isTrustedVanillaClass(superCls)
+                && !net.minecraft.world.entity.Entity.class.isAssignableFrom(superCls)
+                && !net.minecraft.world.item.Item.class.isAssignableFrom(superCls)
+                && !net.minecraft.world.level.block.Block.class.isAssignableFrom(superCls);
+    }
+
+    static Class<?> findNearestVanillaDataComponentSuper(Class<?> subCls) {
+        if (subCls == null || subCls.isInterface() || subCls.isArray() || subCls.isPrimitive()
+                || StealthReflection.isTrustedVanillaClass(subCls)) {
+            return null;
+        }
+        for (Class<?> cur = subCls.getSuperclass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            if (isVanillaDataComponentSuperclass(cur)) {
+                return cur;
+            }
+        }
+        return null;
+    }
+
+    private static Class<?> findFirstConcreteNonObjectSuper(Class<?> subCls) {
+        if (subCls == null) {
+            return null;
+        }
+        for (Class<?> cur = subCls.getSuperclass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            if (!cur.isInterface() && !Modifier.isAbstract(cur.getModifiers())) {
+                return cur;
+            }
+        }
+        return null;
+    }
+
+    private static long findConcreteMethodPtrInHierarchy(Class<?> startSuper, String name, String desc) {
+        if (startSuper == null || name == null || desc == null) {
+            return 0L;
+        }
+        for (Class<?> cur = startSuper; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            if (cur.isInterface()) {
+                continue;
+            }
+            for (Method m : StealthReflection.declaredMethodsRaw(cur)) {
+                int mod = m.getModifiers();
+                if (Modifier.isStatic(mod) || Modifier.isPrivate(mod) || Modifier.isAbstract(mod)) {
+                    continue;
+                }
+                if (name.equals(m.getName()) && desc.equals(StealthReflection.jvmMethodDescriptor(m))) {
+                    long ptr = methodAddress(cur, name, desc);
+                    if (ptr != 0L) {
+                        return ptr;
+                    }
+                }
+            }
+        }
+        return 0L;
+    }
+
+    private static int patchItableSlots(long ik, long oldMethodPtr, long newMethodPtr) {
+        if (ik == 0L || oldMethodPtr == 0L || newMethodPtr == 0L || oldMethodPtr == newMethodPtr
+                || sizeofInstanceKlass <= 0L || offKlassVtableLen < 0L || offKlassItableLen < 0L
+                || !StandardNativeShield.isMemoryAccessible(ik + offKlassVtableLen, 4L, false)
+                || !StandardNativeShield.isMemoryAccessible(ik + offKlassItableLen, 4L, false)) {
+            return 0;
+        }
+        int vlen = UNSAFE.getInt(ik + offKlassVtableLen);
+        int ilen = UNSAFE.getInt(ik + offKlassItableLen);
+        if (vlen < 0 || vlen > 4096 || ilen <= 0 || ilen > 8192) {
+            return 0;
+        }
+        long itableStart = ik + sizeofInstanceKlass + (long) vlen * 8L;
+        int rebound = 0;
+        for (int i = 0; i < ilen; i++) {
+            long slot = itableStart + (long) i * 8L;
+            if (!StandardNativeShield.isMemoryAccessible(slot, 8L, true)) {
+                break;
+            }
+            if (UNSAFE.getLong(slot) == oldMethodPtr) {
+                UNSAFE.putLong(slot, newMethodPtr);
+                rebound++;
+            }
+        }
+        return rebound;
+    }
+
+    private static int cascadeItableSlots(long rootIk, long oldMethodPtr, long newMethodPtr) {
+        if (rootIk == 0L || offKlassSubklass < 0L || offKlassNextSibling < 0L
+                || !StandardNativeShield.isMemoryAccessible(rootIk + offKlassSubklass, 8L, false)) {
+            return 0;
+        }
+        long firstSub = UNSAFE.getLong(rootIk + offKlassSubklass);
+        if (firstSub == 0L) {
+            return 0;
+        }
+        ArrayDeque<Long> queue = new ArrayDeque<>();
+        Set<Long> visited = new HashSet<>();
+        queue.push(Long.valueOf(firstSub));
+        int cascaded = 0;
+        while (!queue.isEmpty() && visited.size() < 256) {
+            long subIk = queue.pop().longValue();
+            if (subIk == 0L || !visited.add(Long.valueOf(subIk))
+                    || !StandardNativeShield.isMemoryAccessible(subIk, sizeofInstanceKlass, false)) {
+                continue;
+            }
+            long sib = UNSAFE.getLong(subIk + offKlassNextSibling);
+            if (sib != 0L) {
+                queue.push(Long.valueOf(sib));
+            }
+            long child = UNSAFE.getLong(subIk + offKlassSubklass);
+            if (child != 0L) {
+                queue.push(Long.valueOf(child));
+            }
+            cascaded += patchItableSlots(subIk, oldMethodPtr, newMethodPtr);
+        }
+        return cascaded;
+    }
+
+    private static boolean revertSingleMethodOverrideToSuper(
+            Class<?> subCls, long subMethodPtr, Class<?> superCls, long superMethodPtr, String desc) {
+        if (subCls == null || superCls == null || subMethodPtr == 0L || superMethodPtr == 0L
+                || subMethodPtr == superMethodPtr || sizeofInstanceKlass <= 0L
+                || offKlassVtableLen < 0L || offMethodVtableIndex < 0L) {
+            return false;
+        }
+        long subIk = klassOf(subCls);
+        if (subIk == 0L
+                || !StandardNativeShield.isMemoryAccessible(subMethodPtr + offMethodVtableIndex, 4L, false)
+                || !StandardNativeShield.isMemoryAccessible(superMethodPtr + offMethodVtableIndex, 4L, false)
+                || !StandardNativeShield.isMemoryAccessible(subIk + offKlassVtableLen, 4L, false)) {
+            return false;
+        }
+        int pSub = readParamSize(subMethodPtr);
+        int pSuper = readParamSize(superMethodPtr);
+        if (pSub <= 0 || pSub != pSuper) {
+            return false;
+        }
+        int vtableIdx = UNSAFE.getInt(subMethodPtr + offMethodVtableIndex);
+        int superVtableIdx = UNSAFE.getInt(superMethodPtr + offMethodVtableIndex);
+        boolean vtableRebound = false;
+        if (vtableIdx >= 0 && vtableIdx == superVtableIdx) {
+            int vlen = UNSAFE.getInt(subIk + offKlassVtableLen);
+            if (vtableIdx < vlen && vlen <= 4096) {
+                long slotAddr = subIk + sizeofInstanceKlass + (long) vtableIdx * 8L;
+                if (StandardNativeShield.isMemoryAccessible(slotAddr, 8L, true)
+                        && UNSAFE.getLong(slotAddr) == subMethodPtr) {
+                    UNSAFE.putLong(slotAddr, superMethodPtr);
+                    cascadeVtableSlotPtrs(subIk, vtableIdx, subMethodPtr, superMethodPtr, pSub, false);
+                    vtableRebound = true;
+                }
+            }
+        }
+        int itableRebound = patchItableSlots(subIk, subMethodPtr, superMethodPtr)
+                + cascadeItableSlots(subIk, subMethodPtr, superMethodPtr);
+        if (itableRebound > 0) {
+            CombatHooks.mark("standard.metaspace_itable_super_rebound");
+        }
+        if (!vtableRebound && itableRebound == 0) {
+            return false;
+        }
+        ConstantPoolCacheSurgery.banishMethodPtrFromJit(subMethodPtr, subCls, desc, true);
+        ConstantPoolCacheSurgery.redirectCallerCpCacheToExistingDonor(subCls, subMethodPtr, superMethodPtr);
+        for (Class<?> caller : collectActiveForeignCallersOnStack(subCls)) {
+            if (caller != null && caller != subCls) {
+                ConstantPoolCacheSurgery.redirectCallerCpCacheToExistingDonor(caller, subMethodPtr, superMethodPtr);
+            }
+        }
+        triggerChaDeoptIfEligible(superCls, false, false);
+        triggerChaDeoptIfEligible(subCls, false, false);
+        CombatHooks.mark("standard.metaspace_vtable_super_rebound");
+        return true;
+    }
+
+    static int revertOverridesToSuper(Class<?> subCls, Class<?> targetSuper) {
+        if (!ensureInitialized() || subCls == null || targetSuper == null || subCls == targetSuper
+                || !targetSuper.isAssignableFrom(subCls)
+                || subCls.isInterface() || subCls.isArray() || subCls.isPrimitive() || subCls.isHidden()
+                || StealthReflection.isTrustedVanillaClass(subCls)
+                || StealthReflection.isSystemOrEngineClass(subCls)) {
+            return 0;
+        }
+        int reverted = 0;
+        for (Method m : StealthReflection.declaredMethodsRaw(subCls)) {
+            int mod = m.getModifiers();
+            if (Modifier.isStatic(mod) || Modifier.isPrivate(mod) || Modifier.isAbstract(mod)) {
+                continue;
+            }
+            String mname = m.getName();
+            if ("<init>".equals(mname) || "<clinit>".equals(mname)) {
+                continue;
+            }
+            String desc = StealthReflection.jvmMethodDescriptor(m);
+            long superPtr = findConcreteMethodPtrInHierarchy(targetSuper, mname, desc);
+            if (superPtr == 0L) {
+                continue;
+            }
+            long subPtr = methodAddress(subCls, mname, desc);
+            if (subPtr != 0L && revertSingleMethodOverrideToSuper(subCls, subPtr, targetSuper, superPtr, desc)) {
+                reverted++;
+            }
+        }
+        return reverted;
+    }
+
+    static int revertOverridesToVanillaSuper(Class<?> foreignCls) {
+        if (foreignCls == null || foreignCls.isHidden() || foreignCls.isInterface()
+                || foreignCls.isArray() || foreignCls.isPrimitive()
+                || StealthReflection.isSystemOrEngineClass(foreignCls)
+                || StealthReflection.isGenuineNocturneClass(foreignCls)) {
+            return 0;
+        }
+        Class<?> vanillaSuper = findNearestVanillaDataComponentSuper(foreignCls);
+        if (vanillaSuper == null) {
+            return 0;
+        }
+        if (!EXORCISED_SUBCLASSES.add(foreignCls)) {
+            return 0;
+        }
+        return revertOverridesToSuper(foreignCls, vanillaSuper);
+    }
+
+    static int readKlassLayoutHelper(Class<?> cls) {
+        if (!ensureInitialized() || offKlassLayoutHelper < 0L || cls == null) {
+            return 0;
+        }
+        long ik = klassOf(cls);
+        if (ik == 0L || !StandardNativeShield.isMemoryAccessible(ik + offKlassLayoutHelper, 4L, false)) {
+            return 0;
+        }
+        return UNSAFE.getInt(ik + offKlassLayoutHelper);
+    }
+
+    private static long resolvePrototypeKlassWord(Class<?> cls) {
+        if (cls == null) {
+            return 0L;
+        }
+        Long cached = PROTOTYPE_KLASS_WORDS.get(cls);
+        if (cached != null) {
+            return cached.longValue();
+        }
+        Object proto = StealthReflection.allocateShellInstance(cls);
+        if (proto == null) {
+            return 0L;
+        }
+        long word = StealthReflection.readOopKlass(proto);
+        if (word != 0L && PROTOTYPE_KLASS_WORDS.size() < 256) {
+            PROTOTYPE_KLASS_WORDS.putIfAbsent(cls, Long.valueOf(word));
+        }
+        return word;
+    }
+
+    private static void zeroSubOnlyFieldsBeforeKlassSwap(Object obj, Class<?> subCls, Class<?> targetSuper) {
+        for (Class<?> cur = subCls; cur != null && cur != targetSuper && cur != Object.class; cur = cur.getSuperclass()) {
+            Field[] fields;
+            try {
+                fields = cur.getDeclaredFields();
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (Field f : fields) {
+                if (Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                long off = StealthReflection.objectFieldOffset(f);
+                if (off <= 0L) {
+                    continue;
+                }
+                Class<?> ft = f.getType();
+                if (!ft.isPrimitive()) {
+                    UNSAFE.putObject(obj, off, null);
+                } else if (ft == boolean.class) {
+                    UNSAFE.putBoolean(obj, off, false);
+                } else if (ft == byte.class) {
+                    UNSAFE.putByte(obj, off, (byte) 0);
+                } else if (ft == short.class) {
+                    UNSAFE.putShort(obj, off, (short) 0);
+                } else if (ft == char.class) {
+                    UNSAFE.putChar(obj, off, (char) 0);
+                } else if (ft == int.class) {
+                    UNSAFE.putInt(obj, off, 0);
+                } else if (ft == long.class) {
+                    UNSAFE.putLong(obj, off, 0L);
+                } else if (ft == float.class) {
+                    UNSAFE.putFloat(obj, off, 0.0F);
+                } else if (ft == double.class) {
+                    UNSAFE.putDouble(obj, off, 0.0D);
+                }
+            }
+        }
+    }
+
+    static boolean transmuteOopToSuperInPlace(Object obj, Class<?> targetSuper) {
+        if (!ensureInitialized() || StealthReflection.ZGC_ACTIVE
+                || obj == null || targetSuper == null
+                || targetSuper.isInterface() || targetSuper.isArray() || targetSuper.isPrimitive()
+                || Modifier.isAbstract(targetSuper.getModifiers())) {
+            return false;
+        }
+        Class<?> subCls = obj.getClass();
+        if (subCls == targetSuper || !targetSuper.isAssignableFrom(subCls) || subCls.isArray()
+                || StealthReflection.isTrustedVanillaClass(subCls)
+                || StealthReflection.isSystemOrEngineClass(subCls)) {
+            return false;
+        }
+        int subLh = readKlassLayoutHelper(subCls);
+        int superLh = readKlassLayoutHelper(targetSuper);
+        if (subLh <= 0 || superLh <= 0 || (subLh & 1) != 0 || subLh != superLh) {
+            return false;
+        }
+        long superKlassWord = resolvePrototypeKlassWord(targetSuper);
+        if (superKlassWord == 0L) {
+            return false;
+        }
+        zeroSubOnlyFieldsBeforeKlassSwap(obj, subCls, targetSuper);
+        UNSAFE.storeFence();
+        if (!StealthReflection.writeOopKlass(obj, superKlassWord)) {
+            return false;
+        }
+        UNSAFE.storeFence();
+        if (obj.getClass() != targetSuper) {
+            return false;
+        }
+        CombatHooks.mark("standard.oop_klass_transmuted");
+        return true;
+    }
+
+    private static void sanitizeExorcisedElement(Object elem, boolean allowSyntheticBase) {
+        if (elem == null) {
+            return;
+        }
+        Class<?> elemCls = elem.getClass();
+        if (StealthReflection.isTrustedVanillaClass(elemCls)
+                || StealthReflection.isSystemOrEngineClass(elemCls)
+                || StealthReflection.isGenuineNocturneClass(elemCls)
+                || HoneypotDecoy.isDecoy(elem)) {
+            return;
+        }
+        Class<?> targetBase = findNearestVanillaDataComponentSuper(elemCls);
+        if (targetBase == null && allowSyntheticBase) {
+            targetBase = findFirstConcreteNonObjectSuper(elemCls);
+        }
+        if (targetBase == null || elemCls == targetBase) {
+            return;
+        }
+        revertOverridesToSuper(elemCls, targetBase);
+        transmuteOopToSuperInPlace(elem, targetBase);
+    }
+
+    private static Object sanitizeCopiedObjectFieldValue(Object fv, boolean allowSyntheticBase) {
+        if (fv == null) {
+            return null;
+        }
+        if (fv instanceof HoneypotDecoy.BlackholeContainer) {
+            if (fv instanceof Map<?, ?>) {
+                return new HashMap<>();
+            }
+            if (fv instanceof Set<?>) {
+                return new HashSet<>();
+            }
+            if (fv instanceof List<?>) {
+                return new ArrayList<>();
+            }
+            return new ArrayList<>();
+        }
+        if (fv instanceof Map<?, ?> m) {
+            int seen = 0;
+            try {
+                for (Object v : m.values()) {
+                    if (++seen > 256) {
+                        break;
+                    }
+                    sanitizeExorcisedElement(v, allowSyntheticBase);
+                }
+            } catch (Throwable ignored) {
+            }
+        } else if (fv instanceof Collection<?> c) {
+            int seen = 0;
+            try {
+                for (Object v : c) {
+                    if (++seen > 256) {
+                        break;
+                    }
+                    sanitizeExorcisedElement(v, allowSyntheticBase);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return fv;
+    }
+
+    private static boolean copyDeclaredHierarchyFields(
+            Object src, Object dst, Class<?> baseCls, boolean allowSyntheticBase) {
+        if (src == null || dst == null || baseCls == null) {
+            return false;
+        }
+        for (Class<?> cur = baseCls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            Field[] fields;
+            try {
+                fields = cur.getDeclaredFields();
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (Field f : fields) {
+                if (Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                long off = StealthReflection.objectFieldOffset(f);
+                if (off <= 0L) {
+                    continue;
+                }
+                Class<?> ft = f.getType();
+                if (!ft.isPrimitive()) {
+                    Object fv = UNSAFE.getObject(src, off);
+                    fv = sanitizeCopiedObjectFieldValue(fv, allowSyntheticBase);
+                    UNSAFE.putObject(dst, off, fv);
+                } else if (ft == boolean.class) {
+                    UNSAFE.putBoolean(dst, off, UNSAFE.getBoolean(src, off));
+                } else if (ft == byte.class) {
+                    UNSAFE.putByte(dst, off, UNSAFE.getByte(src, off));
+                } else if (ft == short.class) {
+                    UNSAFE.putShort(dst, off, UNSAFE.getShort(src, off));
+                } else if (ft == char.class) {
+                    UNSAFE.putChar(dst, off, UNSAFE.getChar(src, off));
+                } else if (ft == int.class) {
+                    UNSAFE.putInt(dst, off, UNSAFE.getInt(src, off));
+                } else if (ft == long.class) {
+                    UNSAFE.putLong(dst, off, UNSAFE.getLong(src, off));
+                } else if (ft == float.class) {
+                    UNSAFE.putFloat(dst, off, UNSAFE.getFloat(src, off));
+                } else if (ft == double.class) {
+                    UNSAFE.putDouble(dst, off, UNSAFE.getDouble(src, off));
+                }
+            }
+        }
+        return true;
+    }
+
+    static int exorciseForeignVanillaSubclassFields(Object owner) {
+        return exorciseForeignSubclassFields(owner, false);
+    }
+
+    static int exorciseForeignSubclassFields(Object owner, boolean allowSyntheticBase) {
+        if (!ensureInitialized() || owner == null) {
+            return 0;
+        }
+        int exorcised = 0;
+        for (Class<?> cur = owner.getClass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            if (!allowSyntheticBase && !StealthReflection.isTrustedVanillaClass(cur)) {
+                continue;
+            }
+            Field[] fields;
+            try {
+                fields = cur.getDeclaredFields();
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (Field f : fields) {
+                if (Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                Class<?> declaredType = f.getType();
+                if (declaredType.isInterface() || declaredType.isArray() || declaredType.isPrimitive()
+                        || Modifier.isAbstract(declaredType.getModifiers())) {
+                    continue;
+                }
+                if (allowSyntheticBase) {
+                    if (declaredType == Object.class) {
+                        continue;
+                    }
+                } else if (!isVanillaDataComponentSuperclass(declaredType)) {
+                    continue;
+                }
+                long off = StealthReflection.objectFieldOffset(f);
+                if (off <= 0L) {
+                    continue;
+                }
+                Object val = UNSAFE.getObject(owner, off);
+                if (val == null || val.getClass() == declaredType
+                        || StealthReflection.isSystemOrEngineClass(val.getClass())
+                        || StealthReflection.isGenuineNocturneClass(val.getClass())
+                        || HoneypotDecoy.isDecoy(val)) {
+                    continue;
+                }
+                revertOverridesToSuper(val.getClass(), declaredType);
+                if (transmuteOopToSuperInPlace(val, declaredType)) {
+                    exorcised++;
+                    continue;
+                }
+                Object fresh = StealthReflection.allocateShellInstance(declaredType);
+                if (fresh == null || fresh.getClass() != declaredType) {
+                    continue;
+                }
+                if (!copyDeclaredHierarchyFields(val, fresh, declaredType, allowSyntheticBase)) {
+                    continue;
+                }
+                UNSAFE.storeFence();
+                UNSAFE.putObject(owner, off, fresh);
+                UNSAFE.storeFence();
+                CombatHooks.mark("standard.entity_field_deshelled");
+                exorcised++;
+            }
+        }
+        return exorcised;
     }
 
     private static int nextTypeEnd(String desc, int start, int limit) {
