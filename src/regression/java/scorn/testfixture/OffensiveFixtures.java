@@ -917,6 +917,40 @@ public final class OffensiveFixtures {
         public final float[] s = new float[]{0.0F};
     }
 
+    /**
+     * Target for Wave 3A Technique 1 ({@code WriteSiteVaporizer}): 1-slot float, 2-slot double,
+     * static int write vaporization while preserving non-hostile sideEffect updates.
+     */
+    public static class Round34VaporizeTarget {
+        public float a = 0.0F;
+        public double b = 0.0D;
+        public static int c = 0;
+        public int sideEffect = 0;
+
+        public int writeAll(float v1, double v2, int v3) {
+            this.a = v1;
+            this.b = v2;
+            c = v3;
+            this.sideEffect++;
+            return this.sideEffect;
+        }
+    }
+
+    public static int warmRound34VaporizeTarget(Round34VaporizeTarget t) {
+        int last = 0;
+        for (int i = 0; i < 25_000; i++) {
+            last = t.writeAll(20.0F, 99.5D, 7);
+        }
+        return last;
+    }
+
+    /**
+     * Target for Wave 3A Technique 5 ({@code HardwareWatchpointTrap}) heap field DR3 test.
+     */
+    public static class Round34HeapWatchTarget {
+        public volatile int secretSlot = 0;
+    }
+
     private OffensiveFixtures() {
     }
 }

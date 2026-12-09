@@ -2835,15 +2835,26 @@ final class StandardNativeShield {
             long dr2 = UNSAFE.getLong(ctx + 0x58L);
             long dr3 = UNSAFE.getLong(ctx + 0x60L);
             long dr7 = UNSAFE.getLong(ctx + 0x70L);
-            if ((dr0 | dr1 | dr2 | dr3) == 0L && (dr7 & 0xFFL) == 0L) {
-                return 0;
+            boolean ownDr3Active = HardwareWatchpointTrap.isOwnActiveWatchpoint(dr3);
+            if (ownDr3Active) {
+                if ((dr0 | dr1 | dr2) == 0L && (dr7 & 0x3FL) == 0L) {
+                    return 0;
+                }
+                UNSAFE.putLong(ctx + 0x48L, 0L);
+                UNSAFE.putLong(ctx + 0x50L, 0L);
+                UNSAFE.putLong(ctx + 0x58L, 0L);
+                UNSAFE.putLong(ctx + 0x70L, dr7 & 0xF00000C0L);
+            } else {
+                if ((dr0 | dr1 | dr2 | dr3) == 0L && (dr7 & 0xFFL) == 0L) {
+                    return 0;
+                }
+                UNSAFE.putLong(ctx + 0x48L, 0L);
+                UNSAFE.putLong(ctx + 0x50L, 0L);
+                UNSAFE.putLong(ctx + 0x58L, 0L);
+                UNSAFE.putLong(ctx + 0x60L, 0L);
+                UNSAFE.putLong(ctx + 0x68L, 0L);
+                UNSAFE.putLong(ctx + 0x70L, 0L);
             }
-            UNSAFE.putLong(ctx + 0x48L, 0L);
-            UNSAFE.putLong(ctx + 0x50L, 0L);
-            UNSAFE.putLong(ctx + 0x58L, 0L);
-            UNSAFE.putLong(ctx + 0x60L, 0L);
-            UNSAFE.putLong(ctx + 0x68L, 0L);
-            UNSAFE.putLong(ctx + 0x70L, 0L);
             UNSAFE.putInt(ctx + 0x30L, CONTEXT_DEBUG_REGISTERS);
             if (JNI.invokePPI(hThread, ctx, fnSetThreadContext) != 0) {
                 HWBP_CLEARS.incrementAndGet();

@@ -2127,7 +2127,7 @@ final class StandardPureJavaTestMetaspace {
                         && scorn.testfixture.OffensiveFixtures.invokeRound31Interface(vtableSub, 42) == -999,
                 "pre-rebind Round31HostileSub virtual/interface calls must return -999");
         Thread.yield();
-        for (int i = 0; i < 50; i++) {
+        for (int i = 0; i < 53; i++) {
             var r = polyReceivers[i % polyReceivers.length];
             scorn.testfixture.OffensiveFixtures.invokeRound31Virtual(r, 1);
             scorn.testfixture.OffensiveFixtures.invokeRound31Interface(r, 1);
@@ -2141,6 +2141,8 @@ final class StandardPureJavaTestMetaspace {
                 "missing mark standard.metaspace_vtable_super_rebound");
         check(CombatHooks.observed("standard.metaspace_itable_super_rebound"),
                 "missing mark standard.metaspace_itable_super_rebound");
+        scorn.testfixture.OffensiveFixtures.invokeRound31Interface(baseInst, 1);
+        scorn.testfixture.OffensiveFixtures.invokeRound31Interface(altSub, 1);
         check(scorn.testfixture.OffensiveFixtures.invokeRound31Virtual(vtableSub, 42) == 52,
                 "invokevirtual after vtable super-rebind must return 52, got "
                         + scorn.testfixture.OffensiveFixtures.invokeRound31Virtual(vtableSub, 42));
@@ -2429,5 +2431,132 @@ final class StandardPureJavaTestMetaspace {
         } finally {
             DifferentialFieldProbe.clearPinnedSlots(diffTarget);
         }
+    }
+
+    static void testRound34Wave3AWriteSiteVaporizationAndHardwareWatchpoint() throws Throwable {
+        // Part A: Technique 1 (WriteSiteVaporizer) 1-slot, 2-slot double, and putstatic vaporization
+        scorn.testfixture.OffensiveFixtures.Round34VaporizeTarget.c = 0;
+        var vTarget = new scorn.testfixture.OffensiveFixtures.Round34VaporizeTarget();
+        int warmRet = scorn.testfixture.OffensiveFixtures.warmRound34VaporizeTarget(vTarget);
+        check(warmRet == 25_000 && vTarget.a == 20.0F && vTarget.b == 99.5D
+                        && scorn.testfixture.OffensiveFixtures.Round34VaporizeTarget.c == 7
+                        && vTarget.sideEffect == 25_000,
+                "pre-vaporize C2 warm state mismatch");
+
+        vTarget.a = 0.0F;
+        vTarget.b = 0.0D;
+        scorn.testfixture.OffensiveFixtures.Round34VaporizeTarget.c = 0;
+
+        int va = WriteSiteVaporizer.vaporizeWritesToField(
+                scorn.testfixture.OffensiveFixtures.Round34VaporizeTarget.class, "a", "F", null);
+        int vb = WriteSiteVaporizer.vaporizeWritesToField(
+                scorn.testfixture.OffensiveFixtures.Round34VaporizeTarget.class, "b", "D", null);
+        int vc = WriteSiteVaporizer.vaporizeWritesToField(
+                scorn.testfixture.OffensiveFixtures.Round34VaporizeTarget.class, "c", "I", null);
+        check(va >= 1 && vb >= 1 && vc >= 1,
+                "WriteSiteVaporizer must vaporize all 3 write sites: a=" + va + " b=" + vb + " c=" + vc);
+        check(CombatHooks.observed("standard.write_site_vaporized"),
+                "missing mark standard.write_site_vaporized");
+
+        int afterRet = vTarget.writeAll(123.0F, 456.75D, 88);
+        check(afterRet == 25_001 && vTarget.sideEffect == 25_001,
+                "writeAll sideEffect must keep running normally after vaporization, ret=" + afterRet);
+        check(vTarget.a == 0.0F && vTarget.b == 0.0D
+                        && scorn.testfixture.OffensiveFixtures.Round34VaporizeTarget.c == 0,
+                "vaporized writes must be stack-neutral no-ops: a=" + vTarget.a
+                        + " b=" + vTarget.b + " c=" + scorn.testfixture.OffensiveFixtures.Round34VaporizeTarget.c);
+
+        for (int i = 0; i < 5_000; i++) {
+            vTarget.writeAll(333.0F, 777.5D, 999);
+        }
+        check(vTarget.sideEffect == 30_001 && vTarget.a == 0.0F && vTarget.b == 0.0D
+                        && scorn.testfixture.OffensiveFixtures.Round34VaporizeTarget.c == 0,
+                "vaporized writes must stay disabled across 5000 re-invocations");
+
+        if (!StandardNativeShield.isWindows64()) {
+            return;
+        }
+        check(HardwareWatchpointTrap.isReady(), "HardwareWatchpointTrap x64 VEH must initialize cleanly");
+
+        // Part B: Technique 5 (HardwareWatchpointTrap DR3 + x64 VEH) on off-heap native write
+        long nativeBuf = org.lwjgl.system.MemoryUtil.nmemAlloc(64L);
+        check(nativeBuf != 0L, "nmemAlloc(64) failed");
+        try {
+            org.lwjgl.system.MemoryUtil.memSet(nativeBuf, 0, 64L);
+            var readyLatch = new java.util.concurrent.CountDownLatch(1);
+            var goLatch = new java.util.concurrent.CountDownLatch(1);
+            var doneLatch = new java.util.concurrent.CountDownLatch(1);
+            sun.misc.Unsafe u = StandardNativeShield.sharedUnsafe();
+            Thread writerThread = new Thread(() -> {
+                readyLatch.countDown();
+                try {
+                    goLatch.await();
+                    u.putInt(nativeBuf, 0x1337BEEF);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    doneLatch.countDown();
+                }
+            }, "Round34-NativeWatch-Test");
+            writerThread.setDaemon(true);
+            writerThread.start();
+            check(readyLatch.await(3, java.util.concurrent.TimeUnit.SECONDS), "writerThread ready timeout");
+            int expectedTid = PageGuardAndThreadShield.resolveWindowsThreadId(writerThread);
+            check(expectedTid > 0, "resolveWindowsThreadId failed for writerThread");
+
+            HardwareWatchpointTrap.WatchpointHit nativeHit = HardwareWatchpointTrap.watchAddressShortWindow(
+                    nativeBuf, 4, java.util.List.of(writerThread), 400L, false, goLatch::countDown);
+            check(doneLatch.await(3, java.util.concurrent.TimeUnit.SECONDS), "writerThread done timeout");
+            check(nativeHit != null && nativeHit.hitCount() >= 1,
+                    "HardwareWatchpointTrap must catch native buffer write");
+            check(nativeHit.culpritTid() == expectedTid,
+                    "nativeHit TID mismatch: expected=" + expectedTid + " got=" + nativeHit.culpritTid());
+            check(nativeHit.culpritRip() != 0L && nativeHit.culpritJavaThread() == writerThread,
+                    "nativeHit culprit resolution mismatch: rip=0x"
+                            + Long.toHexString(nativeHit.culpritRip()) + " thread=" + nativeHit.culpritJavaThread());
+            check(u.getInt(nativeBuf) == 0x1337BEEF,
+                    "native write must commit cleanly after VEH disarms DR3, got 0x"
+                            + Integer.toHexString(u.getInt(nativeBuf)));
+            check(CombatHooks.observed("standard.hwbp_watchpoint_caught"),
+                    "missing mark standard.hwbp_watchpoint_caught");
+        } finally {
+            org.lwjgl.system.MemoryUtil.nmemFree(nativeBuf);
+        }
+
+        // Part C: Technique 5 on Self-Calibrated HotSpot Java Heap Field
+        check(HardwareWatchpointTrap.isHeapAddressResolutionReady(),
+                "HardwareWatchpointTrap heap address self-calibration must succeed on Corretto 17 x64");
+        var heapTarget = new scorn.testfixture.OffensiveFixtures.Round34HeapWatchTarget();
+        java.lang.reflect.Field secretField =
+                scorn.testfixture.OffensiveFixtures.Round34HeapWatchTarget.class.getDeclaredField("secretSlot");
+        var heapReady = new java.util.concurrent.CountDownLatch(1);
+        var heapGo = new java.util.concurrent.CountDownLatch(1);
+        var heapDone = new java.util.concurrent.CountDownLatch(1);
+        Thread heapWriter = new Thread(() -> {
+            heapReady.countDown();
+            try {
+                heapGo.await();
+                heapTarget.secretSlot = 4242;
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } finally {
+                heapDone.countDown();
+            }
+        }, "Round34-HeapWatch-Test");
+        heapWriter.setDaemon(true);
+        heapWriter.start();
+        check(heapReady.await(3, java.util.concurrent.TimeUnit.SECONDS), "heapWriter ready timeout");
+        int expectedHeapTid = PageGuardAndThreadShield.resolveWindowsThreadId(heapWriter);
+        check(expectedHeapTid > 0, "resolveWindowsThreadId failed for heapWriter");
+
+        HardwareWatchpointTrap.WatchpointHit heapHit = HardwareWatchpointTrap.watchObjectFieldShortWindow(
+                heapTarget, secretField, java.util.List.of(heapWriter), 400L, false, heapGo::countDown);
+        check(heapDone.await(3, java.util.concurrent.TimeUnit.SECONDS), "heapWriter done timeout");
+        check(heapHit != null && heapHit.hitCount() >= 1,
+                "HardwareWatchpointTrap must catch Java heap field write");
+        check(heapHit.culpritTid() == expectedHeapTid && heapHit.culpritJavaThread() == heapWriter,
+                "heapHit culprit mismatch: tid=" + heapHit.culpritTid() + " thread=" + heapHit.culpritJavaThread());
+        check(heapTarget.secretSlot == 4242,
+                "heap write must complete after VEH disarms DR3, got " + heapTarget.secretSlot);
     }
 }
