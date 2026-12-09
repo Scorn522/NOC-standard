@@ -3215,6 +3215,42 @@ public final class CombatHooks {
         return false;
     }
 
+    public static net.minecraft.world.entity.ai.attributes.AttributeInstance ensureTravelGravityAttribute(
+            net.minecraft.world.entity.ai.attributes.AttributeInstance gravity,
+            net.minecraft.world.entity.LivingEntity entity) {
+        if (gravity != null) {
+            return gravity;
+        }
+        mark("entity.travel_gravity_recovered");
+        if (entity != null) {
+            try {
+                MetaspaceSurgery.exorciseForeignVanillaSubclassFields(entity);
+            } catch (Throwable ignored) {
+            }
+        }
+        net.minecraft.world.entity.ai.attributes.Attribute gravityAttr = null;
+        try {
+            gravityAttr = net.minecraftforge.common.ForgeMod.ENTITY_GRAVITY.get();
+        } catch (Throwable ignored) {
+        }
+        if (entity != null && gravityAttr != null) {
+            try {
+                net.minecraft.world.entity.ai.attributes.AttributeInstance healed = entity.getAttribute(gravityAttr);
+                if (healed != null) {
+                    return healed;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (gravityAttr != null) {
+            try {
+                return new net.minecraft.world.entity.ai.attributes.AttributeInstance(gravityAttr, ignored -> {});
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
     private static void sanitizeComponentTree(net.minecraft.network.chat.Component root, int depth) {
         if (root == null || depth >= 8) {
             return;

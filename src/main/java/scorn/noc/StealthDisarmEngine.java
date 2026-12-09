@@ -166,6 +166,10 @@ final class StealthDisarmEngine {
                 || val instanceof net.minecraft.world.item.Item
                 || val instanceof net.minecraft.world.item.ItemStack
                 || val instanceof net.minecraft.world.item.CreativeModeTab
+                || val instanceof net.minecraft.world.entity.ai.attributes.Attribute
+                || val instanceof net.minecraft.world.entity.ai.attributes.AttributeSupplier
+                || val instanceof net.minecraft.world.entity.ai.attributes.AttributeMap
+                || val instanceof net.minecraft.world.entity.ai.attributes.AttributeInstance
                 || val instanceof net.minecraftforge.registries.RegistryObject<?>) {
             return true;
         }
@@ -176,6 +180,10 @@ final class StealthDisarmEngine {
                 || net.minecraft.world.item.Item.class.isAssignableFrom(declaredType)
                 || net.minecraft.world.item.ItemStack.class.isAssignableFrom(declaredType)
                 || net.minecraft.world.item.CreativeModeTab.class.isAssignableFrom(declaredType)
+                || net.minecraft.world.entity.ai.attributes.Attribute.class.isAssignableFrom(declaredType)
+                || net.minecraft.world.entity.ai.attributes.AttributeSupplier.class.isAssignableFrom(declaredType)
+                || net.minecraft.world.entity.ai.attributes.AttributeMap.class.isAssignableFrom(declaredType)
+                || net.minecraft.world.entity.ai.attributes.AttributeInstance.class.isAssignableFrom(declaredType)
                 || net.minecraftforge.registries.RegistryObject.class.isAssignableFrom(declaredType));
     }
 
@@ -1996,6 +2004,7 @@ final class StealthDisarmEngine {
         Set<String> modMemberNames = new java.util.HashSet<>();
         for (Class<?> cls : pkgClasses) {
             resetHostileClassStaticState(cls, targetEntityCls, modPkg, modMemberNames, activeBatch);
+            MetaspaceSurgery.revertOverridesToVanillaSuper(cls);
             if (activeBatch.nativeStubbedClasses.add(cls)) {
                 MetaspaceSurgery.stubAllForeignNativeMethods(cls);
             }

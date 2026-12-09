@@ -685,6 +685,82 @@ public final class OffensiveFixtures {
         }
     }
 
+    public interface Round31Contract {
+        int compute(int x);
+    }
+
+    public static class Round31Base implements Round31Contract {
+        public int baseTag = 123;
+        public java.util.Map<String, Object> bag = new java.util.HashMap<>();
+
+        @Override
+        public int compute(int x) {
+            return x + 10;
+        }
+    }
+
+    public static class Round31HostileSub extends Round31Base {
+        public long extraFieldA = 999L;
+        public String extraFieldB = "tamper";
+
+        @Override
+        public int compute(int x) {
+            return (int) (extraFieldA - 1998L) + (extraFieldB == null ? 1 : 0);
+        }
+    }
+
+    public static class Round31AltSub extends Round31Base {
+        @Override
+        public int compute(int x) {
+            return x + 20;
+        }
+    }
+
+    public static class Round31HeavySub extends Round31Base {
+        public long extraFieldA = 999L;
+        public String extraFieldB = "heavy";
+
+        @Override
+        public int compute(int x) {
+            return (int) (extraFieldA - 1998L) + (extraFieldB == null ? 1 : 0);
+        }
+    }
+
+    public static class Round31SameSizeBase {
+        public int tag = 77;
+
+        public int readTag() {
+            return tag;
+        }
+    }
+
+    public static class Round31SameSizeSub extends Round31SameSizeBase {
+        @Override
+        public int readTag() {
+            return -1;
+        }
+    }
+
+    public static class Round31Holder {
+        public Round31Base component;
+    }
+
+    public static int invokeRound31Virtual(Round31Base target, int x) {
+        return target.compute(x);
+    }
+
+    public static int invokeRound31Interface(Round31Contract target, int x) {
+        return target.compute(x);
+    }
+
+    public static int invokeRound31SameSizeMono(Round31SameSizeBase target) {
+        return target.readTag();
+    }
+
+    public static int invokeRound31HolderMono(Round31Holder holder, int x) {
+        return holder.component.compute(x);
+    }
+
     private OffensiveFixtures() {
     }
 }

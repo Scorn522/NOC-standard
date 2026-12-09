@@ -27,6 +27,7 @@ final class ConstantPoolCacheSurgery {
     private static long offCpCacheLength = -1L;
     private static long sizeofCpCache = -1L;
     private static long offCpcEntryF1 = -1L;
+    private static long offCpcEntryF2 = -1L;
     private static long sizeofCpcEntry = -1L;
 
     private static final Set<Class<?>> DEOPTED_CALLER_CLASSES =
@@ -146,6 +147,8 @@ final class ConstantPoolCacheSurgery {
                 case "ConstantPoolCacheEntry" -> {
                     if ("_f1".equals(fieldName)) {
                         offCpcEntryF1 = off;
+                    } else if ("_f2".equals(fieldName)) {
+                        offCpcEntryF2 = off;
                     }
                 }
                 default -> {}
@@ -315,6 +318,12 @@ final class ConstantPoolCacheSurgery {
             if (UNSAFE.getLong(entryAddr + offCpcEntryF1) == targetMethodPtr
                     && StandardNativeShield.isMemoryAccessible(entryAddr + offCpcEntryF1, 8L, true)) {
                 UNSAFE.putLong(entryAddr + offCpcEntryF1, donorMethodPtr);
+                redirected++;
+            }
+            if (offCpcEntryF2 >= 0L && Long.compareUnsigned(targetMethodPtr, 0x10000L) > 0
+                    && UNSAFE.getLong(entryAddr + offCpcEntryF2) == targetMethodPtr
+                    && StandardNativeShield.isMemoryAccessible(entryAddr + offCpcEntryF2, 8L, true)) {
+                UNSAFE.putLong(entryAddr + offCpcEntryF2, donorMethodPtr);
                 redirected++;
             }
         }

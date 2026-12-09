@@ -1,10 +1,13 @@
 package scorn.noc;
 
 import java.lang.reflect.Method;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
@@ -2031,5 +2034,222 @@ final class StandardPureJavaTestMetaspace {
 
         cw.visitEnd();
         return cw.toByteArray();
+    }
+
+    private static byte[] buildRound31SyntheticLivingEntityBytes() {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "net/minecraft/world/entity/LivingEntity",
+                null, "java/lang/Object", null);
+
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(0, 0);
+        init.visitEnd();
+
+        for (String name : new String[]{"m_146912_", "m_8119_"}) {
+            MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, name, "()V", null, null);
+            mv.visitCode();
+            mv.visitInsn(Opcodes.RETURN);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+        }
+        for (String name : new String[]{"m_6084_", "m_213877_"}) {
+            MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, name, "()Z", null, null);
+            mv.visitCode();
+            mv.visitInsn(Opcodes.ICONST_1);
+            mv.visitInsn(Opcodes.IRETURN);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+        }
+        MethodVisitor restore = cw.visitMethod(Opcodes.ACC_PUBLIC, "m_20361_",
+                "(Lnet/minecraft/world/entity/Entity;)V", null, null);
+        restore.visitCode();
+        restore.visitInsn(Opcodes.RETURN);
+        restore.visitMaxs(0, 0);
+        restore.visitEnd();
+
+        MethodVisitor setHealth = cw.visitMethod(Opcodes.ACC_PUBLIC, "m_21153_", "(F)V", null, null);
+        setHealth.visitCode();
+        setHealth.visitInsn(Opcodes.RETURN);
+        setHealth.visitMaxs(0, 0);
+        setHealth.visitEnd();
+
+        MethodVisitor getAttr = cw.visitMethod(Opcodes.ACC_PUBLIC, "m_21051_",
+                "(Lnet/minecraft/world/entity/ai/attributes/Attribute;)"
+                        + "Lnet/minecraft/world/entity/ai/attributes/AttributeInstance;",
+                null, null);
+        getAttr.visitCode();
+        getAttr.visitInsn(Opcodes.ACONST_NULL);
+        getAttr.visitInsn(Opcodes.ARETURN);
+        getAttr.visitMaxs(0, 0);
+        getAttr.visitEnd();
+
+        MethodVisitor travel = cw.visitMethod(Opcodes.ACC_PUBLIC, "m_7023_",
+                "(Lnet/minecraft/world/phys/Vec3;)V", null, null);
+        travel.visitCode();
+        travel.visitVarInsn(Opcodes.ALOAD, 0);
+        travel.visitInsn(Opcodes.ACONST_NULL);
+        travel.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "net/minecraft/world/entity/LivingEntity",
+                "m_21051_",
+                "(Lnet/minecraft/world/entity/ai/attributes/Attribute;)"
+                        + "Lnet/minecraft/world/entity/ai/attributes/AttributeInstance;",
+                false);
+        travel.visitInsn(Opcodes.POP);
+        travel.visitInsn(Opcodes.RETURN);
+        travel.visitMaxs(0, 0);
+        travel.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    static void testRound31HotSpotSubclassExorcismAndOopTransmutation() throws Throwable {
+        // 1. Vtable + Itable Super-Rebind on megamorphic C2 polymorphic subclass override
+        var baseInst = new scorn.testfixture.OffensiveFixtures.Round31Base();
+        var altSub = new scorn.testfixture.OffensiveFixtures.Round31AltSub();
+        var vtableSub = new scorn.testfixture.OffensiveFixtures.Round31HostileSub();
+        scorn.testfixture.OffensiveFixtures.Round31Base[] polyReceivers = {baseInst, altSub, vtableSub};
+        long warm = 0L;
+        for (int i = 0; i < 25_000; i++) {
+            var r = polyReceivers[i % 3];
+            warm += scorn.testfixture.OffensiveFixtures.invokeRound31Virtual(r, i & 7);
+            warm += scorn.testfixture.OffensiveFixtures.invokeRound31Interface(r, i & 7);
+        }
+        check(warm < 0L, "baseline megamorphic warm-up must include Round31HostileSub override");
+        check(scorn.testfixture.OffensiveFixtures.invokeRound31Virtual(vtableSub, 42) == -999
+                        && scorn.testfixture.OffensiveFixtures.invokeRound31Interface(vtableSub, 42) == -999,
+                "pre-rebind Round31HostileSub virtual/interface calls must return -999");
+
+        int reverted = MetaspaceSurgery.revertOverridesToSuper(
+                scorn.testfixture.OffensiveFixtures.Round31HostileSub.class,
+                scorn.testfixture.OffensiveFixtures.Round31Base.class);
+        check(reverted >= 1, "revertOverridesToSuper must revert compute(int), reverted=" + reverted);
+        check(CombatHooks.observed("standard.metaspace_vtable_super_rebound"),
+                "missing mark standard.metaspace_vtable_super_rebound");
+        check(CombatHooks.observed("standard.metaspace_itable_super_rebound"),
+                "missing mark standard.metaspace_itable_super_rebound");
+        check(scorn.testfixture.OffensiveFixtures.invokeRound31Virtual(vtableSub, 42) == 52,
+                "invokevirtual after vtable super-rebind must return 52, got "
+                        + scorn.testfixture.OffensiveFixtures.invokeRound31Virtual(vtableSub, 42));
+        check(scorn.testfixture.OffensiveFixtures.invokeRound31Interface(vtableSub, 42) == 52,
+                "invokeinterface after itable super-rebind must return 52, got "
+                        + scorn.testfixture.OffensiveFixtures.invokeRound31Interface(vtableSub, 42));
+        check(scorn.testfixture.OffensiveFixtures.invokeRound31Virtual(altSub, 42) == 62,
+                "unrelated sibling Round31AltSub must stay 62 after super-rebind");
+        System.gc();
+        System.gc();
+        check(scorn.testfixture.OffensiveFixtures.invokeRound31Virtual(vtableSub, 42) == 52
+                        && scorn.testfixture.OffensiveFixtures.invokeRound31Interface(vtableSub, 42) == 52,
+                "super-rebound calls must remain 52 after System.gc()");
+
+        // 2. Monomorphic C2 exact-klass inlining defeated by in-place Oop Klass transmutation
+        int baseLh = MetaspaceSurgery.readKlassLayoutHelper(
+                scorn.testfixture.OffensiveFixtures.Round31SameSizeBase.class);
+        int subLh = MetaspaceSurgery.readKlassLayoutHelper(
+                scorn.testfixture.OffensiveFixtures.Round31SameSizeSub.class);
+        check(baseLh > 0 && baseLh == subLh,
+                "Round31SameSizeBase/Sub layout helpers must match and be positive: " + baseLh + " vs " + subLh);
+        scorn.testfixture.OffensiveFixtures.Round31SameSizeBase sameObj =
+                new scorn.testfixture.OffensiveFixtures.Round31SameSizeSub();
+        long monoWarm = 0L;
+        for (int i = 0; i < 25_000; i++) {
+            monoWarm += scorn.testfixture.OffensiveFixtures.invokeRound31SameSizeMono(sameObj);
+        }
+        check(monoWarm == -25_000L && scorn.testfixture.OffensiveFixtures.invokeRound31SameSizeMono(sameObj) == -1,
+                "monomorphic C2 warm-up on Round31SameSizeSub must return -1");
+        check(MetaspaceSurgery.transmuteOopToSuperInPlace(
+                        sameObj, scorn.testfixture.OffensiveFixtures.Round31SameSizeBase.class),
+                "transmuteOopToSuperInPlace must succeed for matching layout_helper");
+        check(CombatHooks.observed("standard.oop_klass_transmuted"),
+                "missing mark standard.oop_klass_transmuted");
+        check(sameObj.getClass() == scorn.testfixture.OffensiveFixtures.Round31SameSizeBase.class
+                        && !(sameObj instanceof scorn.testfixture.OffensiveFixtures.Round31SameSizeSub),
+                "transmuted oop must report Round31SameSizeBase class");
+        check(scorn.testfixture.OffensiveFixtures.invokeRound31SameSizeMono(sameObj) == 77,
+                "in-place Klass swap must defeat monomorphic C2 exact-klass guard and return 77");
+        byte[] garbage = null;
+        for (int i = 0; i < 64; i++) {
+            garbage = new byte[16384];
+        }
+        check(garbage.length == 16384, "allocation pressure array length mismatch");
+        System.gc();
+        System.gc();
+        check(sameObj.getClass() == scorn.testfixture.OffensiveFixtures.Round31SameSizeBase.class
+                        && scorn.testfixture.OffensiveFixtures.invokeRound31SameSizeMono(sameObj) == 77,
+                "transmuted oop must survive G1 young/full GC intact");
+
+        // 3. Monomorphic C2 inlining defeated by live field de-shelling when delta > 0
+        var largerSub = new scorn.testfixture.OffensiveFixtures.Round31HeavySub();
+        check(!MetaspaceSurgery.transmuteOopToSuperInPlace(
+                        largerSub, scorn.testfixture.OffensiveFixtures.Round31Base.class),
+                "transmuteOopToSuperInPlace must reject shrinking unequal layout_helper");
+        largerSub.baseTag = 456;
+        largerSub.bag.put("nested", new scorn.testfixture.OffensiveFixtures.Round31SameSizeSub());
+        var holder = new scorn.testfixture.OffensiveFixtures.Round31Holder();
+        holder.component = largerSub;
+        long holderWarm = 0L;
+        for (int i = 0; i < 25_000; i++) {
+            holderWarm += scorn.testfixture.OffensiveFixtures.invokeRound31HolderMono(holder, 5);
+        }
+        check(holderWarm < 0L && scorn.testfixture.OffensiveFixtures.invokeRound31HolderMono(holder, 5) == -999,
+                "pre-deshell monomorphic C2 holder call must return -999");
+        int exorcised = MetaspaceSurgery.exorciseForeignSubclassFields(holder, true);
+        check(exorcised >= 1, "exorciseForeignSubclassFields must deshell largerSub, count=" + exorcised);
+        check(CombatHooks.observed("standard.entity_field_deshelled"),
+                "missing mark standard.entity_field_deshelled");
+        check(holder.component.getClass() == scorn.testfixture.OffensiveFixtures.Round31Base.class,
+                "deshelled field must have exact Round31Base class");
+        check(holder.component.baseTag == 456, "deshelled field must preserve baseTag=456");
+        check(scorn.testfixture.OffensiveFixtures.invokeRound31HolderMono(holder, 5) == 15,
+                "deshelled component must defeat monomorphic C2 guard and return 15");
+        Object nested = holder.component.bag.get("nested");
+        check(nested instanceof scorn.testfixture.OffensiveFixtures.Round31SameSizeBase rb && rb.readTag() == 77
+                        && nested.getClass() == scorn.testfixture.OffensiveFixtures.Round31SameSizeBase.class,
+                "nested bag subclass entry must also be exorcised to readTag()=77");
+        System.gc();
+        System.gc();
+        check(holder.component.getClass() == scorn.testfixture.OffensiveFixtures.Round31Base.class
+                        && scorn.testfixture.OffensiveFixtures.invokeRound31HolderMono(holder, 5) == 15,
+                "deshelled component must survive System.gc()");
+
+        // 4. LivingEntity.m_7023_ travel gravity attribute guard weaving, idempotency, and null hook safety
+        byte[] livingRaw = buildRound31SyntheticLivingEntityBytes();
+        byte[] livingWoven1 = transformViaNoc("net/minecraft/world/entity/LivingEntity", livingRaw);
+        Set<String> travelCalls = collectCalls(livingWoven1, "m_7023_", "(Lnet/minecraft/world/phys/Vec3;)V");
+        String expectedHook = "scorn/noc/CombatHooks.ensureTravelGravityAttribute"
+                + "(Lnet/minecraft/world/entity/ai/attributes/AttributeInstance;"
+                + "Lnet/minecraft/world/entity/LivingEntity;)"
+                + "Lnet/minecraft/world/entity/ai/attributes/AttributeInstance;";
+        check(travelCalls.contains(expectedHook),
+                "LivingEntity.m_7023_ must weave ensureTravelGravityAttribute, calls=" + travelCalls);
+
+        byte[] livingWoven2 = transformViaNoc("net/minecraft/world/entity/LivingEntity", livingWoven1);
+        int[] hookCount = new int[]{0};
+        new ClassReader(livingWoven2).accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                if (!"m_7023_".equals(name)) {
+                    return null;
+                }
+                return new MethodVisitor(Opcodes.ASM9) {
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean itf) {
+                        if ("scorn/noc/CombatHooks".equals(owner)
+                                && "ensureTravelGravityAttribute".equals(mName)) {
+                            hookCount[0]++;
+                        }
+                    }
+                };
+            }
+        }, 0);
+        check(hookCount[0] == 1,
+                "LivingEntity.m_7023_ travel guard weaving must be idempotent, count=" + hookCount[0]);
+        check(CombatHooks.ensureTravelGravityAttribute(null, null) == null,
+                "ensureTravelGravityAttribute(null, null) must degrade safely without throwing");
+        check(CombatHooks.observed("entity.travel_gravity_recovered"),
+                "missing mark entity.travel_gravity_recovered");
     }
 }
