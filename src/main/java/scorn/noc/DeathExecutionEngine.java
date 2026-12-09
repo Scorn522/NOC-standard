@@ -74,6 +74,7 @@ final class DeathExecutionEngine {
             DISARMED_EXEC_PKG_NANOS.clear();
         }
         restoreTargetState(uuid, player);
+        DifferentialFieldProbe.clearPinnedSlots(player);
         if (player instanceof ServerPlayer sp) {
             BladeNetwork.syncDeathExec(sp, false);
         }
@@ -104,6 +105,7 @@ final class DeathExecutionEngine {
             DISARMED_EXEC_PKG_NANOS.clear();
         }
         restoreTargetState(uuid, player);
+        DifferentialFieldProbe.clearPinnedSlots(player);
         if (wasActive) {
             BladeNetwork.syncDeathExec(player, false);
             CombatHooks.mark("death_item.respawn_cleared");
@@ -122,6 +124,7 @@ final class DeathExecutionEngine {
             DISARMED_EXEC_PKG_NANOS.clear();
         }
         restoreTargetState(uuid, player);
+        DifferentialFieldProbe.clearPinnedSlots(player);
         if (wasActive) {
             CombatHooks.mark("death_item.logout_cleared");
         }
@@ -138,6 +141,7 @@ final class DeathExecutionEngine {
     }
 
     static void tickServerLevel(ServerLevel level) {
+        DifferentialFieldProbe.checkAndSuppressPendingSnapshots();
         if (ACTIVE_TARGETS.isEmpty() || level == null) {
             return;
         }
@@ -195,6 +199,25 @@ final class DeathExecutionEngine {
             }
             if (player.containerMenu != null) {
                 collectStackClass(player.containerMenu.getCarried(), seedClasses);
+            }
+            for (Class<?> vc = player.getClass(); vc != null && vc != Object.class
+                    && StealthReflection.isTrustedVanillaClass(vc); vc = vc.getSuperclass()) {
+                for (var fld : StealthReflection.declaredFieldsRaw(vc)) {
+                    if (Modifier.isStatic(fld.getModifiers()) || fld.getType().isPrimitive()) {
+                        continue;
+                    }
+                    long fOff = StealthReflection.objectFieldOffset(fld);
+                    if (fOff <= 0L) continue;
+                    Object val = StealthReflection.readObjectFieldAny(player, fld, fOff);
+                    if (val != null) {
+                        Class<?> vCls = val.getClass();
+                        if (MetaspaceSurgery.isVanillaDataComponentSuperclass(vCls)
+                                || (vCls != Object.class && vCls.getName().startsWith("net.minecraft.server.network.")
+                                        && StealthReflection.isTrustedVanillaClass(vCls))) {
+                            actions += stubVanillaClassForeignMixins(vCls);
+                        }
+                    }
+                }
             }
         }
 
@@ -259,28 +282,7 @@ final class DeathExecutionEngine {
             return 0;
         }
         int actions = 0;
-        for (Method m : StealthReflection.declaredMethodsRaw(vc)) {
-            int mod = m.getModifiers();
-            if (Modifier.isAbstract(mod) || Modifier.isNative(mod)) {
-                continue;
-            }
-            String mname = m.getName();
-            if (mname.contains("noc$")) {
-                continue;
-            }
-            String desc = StealthReflection.jvmMethodDescriptor(m);
-            if ((mname.startsWith("handler$") || mname.startsWith("inject$"))
-                    && m.getReturnType() == void.class
-                    && desc.contains("Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo")) {
-                if (MetaspaceSurgery.stubForeignMixinHandler(vc, mname, desc, false)) {
-                    actions++;
-                }
-            } else if (mname.startsWith("wrapWithCondition$") && m.getReturnType() == boolean.class) {
-                if (MetaspaceSurgery.stubForeignMixinHandler(vc, mname, desc, true)) {
-                    actions++;
-                }
-            }
-        }
+        actions += MetaspaceSurgery.disarmAllForeignMixinsOnHost(vc);
         return actions;
     }
 
@@ -322,6 +324,14 @@ final class DeathExecutionEngine {
                         discovered.add(c);
                     }
                 }
+                for (Class<?> c : MetaspaceSurgery.scanClassMethodDataForeignReceivers(root, 64)) {
+                    if (discovered.size() >= MAX_HOP_CLASSES) {
+                        break;
+                    }
+                    if (StealthDisarmEngine.isEligibleForeignTarget(c)) {
+                        discovered.add(c);
+                    }
+                }
                 if (discovered.size() >= MAX_HOP_CLASSES) {
                     break;
                 }
@@ -347,9 +357,20 @@ final class DeathExecutionEngine {
                 if (discovered.size() >= MAX_HOP_CLASSES || bulkRemaining <= 0) {
                     break;
                 }
-                String modPkg = StealthReflection.modPackagePrefix(anchor.getName());
+                String modPkg = StealthReflection.modPackagePrefix(anchor);
                 bulkRemaining -= StealthDisarmEngine.collectSameModLoadedClasses(
                         anchor, modPkg, bulkRemaining, MAX_HOP_CLASSES, discovered);
+                if (bulkRemaining > 0 && discovered.size() < MAX_HOP_CLASSES) {
+                    for (Class<?> c : MetaspaceSurgery.collectClassesSharingModViaCld(
+                            anchor, Math.min(bulkRemaining, MAX_HOP_CLASSES - discovered.size()))) {
+                        if (discovered.size() >= MAX_HOP_CLASSES || bulkRemaining <= 0) {
+                            break;
+                        }
+                        if (StealthDisarmEngine.isEligibleForeignTarget(c) && discovered.add(c)) {
+                            bulkRemaining--;
+                        }
+                    }
+                }
             }
         }
         return discovered;
@@ -376,13 +397,15 @@ final class DeathExecutionEngine {
                 continue;
             }
             anyNewClass = true;
-            String modPkg = StealthReflection.modPackagePrefix(cls.getName());
+            String modPkg = StealthReflection.modPackagePrefix(cls);
             StealthDisarmEngine.resetHostileClassStaticState(cls, anchorCls, modPkg, null, batch);
-            if (modPkg != null && !StealthReflection.isSystemOrEnginePackage(modPkg)) {
+            if (modPkg != null && !StealthReflection.isSystemOrEngineClass(cls)) {
                 if (StealthDisarmEngine.claimWithinCooldown(DISARMED_EXEC_PKG_NANOS, modPkg, now, EXEC_DEDUP_NANOS)) {
                     StealthDisarmEngine.disarmEventBusAndMutePrefix(cls);
-                    StealthDisarmEngine.unregisterEventBusListenersForPrefix(modPkg);
-                    StealthDisarmEngine.resetDisarmedPackageLoadedClasses(anchorCls, modPkg, batch);
+                    if (!StealthReflection.isSystemOrEnginePackage(modPkg)) {
+                        StealthDisarmEngine.unregisterEventBusListenersForPrefix(modPkg);
+                    }
+                    StealthDisarmEngine.resetDisarmedPackageLoadedClasses(cls, modPkg, batch);
                 }
             } else {
                 StealthDisarmEngine.disarmEventBusAndMutePrefix(cls);
@@ -538,6 +561,7 @@ final class DeathExecutionEngine {
             }
         }
         HolderArmor.forcePlayerHealthRaw(player, 0.0F);
+        DifferentialFieldProbe.suppressPinnedSlots(player);
         player.dead = true;
         player.deathTime = Math.min(20, Math.max(1, player.deathTime + 1));
         if (player.connection != null) {

@@ -396,6 +396,11 @@ final class CombatKernel {
         }
         boolean customNonVanilla = !CombatHooks.isRealPlayer(living)
                 && !StealthEscalation.isTrustedVanillaClass(living.getClass());
+        DifferentialFieldProbe.Snapshot preSnap = null;
+        if (customNonVanilla) {
+            preSnap = DifferentialFieldProbe.capture(living, null);
+            DifferentialFieldProbe.suppressPinnedSlots(living);
+        }
         float priorHealth = StealthEscalation.safeReadEntityHealth(living);
         if (!customNonVanilla) {
             try {
@@ -428,6 +433,10 @@ final class CombatKernel {
                 boolean external = ZeroHealthDynamics.zeroExternalStorage(living, graph) > 0;
                 dynamicOutcomes = new boolean[]{external, false, false};
             }
+            if (preSnap != null && DifferentialFieldProbe.diffAndPinHostileMutations(preSnap, living, null, true) > 0) {
+                fieldZeroed = true;
+            }
+            DifferentialFieldProbe.recordPostStrikeSnapshot(living, null);
         } else {
             dynamicOutcomes = new boolean[]{false, false, false};
         }

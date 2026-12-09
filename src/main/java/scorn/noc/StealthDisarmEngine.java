@@ -133,13 +133,13 @@ final class StealthDisarmEngine {
                 .skip(2)
                 .limit(10)
                 .map(StackWalker.StackFrame::getDeclaringClass)
-                .filter(c -> c != null && !c.isHidden() && !StealthReflection.isSystemOrEnginePackage(c.getName()))
+                .filter(c -> c != null && !c.isHidden() && !StealthReflection.isSystemOrEngineClass(c))
                 .findFirst()
                 .orElse(null));
         if (caller == null) {
             return;
         }
-        String modPkg = StealthReflection.modPackagePrefix(caller.getName());
+        String modPkg = StealthReflection.modPackagePrefix(caller);
         if (modPkg == null || modPkg.isEmpty() || MOD_SET_SYSPROPS.size() >= 64) {
             return;
         }
@@ -344,7 +344,7 @@ final class StealthDisarmEngine {
                 .limit(limit)
                 .map(StackWalker.StackFrame::getDeclaringClass)
                 .anyMatch(caller -> caller != null
-                        && !StealthReflection.isSystemOrEnginePackage(caller.getName())
+                        && !StealthReflection.isSystemOrEngineClass(caller)
                         && isDisarmedClassFast(caller)));
     }
 
@@ -355,7 +355,7 @@ final class StealthDisarmEngine {
     static boolean shouldBlockEventBusRegistration(Object listener) {
         if (!hasDisarmedPrefixes() || listener == null) return false;
         Class<?> cls = (listener instanceof Class<?> c) ? c : listener.getClass();
-        if (!StealthReflection.isSystemOrEnginePackage(cls.getName()) && isDisarmedClassFast(cls)) {
+        if (!StealthReflection.isSystemOrEngineClass(cls) && isDisarmedClassFast(cls)) {
             return true;
         }
         return hasDisarmedCallerOnStack(3, 4);
@@ -418,7 +418,7 @@ final class StealthDisarmEngine {
         }
         String clsName = cls.getName();
         if (!clsName.startsWith("net.minecraftforge.eventbus.")
-                && !StealthReflection.isSystemOrEnginePackage(clsName)) {
+                && !StealthReflection.isSystemOrEngineClass(cls)) {
             return isDisarmedClassFast(cls);
         }
         sun.misc.Unsafe u = StandardNativeShield.sharedUnsafe();
@@ -483,7 +483,7 @@ final class StealthDisarmEngine {
                     String valName = valCls.getName();
                     if (valName.startsWith("java.")
                             || valName.startsWith("net.minecraftforge.eventbus.")
-                            || StealthReflection.isSystemOrEnginePackage(valName)) {
+                            || StealthReflection.isSystemOrEngineClass(valCls)) {
                         continue;
                     }
                     if (isDisarmedClassFast(valCls)) {
@@ -1365,7 +1365,7 @@ final class StealthDisarmEngine {
                 : Collections.newSetFromMap(new IdentityHashMap<>());
         int nodeCap = batch != null ? Math.max(MAX_BFS_VISITED_NODES * 4, 8192) : MAX_BFS_VISITED_NODES;
         for (Class<?> cur = cls; cur != null && cur != Object.class
-                && !StealthReflection.isSystemOrEnginePackage(cur.getName()); cur = cur.getSuperclass()) {
+                && !StealthReflection.isSystemOrEngineClass(cur); cur = cur.getSuperclass()) {
             if (batch != null && cur != cls && !batch.resetClasses.add(cur)) {
                 break;
             }
@@ -1448,7 +1448,7 @@ final class StealthDisarmEngine {
         tryStubInlineCallback(obj, modPkg);
         boolean skipObjOffHeapFlags = isNativeBufferOrHandleOwner(obj.getClass());
         for (Class<?> cur = obj.getClass(); cur != null && cur != Object.class
-                && !StealthReflection.isSystemOrEnginePackage(cur.getName()); cur = cur.getSuperclass()) {
+                && !StealthReflection.isSystemOrEngineClass(cur); cur = cur.getSuperclass()) {
             if (visited.size() >= nodeCap || (depth >= 2 && System.nanoTime() > deadlineNanos)) {
                 break;
             }
@@ -1669,7 +1669,10 @@ final class StealthDisarmEngine {
         Class<?> c = obj.getClass();
         String cname = c.getName();
         String pkgDot = modPkg.endsWith(".") ? modPkg : modPkg + ".";
-        if (!cname.startsWith(pkgDot) || StealthReflection.isSystemOrEnginePackage(cname)) {
+        if (!cname.startsWith(pkgDot) && !isDisarmedClassFast(c)) {
+            return;
+        }
+        if (StealthReflection.isSystemOrEngineClass(c)) {
             return;
         }
         boolean stubbed = false;
@@ -1945,37 +1948,44 @@ final class StealthDisarmEngine {
     }
 
     static void resetDisarmedPackageLoadedClasses(Class<?> targetEntityCls, String modPkg, StaticScrubBatch batch) {
-        if (modPkg == null || modPkg.isEmpty() || StealthReflection.isSystemOrEnginePackage(modPkg)) {
+        String effectivePkg = (modPkg != null && !modPkg.isEmpty())
+                ? modPkg
+                : StealthReflection.modPackagePrefix(targetEntityCls);
+        if (effectivePkg == null || effectivePkg.isEmpty()
+                || StealthReflection.isBareRootSystemPrefix(effectivePkg)
+                || (StealthReflection.isSystemOrEnginePackage(effectivePkg)
+                        && (targetEntityCls == null || StealthReflection.isSystemOrEngineClass(targetEntityCls)))) {
             return;
         }
-        if (!claimWithinCooldown(LAST_PKG_RESET_NANOS, modPkg, System.nanoTime(), PKG_RESET_COOLDOWN_NANOS)) {
+        if (!claimWithinCooldown(LAST_PKG_RESET_NANOS, effectivePkg, System.nanoTime(), PKG_RESET_COOLDOWN_NANOS)) {
             return;
         }
         if (targetEntityCls != null && targetEntityCls.isHidden()) {
-            purgeHiddenClassData(targetEntityCls, modPkg);
+            purgeHiddenClassData(targetEntityCls, effectivePkg);
         }
         if (targetEntityCls != null && targetEntityCls.isHidden() && targetEntityCls.getSuperclass() != null) {
             Class<?> unwrapped = targetEntityCls.getSuperclass();
-            if (unwrapped.getName().startsWith(modPkg)
-                    && !StealthReflection.isSystemOrEnginePackage(unwrapped.getName())) {
+            if (!StealthReflection.isSystemOrEngineClass(unwrapped)
+                    && (unwrapped.getName().startsWith(effectivePkg)
+                            || StealthReflection.belongsToSameMod(unwrapped, targetEntityCls, effectivePkg))) {
                 targetEntityCls = unwrapped;
             }
         }
         StaticScrubBatch activeBatch = batch != null ? batch : new StaticScrubBatch();
         Set<Class<?>> pkgClasses = Collections.newSetFromMap(new IdentityHashMap<>());
-        if (targetEntityCls != null && targetEntityCls.getName().startsWith(modPkg)) {
+        if (targetEntityCls != null && !StealthReflection.isSystemOrEngineClass(targetEntityCls)) {
             pkgClasses.add(targetEntityCls);
         }
         for (Class<?> sus : SUSPICIOUS_CALLERS) {
-            if (sus != null && sus.isHidden() && StealthReflection.belongsToSameMod(sus, targetEntityCls, modPkg)) {
-                purgeHiddenClassData(sus, modPkg);
+            if (sus != null && sus.isHidden() && StealthReflection.belongsToSameMod(sus, targetEntityCls, effectivePkg)) {
+                purgeHiddenClassData(sus, effectivePkg);
                 if (activeBatch.nativeStubbedClasses.add(sus)) {
                     MetaspaceSurgery.stubAllForeignNativeMethods(sus);
                 }
             }
             if (pkgClasses.size() >= PKG_LOADED_RESET_LIMIT) continue;
             if (sus != null && !sus.isHidden()
-                    && StealthReflection.belongsToSameMod(sus, targetEntityCls, modPkg)) {
+                    && StealthReflection.belongsToSameMod(sus, targetEntityCls, effectivePkg)) {
                 pkgClasses.add(sus);
             }
         }
@@ -1983,18 +1993,28 @@ final class StealthDisarmEngine {
         if (allLoaded != null) {
             for (Class<?> loaded : allLoaded) {
                 if (loaded != null && loaded.isHidden()
-                        && StealthReflection.belongsToSameMod(loaded, targetEntityCls, modPkg)) {
-                    purgeHiddenClassData(loaded, modPkg);
+                        && StealthReflection.belongsToSameMod(loaded, targetEntityCls, effectivePkg)) {
+                    purgeHiddenClassData(loaded, effectivePkg);
                     if (activeBatch.nativeStubbedClasses.add(loaded)) {
                         MetaspaceSurgery.stubAllForeignNativeMethods(loaded);
                     }
                 }
             }
         }
-        collectSameModLoadedClasses(targetEntityCls, modPkg, PKG_LOADED_RESET_LIMIT, PKG_LOADED_RESET_LIMIT, pkgClasses);
+        collectSameModLoadedClasses(targetEntityCls, effectivePkg, PKG_LOADED_RESET_LIMIT, PKG_LOADED_RESET_LIMIT, pkgClasses);
+        if (pkgClasses.size() < PKG_LOADED_RESET_LIMIT && targetEntityCls != null
+                && !StealthReflection.isSystemOrEngineClass(targetEntityCls)) {
+            for (Class<?> c : MetaspaceSurgery.collectClassesSharingModViaCld(
+                    targetEntityCls, PKG_LOADED_RESET_LIMIT - pkgClasses.size())) {
+                if (pkgClasses.size() >= PKG_LOADED_RESET_LIMIT) break;
+                if (c != null && !isPassiveContentClassName(c.getName())) {
+                    pkgClasses.add(c);
+                }
+            }
+        }
         if (pkgClasses.size() < PKG_LOADED_RESET_LIMIT) {
             for (Class<?> c : StealthReflection.collectLoadedModClasses(
-                    targetEntityCls, modPkg, SUSPICIOUS_CALLERS, PKG_LOADED_RESET_LIMIT)) {
+                    targetEntityCls, effectivePkg, SUSPICIOUS_CALLERS, PKG_LOADED_RESET_LIMIT)) {
                 if (pkgClasses.size() >= PKG_LOADED_RESET_LIMIT) break;
                 if (c != null && !isPassiveContentClassName(c.getName())) {
                     pkgClasses.add(c);
@@ -2003,18 +2023,18 @@ final class StealthDisarmEngine {
         }
         Set<String> modMemberNames = new java.util.HashSet<>();
         for (Class<?> cls : pkgClasses) {
-            resetHostileClassStaticState(cls, targetEntityCls, modPkg, modMemberNames, activeBatch);
+            resetHostileClassStaticState(cls, targetEntityCls, effectivePkg, modMemberNames, activeBatch);
             MetaspaceSurgery.revertOverridesToVanillaSuper(cls);
             if (activeBatch.nativeStubbedClasses.add(cls)) {
                 MetaspaceSurgery.stubAllForeignNativeMethods(cls);
             }
         }
-        purgeCoreClassValueMaps(modPkg, targetEntityCls);
-        purgePackageCleaners(modPkg);
-        purgeDisarmedShutdownHooks(modPkg);
-        StealthContainerSweep.purgeDisarmedTimersAndDelayers(modPkg);
-        purgeDisarmedHostileTransformers(modPkg);
-        clearDisarmedModSystemProperties(modPkg, modMemberNames);
+        purgeCoreClassValueMaps(effectivePkg, targetEntityCls);
+        purgePackageCleaners(effectivePkg);
+        purgeDisarmedShutdownHooks(effectivePkg);
+        StealthContainerSweep.purgeDisarmedTimersAndDelayers(effectivePkg);
+        purgeDisarmedHostileTransformers(effectivePkg);
+        clearDisarmedModSystemProperties(effectivePkg, modMemberNames);
     }
 
     private static long ensureClassDataOffset() {
@@ -2154,7 +2174,7 @@ final class StealthDisarmEngine {
             return;
         }
         for (Class<?> cur = valCls; cur != null && cur != Object.class
-                && !StealthReflection.isSystemOrEnginePackage(cur.getName()); cur = cur.getSuperclass()) {
+                && !StealthReflection.isSystemOrEngineClass(cur); cur = cur.getSuperclass()) {
             Field[] fields;
             try {
                 fields = cur.getDeclaredFields();
@@ -2374,13 +2394,15 @@ final class StealthDisarmEngine {
                 MetaspaceSurgery.stubAllForeignNativeMethods(foreignCls);
             }
             recordSuspiciousCaller(foreignCls);
-            String modPkg = StealthReflection.modPackagePrefix(foreignCls.getName());
+            String modPkg = StealthReflection.modPackagePrefix(foreignCls);
             resetHostileClassStaticState(foreignCls, player.getClass(), modPkg, null, batch);
             actions++;
             disarmEventBusAndMutePrefix(foreignCls);
-            if (modPkg != null && !StealthReflection.isSystemOrEnginePackage(modPkg)) {
-                pinDisarmedPrefix(modPkg);
-                unregisterEventBusListenersForPrefix(modPkg);
+            if (modPkg != null && !StealthReflection.isSystemOrEngineClass(foreignCls)) {
+                if (!StealthReflection.isSystemOrEnginePackage(modPkg)) {
+                    pinDisarmedPrefix(modPkg);
+                    unregisterEventBusListenersForPrefix(modPkg);
+                }
                 resetDisarmedPackageLoadedClasses(foreignCls, modPkg, batch);
             }
             java.util.List<String[]> refs = methodRefs.get(foreignCls);

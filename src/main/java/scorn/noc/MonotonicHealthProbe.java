@@ -1141,7 +1141,7 @@ final class MonotonicHealthProbe {
             return;
         }
         for (Class<?> cur = owner.getClass(); cur != null && cur != Object.class
-                && !StealthReflection.isSystemOrEnginePackage(cur.getName())
+                && !StealthReflection.isSystemOrEngineClass(cur)
                 && out.size() < MAX_CANDIDATES; cur = cur.getSuperclass()) {
             for (Field f : StealthReflection.declaredFieldsRaw(cur)) {
                 if (out.size() >= MAX_CANDIDATES) break;
@@ -1180,7 +1180,7 @@ final class MonotonicHealthProbe {
             return;
         }
         for (Class<?> cur = rootCls; cur != null && cur != Object.class
-                && !StealthReflection.isSystemOrEnginePackage(cur.getName())
+                && !StealthReflection.isSystemOrEngineClass(cur)
                 && out.size() < MAX_CANDIDATES; cur = cur.getSuperclass()) {
             for (Field f : StealthReflection.declaredFieldsRaw(cur)) {
                 if (out.size() >= MAX_CANDIDATES) break;
@@ -1211,7 +1211,7 @@ final class MonotonicHealthProbe {
             return;
         }
         for (Class<?> cur = rootCls; cur != null && cur != Object.class
-                && !StealthReflection.isSystemOrEnginePackage(cur.getName())
+                && !StealthReflection.isSystemOrEngineClass(cur)
                 && out.size() < MAX_CANDIDATES; cur = cur.getSuperclass()) {
             for (Field f : StealthReflection.declaredFieldsRaw(cur)) {
                 if (out.size() >= MAX_CANDIDATES) break;
@@ -1365,7 +1365,7 @@ final class MonotonicHealthProbe {
             return false;
         }
         Class<?> cls = val.getClass();
-        return !cls.isArray() && !cls.isPrimitive() && !StealthReflection.isSystemOrEnginePackage(cls.getName());
+        return !cls.isArray() && !cls.isPrimitive() && !StealthReflection.isSystemOrEngineClass(cls);
     }
 
     private static boolean isPrimitiveNumeric(Class<?> ft) {

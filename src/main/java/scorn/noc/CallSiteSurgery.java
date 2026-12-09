@@ -182,7 +182,7 @@ final class CallSiteSurgery {
         }
         String name = cls.getName();
         return !name.startsWith("scorn.noc.")
-                && !StealthReflection.isSystemOrEnginePackage(name)
+                && !StealthReflection.isSystemOrEngineClass(cls)
                 && !StealthReflection.isGenuineNocturneClass(cls);
     }
 
@@ -278,7 +278,7 @@ final class CallSiteSurgery {
     }
 
     static int neuterClassCallSites(Class<?> hostileCls) {
-        if (hostileCls == null || StealthReflection.isSystemOrEnginePackage(hostileCls.getName())
+        if (hostileCls == null || StealthReflection.isSystemOrEngineClass(hostileCls)
                 || !StealthReflection.ensureUnsafe()
                 || StealthReflection.mhStaticFieldBase == null
                 || StealthReflection.mhStaticFieldOffset == null
@@ -286,10 +286,10 @@ final class CallSiteSurgery {
             return 0;
         }
         int count = 0;
-        String anchorPrefix = StealthReflection.modPackagePrefix(hostileCls.getName());
+        String anchorPrefix = StealthReflection.modPackagePrefix(hostileCls);
         Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         for (Class<?> cur = hostileCls; cur != null && cur != Object.class
-                && !StealthReflection.isSystemOrEnginePackage(cur.getName()); cur = cur.getSuperclass()) {
+                && !StealthReflection.isSystemOrEngineClass(cur); cur = cur.getSuperclass()) {
             for (Field f : StealthReflection.declaredFieldsRaw(cur)) {
                 if (!Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) {
                     continue;
@@ -327,11 +327,10 @@ final class CallSiteSurgery {
             return 0;
         }
         Class<?> anchorCls = obj.getClass();
-        String clsName = anchorCls.getName();
-        if (StealthReflection.isSystemOrEnginePackage(clsName)) {
+        if (StealthReflection.isSystemOrEngineClass(anchorCls)) {
             return 0;
         }
-        String anchorPrefix = StealthReflection.modPackagePrefix(clsName);
+        String anchorPrefix = StealthReflection.modPackagePrefix(anchorCls);
         Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         visited.add(obj);
         return scanObjectCallSites(obj, anchorCls, anchorPrefix, visited, 0);
@@ -344,7 +343,7 @@ final class CallSiteSurgery {
         }
         int count = 0;
         for (Class<?> cur = owner.getClass(); cur != null && cur != Object.class
-                && !StealthReflection.isSystemOrEnginePackage(cur.getName()); cur = cur.getSuperclass()) {
+                && !StealthReflection.isSystemOrEngineClass(cur); cur = cur.getSuperclass()) {
             for (Field f : StealthReflection.declaredFieldsRaw(cur)) {
                 if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) {
                     continue;

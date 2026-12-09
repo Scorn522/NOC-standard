@@ -756,11 +756,11 @@ final class StealthContainerSweep {
     private static int disarmAttachedControllersInternal(Entity target, boolean hasNativeBridge,
             Set<Class<?>> extraClasses, boolean deepReverseScan, boolean runThreadLocalPurge) {
         if (target == null || !StealthReflection.ensureUnsafe()) return 0;
-        String targetPkg = StealthReflection.modPackagePrefix(target.getClass().getName());
+        String targetPkg = StealthReflection.modPackagePrefix(target.getClass());
         if (targetPkg == null) return 0;
         int detached = 0;
         for (Class<?> cur = target.getClass();
-             cur != null && cur != Object.class && !StealthReflection.isSystemOrEnginePackage(cur.getName());
+             cur != null && cur != Object.class && !StealthReflection.isSystemOrEngineClass(cur);
              cur = cur.getSuperclass()) {
             for (Field f : StealthReflection.declaredFieldsRaw(cur)) {
                 if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive() || f.getType().isArray()) {
@@ -791,7 +791,7 @@ final class StealthContainerSweep {
                 scanClasses.add(sf.getDeclaringClass());
             }
             for (Class<?> cls : scanClasses) {
-                if (cls == null || StealthReflection.isSystemOrEnginePackage(cls.getName())) continue;
+                if (cls == null || StealthReflection.isSystemOrEngineClass(cls)) continue;
                 for (Field sf : StealthReflection.declaredFieldsRaw(cls)) {
                     if (!Modifier.isStatic(sf.getModifiers()) || sf.getType().isPrimitive()) continue;
                     try {
@@ -846,13 +846,12 @@ final class StealthContainerSweep {
             boolean hasNativeBridge, boolean shadowOrNeutralize) {
         if (candidate == null || candidate == target) return false;
         Class<?> ctrlCls = candidate.getClass();
-        String ctrlName = ctrlCls.getName();
-        if (StealthReflection.isSystemOrEnginePackage(ctrlName) || ctrlCls.isEnum() || ctrlCls.isArray()
+        if (StealthReflection.isSystemOrEngineClass(ctrlCls) || ctrlCls.isEnum() || ctrlCls.isArray()
                 || candidate instanceof Collection<?> || candidate instanceof Map<?, ?>
                 || candidate instanceof Entity || candidate instanceof Level) {
             return false;
         }
-        String ctrlPkg = StealthReflection.modPackagePrefix(ctrlName);
+        String ctrlPkg = StealthReflection.modPackagePrefix(ctrlCls);
         if (!targetPkg.equals(ctrlPkg)) return false;
 
         boolean pointsBackToTarget = false;
@@ -861,7 +860,7 @@ final class StealthContainerSweep {
         List<ServerBossEvent> bossEvents = new ArrayList<>(2);
         UUID targetUuid = target.getUUID();
         for (Class<?> cc = ctrlCls;
-             cc != null && cc != Object.class && !StealthReflection.isSystemOrEnginePackage(cc.getName());
+             cc != null && cc != Object.class && !StealthReflection.isSystemOrEngineClass(cc);
              cc = cc.getSuperclass()) {
             for (Field cf : StealthReflection.declaredFieldsRaw(cc)) {
                 if (Modifier.isStatic(cf.getModifiers()) || cf.getType().isPrimitive()) continue;
@@ -901,7 +900,7 @@ final class StealthContainerSweep {
             }
         }
         for (Class<?> cc = ctrlCls;
-             cc != null && cc != Object.class && !StealthReflection.isSystemOrEnginePackage(cc.getName());
+             cc != null && cc != Object.class && !StealthReflection.isSystemOrEngineClass(cc);
              cc = cc.getSuperclass()) {
             for (Field cf : StealthReflection.declaredFieldsRaw(cc)) {
                 if (Modifier.isStatic(cf.getModifiers()) || cf.getType() != boolean.class) continue;
@@ -1352,7 +1351,7 @@ final class StealthContainerSweep {
                 for (Object key : listeners.keySet()) {
                     if (key == null || key instanceof Class<?>) continue;
                     Class<?> kCls = key.getClass();
-                    if (StealthReflection.isSystemOrEnginePackage(kCls.getName())) continue;
+                    if (StealthReflection.isSystemOrEngineClass(kCls)) continue;
                     for (Field f : kCls.getDeclaredFields()) {
                         if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) continue;
                         long off = StealthReflection.objectFieldOffset(f);

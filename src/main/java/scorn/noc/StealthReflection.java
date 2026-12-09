@@ -1102,16 +1102,31 @@ final class StealthReflection {
             "enchantment", "compat", "integration", "internal", "impl",
             "handler", "handlers", "manager", "managers", "packet", "packets");
 
+    static String modPackagePrefix(Class<?> cls) {
+        if (cls == null || isSystemOrEngineClass(cls)) {
+            return null;
+        }
+        String clean = stripHiddenSuffix(cls.getName());
+        if (clean == null || clean.isEmpty()) {
+            return null;
+        }
+        return computePackagePrefixFromName(clean);
+    }
+
     static String modPackagePrefix(String className) {
         String clean = stripHiddenSuffix(className);
         if (clean == null || isSystemOrEnginePackage(clean)) return null;
+        return computePackagePrefixFromName(clean);
+    }
+
+    private static String computePackagePrefixFromName(String clean) {
         int first = clean.indexOf('.');
         if (first <= 0) return clean;
         int second = clean.indexOf('.', first + 1);
         if (second <= 0) return clean.substring(0, first + 1);
         int third = clean.indexOf('.', second + 1);
         String seg1 = clean.substring(0, first).toLowerCase(Locale.ROOT);
-        if (third > 0 && GENERIC_ROOT_NAMESPACES.contains(seg1)) {
+        if (third > 0 && (GENERIC_ROOT_NAMESPACES.contains(seg1) || isBareRootSystemPrefix(clean.substring(0, second + 1)))) {
             String seg3 = clean.substring(second + 1, third).toLowerCase(Locale.ROOT);
             if (!COMMON_MOD_SUBPACKAGES.contains(seg3)) {
                 return clean.substring(0, third + 1);
@@ -1120,19 +1135,37 @@ final class StealthReflection {
         return clean.substring(0, second + 1);
     }
 
+    static boolean isBareRootSystemPrefix(String pkgPrefix) {
+        if (pkgPrefix == null || pkgPrefix.isEmpty()) return false;
+        String norm = pkgPrefix.endsWith(".") ? pkgPrefix : pkgPrefix + ".";
+        return "net.minecraft.".equals(norm)
+                || "net.minecraftforge.".equals(norm)
+                || "net.neoforged.".equals(norm)
+                || "com.mojang.".equals(norm)
+                || "cpw.mods.".equals(norm)
+                || "java.lang.".equals(norm)
+                || "java.util.".equals(norm)
+                || "java.".equals(norm)
+                || "jdk.".equals(norm)
+                || "sun.".equals(norm)
+                || "org.spongepowered.".equals(norm)
+                || "org.objectweb.".equals(norm)
+                || "scorn.noc.".equals(norm);
+    }
+
     /** Matches classes sharing the mod root package prefix or the same mod Module/.jar CodeSource. */
     static boolean belongsToSameMod(Class<?> candidate, Class<?> anchorCls, String pkgPrefix) {
         if (candidate == null || candidate.isArray() || candidate.isPrimitive()) return false;
         String name = candidate.getName();
-        if (isSystemOrEnginePackage(name)) return false;
-        if (pkgPrefix != null && !pkgPrefix.isEmpty()) {
+        if (isSystemOrEngineClass(candidate)) return false;
+        if (pkgPrefix != null && !pkgPrefix.isEmpty() && !isBareRootSystemPrefix(pkgPrefix)) {
             String dot = pkgPrefix.endsWith(".") ? pkgPrefix : pkgPrefix + ".";
             if (name.startsWith(dot)) return true;
         }
         if (anchorCls == null) return false;
         Class<?> effAnchor = (anchorCls.isHidden() && anchorCls.getSuperclass() != null)
                 ? anchorCls.getSuperclass() : anchorCls;
-        if (effAnchor == StealthReflection.class || isSystemOrEnginePackage(effAnchor.getName())) {
+        if (effAnchor == StealthReflection.class || isSystemOrEngineClass(effAnchor)) {
             return false;
         }
         Module am = effAnchor.getModule();
@@ -1602,8 +1635,7 @@ final class StealthReflection {
                     if (!(item instanceof Class<?> cls) || cls.isHidden() || cls.isArray() || cls.isPrimitive()) {
                         continue;
                     }
-                    String name = cls.getName();
-                    if (isSystemOrEnginePackage(name)) {
+                    if (isSystemOrEngineClass(cls)) {
                         continue;
                     }
                     if (filter == null || belongsToSameMod(cls, anchorCls, filter)) {

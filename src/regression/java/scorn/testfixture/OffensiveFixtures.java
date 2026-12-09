@@ -1,10 +1,16 @@
 package scorn.testfixture;
 
+import java.lang.invoke.MethodHandles;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.NoSuchElementException;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Label;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.animal.Cow;
@@ -773,6 +779,142 @@ public final class OffensiveFixtures {
 
     public static int invokeRound31HolderMono(Round31Holder holder, int x) {
         return holder.component.compute(x);
+    }
+
+    public static class Round32MixinHost {
+        public float modifyVariable$test000$clampHealth(float hp) {
+            return hp < 20.0F ? 20.0F : hp;
+        }
+
+        public String modifyArg$test000$tamperTag(int x, String tag) {
+            return "hijacked:" + x + ":" + tag;
+        }
+    }
+
+    public static float warmRound32MixinHost(Round32MixinHost host) {
+        float sum = 0.0F;
+        for (int i = 0; i < 25_000; i++) {
+            sum += host.modifyVariable$test000$clampHealth(1.0F);
+            host.modifyArg$test000$tamperTag(i, "seed");
+        }
+        return sum;
+    }
+
+    public static int round32MdoDispatch(Round31Contract target) {
+        return target.compute(1);
+    }
+
+    public static class Round32MdoReceiver implements Round31Contract {
+        @Override
+        public int compute(int x) {
+            return x + 100;
+        }
+    }
+
+    /**
+     * Fully obfuscated (single-letter field names, zero English keywords) synthetic target
+     * for Technique 3 ({@code ConstMethodDataflow}) regression testing.
+     */
+    public static class Round33ObfuscatedEntity {
+        public float a = 250.0F;
+        public boolean b = false; // inverted dead flag: isAlive() == !this.b
+        public boolean c = true;  // shield guard: hurt() returns false when c is true
+        public final AtomicInteger d = new AtomicInteger(9);
+        public final float[] f = new float[]{120.0F, 80.0F};
+        public static boolean g = true;
+
+        public float getHealth() {
+            return this.a + this.f[0] + e();
+        }
+
+        private int e() {
+            return this.d.get();
+        }
+
+        public boolean isAlive() {
+            return !this.b;
+        }
+
+        public boolean hurt(float amount) {
+            if (this.c) {
+                return false;
+            }
+            return amount > 0.0F;
+        }
+
+        public void die() {
+            if (g) {
+                return;
+            }
+            this.a = 0.0F;
+        }
+    }
+
+    /**
+     * Generates an in-memory hidden class with NO .class resource on disk or JAR.
+     */
+    public static final class Round33HiddenClassBuilder {
+        private Round33HiddenClassBuilder() {}
+
+        public static Object newInstance() throws Throwable {
+            String internalName = "scorn/testfixture/Round33HiddenTarget";
+            ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+            cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, internalName, null, "java/lang/Object", null);
+            cw.visitField(Opcodes.ACC_PUBLIC, "x", "F", null, null).visitEnd();
+            cw.visitField(Opcodes.ACC_PUBLIC, "y", "Z", null, null).visitEnd();
+
+            MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+            init.visitCode();
+            init.visitVarInsn(Opcodes.ALOAD, 0);
+            init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+            init.visitVarInsn(Opcodes.ALOAD, 0);
+            init.visitLdcInsn(500.0F);
+            init.visitFieldInsn(Opcodes.PUTFIELD, internalName, "x", "F");
+            init.visitVarInsn(Opcodes.ALOAD, 0);
+            init.visitInsn(Opcodes.ICONST_0);
+            init.visitFieldInsn(Opcodes.PUTFIELD, internalName, "y", "Z");
+            init.visitInsn(Opcodes.RETURN);
+            init.visitMaxs(0, 0);
+            init.visitEnd();
+
+            MethodVisitor gh = cw.visitMethod(Opcodes.ACC_PUBLIC, "getHealth", "()F", null, null);
+            gh.visitCode();
+            gh.visitVarInsn(Opcodes.ALOAD, 0);
+            gh.visitFieldInsn(Opcodes.GETFIELD, internalName, "x", "F");
+            gh.visitInsn(Opcodes.FRETURN);
+            gh.visitMaxs(0, 0);
+            gh.visitEnd();
+
+            MethodVisitor alive = cw.visitMethod(Opcodes.ACC_PUBLIC, "isAlive", "()Z", null, null);
+            alive.visitCode();
+            Label trueLabel = new Label();
+            Label endLabel = new Label();
+            alive.visitVarInsn(Opcodes.ALOAD, 0);
+            alive.visitFieldInsn(Opcodes.GETFIELD, internalName, "y", "Z");
+            alive.visitJumpInsn(Opcodes.IFEQ, trueLabel);
+            alive.visitInsn(Opcodes.ICONST_0);
+            alive.visitJumpInsn(Opcodes.GOTO, endLabel);
+            alive.visitLabel(trueLabel);
+            alive.visitInsn(Opcodes.ICONST_1);
+            alive.visitLabel(endLabel);
+            alive.visitInsn(Opcodes.IRETURN);
+            alive.visitMaxs(0, 0);
+            alive.visitEnd();
+
+            cw.visitEnd();
+            Class<?> hiddenCls = MethodHandles.lookup().defineHiddenClass(cw.toByteArray(), true).lookupClass();
+            return hiddenCls.getConstructor().newInstance();
+        }
+    }
+
+    /**
+     * Obfuscated target for Technique 5 ({@code DifferentialFieldProbe}) XOR differential testing.
+     */
+    public static class Round33DiffTarget {
+        public float p = 0.0F;
+        public final AtomicInteger q = new AtomicInteger(5);
+        public boolean r = false;
+        public final float[] s = new float[]{0.0F};
     }
 
     private OffensiveFixtures() {
