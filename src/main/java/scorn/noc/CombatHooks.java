@@ -3198,6 +3198,23 @@ public final class CombatHooks {
         }
     }
 
+    public static boolean guardMissingNightVisionEffect(net.minecraft.world.entity.LivingEntity entity) {
+        if (entity == null) {
+            mark("client.night_vision_null_guarded");
+            return true;
+        }
+        try {
+            if (entity.getEffect(net.minecraft.world.effect.MobEffects.NIGHT_VISION) == null) {
+                mark("client.night_vision_null_guarded");
+                return true;
+            }
+        } catch (Throwable ignored) {
+            mark("client.night_vision_null_guarded");
+            return true;
+        }
+        return false;
+    }
+
     private static void sanitizeComponentTree(net.minecraft.network.chat.Component root, int depth) {
         if (root == null || depth >= 8) {
             return;
