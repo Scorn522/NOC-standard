@@ -174,6 +174,7 @@ final class DifferentialFieldProbe {
                 continue;
             }
             PinnedSlot pinned = new PinnedSlot(slot.key(), 0L);
+            boolean alreadyPinned = isSlotPinned(bucketKey, slot.key());
             if (pinSlot(bucketKey, pinned)) {
                 detected++;
                 if (suppressNow) {
@@ -181,6 +182,10 @@ final class DifferentialFieldProbe {
                 }
                 if (slot.key().field != null) {
                     WriteSiteVaporizer.vaporizeWritesToField(slot.key().field, extraStaticClasses);
+                    if (alreadyPinned && slot.key().ownerBase != null) {
+                        HardwareWatchpointTrap.scheduleAsyncFieldWatch(
+                                slot.key().ownerBase, slot.key().field, extraStaticClasses);
+                    }
                 }
             } else if (suppressNow) {
                 applySuppress(pinned);
@@ -277,6 +282,13 @@ final class DifferentialFieldProbe {
         synchronized (LOCK) {
             PINNED_SLOTS.remove(target);
             PENDING_SNAPSHOTS.remove(target);
+        }
+    }
+
+    private static boolean isSlotPinned(Object bucketKey, SlotKey key) {
+        synchronized (LOCK) {
+            Map<SlotKey, PinnedSlot> map = PINNED_SLOTS.get(bucketKey);
+            return map != null && map.containsKey(key);
         }
     }
 

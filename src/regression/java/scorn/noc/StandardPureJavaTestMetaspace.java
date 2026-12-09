@@ -2615,4 +2615,65 @@ final class StandardPureJavaTestMetaspace {
         check(holder.comp.eval() == 77,
                 "exorcised component eval() must revert to concrete 77, got " + holder.comp.eval());
     }
+
+    static void testRound36Wave3CHwbpCodeCacheRipToMethodResolution() throws Throwable {
+        if (!StandardNativeShield.isWindows64()) {
+            return;
+        }
+        check(HardwareWatchpointTrap.isReady() && HardwareWatchpointTrap.isHeapAddressResolutionReady(),
+                "HardwareWatchpointTrap must be ready for Round 36 CodeCache RIP lookup");
+
+        var target = new scorn.testfixture.OffensiveFixtures.Round34HeapWatchTarget();
+        scorn.testfixture.OffensiveFixtures.Round36JitCulprit.warmHammer(target);
+        Thread.yield();
+        target.secretSlot = 0;
+
+        java.lang.reflect.Field secretField =
+                scorn.testfixture.OffensiveFixtures.Round34HeapWatchTarget.class.getDeclaredField("secretSlot");
+        var ready = new java.util.concurrent.CountDownLatch(1);
+        var go = new java.util.concurrent.CountDownLatch(1);
+        var done = new java.util.concurrent.CountDownLatch(1);
+        Thread jitThread = new Thread(() -> {
+            ready.countDown();
+            try {
+                go.await();
+                for (int i = 0; i < 4; i++) {
+                    scorn.testfixture.OffensiveFixtures.Round36JitCulprit.hammer(target, 9001 + i);
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } finally {
+                done.countDown();
+            }
+        }, "Round36-JitCulprit-Test");
+        jitThread.setDaemon(true);
+        jitThread.start();
+        check(ready.await(3, java.util.concurrent.TimeUnit.SECONDS), "jitThread ready timeout");
+
+        HardwareWatchpointTrap.WatchpointHit hit = HardwareWatchpointTrap.watchObjectFieldShortWindow(
+                target,
+                secretField,
+                java.util.List.of(jitThread),
+                400L,
+                false,
+                go::countDown,
+                java.util.List.of(scorn.testfixture.OffensiveFixtures.Round36JitCulprit.class));
+        check(done.await(3, java.util.concurrent.TimeUnit.SECONDS), "jitThread done timeout");
+        check(hit != null && hit.hitCount() >= 1,
+                "HardwareWatchpointTrap must catch JIT culprit write in CodeCache");
+        check(hit.compiledCulprit() != null
+                        && hit.compiledCulprit().ownerClass()
+                                == scorn.testfixture.OffensiveFixtures.Round36JitCulprit.class
+                        && "hammer".equals(hit.compiledCulprit().methodName()),
+                "HWBP must resolve CodeCache RIP 0x" + Long.toHexString(hit.culpritRip())
+                        + " back to Round36JitCulprit.hammer, got " + hit.compiledCulprit());
+        check(CombatHooks.observed("standard.hwbp_jit_culprit_resolved"),
+                "missing mark standard.hwbp_jit_culprit_resolved");
+
+        target.secretSlot = 0;
+        int ret = scorn.testfixture.OffensiveFixtures.Round36JitCulprit.hammer(target, 55555);
+        check(ret == 55556 && target.secretSlot == 0,
+                "resolved JIT culprit hammer() must stay vaporized & non-writing, ret=" + ret
+                        + " slot=" + target.secretSlot);
+    }
 }

@@ -1,9 +1,15 @@
 package scorn.noc;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.lwjgl.system.JNI;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.system.windows.WinBase;
@@ -82,12 +88,29 @@ final class HardwareWatchpointTrap {
     private static volatile long narrowOopBase;
     private static volatile int narrowOopShift;
 
+    private static volatile boolean codeBlobLayoutProbed;
+    private static volatile boolean codeBlobLayoutReady;
+    private static volatile long offCodeBlobCodeBegin = -1L;
+    private static volatile long offCodeBlobCodeEnd = -1L;
+    private static volatile long offCompiledMethodMethod = -1L;
+
+    private static final AtomicBoolean ASYNC_PROBE_RUNNING = new AtomicBoolean();
+    private static volatile long lastAsyncProbeNanos;
+
     private static final class SentinelHolder {
         @SuppressWarnings("unused")
         final int magic = SENTINEL_MAGIC;
         @SuppressWarnings("unused")
         final int magic2 = SENTINEL_MAGIC2;
     }
+
+    record CompiledCulprit(
+            Class<?> ownerClass,
+            String methodName,
+            String descriptor,
+            long methodPtr,
+            long codeBegin,
+            long codeEnd) {}
 
     record WatchpointHit(
             int hitCount,
@@ -97,7 +120,8 @@ final class HardwareWatchpointTrap {
             long culpritRsp,
             long watchedAddr,
             Thread culpritJavaThread,
-            String culpritModuleName) {}
+            String culpritModuleName,
+            CompiledCulprit compiledCulprit) {}
 
     private HardwareWatchpointTrap() {}
 
@@ -162,6 +186,18 @@ final class HardwareWatchpointTrap {
             long maxWaitMs,
             boolean autoThrottleCulprit,
             Runnable onArmed) {
+        return watchObjectFieldShortWindow(
+                obj, field, targetThreads, maxWaitMs, autoThrottleCulprit, onArmed, null);
+    }
+
+    static WatchpointHit watchObjectFieldShortWindow(
+            Object obj,
+            Field field,
+            Collection<Thread> targetThreads,
+            long maxWaitMs,
+            boolean autoThrottleCulprit,
+            Runnable onArmed,
+            Collection<Class<?>> extraCandidateClasses) {
         if (obj == null || field == null) {
             return null;
         }
@@ -170,16 +206,67 @@ final class HardwareWatchpointTrap {
         if (watchAddr == 0L) {
             return null;
         }
+        Set<Class<?>> candidates = Collections.newSetFromMap(new IdentityHashMap<>());
+        Class<?> declCls = field.getDeclaringClass();
+        if (declCls != null && !StealthReflection.isTrustedVanillaClass(declCls)
+                && !StealthReflection.isSystemOrEngineClass(declCls)) {
+            candidates.add(declCls);
+            candidates.addAll(MetaspaceSurgery.collectClassesSharingModViaCld(declCls, 64));
+        }
+        if (extraCandidateClasses != null) {
+            for (Class<?> c : extraCandidateClasses) {
+                if (c != null) {
+                    candidates.add(c);
+                }
+            }
+        }
         Class<?> ft = field.getType();
         int widthBytes = (ft == long.class || ft == double.class || !ft.isPrimitive()) ? 8 : 4;
-        WatchpointHit hit = watchAddressShortWindow(
-                watchAddr, widthBytes, targetThreads, maxWaitMs, autoThrottleCulprit, onArmed);
+        WatchpointHit hit = watchAddressInternal(
+                watchAddr, widthBytes, targetThreads, maxWaitMs, autoThrottleCulprit, onArmed, field, candidates);
         if (hit != null && hit.culpritJavaThread() != null
                 && !StealthReflection.isTrustedVanillaClass(field.getDeclaringClass())
                 && !StealthReflection.isSystemOrEngineClass(field.getDeclaringClass())) {
-            WriteSiteVaporizer.vaporizeWritesToField(field, List.of(hit.culpritJavaThread().getClass()));
+            List<Class<?>> extraWriters = new ArrayList<>();
+            extraWriters.add(hit.culpritJavaThread().getClass());
+            if (hit.compiledCulprit() != null) {
+                extraWriters.add(hit.compiledCulprit().ownerClass());
+            }
+            WriteSiteVaporizer.vaporizeWritesToField(
+                    field.getDeclaringClass(),
+                    field.getName(),
+                    StealthReflection.jvmTypeDescriptor(field.getType()),
+                    extraWriters,
+                    true);
         }
         return hit;
+    }
+
+    static boolean scheduleAsyncFieldWatch(Object owner, Field field, Collection<Class<?>> extraClasses) {
+        if (!StandardNativeShield.isWindows64() || owner == null || field == null
+                || !isReady() || !isHeapAddressResolutionReady()) {
+            return false;
+        }
+        long now = System.nanoTime();
+        if (now - lastAsyncProbeNanos < 3_000_000_000L) {
+            return false;
+        }
+        if (!ASYNC_PROBE_RUNNING.compareAndSet(false, true)) {
+            return false;
+        }
+        lastAsyncProbeNanos = now;
+        List<Class<?>> snapshotExtra = extraClasses != null ? new ArrayList<>(extraClasses) : null;
+        Thread probeThread = new Thread(() -> {
+            try {
+                watchObjectFieldShortWindow(owner, field, null, 120L, true, null, snapshotExtra);
+            } catch (Throwable ignored) {
+            } finally {
+                ASYNC_PROBE_RUNNING.set(false);
+            }
+        }, "Noc-Watchpoint-Probe");
+        probeThread.setDaemon(true);
+        probeThread.start();
+        return true;
     }
 
     static WatchpointHit watchAddressShortWindow(
@@ -189,6 +276,19 @@ final class HardwareWatchpointTrap {
             long maxWaitMs,
             boolean autoThrottleCulprit,
             Runnable onArmed) {
+        return watchAddressInternal(
+                watchAddr, widthBytes, targetThreads, maxWaitMs, autoThrottleCulprit, onArmed, null, null);
+    }
+
+    private static WatchpointHit watchAddressInternal(
+            long watchAddr,
+            int widthBytes,
+            Collection<Thread> targetThreads,
+            long maxWaitMs,
+            boolean autoThrottleCulprit,
+            Runnable onArmed,
+            Field watchedField,
+            Collection<Class<?>> candidateHintClasses) {
         if (watchAddr == 0L || UNSAFE == null
                 || !StandardNativeShield.isWindows64()
                 || !ensureVehReady()) {
@@ -292,6 +392,31 @@ final class HardwareWatchpointTrap {
                 culpritThread = findJavaThreadByOsTid(culpritTid);
             }
             String moduleName = resolveModulePathForRip(culpritRip);
+            CompiledCulprit compiledCulprit = null;
+            if (moduleName.isEmpty()) {
+                Set<Class<?>> searchClasses = collectCulpritSearchClasses(culpritThread, candidateHintClasses);
+                compiledCulprit = resolveCompiledMethodForRip(culpritRip, searchClasses);
+                if (compiledCulprit != null) {
+                    ConstantPoolCacheSurgery.banishMethodPtrFromJit(
+                            compiledCulprit.methodPtr(),
+                            compiledCulprit.ownerClass(),
+                            compiledCulprit.descriptor(),
+                            true);
+                    if (watchedField != null
+                            && !StealthReflection.isTrustedVanillaClass(watchedField.getDeclaringClass())
+                            && !StealthReflection.isSystemOrEngineClass(watchedField.getDeclaringClass())) {
+                        WriteSiteVaporizer.vaporizeWritesToField(
+                                watchedField.getDeclaringClass(),
+                                watchedField.getName(),
+                                StealthReflection.jvmTypeDescriptor(watchedField.getType()),
+                                List.of(compiledCulprit.ownerClass()),
+                                true);
+                    } else {
+                        ConstMethodDataflow.neutralizeSemanticDefenseMethods(compiledCulprit.ownerClass());
+                    }
+                    CombatHooks.mark("standard.hwbp_jit_culprit_resolved");
+                }
+            }
             if (autoThrottleCulprit && culpritThread != null
                     && !StealthReflection.isProtectedOrSystemThread(culpritThread)) {
                 PageGuardAndThreadShield.throttleRogueJavaThread(culpritThread);
@@ -305,7 +430,167 @@ final class HardwareWatchpointTrap {
                     culpritRsp,
                     watchAddr,
                     culpritThread,
-                    moduleName);
+                    moduleName,
+                    compiledCulprit);
+        }
+    }
+
+    private static Set<Class<?>> collectCulpritSearchClasses(
+            Thread culpritThread, Collection<Class<?>> hintClasses) {
+        Set<Class<?>> out = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (hintClasses != null) {
+            for (Class<?> c : hintClasses) {
+                if (c != null && !StealthReflection.isTrustedVanillaClass(c)
+                        && !StealthReflection.isSystemOrEngineClass(c)) {
+                    out.add(c);
+                }
+            }
+        }
+        if (culpritThread != null) {
+            Class<?> tCls = culpritThread.getClass();
+            if (!StealthReflection.isTrustedVanillaClass(tCls) && !StealthReflection.isSystemOrEngineClass(tCls)) {
+                out.add(tCls);
+            }
+            Object runnable = StealthReflection.readField(culpritThread, "target", null);
+            if (runnable != null) {
+                Class<?> rCls = runnable.getClass();
+                if (!StealthReflection.isTrustedVanillaClass(rCls) && !StealthReflection.isSystemOrEngineClass(rCls)) {
+                    out.add(rCls);
+                }
+            }
+            try {
+                ClassLoader loader = Thread.currentThread().getContextClassLoader();
+                for (StackTraceElement ste : culpritThread.getStackTrace()) {
+                    if (ste == null || ste.getClassName() == null
+                            || StealthReflection.isSystemOrEnginePackage(ste.getClassName())) {
+                        continue;
+                    }
+                    try {
+                        Class<?> resolved = loader != null
+                                ? Class.forName(ste.getClassName(), false, loader)
+                                : Class.forName(ste.getClassName());
+                        if (!StealthReflection.isTrustedVanillaClass(resolved)
+                                && !StealthReflection.isSystemOrEngineClass(resolved)) {
+                            out.add(resolved);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return out;
+    }
+
+    static CompiledCulprit resolveCompiledMethodForRip(long rip, Collection<Class<?>> candidateClasses) {
+        if (Long.compareUnsigned(rip, 0x10000L) <= 0
+                || candidateClasses == null || candidateClasses.isEmpty()
+                || !ensureCodeBlobLayout()) {
+            return null;
+        }
+        long offCode = MetaspaceSurgery.offMethodCode();
+        if (offCode < 0L) {
+            return null;
+        }
+        long maxBlobOff = Math.max(Math.max(offCodeBlobCodeBegin, offCodeBlobCodeEnd), offCompiledMethodMethod);
+        int inspected = 0;
+        for (Class<?> cls : candidateClasses) {
+            if (inspected++ >= 96 || cls == null || cls.isInterface() || cls.isArray() || cls.isPrimitive()
+                    || StealthReflection.isTrustedVanillaClass(cls)
+                    || StealthReflection.isSystemOrEngineClass(cls)) {
+                continue;
+            }
+            for (Method m : StealthReflection.declaredMethodsRaw(cls)) {
+                int mod = m.getModifiers();
+                if (Modifier.isAbstract(mod) || Modifier.isNative(mod)) {
+                    continue;
+                }
+                String mName = m.getName();
+                String desc = StealthReflection.jvmMethodDescriptor(m);
+                long mp = MetaspaceSurgery.methodAddress(cls, mName, desc);
+                if (mp == 0L || !StandardNativeShield.isMemoryAccessible(mp + offCode, 8L, false)) {
+                    continue;
+                }
+                long blob = UNSAFE.getLong(mp + offCode);
+                if (Long.compareUnsigned(blob, 0x10000L) <= 0
+                        || !StandardNativeShield.isMemoryAccessible(blob, maxBlobOff + 8L, false)) {
+                    continue;
+                }
+                long begin = UNSAFE.getLong(blob + offCodeBlobCodeBegin);
+                long end = UNSAFE.getLong(blob + offCodeBlobCodeEnd);
+                if (begin != 0L && Long.compareUnsigned(end, begin) > 0
+                        && Long.compareUnsigned(rip, begin) >= 0
+                        && Long.compareUnsigned(rip, end) < 0) {
+                    if (offCompiledMethodMethod >= 0L && UNSAFE.getLong(blob + offCompiledMethodMethod) != mp) {
+                        continue;
+                    }
+                    return new CompiledCulprit(cls, mName, desc, mp, begin, end);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean ensureCodeBlobLayout() {
+        if (codeBlobLayoutProbed) {
+            return codeBlobLayoutReady;
+        }
+        synchronized (INIT_LOCK) {
+            if (codeBlobLayoutProbed) {
+                return codeBlobLayoutReady;
+            }
+            try {
+                if (UNSAFE == null || !MetaspaceSurgery.ensureInitialized()) {
+                    return false;
+                }
+                long pStructs = MetaspaceSurgery.readExportGlobalPtr("gHotSpotVMStructs");
+                int sTypeNameOff = MetaspaceSurgery.readExportSmallInt("gHotSpotVMStructEntryTypeNameOffset");
+                int sFieldNameOff = MetaspaceSurgery.readExportSmallInt("gHotSpotVMStructEntryFieldNameOffset");
+                int sIsStaticOff = MetaspaceSurgery.readExportSmallInt("gHotSpotVMStructEntryIsStaticOffset");
+                int sOffsetOff = MetaspaceSurgery.readExportSmallInt("gHotSpotVMStructEntryOffsetOffset");
+                int sStride = MetaspaceSurgery.readExportSmallInt("gHotSpotVMStructEntryArrayStride");
+                if (pStructs == 0L || sTypeNameOff < 0 || sFieldNameOff < 0
+                        || sIsStaticOff < 0 || sOffsetOff < 0 || sStride <= 0) {
+                    return false;
+                }
+                for (int i = 0; i < 16384; i++) {
+                    long entry = pStructs + (long) i * sStride;
+                    if (!StandardNativeShield.isMemoryAccessible(entry, sStride, false)) {
+                        break;
+                    }
+                    long fieldNamePtr = UNSAFE.getLong(entry + sFieldNameOff);
+                    if (fieldNamePtr == 0L) {
+                        break;
+                    }
+                    if (UNSAFE.getInt(entry + sIsStaticOff) != 0) {
+                        continue;
+                    }
+                    String typeName = MetaspaceSurgery.readCString(UNSAFE.getLong(entry + sTypeNameOff));
+                    String fieldName = MetaspaceSurgery.readCString(fieldNamePtr);
+                    if (typeName == null || fieldName == null) {
+                        continue;
+                    }
+                    long off = UNSAFE.getLong(entry + sOffsetOff);
+                    if ("CodeBlob".equals(typeName)) {
+                        if ("_code_begin".equals(fieldName)) {
+                            offCodeBlobCodeBegin = off;
+                        } else if ("_code_end".equals(fieldName)) {
+                            offCodeBlobCodeEnd = off;
+                        }
+                    } else if (("CompiledMethod".equals(typeName) || "nmethod".equals(typeName))
+                            && "_method".equals(fieldName) && offCompiledMethodMethod < 0L) {
+                        offCompiledMethodMethod = off;
+                    }
+                }
+                codeBlobLayoutReady = offCodeBlobCodeBegin >= 0L
+                        && offCodeBlobCodeEnd >= 0L
+                        && MetaspaceSurgery.offMethodCode() >= 0L;
+            } catch (Throwable ignored) {
+                codeBlobLayoutReady = false;
+            } finally {
+                codeBlobLayoutProbed = true;
+            }
+            return codeBlobLayoutReady;
         }
     }
 
